@@ -449,7 +449,7 @@ var codexPlusProviderEditing = (() => {
       return contents;
     }
   }
-  function deriveRelayProfileFromFiles(profile, editedFile) {
+  function deriveRelayProfileFromFiles(profile, editedFile, previousConfig) {
     if (isAggregateRelayProfile(profile)) {
       return normalizeAggregateRelayProfile(profile, null);
     }
@@ -477,6 +477,12 @@ var codexPlusProviderEditing = (() => {
     }
     const configModel = codexModelFromConfig(configContents);
     const model = /\[.+\]$/.test(profile.model.trim()) ? profile.model.trim() : configModel;
+    const readLimit = (key, saved) => {
+      const value = codexTopLevelIntFromConfig(configContents, key);
+      if (value) return value;
+      if (editedFile === "config" && (previousConfig === void 0 || codexTopLevelIntFromConfig(previousConfig, key))) return "";
+      return saved || "";
+    };
     const derived = {
       ...profile,
       model,
@@ -484,8 +490,8 @@ var codexPlusProviderEditing = (() => {
       baseUrl: upstreamBaseUrl,
       upstreamBaseUrl,
       apiKey,
-      contextWindow: codexTopLevelIntFromConfig(configContents, "model_context_window"),
-      autoCompactLimit: codexTopLevelIntFromConfig(configContents, "model_auto_compact_token_limit"),
+      contextWindow: readLimit("model_context_window", profile.contextWindow),
+      autoCompactLimit: readLimit("model_auto_compact_token_limit", profile.autoCompactLimit),
       configContents,
       authContents
     };

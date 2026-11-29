@@ -64,6 +64,24 @@ test("new pure API files use explicit provider auth without requiring official l
   assert.equal(JSON.parse(generated.authContents).OPENAI_API_KEY, "fixture-provider-key");
 });
 
+test("catalog-managed official limits survive refresh and save, while explicit edits and removals still apply", () => {
+  const raw = 'model_catalog_json = "model-catalogs/pro.json"\n';
+  const original = { ...profile(), relayMode: "official", contextWindow: "500000", autoCompactLimit: "400000",
+    modelWindows: '{"astra":"500000","luna":"272000"}', modelAutoCompact: '{"astra":"90%","luna":"90%"}', configContents: raw };
+  const loaded = context.deriveRelayProfileFromFiles(original);
+  const saved = context.deriveRelayProfileFromFiles(loaded);
+  assert.deepEqual([saved.contextWindow, saved.autoCompactLimit, saved.modelWindows, saved.modelAutoCompact],
+    ["500000", "400000", original.modelWindows, original.modelAutoCompact]);
+  const unrelated = context.deriveRelayProfileFromFiles({ ...saved, configContents: raw + "# comment\n" }, "config", raw);
+  assert.equal(unrelated.autoCompactLimit, "400000");
+  const changed = context.deriveRelayProfileFromFiles({ ...saved, configContents: "model_context_window = 600000\n" + raw }, "config", raw);
+  assert.equal(changed.contextWindow, "600000");
+  const removed = context.deriveRelayProfileFromFiles({ ...changed, configContents: raw }, "config", changed.configContents);
+  assert.deepEqual([removed.contextWindow, removed.autoCompactLimit], ["", "400000"]);
+  const cleared = context.applyRelayProfilePatchToFiles(saved, { autoCompactLimit: "" });
+  assert.deepEqual([cleared.contextWindow, cleared.autoCompactLimit], ["500000", ""]);
+});
+
 test("independent proxy keeps generated and edited Responses configs local without losing upstream or other draft fields", () => {
   const original = { ...profile(), id: "independent-proxy-regression", userAgent: "unsaved-draft-agent" };
   setIndependentProxyConfigured(original.id, true);

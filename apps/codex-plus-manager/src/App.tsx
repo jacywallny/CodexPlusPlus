@@ -15116,7 +15116,7 @@ function RelayFileEditors({
             onProfileChange(deriveRelayProfileFromFiles({
               ...profile,
               configContents,
-            }, "config"));
+            }, "config", profile.configContents));
           }}
         />
       </RelayFold>

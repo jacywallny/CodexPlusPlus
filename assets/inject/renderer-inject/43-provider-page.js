@@ -877,7 +877,7 @@
     const file = target.dataset.codexProviderFile;
     if (file) {
       const key = file === "config" ? "configContents" : "authContents";
-      state.draft = codexPlusProviderEditingApi.deriveRelayProfileFromFiles({ ...state.draft, [key]: target.value }, file);
+      state.draft = codexPlusProviderEditingApi.deriveRelayProfileFromFiles({ ...state.draft, [key]: target.value }, file, state.draft.configContents);
       state.dirty = true;
       codexPlusProviderSyncFileFields();
     }

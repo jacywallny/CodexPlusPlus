@@ -133,7 +133,7 @@ export function buildOfficialRelayAuthJson(contents: string): string {
   }
 }
 
-export function deriveRelayProfileFromFiles(profile: RelayProfile, editedFile?: "config" | "auth"): RelayProfile {
+export function deriveRelayProfileFromFiles(profile: RelayProfile, editedFile?: "config" | "auth", previousConfig?: string): RelayProfile {
   if (isAggregateRelayProfile(profile)) {
     return normalizeAggregateRelayProfile(profile, null);
   }
@@ -172,6 +172,13 @@ export function deriveRelayProfileFromFiles(profile: RelayProfile, editedFile?: 
   // 如果用户输入了带后缀的模型名，优先保留在界面的「配置模型」字段中；
   // config.toml 里实际写的是剥离后缀的 slug（由 applyRelayProfilePatchToFiles 处理）。
   const model = /\[.+\]$/.test(profile.model.trim()) ? profile.model.trim() : configModel;
+  // 逐模型目录可以接管这两个顶层键。刷新实时配置时，缺键仍应保留供应商的回退值。
+  const readLimit = (key: string, saved: string | undefined) => {
+    const value = codexTopLevelIntFromConfig(configContents, key);
+    if (value) return value;
+    if (editedFile === "config" && (previousConfig === undefined || codexTopLevelIntFromConfig(previousConfig, key))) return "";
+    return saved || "";
+  };
   const derived = {
     ...profile,
     model,
@@ -179,8 +186,8 @@ export function deriveRelayProfileFromFiles(profile: RelayProfile, editedFile?: 
     baseUrl: upstreamBaseUrl,
     upstreamBaseUrl,
     apiKey,
-    contextWindow: codexTopLevelIntFromConfig(configContents, "model_context_window"),
-    autoCompactLimit: codexTopLevelIntFromConfig(configContents, "model_auto_compact_token_limit"),
+    contextWindow: readLimit("model_context_window", profile.contextWindow),
+    autoCompactLimit: readLimit("model_auto_compact_token_limit", profile.autoCompactLimit),
     configContents,
     authContents,
   };
