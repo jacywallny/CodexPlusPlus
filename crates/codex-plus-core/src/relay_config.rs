@@ -1679,6 +1679,33 @@ pub fn clear_relay_config_to_home_with_auth(
     home: &Path,
     auth_contents: Option<&str>,
 ) -> anyhow::Result<RelayApplyResult> {
+    write_official_live_config(home, auth_contents, Ok)
+}
+
+/// Restart from the live configuration so the selected model, official HTTP
+/// transport and unrelated desktop settings survive a provider sync.
+pub fn sync_official_profile_on_restart(
+    home: &Path,
+    profile: &RelayProfile,
+) -> anyhow::Result<RelayApplyResult> {
+    let auth = (!profile.auth_contents.trim().is_empty()).then_some(profile.auth_contents.as_str());
+    with_model_catalog_rollback(home, profile, || {
+        write_official_live_config(home, auth, |cleaned| {
+            let config = apply_context_limits_to_config(
+                &cleaned,
+                &profile.context_window,
+                &profile.auto_compact_limit,
+            )?;
+            apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)
+        })
+    })
+}
+
+fn write_official_live_config(
+    home: &Path,
+    auth_contents: Option<&str>,
+    configure_models: impl FnOnce(String) -> anyhow::Result<String>,
+) -> anyhow::Result<RelayApplyResult> {
     std::fs::create_dir_all(home)?;
     let auth_bytes = match auth_contents {
         Some(contents) if !contents.trim().is_empty() => Some(contents.as_bytes().to_vec()),
@@ -1750,6 +1777,7 @@ pub fn clear_relay_config_to_home_with_auth(
         updated = remove_root_key(&updated, "model");
     }
     updated = remove_managed_remote_control_openai_base_url(&updated)?;
+    let updated = configure_models(updated)?;
     let backup_path = write_codex_live_atomic(home, Some(&updated), auth_bytes.as_deref())?;
     let status = relay_config_status_from_home(home);
     Ok(RelayApplyResult {

@@ -3856,12 +3856,7 @@ fn sync_active_relay_to_home(
     if relay.relay_mode == codex_plus_core::settings::RelayMode::Official
         && !relay.official_mix_api_key
     {
-        let auth_contents =
-            (!relay.auth_contents.trim().is_empty()).then_some(relay.auth_contents.as_str());
-        return codex_plus_core::relay_config::clear_relay_config_to_home_with_auth(
-            home,
-            auth_contents,
-        );
+        return codex_plus_core::relay_config::sync_official_profile_on_restart(home, &relay);
     }
     if relay_has_complete_files(&relay) {
         return apply_relay_profile_honoring_preservation(home, &relay, settings);
@@ -13224,6 +13219,52 @@ base_url = "https://example.invalid/v1"
         assert!(!config.contains("old.example/v1"));
         assert!(!auth.contains("OPENAI_API_KEY"));
         assert!(auth.contains("auth_mode"));
+    }
+
+    #[test]
+    fn official_restart_regenerates_model_catalog_and_retains_live_transport() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        std::fs::write(home.join("config.toml"), concat!(
+            "model = 'gpt-6.2-astra'\nmodel_provider = 'openai-http'\n",
+            "[model_providers.openai-http]\nname = 'Official HTTP'\nwire_api = 'responses'\n",
+            "requires_openai_auth = true\nsupports_websockets = false\n",
+            "[mcp_servers.local]\ncommand = 'keep-me'\n",
+        )).unwrap();
+        let settings = BackendSettings {
+            active_relay_id: "pro".into(),
+            relay_profiles: vec![RelayProfile {
+                id: "pro".into(),
+                relay_mode: codex_plus_core::settings::RelayMode::Official,
+                context_window: "500000".into(),
+                auto_compact_limit: "400000".into(),
+                model_list: "gpt-6.2-astra\ngpt-6-luna".into(),
+                model_windows: r#"{"gpt-6.2-astra":"500000","gpt-6-luna":"272000"}"#.into(),
+                model_auto_compact: r#"{"gpt-6.2-astra":"90%"}"#.into(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        for _ in 0..2 {
+            restart_codex_plus_after_stop(&launch_request(true), home, Some(&settings), |_| {
+                let config = std::fs::read_to_string(home.join("config.toml"))?
+                    .parse::<toml_edit::DocumentMut>()?;
+                assert_eq!(config["model_provider"].as_str(), Some("openai-http"));
+                assert_eq!(config["model"].as_str(), Some("gpt-6.2-astra"));
+                assert_eq!(config["mcp_servers"]["local"]["command"].as_str(), Some("keep-me"));
+                assert!(config.get("model_context_window").is_none());
+                let catalog = home.join(config["model_catalog_json"].as_str().unwrap());
+                let data: Value = serde_json::from_slice(&std::fs::read(catalog)?)?;
+                let models = data["models"].as_array().unwrap();
+                let astra = models.iter().find(|m| m["slug"] == "gpt-6.2-astra").unwrap();
+                assert_eq!(astra["context_window"], 500000);
+                assert_eq!(astra["effective_context_window_percent"], 100);
+                assert_eq!(astra["auto_compact_token_limit"], 450000);
+                let luna = models.iter().find(|m| m["slug"] == "gpt-6-luna").unwrap();
+                assert_eq!(luna["context_window"], 272000);
+                Ok(())
+            }).unwrap();
+        }
     }
 
     #[test]
