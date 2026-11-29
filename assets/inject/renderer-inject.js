@@ -756,6 +756,12 @@
     if (window.__codexPlusExtensionFailures.length > 100) window.__codexPlusExtensionFailures.shift();
   }
   /**
+   * 原生悬浮侧栏开合用的弹簧（motion 的 spring，bounce 0.1）按同一条曲线采样成 linear()；
+   * 原生打开 0.3s、收起 0.2s，卡片淡入淡出，同时横移 1.5 个 --spacing。
+   */
+  const codexPlusSidebarPeekEase = "linear(0, 0.07, 0.218, 0.383, 0.537, 0.666, 0.768, 0.844, 0.899, 0.937, 0.962, 0.979, 0.989, 0.995, 0.999, 1 75%, 1)";
+
+  /**
    * 装上 / 换掉样式表。版本 = 手写版本号前缀 + 样式全文的哈希：改了任何 CSS，重新注入（不刷新页面）时
    * 都会换成新样式表。以前只比手写版本号，改样式忘了 +1 时新 JS 配旧样式，新界面全没样式。
    * 样式全文与哈希每次注入只算一次（挂在函数上）：installStyle 在每轮轻量扫描里都会调。
@@ -974,26 +980,47 @@
         z-index: 2147482999;
         box-shadow: 0 8px 24px rgba(0,0,0,.18);
       }
+      /*
+       * 提示照 Codex 原生（sonner 提示）：右上角、标题栏下面，浮层底色 + 自带 0.5px 描边的浮层阴影，最宽 320px。
+       * 类型用前面的小图标区分（成功绿、警告橙、失败红），不再给整条描彩边。纵向位置由 layoutCodexPlusToasts 写 top。
+       */
       .codex-delete-toast {
         position: fixed;
-        right: 18px;
-        bottom: 18px;
+        top: 56px;
+        right: 24px;
+        /* 同页重新注入后，上一代脚本收提示时会给所有提示写行内 bottom（旧版从下往上排），
+           和这里的 top 一起就把提示从上拉到下。行内样式只有 !important 压得住。 */
+        bottom: auto !important;
+        height: auto !important;
         z-index: 2147483000;
-        padding: 10px 12px;
-        border: 1px solid var(--codex-plus-border);
-        border-radius: var(--border-radius-lg, 8px);
-        background: var(--codex-plus-bg-elevated);
-        color: var(--codex-plus-text);
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        max-width: 320px;
+        padding: 10px 14px;
+        border: 0;
+        border-radius: calc(12px * var(--codex-corner-radius-scale, 1));
+        background: var(--color-surface-elevated-secondary, var(--codex-plus-bg-elevated));
+        color: var(--color-text-foreground, var(--codex-plus-text));
         font: inherit;
         font-size: 13px;
-        box-shadow: var(--ui-menu-shadow, var(--shadow-300, 0 8px 24px rgba(0,0,0,.16)));
+        line-height: 18px;
+        overflow-wrap: anywhere;
+        box-shadow: var(--shadow-dropdown-overlay, 0 0 0 .5px var(--codex-plus-border), 0 8px 24px rgba(0,0,0,.18));
         pointer-events: none;
+        transition: top .2s ease;
+        animation: codex-plus-toast-in .2s ease;
       }
-      .codex-delete-toast button { margin-left: 10px; pointer-events: auto; }
-      /* 拓展与内置提示共用的类型配色。不传 type 时保持上面的默认外观。 */
-      .codex-delete-toast[data-toast-type="success"] { border-color: var(--codex-plus-success, #2f9e63); }
-      .codex-delete-toast[data-toast-type="warn"] { border-color: var(--codex-plus-warn, #b7791f); }
-      .codex-delete-toast[data-toast-type="error"] { border-color: var(--codex-plus-error, #c53030); }
+      @keyframes codex-plus-toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+      .codex-delete-toast-icon { display: flex; flex: none; width: 16px; height: 16px; }
+      .codex-delete-toast-icon svg { width: 16px; height: 16px; }
+      .codex-delete-toast-text { min-width: 0; }
+      .codex-delete-toast button { flex: none; margin-left: 4px; padding: 2px 8px; border: 0; border-radius: calc(8px * var(--codex-corner-radius-scale, 1)); background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: inherit; font: inherit; font-size: 12px; cursor: pointer; pointer-events: auto; }
+      .codex-delete-toast[data-toast-type="success"] .codex-delete-toast-icon { color: var(--codex-plus-success, #10a37f); }
+      .codex-delete-toast[data-toast-type="warn"] .codex-delete-toast-icon,
+      .codex-delete-toast[data-toast-type="warning"] .codex-delete-toast-icon { color: var(--codex-plus-warning, #d97706); }
+      .codex-delete-toast[data-toast-type="error"] .codex-delete-toast-icon { color: var(--codex-plus-danger, #dc2626); }
       .codex-delete-confirm-overlay {
         position: fixed;
         inset: 0;
@@ -1132,30 +1159,12 @@
         background: var(--codex-plus-bg-selected);
         color: var(--codex-plus-text);
       }
-      .codex-plus-plugin-sidebar { position: relative; flex: 0 0 auto; }
-      .codex-plus-plugin-sidebar .codex-plus-sidebar-nav-icon { width: 20px; height: 20px; flex: 0 0 20px; display: inline-flex; align-items: center; justify-content: center; }
-      .codex-plus-plugin-sidebar .codex-plus-sidebar-nav-icon svg { width: 19px; height: 19px; }
-      .codex-plus-plugin-sidebar-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
-      .codex-plus-plugin-sidebar button[data-active="true"] { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
-      .codex-plus-plugin-market-panel { max-width: 1140px; width: 100%; margin: 0 auto; box-sizing: border-box; }
-      .codex-plus-plugin-intro { margin: 0 0 18px; color: var(--codex-plus-text-secondary); font-size: 13px; line-height: 1.6; }
-      .codex-plus-plugin-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 14px; }
-      .codex-plus-plugin-sources { display: flex; gap: 4px; flex: 1 1 auto; }
-      .codex-plus-plugin-sources button { border: 1px solid var(--codex-plus-border); border-radius: 7px; padding: 7px 12px; color: var(--codex-plus-text-secondary); background: transparent; cursor: pointer; }
-      .codex-plus-plugin-sources button[data-active="true"] { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
-      .codex-plus-plugin-search { flex: 1 1 240px; min-width: 120px; border: 1px solid var(--codex-plus-border); border-radius: 8px; background: var(--codex-plus-bg-secondary); color: var(--codex-plus-text); padding: 9px 12px; font-size: 14px; }
-      .codex-plus-plugin-filter { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--codex-plus-text-secondary); }
-      .codex-plus-plugin-status { font-size: 12px; color: var(--codex-plus-text-secondary); white-space: pre-wrap; margin-bottom: 14px; }
-      .codex-plus-plugin-results { display: flex; flex-direction: column; gap: 10px; }
-      .codex-plus-plugin-card { display: flex; align-items: flex-start; gap: 18px; padding: 16px; border: 1px solid var(--codex-plus-border); border-radius: 10px; background: var(--codex-plus-bg-secondary); }
-      .codex-plus-plugin-card-info { flex: 1 1 auto; min-width: 0; }
-      .codex-plus-plugin-name { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-      .codex-plus-plugin-id, .codex-plus-plugin-meta { color: var(--codex-plus-text-tertiary); font-size: 11px; margin-top: 4px; overflow-wrap: anywhere; }
-      .codex-plus-plugin-description { color: var(--codex-plus-text-secondary); font-size: 13px; line-height: 1.55; margin: 7px 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-      .codex-plus-plugin-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
-      .codex-plus-plugin-tags span { border-radius: 5px; padding: 2px 6px; background: var(--codex-plus-bg-selected); color: var(--codex-plus-text-secondary); font-size: 10px; overflow-wrap: anywhere; }
-      .codex-plus-plugin-install { flex: 0 0 auto; white-space: nowrap; }
-      .codex-plus-plugin-market-page button:disabled { opacity: .55; cursor: default; }
+      /* 插件页「公开」页签的本机分类标题：点了看这一类的全部（选择器与 62-plugin-market-adapter 的 codexPlusPluginCategoryTitle 一致）。 */
+      html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*)) { cursor: pointer; }
+      html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*))::after {
+        content: "›"; color: var(--color-token-text-tertiary, currentColor); font-weight: 400; transition: transform 0.15s ease-out;
+      }
+      html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*)):hover::after { transform: translateX(2px); }
       /* 「供应商」页（43-provider-page.js）：左侧列表 + 右侧详情，13px 紧凑，沿用 --codex-plus-* 变量。 */
       .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="provider"] { background: var(--codex-plus-settings-page-bg, var(--codex-plus-bg-primary)) !important; }
       .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="provider"] .codex-plus-modal-body { box-sizing: border-box; padding: 0; height: 100%; overflow: hidden; }
@@ -1191,12 +1200,38 @@
       .codex-plus-provider-item-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--codex-plus-success, #10a37f); vertical-align: middle; margin-right: 4px; margin-bottom: 1px; flex-shrink: 0; }
       .codex-plus-provider-item-main { flex: 1; min-width: 0; }
       .codex-plus-provider-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .codex-plus-provider-item-meta { display: flex; gap: 4px; margin-top: 3px; }
+      /* 名称下面一行小字，照原生侧栏的次要文字：「Responses · 24 个模型 · 默认」，放不下就省略号，
+         不再是一排小方块（侧栏窄时方块会被挤成一字一行）。 */
+      .codex-plus-provider-item-meta { display: block; min-width: 0; margin-top: 2px; overflow: hidden; color: var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-provider-item-meta > .codex-plus-provider-badge { display: inline; padding: 0; border-radius: 0; background: none; font-size: inherit; line-height: inherit; color: inherit; }
+      .codex-plus-provider-item-meta > .codex-plus-provider-badge + .codex-plus-provider-badge::before { content: "·"; margin: 0 4px; color: var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); }
+      .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="off"] { color: var(--codex-plus-danger, #dc2626); }
+      .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="active"] { color: var(--codex-plus-success, #10a37f); }
+      .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="new"] { color: var(--codex-plus-warning, #d97706); }
       .codex-plus-provider-item-actions { display: none; gap: 2px; }
       .codex-plus-provider-item:hover .codex-plus-provider-item-actions { display: flex; }
       .codex-plus-provider-item-actions button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--codex-plus-text-secondary); cursor: pointer; }
       .codex-plus-provider-item-actions button:hover:not(:disabled) { background: var(--codex-plus-bg-hover); }
       .codex-plus-provider-item-actions button:disabled { opacity: .3; cursor: default; }
+      /* 顶部的连接方式（聚合 / 直连），和管理器「连接与供应商」同一个切换；当前那段按下去不能再点。 */
+      .codex-plus-provider-mode-switch { gap: 12px; }
+      .codex-plus-provider-mode-info { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 12px; }
+      .codex-plus-provider-mode-info > .codex-plus-provider-help { line-height: 16px; }
+      .codex-plus-provider-default-model { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; color: var(--codex-plus-text-secondary); font-size: 12px; }
+      .codex-plus-provider-default-model > span { flex: none; }
+      .codex-plus-provider-default-model .codex-plus-provider-menu { min-width: 0; }
+      .codex-plus-provider-default-model .codex-plus-menu-trigger { max-width: 100%; }
+      .codex-plus-provider-mode-switch button:disabled { cursor: default; }
+      .codex-plus-provider-mode-switch button:disabled:not([aria-selected="true"]) { opacity: .5; }
+      /* 聚合时每行一个开关；「Codex 登录身份」贴在侧栏底部。 */
+      .codex-plus-provider-item > .codex-plus-toggle { flex: 0 0 auto; }
+      .codex-plus-provider-sidebar { display: flex; flex-direction: column; }
+      .codex-plus-provider-sidebar > * { flex-shrink: 0; }
+      .codex-plus-provider-login { margin-top: auto; padding: 12px 0 2px; border-top: 1px solid var(--codex-plus-border-subtle, var(--codex-plus-border)); }
+      .codex-plus-provider-login .codex-plus-provider-menu, .codex-plus-provider-login .codex-plus-menu-trigger { width: 100%; }
+      .codex-plus-provider-login .codex-plus-provider-menu { position: relative; padding: 0 4px; box-sizing: border-box; }
+      .codex-plus-provider-login > .codex-plus-provider-help { padding: 6px 8px 0; line-height: 16px; }
+      .codex-plus-provider-menu-popover .codex-plus-menu-item:disabled { opacity: .45; cursor: default; }
       .codex-plus-provider-badge { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; line-height: 16px; color: var(--codex-plus-text-secondary); background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover)); }
       .codex-plus-provider-badge[data-tone="active"] { color: var(--codex-plus-success, #10a37f); }
       .codex-plus-provider-badge[data-tone="new"] { color: var(--codex-plus-warning, #d97706); }
@@ -1250,10 +1285,6 @@
       .codex-plus-provider-footer[data-tone="error"] { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-provider-footer[data-tone="warn"] { color: var(--codex-plus-warning, #d97706); }
       /* 网关 / 直连模式 banner：更醒目的全宽横幅（比普通 note 更有存在感）。 */
-      .codex-plus-provider-mode-bar { padding: 7px 16px; font-size: 12px; display: flex; align-items: center; gap: 8px; }
-      .codex-plus-provider-mode-bar[data-codex-gateway-mode="gateway"] { background: rgba(16,163,127,.07); border-bottom: 1px solid rgba(16,163,127,.18); color: var(--codex-plus-text); }
-      .codex-plus-provider-mode-bar[data-codex-gateway-mode="direct"] { background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover)); border-bottom: 1px solid var(--codex-plus-border-subtle, var(--codex-plus-border)); color: var(--codex-plus-text-secondary); }
-      .codex-plus-provider-mode-bar button { margin-left: auto; }
       .codex-plus-provider-note { padding: 8px 10px; border-radius: 6px; background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover)); color: var(--codex-plus-text-secondary); font-size: 12px; }
       .codex-plus-provider-empty { padding: 48px 24px; color: var(--codex-plus-text-secondary); }
       /* 详情改版：照 Codex 原生设置页——居中窄栏、14px 小节标题、圆角卡片里一行一项（左标题右控件）。 */
@@ -1313,6 +1344,15 @@
       .codex-plus-provider-menu-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
       .codex-plus-provider-menu-popover { top: calc(100% + 4px); right: 0; max-height: 320px; overflow-y: auto; }
       .codex-plus-provider-model-row .codex-plus-provider-menu { justify-self: end; }
+      /* 聚合供应商：成员行（名称 + 标签 | 权重 / 模型数 + 开关），路由行（匹配 | 目标 | 优先级 | 移除）。 */
+      .codex-plus-provider-agg-member .codex-plus-provider-line-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+      .codex-plus-provider-agg-member[data-selected="false"] .codex-plus-provider-line-title { color: var(--codex-plus-text-secondary); }
+      .codex-plus-provider-card .codex-plus-provider-agg-number { width: 64px; text-align: right; }
+      .codex-plus-provider-card .codex-plus-provider-agg-number:disabled { opacity: .45; }
+      .codex-plus-provider-agg-label { color: var(--codex-plus-text-secondary); font-size: 12px; white-space: nowrap; }
+      .codex-plus-provider-agg-route { display: grid; grid-template-columns: minmax(0, 1fr) auto auto 64px auto; align-items: center; gap: 8px; padding: 12px 0; }
+      .codex-plus-provider-agg-route-error { grid-column: 1 / -1; color: var(--codex-plus-danger, #dc2626); font-size: 12px; }
+      .codex-plus-provider-agg-route-add { padding: 12px 0; }
       /* 「配置文件」折叠标题：小节标题是 flex，原生三角会消失，自己画一个会转的箭头。 */
       details.codex-plus-provider-group > summary { cursor: pointer; list-style: none; gap: 6px; user-select: none; }
       details.codex-plus-provider-group > summary::-webkit-details-marker { display: none; }
@@ -1321,15 +1361,9 @@
       details.codex-plus-provider-group > summary:hover { color: var(--codex-plus-text); }
       details.codex-plus-provider-group > summary::after { content: "config.toml / auth.json"; margin-left: 4px; color: var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); font-size: 12px; font-weight: 400; }
       details.codex-plus-provider-group:not([open]) > summary { padding-bottom: 0; }
-      .codex-plus-provider-detail > .codex-plus-provider-mode-bar, .codex-plus-provider-detail > .codex-plus-provider-note { box-sizing: border-box; margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--codex-plus-settings-card-border); border-radius: var(--codex-plus-control-radius); }
+      .codex-plus-provider-detail > .codex-plus-provider-note { box-sizing: border-box; margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--codex-plus-settings-card-border); border-radius: var(--codex-plus-control-radius); }
       .codex-plus-provider-sidebar-header { padding: 4px 8px 10px; color: var(--codex-plus-text-secondary); font-weight: 500; letter-spacing: 0; }
       .codex-plus-provider-sidebar-header .codex-plus-action-button { min-height: 24px; padding: 0 8px; font-size: 12px; }
-      .codex-plus-plugin-job-message { font-size: 12px; color: var(--codex-plus-text-secondary); margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-      .codex-plus-plugin-job-message[data-status="failed"] { color: var(--codex-plus-danger); }
-      .codex-plus-plugin-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 20px; font-size: 12px; color: var(--codex-plus-text-secondary); }
-      .codex-plus-plugin-pagination > span { margin-right: auto; }
-      .codex-plus-plugin-empty { padding: 40px 16px; text-align: center; color: var(--codex-plus-text-secondary); }
-      @media (max-width: 600px) { .codex-plus-plugin-card { flex-direction: column; gap: 10px; } .codex-plus-plugin-install { align-self: flex-end; } }
       /*
        * 新版导航图标栏里的 Codex++ / 拓展 / 推荐内容入口：原生按钮只放图标，
        * 这里对齐它的尺寸。
@@ -1419,7 +1453,7 @@
         left: var(--codex-plus-page-left, 0px);
         width: calc(100vw / var(--codex-plus-zoom, 1) - var(--codex-plus-page-left, 0px) - var(--codex-plus-page-right, 0px));
         height: calc(100vh / var(--codex-plus-zoom, 1) - var(--codex-plus-page-top, 0px) - var(--codex-plus-page-bottom, 0px));
-        border-radius: var(--codex-plus-page-radius, 0px);
+        border-radius: var(--codex-plus-page-radius, 0px) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius, 0px);
         overflow: hidden;
         /*
          * 功能页是覆盖在 Codex 内容区上的基础层，不能压过原生侧栏/顶部栏
@@ -1458,6 +1492,28 @@
       html[data-codex-plus-page-open] .app-header-tint {
         z-index: 2147483645 !important;
       }
+      /*
+       * 新外壳下页面从窗口顶边铺起（positionCodexPlusPage 量到标题栏叠在原生面板上时打 inset 标记）：
+       * 原生标题栏本身透明、只有按钮接收点击，抬到页面之上就和原生面板上一样浮着；
+       * 只比页面高一级，仍在我们的弹窗、提示之下。
+       * 页面内容让出标题栏的高度；让出的那条不能再声明 no-drag，否则会盖掉标题栏的拖动区，
+       * 页面开着时就拖不动窗口了，所以 no-drag 只给内容区里的元素。
+       * 清掉要写 initial：Chromium 把写出来的 none 也算成 no-drag，只有 initial / unset 才真是「不声明」。
+       */
+      html[data-codex-plus-page-open] [data-app-shell-titlebar] {
+        z-index: 2147482001 !important;
+      }
+      .${codexPlusPageClass}[data-codex-plus-titlebar="inset"],
+      .${codexPlusPageClass}[data-codex-plus-titlebar="inset"] > .codex-plus-modal-content {
+        -webkit-app-region: initial;
+      }
+      .${codexPlusPageClass}[data-codex-plus-titlebar="inset"] > .codex-plus-modal-content {
+        box-sizing: border-box;
+        padding-top: var(--codex-plus-page-inset-top, 0px);
+      }
+      .${codexPlusPageClass}[data-codex-plus-titlebar="inset"] > .codex-plus-modal-content > * {
+        -webkit-app-region: no-drag;
+      }
       .${codexPlusPageClass} .codex-plus-modal-content {
         width: auto;
         height: 100%;
@@ -1484,7 +1540,7 @@
         min-height: 0;
         width: 100%;
       }
-      .${codexPlusPageClass} .codex-plus-page-nav {
+      :is(.${codexPlusPageClass}, .codex-plus-rail-peek) .codex-plus-page-nav {
         width: 260px;
         flex: 0 0 260px;
         display: flex;
@@ -1492,16 +1548,16 @@
         min-height: 0;
         border-right: 1px solid var(--codex-plus-border-subtle);
       }
-      .${codexPlusPageClass} .codex-plus-page-nav-header {
+      :is(.${codexPlusPageClass}, .codex-plus-rail-peek) .codex-plus-page-nav-header {
         flex: 0 0 auto;
         padding: 4px 16px 10px;
       }
-      .${codexPlusPageClass} .codex-plus-page-nav-title {
+      :is(.${codexPlusPageClass}, .codex-plus-rail-peek) .codex-plus-page-nav-title {
         font-size: 15px;
         font-weight: 600;
         color: var(--codex-plus-text);
       }
-      .${codexPlusPageClass} .codex-plus-page-nav-body {
+      :is(.${codexPlusPageClass}, .codex-plus-rail-peek) .codex-plus-page-nav-body {
         flex: 1 1 auto;
         min-height: 0;
         overflow-y: auto;
@@ -1938,6 +1994,7 @@
         padding: 0 8px;
       }
       .codex-plus-width-input:disabled { opacity: .55; cursor: not-allowed; }
+      .codex-plus-settings input.codex-plus-daily-project-path { width: min(20em, 32%); min-width: 5em; text-align: start; }
       .codex-plus-about { color: #a1a1aa; line-height: 1.5; }
       .codex-plus-panel[hidden] { display: none; }
       .codex-plus-action-button,
@@ -2178,6 +2235,120 @@
       }
       .${codexPlusPageClass} .codex-plus-modal-content { border-color: transparent; }
       /*
+       * 新外壳下原生页面只有面板一个底色：positionCodexPlusPage 量到面板颜色时打 surface 标记，
+       * 页面底、内容区、左栏、顶部页签栏和底部状态栏统一用它（内联的主题变量要用 !important 才压得住）。
+       * 梦皮壁纸模式的规则选择器更具体，仍由它把这些变量改成透明。
+       */
+      .${codexPlusPageClass}[data-codex-plus-surface="native"] {
+        --codex-plus-bg-primary: var(--codex-plus-shell-surface) !important;
+        --codex-plus-settings-page-bg: var(--codex-plus-shell-surface) !important;
+        --codex-plus-nav-bg: var(--codex-plus-shell-surface) !important;
+      }
+      .${codexPlusPageClass}[data-codex-plus-surface="native"] :is(.codex-plus-page-nav, .codex-plus-provider-sidebar, .codex-plus-task-sidebar) {
+        border-right-color: transparent !important;
+      }
+      /*
+       * 侧栏展开时照原生页面画：原生是「侧栏一层灰，面板从侧栏右边起、带圆角」。
+       * 有左栏的页面整块透明，左栏宽度对齐原生侧栏，于是左栏底下透出的就是原生侧栏的灰，
+       * 内容区底下透出的就是原生面板，拐角是原生面板自己的圆角，颜色、半透明都和原生同源。
+       * 被透出来的原生会话列表和原生页面内容在页面开着时藏起来（只是 visibility，不动布局）。
+       * 没有左栏的页面仍是不透明的整块面板，不受影响。
+       */
+      .${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]:has(:is(.codex-plus-page-nav, .codex-plus-provider-sidebar, .codex-plus-task-sidebar)) {
+        border-radius: 0 !important;
+        background: transparent !important;
+      }
+      .${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]:has(:is(.codex-plus-page-nav, .codex-plus-provider-sidebar, .codex-plus-task-sidebar)) :is(.codex-plus-modal-content, .codex-plus-task-list-pane, .codex-plus-task-detail, .codex-plus-provider-tabs, .codex-plus-provider-footer, .codex-plus-task-status) {
+        background: transparent !important;
+        border-top-color: transparent !important;
+        border-bottom-color: transparent !important;
+      }
+      .${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"] :is(.codex-plus-page-nav, .codex-plus-provider-sidebar, .codex-plus-task-sidebar) {
+        box-sizing: border-box;
+        width: var(--codex-plus-native-sidebar-width) !important;
+        flex-basis: var(--codex-plus-native-sidebar-width) !important;
+        background: transparent !important;
+      }
+      html:has(.${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]) :is([data-sidebar-navigation-root], [data-app-shell-active-page]) {
+        visibility: hidden !important;
+      }
+      /* 标题栏（侧栏开关、前进后退）挂在原生页面里面，单独放出来。 */
+      html:has(.${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]) [data-app-shell-titlebar] {
+        visibility: visible !important;
+      }
+      /*
+       * 侧栏收起时原生侧栏是悬浮的：内容铺满，鼠标停在图标栏入口（或窗口左边缘）上才浮出一张圆角卡片，移开就收起。
+       * 设置页（以及在它里面打开的供应商、远程控制、微信连接）和拓展的左栏照着浮（开合由 installCodexPlusNavPeek 打 data-codex-plus-nav-peek）。
+       * 卡片的位置和样式照原生悬浮侧栏：上下左各留 4px（my-1 ms-1），圆角、底色、描边、阴影取原生的令牌。
+       * modal-content 是 inline-size 容器，自带布局包含，就是卡片的定位参照。
+       */
+      .${codexPlusPageClass}[data-codex-plus-sidebar="floating"] .codex-plus-modal-content > .codex-plus-page-layout > .codex-plus-page-nav {
+        position: absolute;
+        z-index: 3;
+        top: calc(var(--codex-plus-page-inset-top, 0px) + 4px);
+        bottom: 4px;
+        left: 4px;
+        box-sizing: border-box;
+        width: var(--codex-plus-native-peek-width, 284px) !important;
+        flex-basis: auto !important;
+        overflow: hidden;
+        border-right: 0 !important;
+        border-radius: var(--app-shell-sidebar-popover-radius, 12px);
+        background: var(--app-shell-sidebar-popover-background, var(--codex-plus-nav-bg)) !important;
+        box-shadow: inset 0 0 0 var(--hairline, .5px) var(--app-shell-sidebar-popover-border, var(--codex-plus-border)), var(--shadow-card, 0 8px 24px rgba(0, 0, 0, .24));
+        opacity: 0;
+        transform: translateX(calc(var(--spacing, 4px) * -1.5));
+        visibility: hidden;
+        pointer-events: none;
+        transition: opacity .2s ${codexPlusSidebarPeekEase}, transform .2s ${codexPlusSidebarPeekEase}, visibility 0s linear .2s;
+      }
+      .${codexPlusPageClass}[data-codex-plus-sidebar="floating"][data-codex-plus-nav-peek="true"] .codex-plus-modal-content > .codex-plus-page-layout > .codex-plus-page-nav {
+        opacity: 1;
+        transform: none;
+        visibility: visible;
+        pointer-events: auto;
+        transition: opacity .3s ${codexPlusSidebarPeekEase}, transform .3s ${codexPlusSidebarPeekEase};
+      }
+      /*
+       * 别的入口（没打开的页面，或者正在看原生页面时）浮出的独立卡片（showCodexPlusRailPeek）：
+       * 外框照原生悬浮侧栏，位置由脚本量好写在 left / top / bottom / width；里面的左栏和页面里的同一套样式。
+       */
+      .codex-plus-rail-peek {
+        position: fixed;
+        z-index: 2147482003;
+        box-sizing: border-box;
+        display: flex;
+        overflow: hidden;
+        border-radius: var(--app-shell-sidebar-popover-radius, 12px);
+        background: var(--app-shell-sidebar-popover-background, var(--codex-plus-nav-bg));
+        box-shadow: inset 0 0 0 var(--hairline, .5px) var(--app-shell-sidebar-popover-border, var(--codex-plus-border)), var(--shadow-card, 0 8px 24px rgba(0, 0, 0, .24));
+        color: var(--codex-plus-text);
+        opacity: 0;
+        transform: translateX(calc(var(--spacing, 4px) * -1.5));
+        visibility: hidden;
+        pointer-events: none;
+        transition: opacity .2s ${codexPlusSidebarPeekEase}, transform .2s ${codexPlusSidebarPeekEase}, visibility 0s linear .2s;
+        -webkit-app-region: no-drag;
+      }
+      .codex-plus-rail-peek[data-open="true"] {
+        opacity: 1;
+        transform: none;
+        visibility: visible;
+        pointer-events: auto;
+        transition: opacity .3s ${codexPlusSidebarPeekEase}, transform .3s ${codexPlusSidebarPeekEase};
+      }
+      .codex-plus-rail-peek-content { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+      .codex-plus-rail-peek .codex-plus-page-nav {
+        width: 100% !important;
+        flex: 1 1 auto !important;
+        border-right: 0 !important;
+        background: transparent !important;
+      }
+      /* 页面开着时鼠标停在原生入口上，原生悬浮侧栏（带 popover 底色的那张卡）要浮在页面之上，和在原生页面上一样。 */
+      html[data-codex-plus-page-open]:has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
+        z-index: 2147482002 !important;
+      }
+      /*
        * 梦皮（Dream Skin）壁纸模式（#3152）：原生设置页在梦皮下是一层半透明遮罩叠在壁纸上，
        * 我们的页面却是实色底，整块盖住壁纸。页面是盖在内容区上的独立 fixed 层，底下不是同一页，
        * 不能直接透明；这里照梦皮给原生设置页的画法，在页面根节点自己画「遮罩 + 壁纸」，
@@ -2272,18 +2443,20 @@
       /*
        * 设置页左栏：尺寸、字号、选中态照原生设置页的侧栏（288 宽、30 高的行、14px、10px 圆角乘缩放），
        * 版本号与后端状态点在顶上，位置对应原生的「设置」标题。
+       * 在设置页里面打开的供应商、远程控制、微信连接（data-codex-plus-section-nav，见 installCodexPlusEmbeddedNav）用同一套。
        */
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav {
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav {
         box-sizing: border-box;
         width: 288px;
         flex-basis: 288px;
         background: var(--codex-plus-nav-bg);
       }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-header { padding: 14px 16px 10px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-header { padding: 14px 16px 10px; }
       .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-header > .codex-plus-modal-header { padding: 0; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-header .codex-plus-modal-title { font-family: var(--font-openai-sans, inherit); font-synthesis: weight style small-caps; font-size: 18px; font-weight: 600; line-height: 24px; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-body { display: flex; flex-direction: column; gap: 1px; padding: 4px 8px 8px; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-item {
+      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-header .codex-plus-modal-title,
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-section-nav] .codex-plus-page-nav-title { font-family: var(--font-openai-sans, inherit); font-synthesis: weight style small-caps; font-size: 18px; font-weight: 600; line-height: 24px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-body { display: flex; flex-direction: column; gap: 1px; padding: 4px 8px 8px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item {
         box-sizing: border-box;
         height: 30px;
         min-height: 30px;
@@ -2294,13 +2467,13 @@
         font-weight: 400;
         line-height: 21px;
       }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-item:hover { background: var(--codex-plus-nav-hover-bg); }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-item[data-active="true"] { background: var(--codex-plus-nav-selected-bg); }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-item-icon { width: 16px; height: 16px; border-radius: 0; background: none; color: inherit; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-item-icon svg { width: 16px; height: 16px; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-item-name { flex: 1 1 auto; min-width: 0; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item:hover { background: var(--codex-plus-nav-hover-bg); }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item[data-active="true"] { background: var(--codex-plus-nav-selected-bg); }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item-icon { width: 16px; height: 16px; border-radius: 0; background: none; color: inherit; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item-icon svg { width: 16px; height: 16px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item-name { flex: 1 1 auto; min-width: 0; }
       /* 分区小标题照原生：14px/500、次要灰、30 高；分区之间空 16px，标题和第一项之间空 4px（nav-body 自带 1px 间距）。 */
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-section-title {
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-section-title {
         display: flex;
         align-items: center;
         box-sizing: border-box;
@@ -2312,7 +2485,78 @@
         font-weight: 500;
         line-height: 21px;
       }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="home"] .codex-plus-page-nav-section-title:first-child { margin-top: 0; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-section-title:first-child { margin-top: 0; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-section-nav] .codex-plus-page-nav-title .codex-plus-feature-tag { margin-left: 6px; vertical-align: 3px; }
+      /* 分页后横幅（出错、提示）在大标题上面，不再往上贴页面标题。 */
+      .codex-plus-settings[data-codex-plus-settings-paged="true"] > .codex-plus-remote-banner { margin: 0 0 16px; }
+      /* 窗口窄时左栏让出宽度，同设置页。三个页面的 modal-content 各自是 inline-size 容器。 */
+      @container (max-width: 800px) {
+        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-section-nav] .codex-plus-page-nav { width: 220px; flex-basis: 220px; }
+      }
+      @container (max-width: 480px) {
+        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-section-nav] .codex-plus-page-nav { width: 168px; flex-basis: 168px; }
+      }
+      /*
+       * 收进 Codex++ 的页面（installCodexPlusEmbeddedNav）：最左边是 Codex++ 的分组栏，右边是这一页。
+       * 远程控制、微信连接的分组缩进挂在左栏那一项下面；那一项本身不再整行高亮，选中的是分组。
+       */
+      .codex-plus-embedded-nav-title { display: flex; align-items: center; gap: 8px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-children { display: flex; flex-direction: column; gap: 1px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item.codex-plus-page-nav-subitem { padding-left: 32px; color: var(--codex-plus-text-secondary); }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item.codex-plus-page-nav-subitem[data-active="true"] { color: var(--codex-plus-text); }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content):is([data-codex-plus-active-tab="home"], [data-codex-plus-section-nav]) .codex-plus-page-nav-item-name .codex-plus-feature-tag { margin-left: 6px; vertical-align: 1px; }
+      /*
+       * 供应商页在 Codex++ 里面是两层：列表页（连接、供应商列表）和详情页，都在居中的 760 栏里，样子照原生设置页。
+       * 列表一行一家：名字 + 一行次要文字，右边开关和一个进入详情的箭头；整行可点。
+       */
+      .codex-plus-provider-detail-header .codex-plus-provider-tabs { padding: 0; border: 0; background: transparent !important; }
+      .codex-plus-provider-group > .codex-plus-provider-section-title { justify-content: space-between; gap: 12px; }
+      /* 不能 overflow: hidden，否则行尾三点菜单的弹层会被卡片裁掉；悬停底色的圆角只给首尾两行。 */
+      .codex-plus-provider-list-card .codex-plus-provider-list > .codex-plus-provider-item:first-child { border-top-left-radius: calc(var(--codex-plus-card-radius, 12px) - 1px); border-top-right-radius: calc(var(--codex-plus-card-radius, 12px) - 1px); }
+      .codex-plus-provider-list-card .codex-plus-provider-list > .codex-plus-provider-item:last-child { border-bottom-left-radius: calc(var(--codex-plus-card-radius, 12px) - 1px); border-bottom-right-radius: calc(var(--codex-plus-card-radius, 12px) - 1px); }
+      .codex-plus-provider-list-card .codex-plus-provider-list { gap: 0; }
+      .codex-plus-provider-list-card .codex-plus-provider-item { box-sizing: border-box; min-height: 56px; margin: 0 -16px; padding: 10px 16px; gap: 12px; border-radius: 0; }
+      .codex-plus-provider-list-card .codex-plus-provider-item + .codex-plus-provider-item { border-top: 1px solid var(--codex-plus-border-subtle, var(--codex-plus-border)); }
+      .codex-plus-provider-list-card .codex-plus-provider-item[data-selected="true"] { background: transparent; }
+      .codex-plus-provider-list-card .codex-plus-provider-item:hover { background: var(--codex-plus-bg-hover); }
+      .codex-plus-provider-list-card .codex-plus-provider-item::after { content: ""; flex: none; width: 6px; height: 6px; margin: 0 2px 0 2px; border-right: 1.5px solid var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); border-bottom: 1.5px solid var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); transform: rotate(-45deg); }
+      .codex-plus-provider-list-card .codex-plus-provider-item:not([data-codex-provider-open])::after { visibility: hidden; }
+      /* 当前模式下没在用的（聚合没打开、直连已停用、折叠在底下的）：名字和摘要变淡，同管理器的 muted 行。 */
+      .codex-plus-provider-list-card .codex-plus-provider-item[data-muted="true"] .codex-plus-provider-item-main { opacity: .55; }
+      .codex-plus-provider-list-card .codex-plus-provider-item > .codex-plus-action-button { flex: none; min-height: 26px; padding: 2px 12px; font-size: 12px; }
+      .codex-plus-provider-list-card .codex-plus-provider-in-use { flex: none; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--codex-plus-success, #10a37f) 14%, transparent); font-size: 12px; line-height: 18px; }
+      .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="warn"] { color: var(--codex-plus-warning, #d97706); }
+      /* 行首的字母头像（同管理器 .gw-avatar[data-size="sm"]：中性灰，不按名字配色），行尾的三点菜单。 */
+      .codex-plus-provider-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: calc(8px * var(--codex-corner-radius-scale, 1)); background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: var(--codex-plus-text-secondary); font-size: 11px; font-weight: 600; letter-spacing: -.02em; }
+      .codex-plus-provider-list-card .codex-plus-provider-item[data-muted="true"] .codex-plus-provider-avatar { opacity: .55; }
+      .codex-plus-provider-row-menu { flex: none; }
+      .codex-plus-provider-more { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--codex-plus-control-radius, 6px); background: transparent; color: var(--codex-plus-text-secondary); cursor: pointer; }
+      .codex-plus-provider-more svg { width: 16px; height: 16px; }
+      .codex-plus-provider-more:hover:not(:disabled), .codex-plus-provider-more[aria-expanded="true"] { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); }
+      .codex-plus-provider-more:disabled { opacity: .4; cursor: default; }
+      .codex-plus-provider-row-menu .codex-plus-provider-menu-popover { min-width: 140px; }
+      /* 有三点菜单就不再画进入详情的箭头（同管理器的行：菜单在最右）。 */
+      .codex-plus-provider-list-card .codex-plus-provider-item:has(.codex-plus-provider-row-menu)::after { display: none; }
+      /* 列表底下「N 家仅支持聚合模式」：点开才列出来（同管理器 gw-pool-off-toggle）。 */
+      .codex-plus-provider-folded-toggle { display: inline-flex; align-items: center; gap: 6px; margin: 10px 0 0 2px; padding: 2px 6px 2px 2px; border: 0; border-radius: var(--codex-plus-control-radius, 6px); background: transparent; color: var(--codex-plus-text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+      .codex-plus-provider-folded-toggle:hover { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); }
+      .codex-plus-provider-folded-toggle > span { width: 5px; height: 5px; margin: 0 3px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform .15s ease; }
+      .codex-plus-provider-folded-toggle[aria-expanded="true"] > span { transform: rotate(45deg); }
+      .codex-plus-provider-folded-toggle + .codex-plus-provider-list-card { margin-top: 8px; }
+      .codex-plus-provider-list-card .codex-plus-provider-item-name { font-size: 13px; font-weight: 500; line-height: 18px; }
+      /* 「连接」一卡：默认模型、Codex 登录身份，各一行（左标题 + 说明，右下拉）。 */
+      .codex-plus-provider-connection-card > .codex-plus-provider-default-model { box-sizing: border-box; min-height: 52px; padding: 12px 0; color: var(--codex-plus-text); font-size: 13px; }
+      .codex-plus-provider-connection-card > .codex-plus-provider-default-model > span { font-weight: 500; }
+      .codex-plus-provider-connection-card > .codex-plus-provider-login { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 24px; row-gap: 2px; margin: 0; padding: 12px 0; }
+      .codex-plus-provider-connection-card > .codex-plus-provider-login > .codex-plus-provider-sidebar-header { grid-column: 1; grid-row: 1; padding: 0; color: var(--codex-plus-text); font-size: 13px; font-weight: 500; line-height: 18px; }
+      .codex-plus-provider-connection-card > .codex-plus-provider-login > .codex-plus-provider-menu { grid-column: 2; grid-row: 1 / span 2; width: auto; padding: 0; }
+      .codex-plus-provider-connection-card > .codex-plus-provider-login .codex-plus-menu-trigger { width: auto; }
+      .codex-plus-provider-connection-card > .codex-plus-provider-login > .codex-plus-provider-help { grid-column: 1; grid-row: 2; padding: 0; color: var(--codex-plus-text-secondary); line-height: 16px; }
+      /* 详情页左上角回列表。外面套一层 div，才能和下面的内容对齐在同一条居中的 760 栏里。 */
+      .codex-plus-provider-back-row { margin-bottom: 4px; }
+      .codex-plus-provider-back { display: inline-flex; align-items: center; gap: 4px; margin-left: -6px; padding: 2px 8px 2px 4px; border: 0; border-radius: var(--codex-plus-control-radius, 6px); background: transparent; color: var(--codex-plus-text-secondary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+      .codex-plus-provider-back > span { font-size: 18px; line-height: 1; }
+      .codex-plus-provider-back:hover { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); }
       .codex-plus-settings {
         width: 100%;
         max-width: 728px;
@@ -2424,7 +2668,7 @@
       /* 行高与原生 text-sm 一致：13px × 1.25/0.875。 */
       .codex-plus-settings .codex-plus-row-title { font-size: 13px; font-weight: 500; line-height: calc(1.25 / .875); }
       /* 设置项标题旁的小标签：实验 / 需重启，与管理器增强页一致。 */
-      .codex-plus-settings .codex-plus-feature-tag {
+      :is(.codex-plus-settings, .codex-plus-page-nav-title, .codex-plus-page-nav-item-name) .codex-plus-feature-tag {
         display: inline-flex;
         align-items: center;
         margin-left: 6px;
@@ -2438,7 +2682,7 @@
         line-height: 16px;
         vertical-align: 1px;
       }
-      .codex-plus-settings .codex-plus-feature-tag[data-tone="experimental"] {
+      :is(.codex-plus-settings, .codex-plus-page-nav-title, .codex-plus-page-nav-item-name) .codex-plus-feature-tag[data-tone="experimental"] {
         border-color: color-mix(in srgb, var(--codex-plus-warning) 40%, transparent);
         color: var(--codex-plus-warning);
       }
@@ -2450,7 +2694,8 @@
         line-height: 16px;
         overflow-wrap: anywhere;
       }
-      .codex-plus-settings .codex-plus-toggle {
+      .codex-plus-settings .codex-plus-toggle,
+      .codex-plus-provider-page .codex-plus-toggle {
         flex: 0 0 32px;
         width: 32px;
         height: 20px;
@@ -2460,15 +2705,16 @@
         background: var(--codex-plus-switch-off);
         cursor: pointer;
       }
-      .codex-plus-settings .codex-plus-toggle span {
+      .codex-plus-settings .codex-plus-toggle span,
+      .codex-plus-provider-page .codex-plus-toggle span {
         width: 16px;
         height: 16px;
         background: var(--codex-plus-switch-thumb);
         box-shadow: var(--switch-thumb-shadow, 0 1px 2px rgba(0,0,0,.2));
       }
-      .codex-plus-settings .codex-plus-toggle[data-enabled="true"] { background: var(--codex-plus-switch-on); }
-      .codex-plus-settings .codex-plus-toggle[data-enabled="true"] span { background: var(--switch-thumb-color-checked, var(--codex-plus-switch-thumb)); }
-      .codex-plus-settings .codex-plus-toggle[data-enabled="true"] span { transform: translateX(12px); }
+      .codex-plus-settings .codex-plus-toggle[data-enabled="true"], .codex-plus-provider-page .codex-plus-toggle[data-enabled="true"] { background: var(--codex-plus-switch-on); }
+      .codex-plus-settings .codex-plus-toggle[data-enabled="true"] span, .codex-plus-provider-page .codex-plus-toggle[data-enabled="true"] span { background: var(--switch-thumb-color-checked, var(--codex-plus-switch-thumb)); }
+      .codex-plus-settings .codex-plus-toggle[data-enabled="true"] span, .codex-plus-provider-page .codex-plus-toggle[data-enabled="true"] span { transform: translateX(12px); }
       .codex-plus-settings .codex-plus-toggle[data-pending="true"],
       .codex-plus-settings .codex-plus-toggle:disabled { cursor: not-allowed; opacity: .55; }
       .codex-plus-settings .codex-plus-width-control {
@@ -2534,14 +2780,14 @@
         background: var(--codex-plus-settings-page-bg, var(--codex-plus-bg-primary)) !important;
         container: codex-plus-remote-page / inline-size;
       }
+      /* 有了目录左栏，内容区留白同设置主页，标题落在同一高度。 */
       .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="remote-control"] .codex-plus-modal-body {
         box-sizing: border-box;
-        padding: 72px 32px 64px;
+        padding: 16px 20px 64px;
       }
       @container codex-plus-remote-page (max-width: 800px) {
-        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="remote-control"] .codex-plus-modal-body { padding: 48px 24px; }
+        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="remote-control"] .codex-plus-modal-body { padding: 24px 16px 48px; }
       }
-      .codex-plus-remote-page .codex-plus-feature-tag { font-size: 11px; vertical-align: 6px; }
       .codex-plus-remote-page .codex-plus-row > :not(:first-child) { max-width: 60%; }
       .codex-plus-remote-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
       .codex-plus-remote-controls .codex-plus-action-button { padding: 0 12px; white-space: nowrap; }
@@ -2549,14 +2795,68 @@
         background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover)); color: var(--codex-plus-text-secondary); }
       .codex-plus-remote-banner[data-tone="warn"] { color: var(--codex-plus-warning); }
       .codex-plus-remote-banner[data-tone="ok"] { color: var(--codex-plus-success); }
+      .codex-plus-remote-banner.codex-plus-remote-robot-error { margin: 0 0 12px; }
+      .codex-plus-remote-robot-input { width: 280px; max-width: 100%; min-width: 0; }
+      .codex-plus-remote-page .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); }
       .codex-plus-remote-url, .codex-plus-remote-fingerprint, .codex-plus-remote-address code { font-family: var(--codex-plus-font-mono, ui-monospace, Menlo, monospace); font-size: 12px; overflow-wrap: anywhere; }
       .codex-plus-remote-address { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
-      .codex-plus-remote-segmented { display: inline-flex; border: 1px solid var(--codex-plus-border); border-radius: 8px; overflow: hidden; }
-      .codex-plus-remote-segmented button { min-height: 30px; padding: 0 10px; border: 0; border-left: 1px solid var(--codex-plus-border);
+      .codex-plus-remote-segmented, .codex-plus-provider-segmented { display: inline-flex; border: 1px solid var(--codex-plus-border); border-radius: 8px; overflow: hidden; }
+      .codex-plus-remote-segmented button, .codex-plus-provider-segmented button { min-height: 30px; padding: 0 10px; border: 0; border-left: 1px solid var(--codex-plus-border);
         background: transparent; color: var(--codex-plus-text-secondary); font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
-      .codex-plus-remote-segmented button:first-child { border-left: 0; }
-      .codex-plus-remote-segmented button[aria-checked="true"] { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); font-weight: 550; }
-      .codex-plus-remote-segmented button:disabled { cursor: default; opacity: .6; }
+      .codex-plus-remote-segmented button:first-child, .codex-plus-provider-segmented button:first-child { border-left: 0; }
+      .codex-plus-remote-segmented button[aria-checked="true"], .codex-plus-provider-segmented button[aria-checked="true"] { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); font-weight: 550; }
+      .codex-plus-remote-segmented button:disabled, .codex-plus-provider-segmented button:disabled { cursor: default; opacity: .6; }
+      /* Codex++ 设置页的「皮肤」分区（96-dream-skin-page.js）：状态卡 + 主题来源页签 + 主题卡片网格 + 编辑区。 */
+      .codex-plus-skin { display: flex; flex-direction: column; gap: 16px; }
+      .codex-plus-skin-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid var(--codex-plus-settings-card-border);
+        border-radius: var(--codex-plus-control-radius); background: var(--codex-plus-settings-card-bg); color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+      .codex-plus-skin-banner[data-tone="ok"] { color: var(--codex-plus-success, #10a37f); border-color: color-mix(in srgb, var(--codex-plus-success, #10a37f) 35%, transparent); }
+      .codex-plus-skin-banner[data-tone="warn"] { color: var(--codex-plus-warning, #d97706); border-color: color-mix(in srgb, var(--codex-plus-warning, #d97706) 40%, transparent); }
+      .codex-plus-skin-banner[data-tone="error"] { color: var(--codex-plus-danger, #dc2626); border-color: color-mix(in srgb, var(--codex-plus-danger, #dc2626) 40%, transparent); }
+      .codex-plus-skin-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+      .codex-plus-skin-toolbar-actions, .codex-plus-skin-editor-actions, .codex-plus-skin-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .codex-plus-skin .codex-plus-action-button { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-skin .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); border-color: transparent; }
+      .codex-plus-skin .codex-plus-action-button[data-danger="true"]:not(:disabled) { color: var(--codex-plus-danger, #dc2626); }
+      .codex-plus-skin .codex-plus-action-button:disabled { opacity: .5; cursor: default; }
+      .codex-plus-skin-file { cursor: pointer; }
+      .codex-plus-skin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+      .codex-plus-skin-card { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid var(--codex-plus-settings-card-border); border-radius: var(--codex-plus-card-radius); background: var(--codex-plus-settings-card-bg); }
+      .codex-plus-skin-card[data-active="true"] { border-color: color-mix(in srgb, var(--codex-plus-success, #10a37f) 55%, transparent); }
+      .codex-plus-skin-thumb { display: flex; align-items: center; justify-content: center; aspect-ratio: 16 / 9; background: color-mix(in srgb, var(--codex-plus-text) 6%, transparent) center / cover no-repeat;
+        color: var(--codex-plus-text-secondary); font-size: 22px; font-weight: 600; }
+      .codex-plus-skin-thumb[data-loaded="true"] span { display: none; }
+      .codex-plus-skin-card-body { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 12px; min-width: 0; }
+      .codex-plus-skin-card-title { overflow: hidden; color: var(--codex-plus-text); font-size: 13px; font-weight: 500; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-skin-card-meta { overflow: hidden; color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-skin-card-badges { display: flex; flex-wrap: wrap; gap: 4px; min-height: 16px; }
+      .codex-plus-skin-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 2px; }
+      .codex-plus-skin-card-actions .codex-plus-action-button { min-height: 26px; padding: 0 10px; font-size: 12px; }
+      .codex-plus-skin-badge { display: inline-block; padding: 0 6px; border-radius: 4px; background: color-mix(in srgb, var(--codex-plus-text) 8%, transparent); color: var(--codex-plus-text-secondary); font-size: 11px; line-height: 16px; }
+      .codex-plus-skin-badge[data-tone="active"] { color: var(--codex-plus-success, #10a37f); }
+      .codex-plus-skin-badge[data-tone="warn"] { color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-skin-empty, .codex-plus-skin-note { padding: 12px 0; color: var(--codex-plus-text-secondary); font-size: 12px; }
+      .codex-plus-skin-section-head { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--codex-plus-text); font-size: 14px; font-weight: 500; }
+      .codex-plus-skin-editor { display: flex; flex-direction: column; gap: 10px; }
+      .codex-plus-skin-input { box-sizing: border-box; width: 240px; max-width: 100%; min-height: 28px; padding: 4px 10px; border: 1px solid var(--codex-plus-control-border); border-radius: var(--codex-plus-control-radius);
+        background: var(--codex-plus-control-bg); color: var(--codex-plus-text); font: inherit; font-size: 13px; }
+      .codex-plus-skin-input:focus { outline: none; border-color: var(--codex-plus-focus, #2563eb); }
+      .codex-plus-skin-number { width: 64px; text-align: right; }
+      /* 「壁纸透出」滑块：跟随主题时淡显，拖动即改成自定义值。 */
+      .codex-plus-skin-range { width: 160px; max-width: 100%; accent-color: var(--codex-plus-text); cursor: pointer; }
+      .codex-plus-skin-range[data-follow="true"] { opacity: .45; }
+      .codex-plus-skin-range:disabled { opacity: .35; cursor: default; }
+      .codex-plus-skin-range-value { min-width: 56px; color: var(--codex-plus-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+      .codex-plus-skin-color { display: inline-flex; align-items: center; gap: 8px; }
+      .codex-plus-skin-color .codex-plus-skin-input { width: 140px; font-family: var(--codex-plus-font-mono, ui-monospace, Menlo, monospace); font-size: 12px; }
+      .codex-plus-skin-swatch { width: 20px; height: 20px; border: 1px solid var(--codex-plus-control-border); border-radius: 5px; }
+      .codex-plus-skin-companion { width: 32px; height: 32px; border-radius: 6px; object-fit: cover; }
+      .codex-plus-skin-error { color: var(--codex-plus-danger, #dc2626); }
+      .codex-plus-skin-check { display: block; }
+      .codex-plus-skin-check strong { margin-right: 6px; font-weight: 500; }
+      .codex-plus-skin-check[data-level="pass"] strong { color: var(--codex-plus-success, #10a37f); }
+      .codex-plus-skin-check[data-level="warning"] strong { color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-skin-check[data-level="fail"] strong { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-remote-pairing { display: grid; gap: 12px; padding: 14px 0 16px; border-top: 1px solid var(--codex-plus-border-subtle, var(--codex-plus-border)); }
       .codex-plus-remote-pairing-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
       .codex-plus-remote-code { font-family: var(--codex-plus-font-mono, ui-monospace, Menlo, monospace); font-size: 16px; letter-spacing: 2px; }
@@ -2571,10 +2871,10 @@
       }
       .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="weixin-connect"] .codex-plus-modal-body {
         box-sizing: border-box;
-        padding: 72px 32px 64px;
+        padding: 16px 20px 64px;
       }
       @container codex-plus-weixin-page (max-width: 800px) {
-        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="weixin-connect"] .codex-plus-modal-body { padding: 48px 24px; }
+        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="weixin-connect"] .codex-plus-modal-body { padding: 24px 16px 48px; }
       }
       .codex-plus-weixin-page .codex-plus-row > :not(:first-child) { max-width: 60%; min-width: 0; }
       .codex-plus-weixin-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
@@ -2768,16 +3068,16 @@
         box-sizing: border-box;
         padding: 32px 32px 56px;
       }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav {
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav {
         box-sizing: border-box;
         width: 312px;
         flex-basis: 312px;
         background: var(--codex-plus-nav-bg, var(--codex-plus-bg-secondary));
       }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-item[data-active="true"] { background: var(--codex-plus-nav-selected-bg, var(--codex-plus-bg-selected)); }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-header { padding: 16px; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-title { font-size: 18px; line-height: 24px; }
-      .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-body { padding: 0 12px 20px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-item[data-active="true"] { background: var(--codex-plus-nav-selected-bg, var(--codex-plus-bg-selected)); }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-header { padding: 16px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-title { font-size: 18px; line-height: 24px; }
+      :is(.${codexPlusPageClass} .codex-plus-modal-content, .codex-plus-rail-peek-content)[data-codex-plus-active-tab="extensions"] .codex-plus-page-nav-body { padding: 0 12px 20px; }
       .codex-plus-extensions-nav-entry {
         min-height: 36px;
         gap: 10px;
@@ -3048,6 +3348,67 @@
       }
       .codex-plus-extensions-grid,
       .codex-plus-discovery .codex-plus-ad-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; }
+      /*
+       * 推荐内容页（renderCodexPlusAds），照管理器首页的推荐区：「精选推荐」置顶大卡片（一条时左图右文），
+       * 「更多赞助商」两列小卡片。尺寸照管理器，颜色、圆角取 Codex 的令牌，浅色主题跟着变。
+       */
+      .codex-plus-sponsor-page { max-width: 1040px; }
+      .codex-plus-sponsor-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 32px 0 12px; }
+      .codex-plus-sponsor-section-head > .codex-plus-discovery-section-title { margin: 0; }
+      .codex-plus-sponsor-section-head .codex-plus-discovery-section-count { margin-left: 6px; font-size: 13px; }
+      .codex-plus-sponsor-aside { color: var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); font-size: 12px; }
+      .codex-plus-sponsor-heroes { display: grid; gap: 12px; min-width: 0; }
+      .codex-plus-sponsor-hero,
+      .codex-plus-sponsor-card {
+        box-sizing: border-box;
+        min-width: 0;
+        border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border));
+        border-radius: var(--codex-plus-card-radius, 12px);
+        background: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary));
+        color: var(--codex-plus-text);
+        text-decoration: none;
+        cursor: pointer;
+        transition: border-color 120ms ease, background 120ms ease, transform 120ms ease, box-shadow 120ms ease;
+      }
+      .codex-plus-sponsor-hero { display: flex; flex-direction: column; overflow: hidden; }
+      .codex-plus-sponsor-heroes[data-single="true"] .codex-plus-sponsor-hero { display: grid; grid-template-columns: minmax(220px, 38%) minmax(0, 1fr); }
+      .codex-plus-sponsor-hero:hover,
+      .codex-plus-sponsor-hero:focus-visible { border-color: var(--codex-plus-border); box-shadow: var(--shadow-card, 0 10px 28px rgba(0, 0, 0, .18)); outline: none; transform: translateY(-2px); }
+      .codex-plus-sponsor-hero-image { display: block; width: 100%; height: 128px; object-fit: cover; border-bottom: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); }
+      .codex-plus-sponsor-heroes[data-single="true"] .codex-plus-sponsor-hero-image { height: 100%; min-height: 152px; max-height: 184px; border-right: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-bottom: 0; }
+      .codex-plus-sponsor-hero-body { display: flex; flex: 1; flex-direction: column; gap: 7px; min-width: 0; padding: 13px 16px; }
+      .codex-plus-sponsor-hero-title { overflow: hidden; font-size: 14.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-sponsor-hero-text { display: -webkit-box; overflow: hidden; color: var(--codex-plus-text-secondary); font-size: 12.5px; line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+      .codex-plus-sponsor-hero-chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 22px; overflow: hidden; }
+      .codex-plus-sponsor-hero-chips > span,
+      .codex-plus-sponsor-chip { border-radius: 999px; background: var(--codex-plus-bg-hover); color: var(--codex-plus-text-secondary); white-space: nowrap; }
+      .codex-plus-sponsor-hero-chips > span { padding: 2px 8px; font-size: 11.5px; }
+      .codex-plus-sponsor-hero-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: auto; padding-top: 2px; }
+      .codex-plus-sponsor-hero-host { overflow: hidden; min-width: 0; color: var(--codex-plus-text-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-sponsor-heroes[data-dense="true"] .codex-plus-sponsor-hero-host { display: none; }
+      .codex-plus-sponsor-heroes[data-dense="true"] .codex-plus-sponsor-hero-foot { justify-content: flex-end; }
+      .codex-plus-sponsor-hero-cta { display: inline-flex; flex: none; align-items: center; gap: 5px; padding: 4px 12px; border-radius: 999px; background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); font-size: 12px; font-weight: 600; }
+      .codex-plus-sponsor-hero-cta svg { width: 13px; height: 13px; transition: transform 120ms ease; }
+      .codex-plus-sponsor-hero:hover .codex-plus-sponsor-hero-cta svg { transform: translateX(2px); }
+      .codex-plus-sponsor-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+      .codex-plus-sponsor-card { display: flex; align-items: center; gap: 11px; padding: 10px 12px; }
+      .codex-plus-sponsor-card:hover,
+      .codex-plus-sponsor-card:focus-visible { border-color: var(--codex-plus-border); background: var(--codex-plus-bg-hover); outline: none; }
+      .codex-plus-sponsor-thumb { box-sizing: border-box; display: grid; place-items: center; flex: none; width: 40px; height: 40px; overflow: hidden; border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-radius: 8px; background: var(--codex-plus-bg-hover); object-fit: cover; }
+      .codex-plus-sponsor-placeholder { color: var(--codex-plus-text-secondary); font-size: 16px; font-weight: 600; }
+      .codex-plus-sponsor-hero-image.codex-plus-sponsor-placeholder { display: grid; place-items: center; background: var(--codex-plus-bg-hover); font-size: 28px; }
+      .codex-plus-sponsor-body { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+      .codex-plus-sponsor-head { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; font-size: 13px; white-space: nowrap; }
+      .codex-plus-sponsor-head > strong { flex: none; max-width: 100%; overflow: hidden; font-weight: 600; text-overflow: ellipsis; }
+      .codex-plus-sponsor-chip { flex: none; padding: 0 6px; font-size: 11px; line-height: 18px; }
+      .codex-plus-sponsor-desc { overflow: hidden; color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-sponsor-go { flex: none; width: 14px; height: 14px; color: var(--codex-plus-text-tertiary, var(--codex-plus-text-secondary)); }
+      .codex-plus-sponsor-go svg { display: block; width: 14px; height: 14px; }
+      @container codex-plus-discovery (max-width: 640px) {
+        .codex-plus-sponsor-heroes[data-single="true"] .codex-plus-sponsor-hero { display: flex; }
+        .codex-plus-sponsor-heroes[data-single="true"] .codex-plus-sponsor-hero-image { height: 128px; min-height: 0; border-right: 0; border-bottom: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); }
+        .codex-plus-sponsor-grid { grid-template-columns: minmax(0, 1fr); }
+      }
       .codex-plus-extensions-grid > .codex-plus-extensions-detail-empty,
       .codex-plus-discovery .codex-plus-ad-empty { grid-column: 1 / -1; }
       .codex-plus-extension-card {
@@ -7541,6 +7902,7 @@
   let codexPlusBackendFailureCount = 0;
   /** 上次心跳成功读取的设置版本。 */
   let codexPlusBackendSettingsRevision = "";
+  let codexPlusWeixinSyncRevision = null;
   const CODEX_PLUS_BACKEND_FAILURE_THRESHOLD = 3;
   // 桥接通道（binding）与后端可用性分开统计：HTTP 回落成功会让后端状态保持绿色，
   // 但桥接持续失败时必须把降级呈现出来，否则启动器侧的重注入修复循环对用户完全不可见（issue #2169）。
@@ -7630,15 +7992,19 @@
         // 渲染进程主线程切碎。后端在 status 里带上快照版本，这里只比对字符串。
         // 老后端不带版本（空串）时退回原来的每次全量拉取，行为不变。
         const revision = typeof nextStatus.settingsRevision === "string" ? nextStatus.settingsRevision : "";
+        const weixinRevision = nextStatus.weixinDesktopSyncRevision ?? null;
         const settingsStale = !revision
           || !codexPlusBackendSettingsLoaded
-          || revision !== codexPlusBackendSettingsRevision;
+          || revision !== codexPlusBackendSettingsRevision
+          || weixinRevision !== codexPlusWeixinSyncRevision;
         if (settingsStale) {
           void syncBackendSettingsFromHeartbeat().then((loaded) => {
             if (loaded && codexPlusBackendGeneration === window.__codexPlusBackendGeneration) {
               codexPlusBackendSettingsRevision = revision;
+              codexPlusWeixinSyncRevision = weixinRevision;
             }
           }).catch(() => {});
+        } else {
         }
       } else {
         codexPlusBackendFailureCount += 1;
@@ -8026,14 +8392,16 @@
     if (!panel) return;
     const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
     const config = local?.package?.config || window.__codexPlusUserScripts?.scripts?.[key]?.manifest?.config || {};
-    const saveConfig = (values) => saveCodexPlusExtensionConfig(key, values);
+    // 拓展自己调的 saveConfig 只覆盖给出的项：它常常只传改动的那一项，整份替换会把别的项打回默认值。
+    const saveConfig = (values) => saveCodexPlusExtensionConfig(key, values, true);
     const result = runCodexPlusExtensionCallback(key, "settingsPanel.render", () => panel.render({ container: slot, config: { ...config }, saveConfig }));
     codexPlusMountedSettingsPanel = { key, node: slot, panel, cleanup: result.ok ? result.value : null };
   }
 
   /** 拓展设置面板保存配置：后台只收清单里声明过的项；拓展用 onConfigUpdate 接住时原地生效，否则整体热重载。 */
-  async function saveCodexPlusExtensionConfig(key, values) {
-    const result = await postJson("/user-scripts/set-config", { key, values: values && typeof values === "object" ? values : {} });
+  /** merge 为 true：只覆盖给出的项，其余已存的值保留；默认整份替换（通用表单逐项保存时传的是整份）。 */
+  async function saveCodexPlusExtensionConfig(key, values, merge = false) {
+    const result = await postJson("/user-scripts/set-config", { key, values: values && typeof values === "object" ? values : {}, merge });
     if (!result || result.status !== "ok") throw new Error(result?.message || "拓展配置没有保存");
     const config = result.config && typeof result.config === "object" ? result.config : {};
     const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
@@ -8104,7 +8472,7 @@
     const main = document.createElement("div");
     main.className = "codex-plus-page-main";
     // 「拓展」的左面板是脚本列表；设置页的左面板是分组导航（和 Codex 自己的设置页一样，右边一次只看一组）。
-    // 推荐内容是单栏内容页，没有左面板。
+    // 推荐内容没有左栏：照管理器首页的推荐区，整页一栏（renderCodexPlusAds）。
     if (tab === codexPlusExtensionsTab) {
       const nav = document.createElement("div");
       nav.className = "codex-plus-page-nav";
@@ -8131,6 +8499,18 @@
     layout.appendChild(main);
     main.appendChild(body);
     if (tab === "home") syncCodexPlusSettingsGroups(overlay);
+  }
+
+  /** 记住的组（localStorage），不在了就是第一组。 */
+  function codexPlusSectionNavActive({ title, groups }) {
+    let active = "";
+    try { active = window.localStorage.getItem(`codex-plus-section-nav:${title}`) || ""; } catch {}
+    return groups.some((group) => group.id === active) ? active : groups[0]?.id || "";
+  }
+
+  /** 页面里一组的外壳：远程控制、微信连接的渲染函数用它把各节分进左栏的组里。 */
+  function codexPlusSectionGroupHtml(id, html) {
+    return `<div class="codex-plus-settings-group" data-codex-plus-section-group="${escapeHtml(id)}">${html}</div>`;
   }
 
   /** 页面标题：每个 rail 入口一个名字，和图标栏上的标签保持一致。 */
@@ -8238,17 +8618,43 @@
     if (codexPlusActiveEntry() === "extensions") refreshCodexPlusExtensionsView();
   }
 
-  /** 安装确认框里的能力清单，按风险从高到低（与管理器 permissionLines 同一套文案）。 */
+  /** 安装确认框里的能力清单，按风险从高到低（与管理器 permissionLines 同一套文案，改一边要同步改另一边）。 */
   function codexPlusPackagePermissionLines(permissions = {}) {
     const lines = [];
-    if (permissions.backend) lines.push(`常驻后台进程 ${permissions.backend}：可读写本机文件、访问网络`);
+    const list = (items) => (Array.isArray(items) ? items : []).join("、");
+    if (permissions.backend) {
+      lines.push(`常驻后台进程 ${permissions.backend}：可读写本机文件、访问网络`);
+      if (permissions.backendHttp) lines.push("后台处理本机 HTTP 请求：本机其它程序可以调用它");
+      if (permissions.schedules) lines.push(`定时任务 ${permissions.schedules} 条：按时调用它的后台`);
+    }
+    if (permissions.launchBefore) lines.push(`启动前脚本 ${permissions.launchBefore}：每次启动 Codex 前在本机运行，可读写本机文件、访问网络`);
+    if (permissions.launchAfter) lines.push(`退出后脚本 ${permissions.launchAfter}：每次 Codex 退出后在本机运行，可读写本机文件、访问网络`);
+    if (permissions.mcpServers?.length) lines.push(`MCP 服务器 ${list(permissions.mcpServers)}：写进 Codex 配置，由 Codex 在本机启动它指定的命令`);
+    if (permissions.dsh) lines.push(`dsh 插件 ${permissions.dsh}：插件代码在本机常驻进程里运行`);
     for (const hook of permissions.hooks || []) {
       lines.push(hook.matcher ? `Codex 钩子 ${hook.event}（匹配 ${hook.matcher}）：可拦截或改写工具调用` : `Codex 钩子 ${hook.event}：可拦截或改写工具调用`);
     }
+    if (permissions.toolPipeline) lines.push(`工具调用管线 ${permissions.toolPipeline} 个：可改参数、拦截、代为执行工具调用或改写结果`);
     if (permissions.gatewayRequest) lines.push(`网关请求中间件 ${permissions.gatewayRequest} 个：可读取并改写发往模型的完整请求`);
     if (permissions.gatewayResponse) lines.push(`网关响应中间件 ${permissions.gatewayResponse} 个：可读取并改写模型回复`);
+    if (permissions.gatewayError) lines.push(`网关失败重试 ${permissions.gatewayError} 个：请求失败后可改写并重发`);
+    if (permissions.gatewayReplaces?.length) {
+      lines.push(permissions.gatewayReplaces.includes("builtin:auth-headers")
+        ? `关掉内置网关环节 ${list(permissions.gatewayReplaces)}：由它接管，其中鉴权头会把供应商 Key 交给它`
+        : `关掉内置网关环节 ${list(permissions.gatewayReplaces)}：由它接管`);
+    }
+    if (permissions.providers?.length) lines.push(`模型供应商 ${list(permissions.providers)}：并入供应商池，选用时请求发往它指定的地址`);
     if (permissions.tools?.length) lines.push(`模型工具：${permissions.tools.join("、")}`);
+    if (permissions.launchArgs?.length) lines.push(`Codex 启动参数：${permissions.launchArgs.join(" ")}`);
+    if (permissions.instructions) lines.push("全局指令：追加到 Codex 的系统指令");
+    if (permissions.skills?.length) lines.push(`Skills：${list(permissions.skills)}（同步进 Codex 的技能目录）`);
+    if (permissions.agents?.length) lines.push(`子 Agent：${list(permissions.agents)}`);
+    if (permissions.prompts?.length) lines.push(`提示词：${list(permissions.prompts)}`);
+    if (permissions.replaces?.length) lines.push(`顶替内置拓展 ${list(permissions.replaces)}：对应的内置功能停用，由它接管`);
+    if (permissions.managerReplaces?.length) lines.push(`顶替管理器页面：${list(permissions.managerReplaces)}`);
+    if (permissions.managerData?.length) lines.push(`读取管理器数据：${list(permissions.managerData)}`);
     for (const route of permissions.routes || []) lines.push(`本地路由 ${route}`);
+    if (permissions.preload?.length) lines.push(`页面最早期脚本 ${list(permissions.preload)}：在 Codex 自己的脚本之前运行`);
     if (permissions.renderer?.length) lines.push(`在 Codex 页面里运行脚本：${permissions.renderer.join("、")}`);
     return lines;
   }
@@ -8267,7 +8673,10 @@
     const version = prepared.fromDefaultBranch
       ? `${prepared.repo} · 作者未发布版本，将安装默认分支的提交 ${sha}`
       : `${prepared.repo} · 版本 ${prepared.tag || prepared.version}，锁定提交 ${sha}`;
-    const lines = codexPlusPackagePermissionLines(prepared.permissions);
+    // 本机已装着同 id 的包时，旧版本没有的能力标成「新增」（按文案逐条比，与管理器一致）。
+    const before = prepared.previousPermissions ? new Set(codexPlusPackagePermissionLines(prepared.previousPermissions)) : null;
+    const lines = codexPlusPackagePermissionLines(prepared.permissions).map((line) => (before && !before.has(line) ? `【新增】${line}` : line));
+    const addedCount = before ? lines.filter((line) => line.startsWith("【新增】")).length : 0;
     const conflict = prepared.conflict
       ? prepared.conflict.source === "github" && prepared.conflict.channel && prepared.conflict.channel !== "community" && prepared.channel === "community"
         ? `本机已装 ${prepared.conflict.repo || ""} 的${prepared.conflict.channel === "official" ? "官方" : "精选"}版本 ${prepared.id}，社区里的同 id 拓展不能替换它。`
@@ -8281,6 +8690,7 @@
       "",
       "它会获得这些能力：",
       ...(lines.length ? lines.map((line) => `• ${line}`) : ["没有声明任何能力。"]),
+      ...(addedCount ? ["", `相比本机已装的版本，这一版新增了 ${addedCount} 项能力（上面标了【新增】）。`] : []),
       ...(conflict ? ["", conflict] : []),
     ].join("\n");
     const verb = prepared.conflict ? "替换并安装" : "安装";
@@ -8484,13 +8894,10 @@
     return /^https?:\/\/[^\s/]/i.test(String(value || "").trim());
   }
 
-  function normalizeCodexPlusAds(payload) {
-    if (!payload || !Array.isArray(payload.ads)) return [];
-    // 只留赞助商推荐。上游清单里的 normal 条目不属于合作伙伴分组，
-    // 放进来只会让「有数据但渲染不出东西」的状态变得难以判断。
-    return payload.ads.filter((ad) => {
-      return ad && ad.type === "sponsor" && ad.title && ad.description && isCodexPlusAdWebUrl(ad.url) && !isCodexPlusAdExpired(ad);
-    }).map((ad) => ({
+  /** 清单里的一条推荐：标题、描述、落地页齐全，落地页是 http(s)，没过期。 */
+  function normalizeCodexPlusAd(ad) {
+    if (!ad || !ad.title || !ad.description || !isCodexPlusAdWebUrl(ad.url) || isCodexPlusAdExpired(ad)) return null;
+    return {
       id: String(ad.id || ad.title),
       type: ad.type,
       title: String(ad.title),
@@ -8499,49 +8906,110 @@
       image: ad.image ? String(ad.image) : "",
       expires_at: ad.expires_at ? String(ad.expires_at) : "",
       highlights: Array.isArray(ad.highlights) ? ad.highlights.map((item) => String(item)).filter(Boolean) : [],
-    }));
+    };
   }
+
+  function normalizeCodexPlusAds(payload) {
+    if (!payload || !Array.isArray(payload.ads)) return [];
+    // 只留赞助商推荐。上游清单里的 normal 条目不属于赞助商，
+    // 放进来只会让「有数据但渲染不出东西」的状态变得难以判断。
+    return payload.ads.filter((ad) => ad && ad.type === "sponsor").map(normalizeCodexPlusAd).filter(Boolean);
+  }
+
+  /**
+   * 置顶赞助位（「精选推荐」的大卡片），和管理器首页同一个来源：本地服务归一化后的 topAds / topAd，
+   * 直接拉的原始清单里是 top_ad（单个对象或数组）。
+   */
+  function normalizeCodexPlusTopAds(payload) {
+    const raw = payload?.topAds?.length ? payload.topAds
+      : payload?.topAd ? [payload.topAd]
+        : Array.isArray(payload?.top_ad) ? payload.top_ad
+          : payload?.top_ad ? [payload.top_ad] : [];
+    return raw.map(normalizeCodexPlusAd).filter(Boolean);
+  }
+
+  let codexPlusTopAds = [];
 
   function formatCodexPlusAdTitle(title) {
     const value = String(title || "");
     return value.split(/[｜|]/, 1)[0].trim() || value;
   }
 
-  /** 推荐卡片的右上角外链箭头，跟 VSCode/Codex 的「新窗口打开」同一语义。 */
-  const codexPlusAdArrowIcon = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 10.5 10.5 5.5"/><path d="M6.5 5.5h4v4"/></svg>';
-
-  function renderCodexPlusAdGroup() {
-    const ads = codexPlusAds;
-    if (!ads.length) return `<div class="codex-plus-ad-empty">暂无推荐内容。</div>`;
-    return ads.map((ad) => {
-      const name = formatCodexPlusAdTitle(ad.title);
-      // 底部那条优惠信息：取第一个亮点。没有就不渲染整条，免得留一段空白。
-      const promo = (ad.highlights || []).find(Boolean) || "";
-      // 没有配图时用名称首字当占位，比空一块更整齐。
-      const icon = ad.image
-        ? `<img class="codex-plus-ad-icon" src="${escapeHtml(ad.image)}" alt="" loading="lazy" />`
-        : `<span class="codex-plus-ad-icon codex-plus-ad-icon-fallback" aria-hidden="true">${escapeHtml(name.slice(0, 1))}</span>`;
-      return `
-        <a class="codex-plus-ad-card" data-codex-plus-ad-url="${escapeHtml(ad.url)}" href="${escapeHtml(ad.url)}" rel="noreferrer" title="${escapeHtml(name)}">
-          <span class="codex-plus-ad-main">
-            ${icon}
-            <span class="codex-plus-ad-text">
-              <span class="codex-plus-ad-title">${escapeHtml(name)}</span>
-              <span class="codex-plus-ad-description">${escapeHtml(ad.description)}</span>
-              ${promo ? `<span class="codex-plus-ad-promo">${escapeHtml(promo)}</span>` : ""}
-            </span>
-            <span class="codex-plus-ad-arrow" aria-hidden="true">${codexPlusAdArrowIcon}</span>
-          </span>
-        </a>
-      `;
-    }).join("");
+  /** 同一家的判据：落地页的域名 + 路径（不看 query、尾斜杠），和管理器首页一致；置顶过的不再列进下面。 */
+  function codexPlusAdIdentity(ad) {
+    try {
+      const url = new URL(ad.url);
+      return `${url.host}${url.pathname}`.replace(/\/+$/, "").toLowerCase();
+    } catch {
+      return String(ad.url || ad.title || "").replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase();
+    }
   }
 
+  function codexPlusAdHost(url) {
+    try {
+      return new URL(url).host.replace(/^www\./, "");
+    } catch {
+      return "";
+    }
+  }
+
+  /** 卡片右边的外链箭头，跟 VSCode/Codex 的「新窗口打开」同一语义。 */
+  const codexPlusAdArrowIcon = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 10.5 10.5 5.5"/><path d="M6.5 5.5h4v4"/></svg>';
+  const codexPlusAdCtaIcon = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9"/><path d="M8.5 4l4 4-4 4"/></svg>';
+
+  /** 卡片外壳：整张可点，点了交给系统浏览器（见点击处理里的 data-codex-plus-ad-url）。 */
+  function codexPlusAdLinkAttrs(ad, className) {
+    return `class="${className}" data-codex-plus-ad-url="${escapeHtml(ad.url)}" href="${escapeHtml(ad.url)}" rel="noreferrer" title="${escapeHtml(`${ad.description}\n${ad.url}`)}"`;
+  }
+
+  /** 没有配图时用名称首字当占位，比空一块更整齐。 */
+  function codexPlusAdImage(ad, className) {
+    const name = formatCodexPlusAdTitle(ad.title);
+    return ad.image
+      ? `<img class="${className}" src="${escapeHtml(ad.image)}" alt="" draggable="false" />`
+      : `<span class="${className} codex-plus-sponsor-placeholder" aria-hidden="true">${escapeHtml(name.slice(0, 1))}</span>`;
+  }
+
+  /**
+   * 推荐内容页，照管理器首页的推荐区：上面「精选推荐」放置顶位（一条时左图右文横排，多条均分成列），
+   * 下面「更多赞助商」两列小卡片（图标、名称 + 两个亮点、一行描述、外链箭头），全部列出、不重复置顶过的。
+   */
   function renderCodexPlusAds() {
     if (!codexPlusAdsLoaded) return `<div class="codex-plus-ad-empty">推荐内容加载中…</div>`;
-    if (!codexPlusAds.length) return `<div class="codex-plus-ad-empty">暂无推荐内容。</div>`;
-    // 合作伙伴用同一套原生列表节奏展示，文案与外链沿用后端数据。
-    return `<div class="codex-plus-ad-list">${renderCodexPlusAdGroup()}</div>`;
+    const heroes = codexPlusTopAds;
+    const featured = new Set(heroes.map(codexPlusAdIdentity));
+    const rest = codexPlusAds.filter((ad) => !featured.has(codexPlusAdIdentity(ad)));
+    if (!heroes.length && !rest.length) return `<div class="codex-plus-ad-empty">暂无推荐内容。</div>`;
+    const heroHtml = heroes.map((ad) => {
+      const chips = ad.highlights.slice(0, 4).map((item) => `<span>${escapeHtml(item)}</span>`).join("");
+      return `<a ${codexPlusAdLinkAttrs(ad, "codex-plus-sponsor-hero")}>
+          ${codexPlusAdImage(ad, "codex-plus-sponsor-hero-image")}
+          <span class="codex-plus-sponsor-hero-body">
+            <strong class="codex-plus-sponsor-hero-title">${escapeHtml(formatCodexPlusAdTitle(ad.title))}</strong>
+            <span class="codex-plus-sponsor-hero-text">${escapeHtml(ad.description)}</span>
+            ${chips ? `<span class="codex-plus-sponsor-hero-chips">${chips}</span>` : ""}
+            <span class="codex-plus-sponsor-hero-foot"><span class="codex-plus-sponsor-hero-host">${escapeHtml(codexPlusAdHost(ad.url))}</span><span class="codex-plus-sponsor-hero-cta">了解更多${codexPlusAdCtaIcon}</span></span>
+          </span>
+        </a>`;
+    }).join("");
+    const restHtml = rest.map((ad) => {
+      const chips = ad.highlights.slice(0, 2).map((item) => `<span class="codex-plus-sponsor-chip">${escapeHtml(item)}</span>`).join("");
+      return `<a ${codexPlusAdLinkAttrs(ad, "codex-plus-sponsor-card")}>
+          ${codexPlusAdImage(ad, "codex-plus-sponsor-thumb")}
+          <span class="codex-plus-sponsor-body">
+            <span class="codex-plus-sponsor-head"><strong>${escapeHtml(formatCodexPlusAdTitle(ad.title))}</strong>${chips}</span>
+            <span class="codex-plus-sponsor-desc">${escapeHtml(ad.description)}</span>
+          </span>
+          <span class="codex-plus-sponsor-go" aria-hidden="true">${codexPlusAdArrowIcon}</span>
+        </a>`;
+    }).join("");
+    return `${heroes.length ? `<section class="codex-plus-sponsor-section">
+        <div class="codex-plus-sponsor-section-head"><h2 class="codex-plus-discovery-section-title">精选推荐</h2><span class="codex-plus-sponsor-aside">赞助商推荐：支持 Codex++ 的服务</span></div>
+        <div class="codex-plus-sponsor-heroes"${heroes.length === 1 ? ' data-single="true"' : ""}${heroes.length >= 3 ? ' data-dense="true"' : ""} style="grid-template-columns: repeat(${heroes.length}, minmax(0, 1fr))">${heroHtml}</div>
+      </section>` : ""}${rest.length ? `<section class="codex-plus-sponsor-section">
+        <div class="codex-plus-sponsor-section-head"><h2 class="codex-plus-discovery-section-title">更多赞助商<span class="codex-plus-discovery-section-count">${rest.length}</span></h2></div>
+        <div class="codex-plus-sponsor-grid">${restHtml}</div>
+      </section>` : ""}`;
   }
 
   function cacheBustCodexPlusAdUrl(url, version) {
@@ -8575,14 +9043,20 @@
     if (!codexPlusPromotionsEnabled) return;
     try {
       const localPayload = await postJson(codexPlusAdsUrl, {});
-      codexPlusAds = normalizeCodexPlusAds(localPayload?.ads ? localPayload : localPayload?.payload);
-      if (!codexPlusAds.length) codexPlusAds = normalizeCodexPlusAds(await directFetchCodexPlusAds());
+      let payload = localPayload?.ads ? localPayload : localPayload?.payload;
+      codexPlusAds = normalizeCodexPlusAds(payload);
+      if (!codexPlusAds.length) {
+        payload = await directFetchCodexPlusAds();
+        codexPlusAds = normalizeCodexPlusAds(payload);
+      }
+      codexPlusTopAds = normalizeCodexPlusTopAds(payload);
     } catch (error) {
       sendCodexPlusDiagnostic("ads_fetch_failed", {
         errorName: error?.name || "",
         errorMessage: error?.message || String(error),
       });
       codexPlusAds = [];
+      codexPlusTopAds = [];
     } finally {
       codexPlusAdsLoaded = true;
       const panel = document.querySelector('[data-codex-plus-panel="sponsor"] .codex-plus-ad-remote');
@@ -8616,7 +9090,6 @@
     const tab = overlay.querySelector(".codex-plus-modal-content")?.dataset?.codexPlusActiveTab;
     if (tab === codexPlusExtensionsTab) return "extensions";
     if (tab === codexPlusSponsorTab) return "sponsor";
-    if (tab === codexPlusPluginMarketTab) return "plugin-market";
     if (tab === codexPlusProviderTab) return "provider";
     if (tab === codexPlusRemoteControlTab) return "remote";
     if (tab === codexPlusWeixinConnectTab) return "weixin";
@@ -8633,18 +9106,16 @@
       if (on) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
     }
+    // Codex++ 入口在设置页和收进它里面的页面（供应商、远程控制、微信连接）打开时都亮。
     [
-      [codexPlusRailNavId, "home"],
-      [codexPlusRailExtensionsId, "extensions"],
-      [codexPlusRailSponsorId, "sponsor"],
-      [codexPlusRailProviderId, "provider"],
-      [codexPlusRailRemoteId, "remote"],
-      [codexPlusRailWeixinId, "weixin"],
-      [codexPlusRailTasksId, "tasks"],
-    ].forEach(([id, name]) => {
+      [codexPlusRailNavId, ["home", ...codexPlusFoldedPages().map((page) => page.entry)]],
+      [codexPlusRailTasksId, ["tasks"]],
+      [codexPlusRailExtensionsId, ["extensions"]],
+      [codexPlusRailSponsorId, ["sponsor"]],
+    ].forEach(([id, entries]) => {
       const railButton = document.querySelector(`#${id} > button`);
       if (!railButton) return;
-      const on = Boolean(active) && entry === name;
+      const on = Boolean(active) && entries.includes(entry);
       railButton.dataset.active = String(on);
       if (on) railButton.setAttribute("aria-current", "page");
       else railButton.removeAttribute("aria-current");
@@ -8698,15 +9169,38 @@
     const layoutLeft = zoom === 1 ? left : left / zoom;
     overlay.style.setProperty("--codex-plus-page-left", `${layoutLeft}px`);
     overlay.style.left = `${layoutLeft}px`;
-    // 官方顶部有一条 header（返回/前进/隐藏侧边栏），图标栏与侧边栏都从它的下沿开始。
+    const pageSurface = document.querySelector('[class*="_PageSurface_"], [class^="PageSurface-"], [class*=" PageSurface-"]');
+    // 26.1117 起的外壳没有 _PageSurface_：原生内容面板 [data-app-shell-surface-backing] 从窗口顶边铺起，
+    // 顶部那条标题栏（侧栏开关、前进后退，可拖动窗口）是透明地叠在面板与侧栏上的。
+    // overlay 若仍从标题栏下沿开始，上面就露出一条「侧栏那段发灰、面板那段发黑、拐角落在侧栏右边」的
+    // 原生底色——用户截图圈出的「顶上多出来一块黑的」就是它。这种外壳下改成和原生面板一样从标题栏
+    // 顶边铺起，由 CSS 把标题栏抬到 overlay 之上，内容整体下移标题栏的高度，按钮和拖动都照旧。
+    // 外壳里常同时挂着两个标题栏，前一个是 0×0 的空壳，要取真正有尺寸的那个。
+    const titlebar = pageSurface
+      ? null
+      : Array.from(document.querySelectorAll("[data-app-shell-titlebar]"))
+        .find((node) => node.getBoundingClientRect().height > 0);
+    const titlebarRect = titlebar?.getBoundingClientRect?.();
+    const backing = titlebarRect && titlebarRect.height > 0
+      ? document.querySelector("[data-app-shell-surface-backing]")
+      : null;
+    const backingRect = backing?.getBoundingClientRect?.();
+    const underTitlebar = Boolean(backingRect && backingRect.height > 0 && backingRect.top <= titlebarRect.top);
+    // 旧外壳：官方顶部有一条 header（返回/前进/隐藏侧边栏），图标栏与侧边栏都从它的下沿开始。
     // 我们的 overlay 若从 y=0 铺满就会把整条 header 盖住——用户反馈「比官方少了一条顶部栏」
     // 就是这个原因。这里同样量图标栏的顶边（而非硬编码高度），让 overlay 从 header 下沿开始。
-    const top = railRect && railRect.height > 0
-      ? Math.max(0, railRect.top)
-      : (rect && rect.height > 0 ? Math.max(0, rect.top) : 0);
+    const top = underTitlebar
+      ? Math.max(0, titlebarRect.top)
+      : railRect && railRect.height > 0
+        ? Math.max(0, railRect.top)
+        : (rect && rect.height > 0 ? Math.max(0, rect.top) : 0);
     const layoutTop = zoom === 1 ? top : top / zoom;
     overlay.style.setProperty("--codex-plus-page-top", `${layoutTop}px`);
     overlay.style.top = `${layoutTop}px`;
+    const insetTop = underTitlebar ? Math.max(0, titlebarRect.bottom - top) : 0;
+    overlay.style.setProperty("--codex-plus-page-inset-top", `${zoom === 1 ? insetTop : insetTop / zoom}px`);
+    if (underTitlebar) overlay.dataset.codexPlusTitlebar = "inset";
+    else delete overlay.dataset.codexPlusTitlebar;
     // 右侧与下方官方各留了一圈槽：整行的 [data-app-shell-workspace-row] 比视口小
     // （真机 1715x984 / 视口 1719x988，即右、下各 4px），官方内容面板正好收在行的右下角。
     // 我们原先 right/bottom 都贴 0，于是比官方多占这 4px。这里量取而不是硬编码 4。
@@ -8730,28 +9224,80 @@
     // 类名是 CSS Modules 的哈希名，但 PageSurface 这个名字稳定，且不会命中 PageSurfaceLayout
     //（新旧两种哈希格式 `_PageSurface_xx` / `PageSurface-xx` 都认，#2893）。量到的是视觉值，同样折算成布局坐标。
     // 读不到就保持 0，不做猜测。
-    const pageSurface = document.querySelector('[class*="_PageSurface_"], [class^="PageSurface-"], [class*=" PageSurface-"]');
+    // 新外壳没有 _PageSurface_，量原生面板 backing：它只圆起始一侧（右、下贴着窗口边）。
+    // 侧栏开着时 backing 起点在侧栏右边、比我们靠右，我们这块就像面板提前从图标栏边上开始，左侧照它圆；
+    // 侧栏收起时 backing 一直铺到图标栏底下，我们与它连成一片，左侧不圆，免得多出一道拐角。
     const pageSurfaceStyle = pageSurface ? getComputedStyle(pageSurface) : null;
     const mainSurfaceStyle = (() => {
       const main = document.querySelector("main[data-app-shell-main-surface]");
       return main ? getComputedStyle(main) : null;
     })();
-    const radius =
-      parseFloat(pageSurfaceStyle?.borderTopLeftRadius || "") ||
-      parseFloat(mainSurfaceStyle?.getPropertyValue("--app-shell-main-surface-clip-end-radius") || "") ||
-      0;
+    const radius = underTitlebar
+      ? (backingRect.left > left + 1 ? parseFloat(getComputedStyle(backing).borderTopLeftRadius || "") || 0 : 0)
+      : parseFloat(pageSurfaceStyle?.borderTopLeftRadius || "") ||
+        parseFloat(mainSurfaceStyle?.getPropertyValue("--app-shell-main-surface-clip-end-radius") || "") ||
+        0;
     const layoutRadius = zoom === 1 ? radius : radius / zoom;
     overlay.style.setProperty("--codex-plus-page-radius", `${layoutRadius}px`);
+    if (underTitlebar) overlay.style.setProperty("--codex-plus-page-radius-end", "0px");
+    else overlay.style.removeProperty("--codex-plus-page-radius-end");
+    // 新外壳的原生页面整块就是面板一个底色（侧栏收起时连图标栏底下都是它）。
+    // 我们的页面底、左栏、顶栏统一取面板的实际颜色，不再用比它深的正文令牌和比它浅的侧栏令牌。
+    // 面板被皮肤画成透明时不取，免得页面透出底下的原生内容。
+    const surface = underTitlebar ? getComputedStyle(backing).backgroundColor : "";
+    if (surface && !/^transparent$|,\s*0\)$|\/\s*0\)$/.test(surface)) {
+      overlay.style.setProperty("--codex-plus-shell-surface", surface);
+      overlay.dataset.codexPlusSurface = "native";
+    } else {
+      overlay.style.removeProperty("--codex-plus-shell-surface");
+      delete overlay.dataset.codexPlusSurface;
+    }
+    // 侧栏展开时原生面板从侧栏右边起：记下侧栏宽度，CSS 让有左栏的页面照原生「左灰右黑带圆角」画。
+    if (underTitlebar && backingRect.left > left + 1) {
+      overlay.dataset.codexPlusSidebar = "open";
+      const sidebarWidth = backingRect.left - left;
+      overlay.style.setProperty("--codex-plus-native-sidebar-width", `${zoom === 1 ? sidebarWidth : sidebarWidth / zoom}px`);
+    } else if (underTitlebar) {
+      // 侧栏收起时原生侧栏是悬浮的：鼠标移到图标栏入口上才浮出一张卡片，宽 = 侧栏宽 − 左边 4px 的缝。
+      // 收起后原生侧栏仍按原宽排着（只是被裁掉），量它；左栏照着浮（installCodexPlusNavPeek）。
+      overlay.dataset.codexPlusSidebar = "floating";
+      overlay.style.removeProperty("--codex-plus-native-sidebar-width");
+      const navWidth = document.querySelector("[data-sidebar-navigation-root]")?.getBoundingClientRect().width || 0;
+      if (navWidth > 4) overlay.style.setProperty("--codex-plus-native-peek-width", `${(zoom === 1 ? navWidth : navWidth / zoom) - 4}px`);
+      else overlay.style.removeProperty("--codex-plus-native-peek-width");
+    } else {
+      delete overlay.dataset.codexPlusSidebar;
+      overlay.style.removeProperty("--codex-plus-native-sidebar-width");
+      overlay.style.removeProperty("--codex-plus-native-peek-width");
+    }
+    // 侧栏开合时 aside 本身的尺寸不一定变，原生面板 backing 的宽度一定变，所以也盯着它。
+    const surfaceBacking = document.querySelector("[data-app-shell-surface-backing]");
     if (window.__codexPlusPageLayoutObserver &&
         (window.__codexPlusPageLayoutTargets?.main !== main ||
          window.__codexPlusPageLayoutTargets?.sidebar !== sidebar ||
-         window.__codexPlusPageLayoutTargets?.rail !== rail)) {
+         window.__codexPlusPageLayoutTargets?.rail !== rail ||
+         window.__codexPlusPageLayoutTargets?.backing !== surfaceBacking)) {
       window.__codexPlusPageLayoutObserver.disconnect();
-      for (const target of new Set([main, sidebar, rail])) {
+      for (const target of new Set([main, sidebar, rail, surfaceBacking])) {
         if (target) window.__codexPlusPageLayoutObserver.observe(target);
       }
-      window.__codexPlusPageLayoutTargets = { main, sidebar, rail };
+      window.__codexPlusPageLayoutTargets = { main, sidebar, rail, backing: surfaceBacking };
     }
+  }
+
+  /**
+   * 页面开着时 Codex 可能整块重建外壳：图标栏、原生面板都换成新节点。ResizeObserver 还盯着旧节点，
+   * 页面就停在重建那一刻量到的位置——实测重建中途量到的全是 0，页面从窗口左上角铺满，
+   * 盖住图标栏和标题栏，顶上的切换压在红绿灯底下。每轮扫描比一下量的还是不是现在这批节点，换了就重量。
+   */
+  function refreshCodexPlusPagePosition() {
+    const overlay = document.querySelector(`.${codexPlusPageClass}`);
+    if (!overlay) return;
+    const targets = window.__codexPlusPageLayoutTargets || {};
+    if (targets.rail === document.querySelector(codexPlusRailSelector)
+      && targets.backing === document.querySelector("[data-app-shell-surface-backing]")
+      && targets.main === document.querySelector("main")) return;
+    positionCodexPlusPage(overlay);
   }
 
   function observeCodexPlusPageLayout(overlay) {
@@ -8766,6 +9312,300 @@
     window.addEventListener("resize", reposition);
     positionCodexPlusPage(overlay);
     syncCodexPlusPageBackButton();
+    installCodexPlusNavPeek();
+  }
+
+  /**
+   * 侧栏收起时照原生悬浮：鼠标停在图标栏的哪个入口上，就浮出那个入口自己的侧栏卡片，换一个入口卡片跟着换，
+   * 移开一会儿收起。当前页面的入口（以及窗口左边缘 4px）浮出页面自己的左栏（CSS 见 data-codex-plus-sidebar="floating"，
+   * 这里打 data-codex-plus-nav-peek）；别的入口——没打开的、或者正在看原生页面时——浮出独立卡片（showCodexPlusRailPeek）。
+   * 侧栏展开时不浮，和原生一样。
+   * 只认 pointermove / 离开窗口，监听挂在 document 上；同一代注入只装一次，重复注入时换成新一代的处理函数。
+   */
+  function installCodexPlusNavPeek() {
+    if (window.__codexPlusNavPeekHandler && window.__codexPlusNavPeekGeneration === codexPlusBackendGeneration) return;
+    document.removeEventListener("pointermove", window.__codexPlusNavPeekHandler, true);
+    document.removeEventListener("pointerout", window.__codexPlusNavPeekHandler, true);
+    window.__codexPlusNavPeekGeneration = codexPlusBackendGeneration;
+    // shown / pending：null 是收起，"page" 是页面自己的左栏，其余是图标栏入口的 id（独立卡片）。
+    let shown = null;
+    let pending = null;
+    let timer = null;
+    const pageCard = () => {
+      const overlay = document.querySelector(`.${codexPlusPageClass}[data-codex-plus-sidebar="floating"]`);
+      const card = overlay?.querySelector(".codex-plus-modal-content > .codex-plus-page-layout > .codex-plus-page-nav");
+      return card ? { overlay, card } : null;
+    };
+    // 原生悬浮卡片开着（收起动画没走完也算）：卡片上带着 popover 底色。
+    const nativePeekOpen = () => Boolean(document.querySelector('[data-sidebar-navigation-root][class*="sidebar-popover-background"]'));
+    // 原生在入口之间换卡片只换内容、不重播开合动画：卡片已经浮着（我们的或原生的）时换成我们的另一张就直接换（snap）。
+    // 只有从无到有、从有到无才淡入淡出。
+    const apply = (next, snap) => {
+      timer = null;
+      const page = pageCard();
+      if (next === "page" && !page) next = null;
+      if (next !== null && next !== "page" && !showCodexPlusRailPeek(next, true, snap)) next = null;
+      if (next === null || next === "page") hideCodexPlusRailPeek(snap);
+      if (page) {
+        if (snap) page.card.style.transition = "none";
+        if (next === "page") page.overlay.dataset.codexPlusNavPeek = "true";
+        else delete page.overlay.dataset.codexPlusNavPeek;
+        if (snap) {
+          void page.card.offsetWidth;
+          page.card.style.removeProperty("transition");
+        }
+      }
+      shown = next;
+    };
+    window.__codexPlusNavPeekHandler = (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const leavingWindow = event.type === "pointerout" && !event.relatedTarget;
+      const page = pageCard();
+      const peek = document.getElementById(codexPlusRailPeekId);
+      let next = null;
+      if (!leavingWindow) {
+        const railButton = target?.closest("[data-codex-plus-rail] > button");
+        if (railButton) {
+          // 收进 Codex++ 的页面（供应商等）最左边也是 Codex++ 的分组栏，所以和设置页一样浮它自己的左栏。
+          if (codexPlusSidebarFloating()) next = page && railButton.getAttribute("aria-current") === "page" ? "page" : railButton.parentElement.id;
+        } else if (page?.card.contains(target)) next = "page";
+        else if (peek?.dataset.open === "true" && peek.contains(target)) next = shown;
+        else if (page && event.clientX <= 4) next = "page";
+      }
+      if (next === shown) {
+        clearTimeout(timer);
+        timer = null;
+        return;
+      }
+      if (timer && next === pending) return;
+      clearTimeout(timer);
+      pending = next;
+      // 卡片浮着时换入口是立刻的。移到原生入口上时我们的马上收；原生卡片要等一下才出来（从无到有，带动画），我们的照常淡出，不留空档。
+      const swapping = next !== null && (shown !== null || nativePeekOpen());
+      const delay = next === null
+        ? (target?.closest(codexPlusRailDestinationSelector) ? 0 : 250)
+        : (swapping || page?.card.contains(target) ? 0 : 120);
+      timer = setTimeout(() => apply(next, swapping), delay);
+    };
+    document.addEventListener("pointermove", window.__codexPlusNavPeekHandler, true);
+    document.addEventListener("pointerout", window.__codexPlusNavPeekHandler, true);
+  }
+
+  /** 侧栏收起：原生面板一直铺到图标栏右边（展开时它从侧栏右边起）。旧外壳没有这块面板，不算。 */
+  function codexPlusSidebarFloating() {
+    const rail = document.querySelector(codexPlusRailSelector)?.getBoundingClientRect();
+    const backing = document.querySelector("[data-app-shell-surface-backing]")?.getBoundingClientRect();
+    return Boolean(rail?.width > 0 && backing?.width > 0 && backing.left <= rail.right + 1);
+  }
+
+  const codexPlusRailPeekId = "codex-plus-rail-peek";
+
+  /**
+   * 图标栏入口的悬浮卡片内容：标题、左栏条目和点一项要做的事（打开那一页并停在那一组）。
+   * 条目和页面里的左栏同一套标记，样式也共用（10-style.js 里 .codex-plus-rail-peek-content）。
+   * 任务面板、推荐内容没有左栏，没有卡片。
+   */
+  function codexPlusRailPeekSpec(railId, load = true) {
+    // 条目要等后台读完（设置项清单、用户拓展）：读完时卡片还开着就照新数据重画（重画不再触发读取）。
+    const refreshAfter = (loader) => {
+      if (!load) return;
+      Promise.resolve(loader()).then(() => {
+        const peek = document.getElementById(codexPlusRailPeekId);
+        if (peek?.dataset.open === "true" && peek.dataset.railId === railId) showCodexPlusRailPeek(railId, false);
+      }, () => {});
+    };
+    if (railId === codexPlusRailNavId) {
+      if (!codexPlusSettingsCatalog) refreshAfter(loadCodexPlusSettingsCatalog);
+      return {
+        label: "Codex++ 设置分组",
+        titleHtml: `Codex++ ${escapeHtml(codexPlusVersion)}`,
+        attrs: ' data-codex-plus-active-tab="home" data-codex-plus-section-nav="true"',
+        items: codexPlusSettingsPeekNavItems(),
+        pick(button) {
+          const link = button.getAttribute("data-codex-plus-page-link");
+          if (link) return openCodexPlusFoldedPage(link);
+          const id = button.getAttribute("data-codex-plus-settings-nav");
+          if (!id) return;
+          openCodexPlusPage();
+          selectCodexPlusSettingsGroup(id);
+        },
+      };
+    }
+    if (railId === codexPlusRailExtensionsId) {
+      if (!codexPlusUserScriptsLoaded) refreshAfter(loadUserScripts);
+      return {
+        label: "拓展",
+        titleHtml: escapeHtml(codexPlusPageTitle(codexPlusExtensionsTab)),
+        attrs: ` data-codex-plus-active-tab="${codexPlusExtensionsTab}"`,
+        items: renderCodexPlusExtensionsNav(),
+        pick(button) {
+          const select = button.getAttribute("data-codex-extensions-select");
+          if (!select && !button.hasAttribute("data-codex-extensions-browse")) return;
+          if (!select) codexPlusExtensionsFilter = "market";
+          openCodexPlusExtensions();
+          if (!select) return;
+          const [kind, ...rest] = select.split(":");
+          codexPlusExtensionsSelected = { kind, key: rest.join(":") };
+          if (typeof resetCodexPlusExtensionsDetailTab === "function") resetCodexPlusExtensionsDetailTab();
+          refreshCodexPlusExtensionsView();
+        },
+      };
+    }
+    return null;
+  }
+
+  /**
+   * 设置页没打开时的分组导航：分组外壳照设置页的顺序拼一份（不画里面的设置项），
+   * 交给 renderCodexPlusSettingsNavItems，小标题、图标、选中态和页面里的左栏一样。
+   */
+  function codexPlusSettingsPeekNavItems() {
+    const catalog = codexPlusSettingsCatalog;
+    const groups = catalog
+      ? catalog.groups.map((group) => renderCodexPlusSettingsGroup(group.id, group.title, "")).join("")
+      : renderCodexPlusSettingsGroup("core", "常规", "");
+    const menu = codexPlusExtensionItems(codexPlusRegistry.menuItems).length ? '<div data-codex-plus-ext-menu="true"></div>' : "";
+    const root = document.createElement("div");
+    root.innerHTML = `<div data-codex-plus-panel="home">${groups}${renderCodexPlusSettingsSectionGroups()}${renderCodexPlusSettingsGroup("ext-menu", "拓展设置", menu)}${renderCodexPlusSettingsGroup("tools", "工具与关于", "")}</div>`;
+    const html = renderCodexPlusSettingsNavItems(root);
+    // 开着的是收进 Codex++ 的页面（供应商等）时，选中的是「页面」里那一项，设置分组一个都不选。
+    const entry = codexPlusActiveEntry();
+    return codexPlusFoldedPages().some((page) => page.entry === entry)
+      ? html.replace(/(data-codex-plus-settings-nav="[^"]*") data-active="true" aria-current="page"/g, '$1 data-active="false"')
+      : html;
+  }
+
+  /**
+   * 收进 Codex++ 的页面（供应商、远程控制、微信连接）打开时，最左边照样是 Codex++ 的分组栏，
+   * 右边才是那一页自己的布局（供应商：列表 | 详情；远程控制、微信连接：分组 | 内容），
+   * 看起来就是在 Codex++ 页面里面换了一页，而不是跳到另一个页面。
+   * 页面挂进 body 之后调用：分组栏的选中项按当前开着的页面算。
+   * 左栏和设置页同一套样式（modal-content 打 data-codex-plus-section-nav）；侧栏收起时它照样浮成卡片
+   * （installCodexPlusNavPeek 认 .codex-plus-modal-content > .codex-plus-page-layout > .codex-plus-page-nav）。
+   */
+  function installCodexPlusEmbeddedNav(overlay, sectionNav = null) {
+    const content = overlay?.querySelector(".codex-plus-modal-content");
+    if (!content || overlay.dataset.codexPlusEmbedded === "true") return;
+    const pageBody = content.querySelector(".codex-plus-modal-body");
+    const layout = document.createElement("div");
+    layout.className = "codex-plus-page-layout";
+    const main = document.createElement("div");
+    main.className = "codex-plus-page-main";
+    main.append(...content.childNodes);
+    const nav = document.createElement("nav");
+    nav.className = "codex-plus-page-nav";
+    nav.setAttribute("aria-label", "Codex++ 设置分组");
+    nav.innerHTML = `<div class="codex-plus-page-nav-header"><div class="codex-plus-page-nav-title codex-plus-embedded-nav-title"><span class="codex-plus-backend-indicator" data-codex-backend-indicator="true" data-status="${escapeHtml(codexPlusBackendStatus.status || "checking")}"></span><span>Codex++ ${escapeHtml(codexPlusVersion)}</span></div></div>
+      <div class="codex-plus-page-nav-body" data-codex-plus-embedded-nav-body="true"></div>`;
+    layout.append(nav, main);
+    content.appendChild(layout);
+    content.dataset.codexPlusSectionNav = "true";
+    overlay.dataset.codexPlusEmbedded = "true";
+    const render = () => {
+      const body = nav.isConnected ? nav.querySelector("[data-codex-plus-embedded-nav-body]") : null;
+      if (body) body.innerHTML = codexPlusSettingsPeekNavItems();
+    };
+    // 这一页自己的分组：右边只显示选中的一组（页面整块重画后，MutationObserver 在绘制前补回 data-active），
+    // 选中的组记在同一个 localStorage 键里。
+    const section = sectionNav ? { entry: codexPlusActiveEntry(), nav: sectionNav, active: codexPlusSectionNavActive(sectionNav) } : null;
+    codexPlusEmbeddedSection = section;
+    const syncSection = () => {
+      if (!section || !pageBody) return;
+      pageBody.querySelectorAll("[data-codex-plus-section-group]").forEach((node) => {
+        const value = String(node.getAttribute("data-codex-plus-section-group") === section.active);
+        if (node.dataset.active !== value) node.dataset.active = value;
+      });
+    };
+    if (section && pageBody) new MutationObserver(syncSection).observe(pageBody, { childList: true, subtree: true });
+    syncSection();
+    nav.addEventListener("click", (event) => {
+      const button = event.target instanceof Element ? event.target.closest("button") : null;
+      if (!button) return;
+      // 不让页面自己的点击处理（挂在 overlay 上）再处理一遍。
+      event.stopPropagation();
+      const sectionId = button.getAttribute("data-codex-plus-embedded-section");
+      if (section && sectionId) {
+        section.active = sectionId;
+        try { window.localStorage.setItem(`codex-plus-section-nav:${section.nav.title}`, sectionId); } catch {}
+        syncSection();
+        render();
+        // 换一组从顶上看起。
+        if (pageBody) pageBody.scrollTop = 0;
+        return;
+      }
+      const link = button.getAttribute("data-codex-plus-page-link");
+      if (link) return openCodexPlusFoldedPage(link);
+      const group = button.getAttribute("data-codex-plus-settings-nav");
+      if (!group) return;
+      openCodexPlusPage();
+      selectCodexPlusSettingsGroup(group);
+    });
+    render();
+    // 设置分组清单要等后台读完；读完时页面还开着就照新清单重画。
+    if (!codexPlusSettingsCatalog) Promise.resolve(loadCodexPlusSettingsCatalog()).then(render, () => {});
+  }
+
+  /**
+   * 浮出入口的独立卡片，位置照原生悬浮侧栏：图标栏右边起，上下左各留 4px，宽 = 原生侧栏宽 − 4。
+   * snap：从另一张浮着的卡片换过来，直接出现，不淡入。
+   */
+  function showCodexPlusRailPeek(railId, load = true, snap = false) {
+    const spec = codexPlusRailPeekSpec(railId, load);
+    const rail = document.querySelector(codexPlusRailSelector)?.getBoundingClientRect();
+    if (!spec || !rail || rail.width <= 0) return false;
+    let peek = document.getElementById(codexPlusRailPeekId);
+    // 上一代注入留下的卡片绑着旧闭包，换掉。
+    if (peek && peek.__codexPlusGeneration !== codexPlusBackendGeneration) {
+      peek.remove();
+      peek = null;
+    }
+    if (!peek) {
+      peek = document.createElement("div");
+      peek.id = codexPlusRailPeekId;
+      peek.__codexPlusGeneration = codexPlusBackendGeneration;
+      peek.className = "codex-plus-rail-peek";
+      markCodexPlusExtensionNode(peek, "builtin-rail-peek");
+      peek.addEventListener("click", (event) => {
+        const button = event.target instanceof Element ? event.target.closest("button") : null;
+        const pick = peek.__codexPlusPick;
+        if (!button || !pick) return;
+        hideCodexPlusRailPeek(true);
+        pick(button);
+        // 新开的页面左栏接着浮在鼠标底下，和在原生卡片里点一项一样。
+        const overlay = document.querySelector(`.${codexPlusPageClass}[data-codex-plus-sidebar="floating"]`);
+        if (overlay) overlay.dataset.codexPlusNavPeek = "true";
+      });
+      document.body.appendChild(peek);
+    }
+    applyCodexPlusTheme(peek);
+    const zoom = applyCodexPlusZoom(peek);
+    const navWidth = document.querySelector("[data-sidebar-navigation-root]")?.getBoundingClientRect().width || 288;
+    peek.style.left = `${(rail.right + 4) / zoom}px`;
+    peek.style.top = `${(rail.top + 4) / zoom}px`;
+    peek.style.bottom = `${(window.innerHeight - rail.bottom + 4) / zoom}px`;
+    peek.style.width = `${(navWidth - 4) / zoom}px`;
+    peek.innerHTML = `<div class="codex-plus-rail-peek-content"${spec.attrs}><nav class="codex-plus-page-nav" aria-label="${escapeHtml(spec.label)}">
+      <div class="codex-plus-page-nav-header"><div class="codex-plus-page-nav-title">${spec.titleHtml}</div></div>
+      <div class="codex-plus-page-nav-body">${spec.items}</div></nav></div>`;
+    peek.__codexPlusPick = spec.pick;
+    peek.dataset.railId = railId;
+    if (peek.dataset.open !== "true") {
+      // 先按收起的样子排一次，打开才有淡入。
+      void peek.offsetWidth;
+      if (snap) peek.style.transition = "none";
+      peek.dataset.open = "true";
+      if (snap) {
+        void peek.offsetWidth;
+        peek.style.removeProperty("transition");
+      }
+    }
+    return true;
+  }
+
+  function hideCodexPlusRailPeek(instant = false) {
+    const peek = document.getElementById(codexPlusRailPeekId);
+    if (!peek) return;
+    if (instant) peek.remove();
+    else peek.dataset.open = "false";
   }
 
   function codexPlusHostUsesLightTheme() {
@@ -8874,16 +9714,18 @@
         ["--color-background-surface-secondary", "--color-background-surface-raised"],
         light ? "#f7f7f7" : "#232323",
       ),
+      // 开关先取原生 Switch 自己的 --switch-* 变量（和 10-style.js 里的定义同一条链）。
+      // 不能用 --color-background-accent-solid：新版 Codex 深色主题下它是 #ffffff，开着的开关会变成白底白点。
       "--codex-plus-switch-on": read(
-        ["--color-background-accent-solid", "--color-token-bg-accent"],
-        "#3485ff",
+        ["--switch-track-color-checked"],
+        light ? "#0169cc" : "#0285ff",
       ),
       "--codex-plus-switch-off": read(
-        ["--color-background-switch-off", "--color-background-secondary-solid"],
+        ["--switch-track-color", "--color-background-switch-off", "--color-background-secondary-solid"],
         light ? "#dedede" : "#3a3a3a",
       ),
       "--codex-plus-switch-thumb": read(
-        ["--color-background-switch-thumb"],
+        ["--switch-thumb-color", "--color-background-switch-thumb"],
         "#ffffff",
       ),
       "--codex-plus-bg-hover": read(
@@ -9018,11 +9860,40 @@
     return codexPlusSettingsNavSections[id] || "功能";
   }
 
+  /**
+   * 开着的那一页自己的分组（远程控制、微信连接，installCodexPlusEmbeddedNav 设置）：{ entry, nav, active }。
+   * 分组挂在左栏那一项下面，右边只显示选中的一组。
+   */
+  let codexPlusEmbeddedSection = null;
+
+  /**
+   * 左栏最上面的「页面」一节：收进 Codex++ 入口的页面，点一项打开那一页。
+   * 设置页和图标栏悬浮卡片共用；当前开着的那一页标成选中（设置页本身开着时一项都不选）。
+   * 开着的那一页有自己的分组时，分组缩进列在它下面，选中的是分组，页面那一项不再整行高亮。
+   */
+  function codexPlusFoldedPagesNavHtml() {
+    const current = codexPlusActiveEntry();
+    return `
+      <div class="codex-plus-page-nav-section-title" role="presentation">页面</div>${codexPlusFoldedPages().map((page) => {
+      const section = page.entry === current && codexPlusEmbeddedSection?.entry === page.entry ? codexPlusEmbeddedSection : null;
+      const on = page.entry === current && !section;
+      const children = section
+        ? `
+      <div class="codex-plus-page-nav-children" role="group" aria-label="${escapeHtml(page.label)}分组">${section.nav.groups.map((group) => {
+          const active = group.id === section.active;
+          return `<button type="button" class="codex-plus-page-nav-item codex-plus-page-nav-subitem" data-codex-plus-embedded-section="${escapeHtml(group.id)}" data-active="${String(active)}"${active ? ' aria-current="page"' : ""}><span class="codex-plus-page-nav-item-name">${escapeHtml(group.label)}</span></button>`;
+        }).join("")}</div>`
+        : "";
+      return `
+      <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ' data-expanded="true"' : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
+    }).join("")}`;
+  }
+
   function renderCodexPlusSettingsNavItems(root = document) {
     const groups = codexPlusSettingsGroupNodes(root);
     const active = codexPlusResolvedSettingsGroup(groups);
     let section = "";
-    return groups.map((node) => {
+    return codexPlusFoldedPagesNavHtml() + groups.map((node) => {
       const id = node.getAttribute("data-codex-plus-settings-group");
       const label = node.getAttribute("data-codex-plus-settings-label") || id;
       const current = id === active;
@@ -9043,6 +9914,14 @@
     root.querySelectorAll('[data-codex-plus-panel="home"] > [data-codex-plus-settings-group]').forEach((node) => {
       const value = String(node.getAttribute("data-codex-plus-settings-group") === active);
       if (node.dataset.active !== value) node.dataset.active = value;
+      if (node.getAttribute("data-codex-plus-settings-group") === "ext-permissions") {
+        const details = node.querySelector("[data-codex-plus-usage-storage]");
+        const visible = value === "true" || !node.closest('[data-codex-plus-settings-paged="true"]');
+        if (details && details.dataset.active !== String(visible)) {
+          details.dataset.active = String(visible);
+          if (visible && !details.dataset.loading) void loadCodexPlusUsageStorage(details);
+        }
+      }
     });
     root.querySelectorAll("[data-codex-plus-settings-nav]").forEach((button) => {
       const current = button.getAttribute("data-codex-plus-settings-nav") === active;
@@ -9307,6 +10186,27 @@
     return escapeHtml(experimental ? item.title.replace(codexPlusExperimentalTitle, "") : item.title) + tags;
   }
 
+  async function loadCodexPlusUsageStorage(details) {
+    const size = details.querySelector("[data-usage-storage-bytes]");
+    const path = details.querySelector("[data-usage-storage-directory]");
+    details.dataset.loading = "true";
+    try {
+      const result = await postJson("/settings/usage-history-storage", {});
+      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || result.bytes < 0 || typeof result.directory !== "string") {
+        throw new Error(result.message || "未取得用量库存储信息");
+      }
+      size.textContent = result.bytes < 1024 ** 2
+        ? `${result.bytes.toLocaleString()} B`
+        : `${(result.bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
+      path.textContent = result.directory;
+    } catch (error) {
+      size.textContent = "读取失败";
+      path.textContent = error.message;
+    } finally {
+      delete details.dataset.loading;
+    }
+  }
+
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
     const title = escapeHtml(item.title);
     let control = "";
@@ -9325,11 +10225,18 @@
     const descriptionData = item.descriptionWhenEnhancementsOn ? ` data-codex-plus-setting-description="${escapeHtml(item.key)}"` : "";
     const builtin = item.builtin ? ` data-codex-plus-builtin="${escapeHtml(item.builtin)}"` : "";
     const param = options.param ? " data-codex-plus-builtin-param=\"true\"" : "";
+    const storage = item.key === "usageHistoryEnabled" ? `
+                <div class="codex-plus-row" data-codex-plus-usage-storage>
+                  <div role="status">
+                    <div class="codex-plus-row-title">用量库占用 <span data-usage-storage-bytes>正在读取</span></div>
+                    <div class="codex-plus-row-description">保存目录 <span data-usage-storage-directory></span></div>
+                  </div>
+                </div>` : "";
     return `
                 <div class="codex-plus-row" data-codex-plus-setting-row="${escapeHtml(item.key)}"${builtin}${param}>
                   <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(item, rawDescription)}</div><div class="codex-plus-row-description"${descriptionData}>${description}</div>${item.key === "codexAppNativeFastUnlock" ? '<div class="codex-plus-row-description" data-codex-plus-native-fast-status="true" role="status" hidden></div>' : ""}</div>
                   ${control}
-                </div>`;
+                </div>${storage}`;
   }
 
   /**
@@ -9503,7 +10410,7 @@
               <h2 class="codex-plus-settings-section-title">工具与关于</h2>
               <div class="codex-plus-settings-card">
                 <div class="codex-plus-row">
-                  <div><div class="codex-plus-row-title">管理工具</div><div class="codex-plus-row-description">增强总开关、供应商、网关与会话维护在管理工具里设置。</div></div>
+                  <div><div class="codex-plus-row-title">管理工具</div><div class="codex-plus-row-description">增强总开关、供应商、本地服务与会话维护在管理工具里设置。</div></div>
                   <button type="button" class="codex-plus-action-button" data-codex-open-manager="true">打开管理工具</button>
                 </div>
                 <div class="codex-plus-row">
@@ -9545,12 +10452,11 @@
               <div class="codex-plus-extensions-detail" data-codex-plus-extensions-detail="true">${renderCodexPlusExtensionsDetail()}</div>
             </div>
           </div>
-          ${codexPlusPromotionsEnabled ? `<div class="codex-plus-panel" data-codex-plus-panel="sponsor" hidden>
+${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-codex-plus-panel="sponsor" hidden>
             <div class="codex-plus-discovery codex-plus-sponsor-page">
               <div class="codex-plus-discovery-header">
                 <div><h1 class="codex-plus-discovery-title">推荐内容</h1><p class="codex-plus-discovery-description codex-plus-sponsor-text">以下推荐来自支持 Codex++ 继续维护的合作方。</p></div>
               </div>
-              <h2 class="codex-plus-discovery-section-title">合作伙伴</h2>
               <div class="codex-plus-ad-remote">${renderCodexPlusAds()}</div>
             </div>
           </div>` : ""}
@@ -9619,6 +10525,12 @@
         codexPlusExtensionsSelected = null;
         refreshCodexPlusExtensionsView();
         if (typeof codexPlusExtensionSourceEnsureLoaded === "function") codexPlusExtensionSourceEnsureLoaded(codexPlusExtensionsFilter);
+        return;
+      }
+      // 设置页左栏「页面」一节：打开收进 Codex++ 入口的那一页。
+      const pageLink = target?.closest("[data-codex-plus-page-link]");
+      if (pageLink) {
+        openCodexPlusFoldedPage(pageLink.getAttribute("data-codex-plus-page-link"));
         return;
       }
       // 设置页左栏：切换右边显示的分组。
@@ -9915,7 +10827,9 @@
         closeCodexPlusPage();
         return;
       }
-      if (!target?.closest(selectors.sidebarThread)) return;
+      // 侧栏收起时原生侧栏能悬浮在页面之上（10-style.js），点里面的入口同样是去原生页面。
+      const nativeSidebarItem = target?.closest("[data-sidebar-navigation-root] :is(button, a)");
+      if (!target?.closest(selectors.sidebarThread) && !(nativeSidebarItem && !nativeSidebarItem.closest(`#${codexPlusSidebarNavId}`))) return;
       // Let Codex's own click handler update its route before removing our page.
       closeCodexPlusPageAfterNativeNavigation();
     };
@@ -9964,6 +10878,7 @@
       if (!button.className) button.className = "h-token-nav-row w-full flex items-center gap-2 px-3 py-2 text-sm";
       button.type = "button";
       button.removeAttribute("data-state");
+      button.removeAttribute("data-sidebar-destination");
       button.removeAttribute("aria-current");
       button.removeAttribute("disabled");
       button.removeAttribute("aria-disabled");
@@ -10053,6 +10968,10 @@
     button.type = "button";
     // 留着 data-sidebar-destination 会被 Codex 的自定义/排序逻辑当成真的 destination。
     button.removeAttribute("data-sidebar-destination");
+    // 留着悬浮区标记，侧栏收起时鼠标停在我们的入口上会浮出模板那一项（如「定时任务」）的原生侧栏。
+    button.removeAttribute("data-slate-sidebar-peek-area");
+    button.removeAttribute("data-slate-sidebar-peek-product-mode");
+    button.removeAttribute("aria-expanded");
     button.removeAttribute("data-state");
     button.removeAttribute("disabled");
     button.removeAttribute("aria-disabled");
@@ -10210,8 +11129,48 @@
     button.addEventListener("pointerdown", close);
   }
 
+  /** Codex++ 自己各页面的图标：图标栏的 Codex++ 入口用 logo，收进去的页面在左栏「页面」一节里用其余几个。 */
+  function codexPlusPageIcons() {
+    return {
+      // Codex++ 入口直接用 Codex++ 自己的 logo（彩色），一眼能和原生入口区分开。
+      home: `<img class="codex-plus-rail-logo" src="${codexPlusLogoDataUrl}" alt="" draggable="false">`,
+      // 「拓展」直接用 VSCode 的扩展字形（就是列表里默认图标那一份），
+      // 和页面内部保持同一个符号，不再另画一个近似图形。
+      extensions: `<svg viewBox="0 0 16 16" fill="currentColor"><path d="${codexPlusDefaultExtensionIconPath}"/></svg>`,
+      // Lucide 的 server：同一套 24 格线性风格。
+      provider: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>',
+      // Lucide 的 megaphone：同一套 24 格线性风格。
+      sponsor: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>',
+      // Lucide 的 smartphone：同一套 24 格线性风格。
+      remote: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>',
+      // Lucide 的 message-circle：同一套 24 格线性风格（管理器微信页的状态图标也是它）。
+      weixin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
+      // Lucide 的 square-kanban：同一套 24 格线性风格。
+      tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 7v7M12 7v4M16 7v9"/></svg>',
+    };
+  }
+
   /**
-   * 把 Codex++ / 拓展两个入口挂到新版图标栏。
+   * 收进 Codex++ 入口的页面：不占图标栏的图标，列在 Codex++ 左栏（和侧栏收起时浮出的卡片）最上面的「页面」一节，
+   * 点开后仍在 Codex++ 页面里面显示（installCodexPlusEmbeddedNav）。entry 与 codexPlusActiveEntry 的取值一致。
+   * 远程控制与微信连接相邻：两者都是「在手机上用 Codex」，都由管理器托管、Codex 没开也能用。
+   * 任务面板、拓展、推荐内容仍各占一个图标（installCodexPlusRailNavigation）。
+   */
+  function codexPlusFoldedPages() {
+    const icons = codexPlusPageIcons();
+    return [
+      { entry: "provider", label: "供应商", icon: icons.provider, open: () => openCodexPlusProviderPage() },
+      { entry: "remote", label: "远程控制", icon: icons.remote, tagHtml: '<em class="codex-plus-feature-tag" data-tone="experimental">实验</em>', open: () => openCodexPlusRemoteControlPage() },
+      { entry: "weixin", label: "微信连接", icon: icons.weixin, open: () => openCodexPlusWeixinConnectPage() },
+    ];
+  }
+
+  function openCodexPlusFoldedPage(entry) {
+    codexPlusFoldedPages().find((page) => page.entry === entry)?.open();
+  }
+
+  /**
+   * 把 Codex++、任务面板、拓展、推荐内容四个入口挂到新版图标栏（收进 Codex++ 里面的页面见 codexPlusFoldedPages）。
    *
    * Codex 的 rail 渲染晚于注入，所以这里每次 scan 都会被调用；靠 id 判存避免重复插入。
    */
@@ -10237,35 +11196,17 @@
       }, true);
     }
 
-    const icons = {
-      // Codex++ 入口直接用 Codex++ 自己的 logo（彩色），一眼能和原生入口区分开。
-      home: `<img class="codex-plus-rail-logo" src="${codexPlusLogoDataUrl}" alt="" draggable="false">`,
-      // 「拓展」直接用 VSCode 的扩展字形（就是列表里默认图标那一份），
-      // 和页面内部保持同一个符号，不再另画一个近似图形。
-      extensions: `<svg viewBox="0 0 16 16" fill="currentColor"><path d="${codexPlusDefaultExtensionIconPath}"/></svg>`,
-      // Lucide 的 megaphone：与 home 同一套 24 格线性风格，笔画宽度和端点也一致。
-      // Lucide 的 server：同一套 24 格线性风格。
-      provider: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>',
-      sponsor: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>',
-      // Lucide 的 smartphone：同一套 24 格线性风格。
-      remote: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>',
-      // Lucide 的 message-circle：同一套 24 格线性风格（管理器微信页的状态图标也是它）。
-      weixin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>',
-      // Lucide 的 square-kanban：同一套 24 格线性风格。
-      tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 7v7M12 7v4M16 7v9"/></svg>',
-    };
-
+    const icons = codexPlusPageIcons();
     const specs = [
       { id: codexPlusRailNavId, label: "Codex++", iconMarkup: icons.home, withStatus: true, onActivate: openCodexPlusPage },
-      { id: codexPlusRailProviderId, label: "供应商", iconMarkup: icons.provider, withStatus: false, onActivate: openCodexPlusProviderPage },
-      { id: codexPlusRailRemoteId, label: "远程控制", iconMarkup: icons.remote, withStatus: false, onActivate: openCodexPlusRemoteControlPage },
-      // 和远程控制相邻：两者都是「在手机上用 Codex」，都由管理器托管、Codex 没开也能用。
-      { id: codexPlusRailWeixinId, label: "微信连接", iconMarkup: icons.weixin, withStatus: false, onActivate: openCodexPlusWeixinConnectPage },
       { id: codexPlusRailTasksId, label: "任务面板", iconMarkup: icons.tasks, withStatus: false, onActivate: openCodexPlusTaskBoardPage },
       { id: codexPlusRailExtensionsId, label: "拓展", iconMarkup: icons.extensions, withStatus: false, onActivate: openCodexPlusExtensions },
       { id: codexPlusRailSponsorId, label: "推荐内容", iconMarkup: icons.sponsor, withStatus: false, onActivate: openCodexPlusSponsor },
     ].filter((spec) => codexPlusPromotionsEnabled || spec.id !== codexPlusRailSponsorId);
     if (!codexPlusPromotionsEnabled) document.getElementById(codexPlusRailSponsorId)?.remove();
+    // 供应商、远程控制、微信连接已经收进 Codex++：旧注入留下的入口摘掉。
+    [codexPlusRailProviderId, codexPlusRailRemoteId, codexPlusRailWeixinId]
+      .forEach((id) => document.getElementById(id)?.remove());
 
     const anchor = codexPlusRailPrimaryAnchor(rail);
     // 插到锚点所在的父容器里，而不是 nav 顶层：原生按钮可能嵌在 nav 内部的分组 div 中，
@@ -10292,6 +11233,10 @@
 
     const status = document.getElementById(codexPlusRailNavId)?.querySelector(".codex-plus-sidebar-nav-status");
     if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
+    // 侧栏收起时入口浮出各自的侧栏卡片，原生页面上也要有，所以随入口一起装。
+    installCodexPlusNavPeek();
+    // 每轮扫描顺带检查开着的页面量的是不是现在这批外壳节点（Codex 重建外壳后要重量位置）。
+    refreshCodexPlusPagePosition();
     return true;
   }
 
@@ -11795,6 +12740,7 @@ var codexPlusProviderEditing = (() => {
     CHAT_UPSTREAM_BASE_URL_KEY: () => CHAT_UPSTREAM_BASE_URL_KEY,
     activeRelayProfile: () => activeRelayProfile,
     addRelayProfile: () => addRelayProfile,
+    aggregateMemberCandidates: () => aggregateMemberCandidates,
     aggregateProfileForMode: () => aggregateProfileForMode,
     aggregateRelayProfileValidation: () => aggregateRelayProfileValidation,
     aggregateStrategyHelp: () => aggregateStrategyHelp,
@@ -11805,6 +12751,7 @@ var codexPlusProviderEditing = (() => {
     buildOfficialRelayAuthJson: () => buildOfficialRelayAuthJson,
     buildRelayAuthJson: () => buildRelayAuthJson,
     buildRelayConfigToml: () => buildRelayConfigToml,
+    clampAggregateRoutePriority: () => clampAggregateRoutePriority,
     clampAggregateWeight: () => clampAggregateWeight,
     codexApiKeyFromAuth: () => codexApiKeyFromAuth,
     codexBaseUrlFromConfig: () => codexBaseUrlFromConfig,
@@ -11826,6 +12773,7 @@ var codexPlusProviderEditing = (() => {
     gatewaySafety: () => gateway_agent_safety_exports,
     hydrateAggregateRelayProfile: () => hydrateAggregateRelayProfile,
     isAggregateRelayProfile: () => isAggregateRelayProfile,
+    isOfficialLoginMemberProfile: () => isOfficialLoginMemberProfile,
     joinTomlSections: () => joinTomlSections,
     normalizeAggregateConfig: () => normalizeAggregateConfig,
     normalizeAggregateProfilesFromRelayProfiles: () => normalizeAggregateProfilesFromRelayProfiles,
@@ -11839,6 +12787,7 @@ var codexPlusProviderEditing = (() => {
     normalizeRelayProtocol: () => normalizeRelayProtocol,
     normalizeRelaySessionProvider: () => normalizeRelaySessionProvider,
     parseModelSuffix: () => parseModelSuffix,
+    providerAvatarText: () => providerAvatarText,
     relayModelRouteIssueMessage: () => relayModelRouteIssueMessage,
     relayModelRoutesSettingsValidation: () => relayModelRoutesSettingsValidation,
     relayModelRoutesValidation: () => relayModelRoutesValidation,
@@ -11879,6 +12828,7 @@ var codexPlusProviderEditing = (() => {
     tomlString: () => tomlString,
     tomlStringAssignmentValue: () => tomlStringAssignmentValue,
     tomlStructureMask: () => tomlStructureMask,
+    unified: () => codex_unified_providers_exports,
     updateRelayProfile: () => updateRelayProfile,
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
@@ -12142,6 +13092,32 @@ var codexPlusProviderEditing = (() => {
   function resolveProviderName(contents, provider) {
     const existing = tomlSectionStringValue(contents, `model_providers.${provider}`, "name").trim();
     return existing || provider;
+  }
+  function avatarCharKind(char) {
+    if (/\p{Script=Han}/u.test(char)) return "han";
+    if (/[A-Za-z]/.test(char)) return "latin";
+    if (/[0-9]/.test(char)) return "digit";
+    return null;
+  }
+  function providerAvatarText(name, fallback = "供") {
+    const chars = Array.from(name.trim());
+    const meaningful = chars.map((char, index) => ({ char, index, kind: avatarCharKind(char) })).filter((item) => item.kind !== null);
+    if (!meaningful.length) return fallback;
+    const first = meaningful[0];
+    const upper = (char) => char.toUpperCase();
+    const otherKind = meaningful.find((item) => item.kind !== first.kind);
+    if (otherKind) return upper(first.char) + upper(otherKind.char);
+    const words = name.trim().split(/[\s()（）\[\]【】,，.。·_\-/|]+/u).filter((word) => Array.from(word).some((char) => avatarCharKind(char)));
+    if (words.length >= 2) {
+      const second2 = Array.from(words[1]).find((char) => avatarCharKind(char));
+      if (second2) return upper(first.char) + upper(second2);
+    }
+    if (first.kind === "latin") {
+      const camel = meaningful.slice(1).find((item) => /[A-Z]/.test(item.char));
+      if (camel) return upper(first.char) + camel.char;
+    }
+    const second = meaningful[1];
+    return second ? upper(first.char) + upper(second.char) : upper(first.char);
   }
 
   // apps/codex-plus-manager/src/relay-session.ts
@@ -15036,6 +16012,55 @@ ${key} = ${value}`]);
     };
     return labels[kind] ?? "错误原因待确认";
   }
+
+  // apps/codex-plus-manager/src/codex-unified-providers.ts
+  var codex_unified_providers_exports = {};
+  __export(codex_unified_providers_exports, {
+    buildCodexUnifiedProviders: () => buildCodexUnifiedProviders,
+    codexItemSupportsAggregate: () => codexItemSupportsAggregate,
+    codexItemSupportsDirect: () => codexItemSupportsDirect
+  });
+  function buildCodexUnifiedProviders(profiles, entries) {
+    const byRelayId = /* @__PURE__ */ new Map();
+    for (const entry of entries) {
+      const relayId = entry.source?.startsWith("codex:") ? entry.source.slice(6) : null;
+      if (relayId && !byRelayId.has(relayId)) byRelayId.set(relayId, entry);
+    }
+    const matchedPoolIds = /* @__PURE__ */ new Set();
+    const result = [];
+    for (const profile of profiles) {
+      const poolEntry = byRelayId.get(profile.id) ?? null;
+      if (poolEntry) matchedPoolIds.add(poolEntry.id);
+      result.push({
+        key: `relay:${profile.id}`,
+        name: profile.name || poolEntry?.name || profile.id,
+        baseUrl: profile.baseUrl || poolEntry?.baseUrl || "",
+        profile,
+        poolEntry
+      });
+    }
+    for (const entry of entries) {
+      if (matchedPoolIds.has(entry.id)) continue;
+      result.push({
+        key: `pool:${entry.id}`,
+        name: entry.name,
+        baseUrl: entry.baseUrl,
+        profile: null,
+        poolEntry: entry
+      });
+    }
+    return result;
+  }
+  function codexItemSupportsAggregate(item) {
+    const entry = item.poolEntry;
+    if (!entry) return false;
+    if (entry.account) return true;
+    if (entry.source?.startsWith("codex:") && !entry.baseUrl.trim()) return false;
+    return true;
+  }
+  function codexItemSupportsDirect(item) {
+    return item.profile !== null;
+  }
   return __toCommonJS(provider_editing_entry_exports);
 })(); // 结束 codexPlusProviderEditing
   /**
@@ -15046,12 +16071,13 @@ ${key} = ${value}`]);
    *     （codexPlusProviderEditing，来源 apps/codex-plus-manager/src/relay-profile-editing.ts），
    *     行为与管理器的「连接与供应商」页一致；
    *   - 保存 / 切换经 bridge 路由 /providers/*（core provider_page），最终跑的是管理器自己的
-   *     save_settings / switch_relay_profile：归一化、切换锁、live 文件、网关绑定都只有一份。
+   *     save_settings / switch_relay_profile：归一化、切换锁、live 文件、本地服务绑定都只有一份。
    *   - 命名 Key 只下发打码预览，提交时由服务端按 id 还原；选中别的已存 Key 不改文件，
    *     由服务端归一化时按选中的那把重写，所以页面里永远拿不到备用 Key 的明文。
    *
-   * 本页只编辑直连供应商（官方 / 官方+API / 纯 API）；聚合与网关条目可以「使用」，
-   * 编辑请到管理器（「在 Codex++ 中打开」）。
+   * 本页编辑直连供应商（官方 / 官方+API / 纯 API）与聚合供应商（故障转移 / 模型聚合：成员、权重、
+   * 策略、路由、默认成员、审批成员，同样用共用函数归一化与校验）；本地服务接管条目只能「使用」。
+   * 直连供应商的模型路由、请求头、兼容选项仍在管理器里编辑（「在 Codex++ 中打开」）。
    *
    * 页面 DOM 每次打开重建，状态只放在 codexPlusProviderPageState 里（见 01-registry 的生命周期约定）。
    */
@@ -15071,6 +16097,15 @@ ${key} = ${value}`]);
     fetchedModels: [],
     // "gateway" | "direct"；打开页面时按 Codex 当前的接入方式选。
     tab: "",
+    // "list" | "detail"：先看供应商列表，点一家进它的详情（「← 供应商」回列表）。
+    view: "list",
+    // 列表看哪种模式："" 跟着 Codex 实际的连接方式；"direct" / "aggregate" 是点了顶上切换后的视图。
+    // 和管理器一样，点「直连」只换视图，点某家「使用」才真的切过去。
+    viewMode: "",
+    // 详情页看的是哪一类："profile" 直连供应商（43 的编辑），"pool" 共享供应商（44 的编辑）。
+    detailKind: "",
+    // 列表底下「N 家仅支持另一种模式」展开没有。
+    foldedOpen: false,
   };
 
   codexPlusProviderEditingApi.configureRelayProfileEditing({
@@ -15088,8 +16123,14 @@ ${key} = ${value}`]);
     return codexPlusProviderEditingApi.isAggregateRelayProfile(profile || {});
   }
 
+  /** 直连供应商：字段与 config.toml / auth.json 联动的那一套编辑。 */
   function codexPlusProviderEditable(profile) {
     return !!profile && !profile.gatewayManaged && !codexPlusProviderIsAggregate(profile);
+  }
+
+  /** 能在本页保存的条目：直连与聚合都行，本地服务接管条目不行。 */
+  function codexPlusProviderCanEdit(profile) {
+    return !!profile && !profile.gatewayManaged;
   }
 
   function codexPlusProviderModeKey(profile) {
@@ -15100,7 +16141,7 @@ ${key} = ${value}`]);
   }
 
   function codexPlusProviderModeLabel(profile) {
-    if (profile?.gatewayManaged) return "网关";
+    if (profile?.gatewayManaged) return "本地服务";
     const mode = codexPlusProviderModeKey(profile);
     if (mode === "aggregate") return profile.aggregate?.modelAggregationEnabled === true ? "模型聚合" : "故障转移";
     return { pureApi: "纯 API", mixedApi: "官方 + API", official: "官方登录" }[mode];
@@ -15126,18 +16167,13 @@ ${key} = ${value}`]);
     state.draft = codexPlusProviderDraftFrom(codexPlusProviderSelected());
   }
 
+  /**
+   * 结果文字：详情页贴在标题行下面（codex-plus-provider-banner），列表页只显示出错的；成功另有右上角的提示（showToast）。
+   * 不再有底部状态栏：和提示说的是同一句，两处同时冒出来反而乱。
+   */
   function codexPlusProviderSetStatus(message, tone = "") {
     codexPlusProviderPageState.status = String(message || "");
     codexPlusProviderPageState.statusTone = tone;
-    // 同步底部状态栏（如果当前是直连页签）
-    const state = codexPlusProviderPageState;
-    if (state.tab !== "gateway") {
-      const footer = document.querySelector("[data-codex-provider-footer]");
-      if (footer) {
-        footer.textContent = codexPlusProviderPageState.status;
-        footer.dataset.tone = tone;
-      }
-    }
   }
 
   /**
@@ -15164,6 +16200,8 @@ ${key} = ${value}`]);
 
   function codexPlusProviderApplyList(result, { keepSelection = true } = {}) {
     const state = codexPlusProviderPageState;
+    // Codex 实际的连接方式变了（这里切的，或别处切的）：列表回到跟着实际走。
+    if (state.data && (state.data.gatewayMode === true) !== (result.gatewayMode === true)) state.viewMode = "";
     state.data = result;
     state.settings = codexPlusProviderNormalizeSettings(result.settings);
     state.keySources = {};
@@ -15188,7 +16226,8 @@ ${key} = ${value}`]);
     codexPlusProviderApplyList(result, { keepSelection });
     if (!state.tab) state.tab = result.gatewayMode === true ? "gateway" : "direct";
     renderCodexPlusProviderPage();
-    if (state.tab === "gateway" && !codexPlusGatewayPageState.payload && !codexPlusGatewayPageState.busy) void codexPlusGatewayLoad();
+    // 共享供应商和直连供应商在同一个列表里：打开页面就读一次。
+    if (!codexPlusGatewayPageState.payload && !codexPlusGatewayPageState.busy) void codexPlusGatewayLoad();
     return true;
   }
 
@@ -15251,7 +16290,7 @@ ${key} = ${value}`]);
   /**
    * 没改过的供应商原样提交服务端下发的版本：页面读取时做过与管理器相同的归一化，
    * 原样回传归一化结果可能和库里有细微差别，服务端会误判「当前供应商变了」而去重写 live 文件
-   * （网关接管时那次切换还会被拒，连带改别的供应商也保存不了）。
+   * （本地服务接管时那次切换还会被拒，连带改别的供应商也保存不了）。
    */
   function codexPlusProviderProfilesForCommit(profiles) {
     const state = codexPlusProviderPageState;
@@ -15277,7 +16316,26 @@ ${key} = ${value}`]);
   function codexPlusProviderSettingsWithDraft() {
     const state = codexPlusProviderPageState;
     const draft = state.draft;
-    if (!draft || !codexPlusProviderEditable(draft)) return codexPlusProviderClone(state.settings);
+    if (!draft || !codexPlusProviderCanEdit(draft)) return codexPlusProviderClone(state.settings);
+    if (codexPlusProviderIsAggregate(draft)) {
+      // 与管理器保存聚合草稿一致：先按会话身份 / 成员 / 默认成员 / 路由校验，再归一化后放回列表
+      // （syncLegacyRelayFields 会重新生成 aggregateRelayProfiles，服务端按它保存）。
+      const aggregateIssue = !String(draft.name || "").trim()
+        ? "请填写供应商名称。"
+        : codexPlusProviderEditingApi.relaySessionProviderValidation(draft)
+          || codexPlusProviderEditingApi.aggregateRelayProfileValidation(draft);
+      if (aggregateIssue) {
+        codexPlusProviderSetStatus(aggregateIssue, "error");
+        return null;
+      }
+      const next = codexPlusProviderEditingApi.relaySettingsWithDraft(state.settings, draft.id, draft, state.isNew);
+      const settingsIssue = codexPlusProviderEditingApi.relaySettingsValidation(next);
+      if (settingsIssue) {
+        codexPlusProviderSetStatus(settingsIssue, "error");
+        return null;
+      }
+      return next;
+    }
     const issue = codexPlusProviderEditingApi.relaySessionProviderValidation(draft);
     if (issue) {
       codexPlusProviderSetStatus(issue, "error");
@@ -15308,7 +16366,7 @@ ${key} = ${value}`]);
   async function codexPlusProviderUse(id) {
     const state = codexPlusProviderPageState;
     if (state.data?.gatewayMode === true) {
-      // 管理器在网关接管时会拒绝直接切换：先给出还原预览，确认断开后再切到这个供应商。
+      // 管理器在本地服务接管时会拒绝直接切换：先给出还原预览，确认断开后再切到这个供应商。
       await codexPlusGatewayOpenDisconnect(() => codexPlusProviderUse(id));
       return;
     }
@@ -15358,25 +16416,76 @@ ${key} = ${value}`]);
     await codexPlusProviderCommit(next, { successMessage: `已复制为「${copy.name}」。` });
   }
 
-  async function codexPlusProviderMove(id, offset) {
+  /** 新建：kind 为 "direct"（纯 API 直连）、"failover"（故障转移）或 "model"（模型聚合），与管理器的新建入口一致。 */
+  function codexPlusProviderStartNew(kind = "direct") {
     const state = codexPlusProviderPageState;
-    const ids = state.settings.relayProfiles.map((profile) => profile.id);
-    const index = ids.indexOf(id);
-    const target = ids[index + offset];
-    if (index < 0 || !target) return;
-    await codexPlusProviderCommit(codexPlusProviderEditingApi.reorderRelayProfiles(state.settings, id, target), { busy: "reorder", successMessage: "顺序已更新。" });
-  }
-
-  function codexPlusProviderStartNew() {
-    const state = codexPlusProviderPageState;
-    const draft = codexPlusProviderEditingApi.createRelayProfile(state.settings);
-    state.draft = codexPlusProviderEditingApi.applyRelayProfilePatchToFiles(draft, { name: "自定义供应商", relayMode: "pureApi", officialMixApiKey: false }, { allowGenerateFiles: true });
+    const api = codexPlusProviderEditingApi;
+    if (kind === "failover" || kind === "model") {
+      const memberSettings = codexPlusProviderMemberSettings();
+      state.draft = api.aggregateProfileForMode(api.createAggregateRelayProfile(memberSettings), memberSettings, kind === "model" ? "model" : "provider");
+    } else {
+      const draft = api.createRelayProfile(state.settings);
+      state.draft = api.applyRelayProfilePatchToFiles(draft, { name: "自定义供应商", relayMode: "pureApi", officialMixApiKey: false }, { allowGenerateFiles: true });
+    }
     state.selectedId = state.draft.id;
     state.isNew = true;
     state.dirty = true;
     state.fetchedModels = [];
     codexPlusProviderSetStatus("");
     renderCodexPlusProviderPage();
+    // 重绘会沿用上一个供应商的滚动位置；新建从头看起。
+    const detail = document.querySelector("[data-codex-provider-panel] .codex-plus-provider-detail");
+    if (detail) detail.scrollTop = 0;
+  }
+
+  /**
+   * 判定聚合成员用的设置视图：页面里已存的命名 Key 只有打码预览，派生出的 apiKey 是空的，
+   * 共用的成员判定（URL + Key 都填才算 API 成员）会把它们全当成不可用。这里给「当前 Key 已存」的
+   * 供应商填一个占位 Key，只用来判定成员与新建聚合的初始成员，从不提交。
+   */
+  function codexPlusProviderMemberSettings() {
+    const settings = codexPlusProviderPageState.settings;
+    const relayProfiles = (settings?.relayProfiles || []).map((profile) => {
+      if (String(profile.apiKey || "").trim()) return profile;
+      const stored = (profile.apiKeys || []).some((entry) => entry.id === profile.activeApiKeyId && entry.stored === true);
+      return stored ? { ...profile, apiKey: "stored" } : profile;
+    });
+    return { ...settings, relayProfiles };
+  }
+
+  /** 可勾选的聚合成员：API 供应商或已完成官方登录的账号（与管理器同一判定）。 */
+  function codexPlusProviderAggregateCandidates(draft) {
+    return codexPlusProviderEditingApi.aggregateMemberCandidates(codexPlusProviderMemberSettings().relayProfiles, draft.id);
+  }
+
+  function codexPlusProviderAggregateConfig(draft) {
+    return codexPlusProviderEditingApi.normalizeAggregateConfig(draft.aggregate, codexPlusProviderAggregateCandidates(draft));
+  }
+
+  /** 改聚合配置：与管理器 AggregateRelayProfileEditor 的 updateAggregate 一样，改完按当前列表归一化。 */
+  function codexPlusProviderUpdateAggregate(patch, profilePatch = {}) {
+    const state = codexPlusProviderPageState;
+    if (!state.draft) return;
+    const aggregate = codexPlusProviderAggregateConfig(state.draft);
+    state.draft = codexPlusProviderEditingApi.normalizeAggregateRelayProfile(
+      { ...state.draft, ...profilePatch, aggregate: { ...aggregate, ...patch } },
+      state.settings,
+    );
+    state.dirty = true;
+    codexPlusProviderSyncFileFields();
+  }
+
+  function codexPlusProviderToggleMember(profileId) {
+    const aggregate = codexPlusProviderAggregateConfig(codexPlusProviderPageState.draft);
+    const members = aggregate.members.some((member) => member.profileId === profileId)
+      ? aggregate.members.filter((member) => member.profileId !== profileId)
+      : [...aggregate.members, { profileId, weight: 1 }];
+    codexPlusProviderUpdateAggregate({ members });
+  }
+
+  function codexPlusProviderUpdateRoute(index, patch) {
+    const routes = codexPlusProviderAggregateConfig(codexPlusProviderPageState.draft).routes || [];
+    codexPlusProviderUpdateAggregate({ routes: routes.map((route, routeIndex) => (routeIndex === index ? { ...route, ...patch } : route)) });
   }
 
   /** 与管理器 updateDraft 一致：字段改动按需同步进 config.toml / auth.json。 */
@@ -15396,6 +16505,9 @@ ${key} = ${value}`]);
     if (auth && document.activeElement !== auth) auth.value = draft?.authContents || "";
     const dirty = document.querySelector("[data-codex-provider-dirty]");
     if (dirty) dirty.hidden = !codexPlusProviderPageState.dirty;
+    // 输入不重绘整页：「保存」按钮的可用状态在这里跟着改。
+    const save = document.querySelector('[data-codex-provider-panel] [data-codex-provider-action="save"]');
+    if (save) save.disabled = Boolean(codexPlusProviderPageState.busy) || !codexPlusProviderPageState.dirty;
   }
 
   /** 模型列表：一行一个，`slug[1M]` 后缀写窗口（与管理器的 model_list 语法相同）。 */
@@ -15485,30 +16597,6 @@ ${key} = ${value}`]);
     renderCodexPlusProviderPage();
   }
 
-  function renderCodexPlusProviderList() {
-    const state = codexPlusProviderPageState;
-    const profiles = state.settings?.relayProfiles || [];
-    const rows = profiles.map((profile, index) => {
-      const active = profile.id === state.settings.activeRelayId;
-      const selected = profile.id === state.selectedId && !state.isNew;
-      return `<div class="codex-plus-provider-item" role="listitem" data-selected="${selected}" data-codex-provider-select="${escapeHtml(profile.id)}">
-        <div class="codex-plus-provider-item-main">
-          <div class="codex-plus-provider-item-name">${active ? '<span class="codex-plus-provider-item-dot" aria-hidden="true"></span>' : ""}${escapeHtml(profile.name || profile.id)}</div>
-          <div class="codex-plus-provider-item-meta"><span class="codex-plus-provider-badge">${escapeHtml(codexPlusProviderModeLabel(profile))}</span>${active ? '<span class="codex-plus-provider-badge" data-tone="active">使用中</span>' : ""}</div>
-          ${profile.model || profile.baseUrl ? `<div class="codex-plus-provider-item-sub">${escapeHtml(profile.model || "")}${profile.model && profile.baseUrl ? " · " : ""}${escapeHtml(String(profile.baseUrl || "").replace(/^https?:\/\//, "").replace(/\/.*$/, ""))}</div>` : ""}
-        </div>
-        <div class="codex-plus-provider-item-actions">
-          <button type="button" title="上移" aria-label="上移" data-codex-provider-move="-1" data-id="${escapeHtml(profile.id)}" ${index === 0 ? "disabled" : ""}>↑</button>
-          <button type="button" title="下移" aria-label="下移" data-codex-provider-move="1" data-id="${escapeHtml(profile.id)}" ${index === profiles.length - 1 ? "disabled" : ""}>↓</button>
-        </div>
-      </div>`;
-    }).join("");
-    const draftRow = state.isNew && state.draft
-      ? `<div class="codex-plus-provider-item" role="listitem" data-selected="true"><div class="codex-plus-provider-item-main"><div class="codex-plus-provider-item-name">${escapeHtml(state.draft.name || "新供应商")}</div><div class="codex-plus-provider-item-meta"><span class="codex-plus-provider-badge" data-tone="new">未保存</span></div></div></div>`
-      : "";
-    return `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${rows}${draftRow}</div>`;
-  }
-
   function codexPlusProviderInput(key, value, attrs = "") {
     return `<input type="text" class="codex-plus-provider-input" data-codex-provider-field="${key}" value="${escapeHtml(value ?? "")}" ${attrs}>`;
   }
@@ -15543,6 +16631,11 @@ ${key} = ${value}`]);
     return `<div class="codex-plus-provider-menu"><button type="button" class="codex-plus-menu-trigger" data-codex-provider-menu-toggle="${escapeHtml(kind)}" data-value="${escapeHtml(current[0])}" data-options="${escapeHtml(JSON.stringify(options))}" data-menu-label="${escapeHtml(label)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(label)}：${escapeHtml(current[1])}" ${attrs}><span class="codex-plus-provider-menu-label">${escapeHtml(current[1])}</span>${codexPlusMenuIcons.chevron}</button></div>`;
   }
 
+  /** 动作菜单（如「+ 新建」）：按钮文字固定，不显示当前值，菜单里也没有勾选项。 */
+  function codexPlusProviderActionMenu(kind, text, options, attrs = "") {
+    return `<div class="codex-plus-provider-menu"><button type="button" class="codex-plus-menu-trigger" data-codex-provider-menu-toggle="${escapeHtml(kind)}" data-fixed-label="true" data-value="" data-options="${escapeHtml(JSON.stringify(options))}" data-menu-label="${escapeHtml(text)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(text)}" ${attrs}><span class="codex-plus-provider-menu-label">${escapeHtml(text)}</span>${codexPlusMenuIcons.chevron}</button></div>`;
+  }
+
   function codexPlusProviderOpenMenu(trigger) {
     codexPlusProviderCloseMenu();
     let options = [];
@@ -15552,13 +16645,14 @@ ${key} = ${value}`]);
     const value = trigger.dataset.value || "";
     trigger.setAttribute("aria-expanded", "true");
     trigger.insertAdjacentHTML("afterend", `<div class="codex-plus-menu-popover codex-plus-provider-menu-popover" role="menu" aria-label="${escapeHtml(trigger.dataset.menuLabel || "")}">${options
-      .map(([id, text]) => `<button type="button" class="codex-plus-menu-item" role="menuitemradio" aria-checked="${String(id === value)}" data-codex-provider-menu-value="${escapeHtml(id)}"><span class="codex-plus-menu-item-label">${escapeHtml(text)}</span>${id === value ? codexPlusMenuIcons.check : ""}</button>`)
+      // 第三项为 true 时置灰（如官方登录供应商下的「本地账号」），键盘也跳过它。
+      .map(([id, text, disabled]) => `<button type="button" class="codex-plus-menu-item" role="menuitemradio" aria-checked="${String(id === value)}" data-codex-provider-menu-value="${escapeHtml(id)}"${disabled ? ' disabled aria-disabled="true"' : ""}><span class="codex-plus-menu-item-label">${escapeHtml(text)}</span>${id === value ? codexPlusMenuIcons.check : ""}</button>`)
       .join("")}</div>`);
     // Codex 在 document 捕获阶段把按键送进输入框，菜单的方向键 / Esc 要在 window 捕获阶段先拿到。
     window.addEventListener("keydown", codexPlusProviderMenuKeydown, true);
     window.addEventListener("pointerdown", codexPlusProviderMenuPointerdown, true);
     const menu = trigger.nextElementSibling;
-    (menu?.querySelector('[aria-checked="true"]') || menu?.querySelector(".codex-plus-menu-item"))?.focus({ preventScroll: true });
+    (menu?.querySelector('[aria-checked="true"]:not(:disabled)') || menu?.querySelector(".codex-plus-menu-item:not(:disabled)"))?.focus({ preventScroll: true });
   }
 
   /** 收起菜单；`refocus` 时焦点回到按钮（键盘操作关掉菜单后不丢焦点）。 */
@@ -15584,7 +16678,7 @@ ${key} = ${value}`]);
   function codexPlusProviderMenuKeydown(event) {
     const menu = document.querySelector(".codex-plus-provider-menu-popover");
     if (!menu) return codexPlusProviderCloseMenu();
-    const items = Array.from(menu.querySelectorAll(".codex-plus-menu-item"));
+    const items = Array.from(menu.querySelectorAll(".codex-plus-menu-item:not(:disabled)"));
     const index = items.indexOf(document.activeElement);
     let next = null;
     if (event.key === "ArrowDown") next = items[(index + 1) % items.length];
@@ -15616,15 +16710,21 @@ ${key} = ${value}`]);
     if (!trigger) return;
     const value = item.dataset.codexProviderMenuValue || "";
     const text = item.textContent.trim();
-    trigger.dataset.value = value;
-    const label = trigger.querySelector(".codex-plus-provider-menu-label");
-    if (label) label.textContent = text;
-    trigger.setAttribute("aria-label", `${trigger.dataset.menuLabel || ""}：${text}`);
+    if (trigger.dataset.fixedLabel !== "true") {
+      trigger.dataset.value = value;
+      const label = trigger.querySelector(".codex-plus-provider-menu-label");
+      if (label) label.textContent = text;
+      trigger.setAttribute("aria-label", `${trigger.dataset.menuLabel || ""}：${text}`);
+    }
     codexPlusProviderCloseMenu(true);
     codexPlusProviderMenuChanged(trigger.dataset.codexProviderMenuToggle, value, trigger);
   }
 
   function codexPlusProviderMenuChanged(kind, value, trigger) {
+    if (kind === "row") {
+      void codexPlusProviderRowAction(trigger.dataset.row, value);
+      return;
+    }
     if (kind === "mode") {
       if (value === "official") codexPlusProviderPatch({ relayMode: "official", officialMixApiKey: false });
       else if (value === "mixedApi") codexPlusProviderPatch({ relayMode: "official", officialMixApiKey: true });
@@ -15640,13 +16740,48 @@ ${key} = ${value}`]);
       if (list) codexPlusProviderApplyModelLines(codexPlusProviderModelRowsText(list));
       return;
     }
-    // 网关页签：协议写进草稿（与输入框一样不重绘）；测试用模型只在点「测试」时读按钮上的值。
+    if (kind === "default-model") {
+      const current = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
+      if (value && value !== current) void codexPlusGatewayConnect(value);
+      return;
+    }
+    if (kind === "new") {
+      if (value === "toggle-others") {
+        codexPlusGatewayPageState.showOthers = !codexPlusGatewayPageState.showOthers;
+        return renderCodexPlusProviderPage();
+      }
+      if (value === "shared") {
+        void codexPlusProviderConfirmDiscard().then(async (ok) => {
+          if (!ok || !(await codexPlusGatewayConfirmDiscard())) return;
+          codexPlusProviderPageState.tab = "gateway";
+          codexPlusProviderPageState.view = "detail";
+          codexPlusProviderPageState.detailKind = "pool";
+          codexPlusGatewayStartNew();
+        });
+        return;
+      }
+      void codexPlusProviderConfirmDiscard().then((ok) => {
+        if (!ok) return;
+        codexPlusProviderPageState.tab = "direct";
+        codexPlusProviderPageState.view = "detail";
+        codexPlusProviderPageState.detailKind = "profile";
+        codexPlusProviderStartNew(value);
+      });
+      return;
+    }
+    if (kind === "agg-strategy") codexPlusProviderUpdateAggregate({ strategy: value });
+    else if (kind === "agg-session") codexPlusProviderUpdateAggregate({}, { sessionProvider: value });
+    else if (kind === "agg-review") codexPlusProviderUpdateAggregate({ autoReviewRelayId: value });
+    else if (kind === "agg-route-target") codexPlusProviderUpdateRoute(Number(trigger.dataset.aggRouteIndex), { profileId: value });
+    if (kind.startsWith("agg-")) return renderCodexPlusProviderPage();
+    // 本地服务页签：协议写进草稿（与输入框一样不重绘）；测试用模型只在点「测试」时读按钮上的值。
     if (kind === "gw-protocol") codexPlusGatewayHandleInput({ target: { dataset: { codexGatewayField: "protocol" }, value } });
   }
 
   /** 菜单的点击（开合、选中）；是它的事件就处理并返回 true。 */
   function codexPlusProviderHandleMenuClick(target) {
     const item = target.closest(".codex-plus-provider-menu-popover .codex-plus-menu-item");
+    if (item?.disabled) return true;
     if (item) {
       codexPlusProviderChooseMenuItem(item);
       return true;
@@ -15689,23 +16824,29 @@ ${key} = ${value}`]);
     const isActive = !state.isNew && draft.id === state.settings.activeRelayId;
     const busy = Boolean(state.busy);
     const editable = codexPlusProviderEditable(draft);
+    const canEdit = codexPlusProviderCanEdit(draft);
     const header = `<div class="codex-plus-provider-detail-header">
       <div><div class="codex-plus-provider-title">${escapeHtml(draft.name || "新供应商")}</div>
         <div class="codex-plus-provider-subtitle">${escapeHtml(codexPlusProviderModeLabel(draft))}${isActive ? " · 使用中" : ""}<span data-codex-provider-dirty ${state.dirty ? "" : "hidden"}> · 有未保存的修改</span></div></div>
       <div class="codex-plus-provider-actions">
         ${isActive || state.isNew ? "" : `<button type="button" class="codex-plus-action-button" data-codex-provider-action="use" ${busy ? "disabled" : ""}>${state.busy === "switch" ? "切换中…" : "使用"}</button>`}
-        ${editable ? `<button type="button" class="codex-plus-action-button" data-codex-provider-action="save" data-primary="true" ${busy || !state.dirty ? "disabled" : ""}>${state.busy === "save" ? "保存中…" : isActive ? "保存并应用" : "保存"}</button>` : ""}
+        ${canEdit ? `<button type="button" class="codex-plus-action-button" data-codex-provider-action="save" data-primary="true" ${busy || !state.dirty ? "disabled" : ""}>${state.busy === "save" ? "保存中…" : isActive ? "保存并应用" : "保存"}</button>` : ""}
         ${editable ? `<button type="button" class="codex-plus-action-button" data-codex-provider-action="test" ${busy ? "disabled" : ""}>${state.busy === "test" ? "测试中…" : "测试"}</button>` : ""}
         ${state.isNew ? `<button type="button" class="codex-plus-action-button" data-codex-provider-action="cancel-new">取消</button>` : `
-          ${editable ? `<button type="button" class="codex-plus-action-button" data-codex-provider-action="duplicate" ${busy ? "disabled" : ""}>复制</button>` : ""}`}
+          ${canEdit ? `<button type="button" class="codex-plus-action-button" data-codex-provider-action="duplicate" ${busy ? "disabled" : ""}>复制</button>` : ""}`}
       </div></div>`;
-    if (!editable) {
-      return `${header}${codexPlusProviderCard("编辑", codexPlusProviderActionLine(draft.gatewayManaged ? "由网关维护" : "成员、路由和策略",
-        draft.gatewayManaged
-          ? "这是 Codex++ 网关接管 Codex 时生成的条目，由网关维护，这里只能切换。"
-          : "聚合供应商的成员、路由和策略请在 Codex++ 管理器里编辑；这里可以直接切换使用。",
+    const statusBanner = state.status
+      ? `<div class="codex-plus-provider-banner" data-tone="${escapeHtml(state.statusTone || "info")}" role="${state.statusTone === "error" ? "alert" : "status"}">${escapeHtml(state.status)}</div>`
+      : "";
+    const dangerCard = draft.gatewayManaged || state.isNew ? "" : codexPlusProviderCard("危险操作", codexPlusProviderActionLine("删除这个供应商",
+      isActive ? "当前使用的供应商不能删除，先切换到别的供应商。" : "它的 Key 和配置快照会一起删掉。",
+      `<button type="button" class="codex-plus-action-button" data-codex-provider-action="delete" data-danger="true" ${busy || isActive ? "disabled" : ""}>删除</button>`));
+    if (!canEdit) {
+      return `${header}${statusBanner}${codexPlusProviderCard("编辑", codexPlusProviderActionLine("由本地服务维护",
+        "这是 Codex++ 本地服务接管 Codex 时生成的条目，由本地服务维护，这里只能切换。",
         '<button type="button" class="codex-plus-action-button" data-codex-provider-action="open-manager">在 Codex++ 中打开</button>'))}`;
     }
+    if (!editable) return `${header}${statusBanner}${renderCodexPlusProviderAggregateDetail(draft)}${dangerCard}`;
     const mode = codexPlusProviderModeKey(draft);
     const showApi = mode !== "official";
     const keys = Array.isArray(draft.apiKeys) ? draft.apiKeys : [];
@@ -15721,9 +16862,6 @@ ${key} = ${value}`]);
     // 获取结果直接作为「从上游获取模型」那一行的说明文字（行内 span，不再套一层带内边距的 help 块）。
     const fetched = state.fetchedModels.length
       ? `上游有 ${state.fetchedModels.length} 个模型：${escapeHtml(state.fetchedModels.slice(0, 12).join("、"))}${state.fetchedModels.length > 12 ? "…" : ""} <button type="button" class="codex-plus-provider-link" data-codex-provider-action="fill-models">全部填入</button>`
-      : "";
-    const statusBanner = state.status
-      ? `<div class="codex-plus-provider-banner" data-tone="${escapeHtml(state.statusTone || "info")}" role="${state.statusTone === "error" ? "alert" : "status"}">${escapeHtml(state.status)}</div>`
       : "";
     return `${header}
       ${statusBanner}
@@ -15756,25 +16894,143 @@ ${key} = ${value}`]);
       </details>
       ${codexPlusProviderCard("更多设置", codexPlusProviderActionLine("模型路由、请求头、兼容选项", "这些高级项在 Codex++ 管理器里编辑。",
         '<button type="button" class="codex-plus-action-button" data-codex-provider-action="open-manager">在 Codex++ 中打开</button>'))}
-      ${draft.gatewayManaged || state.isNew ? "" : codexPlusProviderCard("危险操作", codexPlusProviderActionLine("删除这个供应商",
-        isActive ? "当前使用的供应商不能删除，先切换到别的供应商。" : "它的 Key 和配置快照会一起删掉。",
-        `<button type="button" class="codex-plus-action-button" data-codex-provider-action="delete" data-danger="true" ${busy || isActive ? "disabled" : ""}>删除</button>`))}`;
+      ${dangerCard}`;
+  }
+
+  function codexPlusProviderToggleHtml(on, label, attrs) {
+    return `<button type="button" class="codex-plus-toggle" role="switch" aria-label="${escapeHtml(label)}" aria-checked="${String(on)}" data-enabled="${String(on)}" ${attrs}><span></span></button>`;
+  }
+
+  /** 成员的模型名：模型列表 + 默认模型去重（与管理器的成员卡片同一口径）。 */
+  function codexPlusProviderMemberModels(profile) {
+    const names = String(profile.modelList || "").split(/[\r\n,]+/).map((line) => line.trim()).filter(Boolean);
+    const model = String(profile.model || "").trim();
+    return [...new Set(model ? [...names, model] : names)];
+  }
+
+  function codexPlusProviderMemberBrief(profile) {
+    if (codexPlusProviderEditingApi.isOfficialLoginMemberProfile(profile)) return "使用已登录的 ChatGPT 账号凭据";
+    const host = String(profile.baseUrl || "").replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+    return [profile.model, host].filter(Boolean).join(" · ") || "未填写地址";
+  }
+
+  /**
+   * 聚合供应商的编辑区：照管理器 AggregateRelayProfileEditor 的字段与文案，排成本页的分组卡片。
+   * 类型（故障转移 / 模型聚合）创建时选定，之后不能改，与管理器一致。
+   */
+  function renderCodexPlusProviderAggregateDetail(draft) {
+    const state = codexPlusProviderPageState;
+    const api = codexPlusProviderEditingApi;
+    const candidates = codexPlusProviderAggregateCandidates(draft);
+    const aggregate = codexPlusProviderAggregateConfig(draft);
+    const modelMode = aggregate.modelAggregationEnabled === true;
+    const memberIds = new Set(aggregate.members.map((member) => member.profileId));
+    const nameOf = (id) => (state.settings.relayProfiles.find((profile) => profile.id === id)?.name || "未命名供应商");
+    const memberOptions = aggregate.members.map((member) => [member.profileId, nameOf(member.profileId)]);
+    const sessionProvider = api.normalizeRelaySessionProvider(draft.sessionProvider);
+    const typeControl = state.isNew
+      ? `<div class="codex-plus-provider-segmented" role="radiogroup" aria-label="类型">${[["provider", "故障转移"], ["model", "模型聚合"]]
+        .map(([value, text]) => `<button type="button" role="radio" aria-checked="${String((value === "model") === modelMode)}" data-codex-provider-agg-mode="${value}">${text}</button>`).join("")}</div>`
+      : `<span class="codex-plus-provider-badge">${modelMode ? "模型聚合" : "故障转移"}</span>`;
+    const basic = codexPlusProviderCard("基本", [
+      codexPlusProviderLine("名称", codexPlusProviderInput("name", draft.name, 'placeholder="例如 主力聚合池"')),
+      codexPlusProviderActionLine("类型", modelMode
+        ? "把成员模型合并到 Codex 列表，选择模型后固定发送到对应供应商。"
+        : "多个供应商组成请求池，支持失败切换、会话轮转、请求轮转和权重。", typeControl),
+      modelMode ? "" : codexPlusProviderActionLine("聚合策略", api.aggregateStrategyHelp(aggregate.strategy),
+        codexPlusProviderMenu("agg-strategy", aggregate.strategy, api.aggregateStrategyOptions.map((option) => [option.value, option.label]), "聚合策略")),
+      codexPlusProviderActionLine("Codex 会话身份", modelMode
+        ? "模型聚合请求仍由本地 Responses 代理转发；OpenAI 身份用于让 ChatGPT Remote 识别会话。"
+        : "聚合请求仍由本地 Responses 代理轮转成员；OpenAI 身份用于让 ChatGPT Remote 识别会话。",
+        codexPlusProviderMenu("agg-session", sessionProvider, [["custom", "Custom（默认）"], ["openai", "OpenAI（兼容 ChatGPT Remote）"]], "Codex 会话身份")),
+    ].join(""));
+
+    const selected = candidates.filter((candidate) => memberIds.has(candidate.id));
+    const defaultCandidate = selected.find((candidate) => candidate.id === aggregate.defaultRelayId);
+    const bareCount = defaultCandidate ? codexPlusProviderMemberModels(defaultCandidate).length : 0;
+    const prefixedCount = selected.filter((candidate) => candidate.id !== defaultCandidate?.id)
+      .reduce((sum, candidate) => sum + codexPlusProviderMemberModels(candidate).length, 0);
+    const summary = !modelMode || !selected.length ? ""
+      : defaultCandidate && bareCount === 0 && api.isOfficialLoginMemberProfile(defaultCandidate)
+        ? `Codex 将看到 ${defaultCandidate.name || "未命名供应商"} 的官方模型目录（裸名）+ ${prefixedCount} 个 cpx- 前缀模型。`
+        : defaultCandidate
+          ? `Codex 将看到 ${bareCount} 个裸名模型（来自 ${defaultCandidate.name || "未命名供应商"}）+ ${prefixedCount} 个 cpx- 前缀模型。`
+          : `Codex 将看到 ${prefixedCount} 个 cpx- 前缀模型；还没指定默认成员，不带前缀的请求会报错。`;
+    const memberRows = candidates.map((candidate) => {
+      const checked = memberIds.has(candidate.id);
+      const member = aggregate.members.find((item) => item.profileId === candidate.id);
+      const name = candidate.name || "未命名供应商";
+      let side;
+      if (modelMode) {
+        const models = codexPlusProviderMemberModels(candidate);
+        const count = models.length ? `${models.length} 个模型`
+          : api.isOfficialLoginMemberProfile(candidate) ? "未填写：用 Codex 的官方模型目录" : "未填写模型";
+        const isDefault = checked && candidate.id === aggregate.defaultRelayId;
+        side = `<span class="codex-plus-provider-agg-label" title="${escapeHtml(models.join("\n"))}">${escapeHtml(count)}</span>${!checked ? ""
+          : isDefault ? '<span class="codex-plus-provider-badge" data-tone="active">默认</span>'
+            : `<button type="button" class="codex-plus-provider-link" data-codex-provider-agg-default="${escapeHtml(candidate.id)}" title="不带 cpx- 前缀的请求（旧会话、自动压缩带的模型名）会原样交给它">设为默认</button>`}`;
+      } else {
+        side = `<span class="codex-plus-provider-agg-label">权重</span><input type="text" inputmode="numeric" class="codex-plus-provider-input codex-plus-provider-agg-number" data-codex-provider-agg-weight="${escapeHtml(candidate.id)}" value="${escapeHtml(String(member?.weight ?? 1))}" aria-label="「${escapeHtml(name)}」的权重" ${checked ? "" : "disabled"}>`;
+      }
+      const protocol = candidate.protocol && candidate.protocol !== "responses"
+        ? `<span class="codex-plus-provider-badge">${escapeHtml((codexPlusProviderProtocolOptions.find(([id]) => id === candidate.protocol) || [, candidate.protocol])[1])}</span>` : "";
+      return `<div class="codex-plus-provider-line codex-plus-provider-agg-member" data-kind="action" data-selected="${checked}">
+        <span class="codex-plus-provider-line-copy"><span class="codex-plus-provider-line-title">${escapeHtml(name)}<span class="codex-plus-provider-badge">${escapeHtml(codexPlusProviderModeLabel(candidate))}</span>${protocol}</span>
+          <span class="codex-plus-provider-line-help">${escapeHtml(codexPlusProviderMemberBrief(candidate))}</span></span>
+        <span class="codex-plus-provider-line-control">${side}${codexPlusProviderToggleHtml(checked, `把「${name}」设为成员`, `data-codex-provider-agg-member="${escapeHtml(candidate.id)}"`)}</span>
+      </div>`;
+    }).join("");
+    const members = codexPlusProviderCard(`成员供应商（${aggregate.members.length} / ${candidates.length}）`,
+      memberRows || '<div class="codex-plus-provider-help">先添加至少 1 个可用的 API 供应商或官方登录账号，再把它加为成员。</div>',
+      [modelMode
+        ? "默认成员的模型以裸名发布，其他成员带 cpx- 前缀。本模式不使用轮转策略或通配符路由。"
+        : "可选 API 供应商或已完成 ChatGPT 登录的官方账号；聚合供应商不会作为成员。", summary].filter(Boolean).join(" "));
+
+    let defaults = "";
+    if (modelMode) {
+      const defaultIsOfficialLogin = !!defaultCandidate && defaultCandidate.relayMode === "official" && !defaultCandidate.officialMixApiKey;
+      defaults = codexPlusProviderCard("默认供应商", [
+        codexPlusProviderActionLine(defaultCandidate ? `默认：${defaultCandidate.name || defaultCandidate.id}` : "还没指定默认供应商",
+          defaultCandidate
+            ? "不带 cpx- 前缀的请求（旧会话、自动压缩带的模型名等）会原样交给它；带 cpx- 前缀但解析不出来的 ID 一律报错，不回落。"
+            : "在上方成员行点「设为默认」。不带 cpx- 前缀的请求会原样交给它，没设就报错。", ""),
+        defaultIsOfficialLogin
+          ? codexPlusProviderActionLine("把默认成员的官方登录同步到 Codex",
+            "开启后切换到本聚合时，会把默认成员的 ChatGPT 凭据一并写进 Codex（代理 Key 保留），账号在 Codex 里就是登录态。",
+            codexPlusProviderToggleHtml(aggregate.syncDefaultMemberLogin === true, "把默认成员的官方登录同步到 Codex", "data-codex-provider-agg-sync"))
+          : codexPlusProviderActionLine("同步官方登录", "当前默认成员不是官方登录账号，无法把登录同步到 Codex；只有「官方登录」类型的成员才有 ChatGPT 凭据。", ""),
+      ].join(""));
+    }
+
+    const review = memberOptions.length ? codexPlusProviderCard("审批", codexPlusProviderActionLine("审批成员",
+      "Codex「替我审批」的请求（codex-auto-review）只发给这个成员，模型取它的「自动审批模型」，没填用它的默认模型。默认成员是官方登录时，指定一个 API 成员可避免审批消耗官方额度。",
+      codexPlusProviderMenu("agg-review", aggregate.autoReviewRelayId || "", [["", "不单独指定"], ...memberOptions], "审批成员"))) : "";
+
+    let routes = "";
+    if (!modelMode) {
+      const routeRows = (aggregate.routes || []).map((route, index) => {
+        const isMember = memberIds.has(route.profileId);
+        const options = isMember ? memberOptions : [[route.profileId, `${nameOf(route.profileId)}（不是成员）`], ...memberOptions];
+        return `<div class="codex-plus-provider-agg-route">
+          <input type="text" class="codex-plus-provider-input" data-codex-provider-agg-route-pattern="${index}" value="${escapeHtml(route.pattern)}" placeholder="例如 deepseek-*" spellcheck="false" aria-label="模型匹配">
+          ${codexPlusProviderMenu("agg-route-target", route.profileId, options, "目标成员", `data-agg-route-index="${index}"`)}
+          <span class="codex-plus-provider-agg-label">优先级</span>
+          <input type="text" inputmode="numeric" class="codex-plus-provider-input codex-plus-provider-agg-number" data-codex-provider-agg-route-priority="${index}" value="${escapeHtml(String(route.priority))}" aria-label="优先级">
+          <button type="button" class="codex-plus-provider-model-remove" data-codex-provider-agg-route-remove="${index}" aria-label="删除规则">移除</button>
+          ${isMember ? "" : '<span class="codex-plus-provider-agg-route-error">路由目标必须是已勾选的聚合成员，请先在成员供应商中勾选。</span>'}
+        </div>`;
+      }).join("");
+      routes = codexPlusProviderCard(`路由规则（${(aggregate.routes || []).length}）`,
+        `${routeRows || '<div class="codex-plus-provider-help">暂无路由规则，未匹配的模型会按聚合策略选择成员。</div>'}
+        <div class="codex-plus-provider-agg-route-add"><button type="button" class="codex-plus-action-button" data-codex-provider-action="agg-route-add" ${aggregate.members.length ? "" : "disabled"}>+ 添加规则</button></div>`,
+        "按模型名自动路由到指定成员；仅支持 * 通配符，数字越大越优先，chat/completions 协议不走路由。");
+    }
+    return `${basic}${members}${defaults}${review}${routes}`;
   }
 
   function codexPlusProviderPreviewKey(key) {
     const text = String(key || "").trim();
     return text.length <= 8 ? "••••" : `${text.slice(0, 3)}…${text.slice(-4)}`;
-  }
-
-  function codexPlusProviderSyncFooter() {
-    const footer = document.querySelector("[data-codex-provider-footer]");
-    if (!footer) return;
-    const state = codexPlusProviderPageState;
-    const isGateway = state.tab === "gateway";
-    const msg = isGateway ? codexPlusGatewayPageState.status : state.status;
-    const tone = isGateway ? codexPlusGatewayPageState.statusTone : state.statusTone;
-    footer.textContent = msg || "";
-    footer.dataset.tone = tone || "";
   }
 
   function renderCodexPlusProviderPage() {
@@ -15785,36 +17041,311 @@ ${key} = ${value}`]);
       panel.innerHTML = `<div class="codex-plus-provider-empty">${state.busy === "load" ? "正在读取供应商…" : escapeHtml(state.status || "读取供应商失败")} <button type="button" class="codex-plus-provider-link" data-codex-provider-action="reload">重试</button></div>`;
       return;
     }
-    const scroll = panel.querySelector(".codex-plus-provider-detail")?.scrollTop || 0;
+    // 和管理器「连接与供应商」一样：连接方式（聚合 / 直连）+ 一份供应商列表。
+    // 聚合时列共享供应商，每家一个开关（打开的合在一起给 Codex 用）；直连时列 Codex 自己的直连供应商，点「使用」换一家。
+    // 看哪一类跟着连接方式走（state.tab），别处改了连接方式，轮询重读后这里也跟着换。
+    // 页面在 Codex++ 里面打开（左边是 Codex++ 的分组栏），这里照原生设置的子页做两层：
+    // 先是列表页（连接方式、默认模型、登录身份、供应商列表），点一家进它的详情页，「← 供应商」回列表。
     const gatewayMode = state.data?.gatewayMode === true;
-    const tabs = `<div class="codex-plus-provider-tabs" role="tablist" aria-label="供应商类型">
-      <div class="codex-plus-provider-tab-group">
-        <button type="button" role="tab" data-codex-provider-tab="gateway" aria-selected="${state.tab === "gateway"}">网关供应商池${gatewayMode ? '<span class="codex-plus-provider-badge" data-tone="active">使用中</span>' : ""}</button>
-        <button type="button" role="tab" data-codex-provider-tab="direct" aria-selected="${state.tab !== "gateway"}">直连供应商${gatewayMode ? "" : '<span class="codex-plus-provider-badge" data-tone="active">使用中</span>'}</button>
-      </div>
-    </div>`;
-    const footer = `<div class="codex-plus-provider-footer" data-codex-provider-footer></div>`;
-    if (state.tab === "gateway") {
-      panel.innerHTML = `<div class="codex-plus-provider-shell">${tabs}${renderCodexPlusGatewayPane()}${footer}</div>${renderCodexPlusGatewayDisconnectDialog()}`;
-      const gatewayDetail = panel.querySelector(".codex-plus-provider-detail");
-      if (gatewayDetail) gatewayDetail.scrollTop = scroll;
-      codexPlusProviderSyncFooter();
-      return;
-    }
-    panel.innerHTML = `<div class="codex-plus-provider-shell">${tabs}<div class="codex-plus-provider-layout">
-      <aside class="codex-plus-provider-sidebar">
-        <div class="codex-plus-provider-sidebar-header"><span>供应商</span>
-          <button type="button" class="codex-plus-action-button" data-codex-provider-action="new" ${state.busy ? "disabled" : ""}>+ 新建</button></div>
-        ${state.settings.relayProfilesEnabled ? "" : '<div class="codex-plus-provider-note">供应商配置总开关已关闭：可以编辑，但不会写入 Codex。</div>'}
-        ${renderCodexPlusProviderList()}
-      </aside>
-      <section class="codex-plus-provider-detail">
-        ${gatewayMode ? '<div class="codex-plus-provider-note">Codex 正经网关接入，直连供应商暂时不起作用；在这里点「使用」会先断开网关并还原。</div>' : ""}
-        ${renderCodexPlusProviderDetail()}
-      </section></div>${footer}</div>${renderCodexPlusGatewayDisconnectDialog()}`;
+    const view = state.view === "detail" && state.detailKind ? "detail" : "list";
+    const previous = panel.querySelector(".codex-plus-provider-detail");
+    // 同一层重画（轮询、操作之后）保留滚动位置；换了一层从顶上看起。
+    const scroll = previous?.dataset.view === view ? previous.scrollTop : 0;
+    const body = view === "detail" ? renderCodexPlusProviderDetailView() : renderCodexPlusProviderListView(gatewayMode);
+    panel.innerHTML = `<div class="codex-plus-provider-shell"><section class="codex-plus-provider-detail" data-view="${view}">${body}</section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
     const detail = panel.querySelector(".codex-plus-provider-detail");
     if (detail) detail.scrollTop = scroll;
-    codexPlusProviderSyncFooter();
+  }
+
+  /** 列表看的模式：没点过顶上的切换就跟着 Codex 实际的连接方式。 */
+  function codexPlusProviderViewMode() {
+    const state = codexPlusProviderPageState;
+    return state.viewMode || (state.data?.gatewayMode === true ? "aggregate" : "direct");
+  }
+
+  /**
+   * 当前以哪一家直连（和管理器 RelayScreen 同一口径）：纯官方直连时用的是哪个 ChatGPT 账号，
+   * 以及要不要保留「OpenAI Official」空壳行（正以池外的登录直连时）。
+   */
+  function codexPlusProviderActiveDirect(entries) {
+    const state = codexPlusProviderPageState;
+    const gatewayMode = state.data?.gatewayMode === true;
+    const activeProfile = (state.settings?.relayProfiles || []).find((profile) => profile.id === state.settings?.activeRelayId) || null;
+    const officialDirect = !gatewayMode && activeProfile?.relayMode === "official" && !activeProfile.officialMixApiKey;
+    const login = codexPlusGatewayPageState.login;
+    const accountRef = login?.localLogin
+      ? null
+      : login?.selection?.mode === "account" ? login.selection.accountRef || null : String(activeProfile?.officialAccountRef || "").trim() || null;
+    const matchesPool = Boolean(accountRef && entries.some((entry) => entry.account === "chatgpt" && entry.id === accountRef));
+    return { officialDirect, accountRef, externalId: officialDirect && activeProfile && !matchesPool ? activeProfile.id : null };
+  }
+
+  /** 统一列表：直连供应商和共享供应商合成一份（规则和管理器同一份，codex-unified-providers.ts）。 */
+  function codexPlusProviderUnifiedItems() {
+    const profiles = (codexPlusProviderPageState.settings?.relayProfiles || []).filter((profile) => !profile.gatewayManaged);
+    const entries = codexPlusGatewayPageState.payload ? codexPlusGatewayVisibleEntries() : [];
+    const active = codexPlusProviderActiveDirect(entries);
+    return { items: codexPlusProviderEditingApi.unified.buildCodexUnifiedProviders(profiles, entries), active };
+  }
+
+  /** 行上那句「2 个账号 · 额度优先」：一家只有一个账号 / Key 时为空（同管理器 credentialSummary）。 */
+  function codexPlusProviderCredentialSummary(entry) {
+    return entry.keyCount > 1 ? `${entry.keyCount} 个 Key` : "";
+  }
+
+  /** 直连供应商的一句配置摘要（同管理器 relayProfileConfigBrief）。 */
+  function codexPlusProviderConfigBrief(profile) {
+    if (codexPlusProviderIsAggregate(profile)) {
+      const members = profile.aggregate?.members?.length || 0;
+      return profile.aggregate?.modelAggregationEnabled === true ? `模型固定绑定 · ${members} 个成员` : `${members} 个成员`;
+    }
+    if (profile.relayMode === "official") return profile.officialMixApiKey ? "混入 API Key" : "不写 API 文件";
+    return profile.baseUrl || "未填写 URL";
+  }
+
+  /**
+   * 列表里的一行（同管理器 CodexProviderList 的一行）：名字 + 一句摘要和标签；右边聚合时是「给 Codex 用」的开关，
+   * 直连时是「使用」/「使用中」。折叠在底下的（当前模式用不了的）没有控件。整行点进详情。
+   */
+  function renderCodexPlusProviderUnifiedRow(item, mode, folded, active) {
+    const { profile, poolEntry: entry } = item;
+    const gw = codexPlusGatewayModel;
+    const state = codexPlusProviderPageState;
+    const gatewayMode = state.data?.gatewayMode === true;
+    const busy = Boolean(state.busy || codexPlusGatewayPageState.busy);
+    const isChatgpt = entry?.account === "chatgpt";
+    const enabled = entry ? entry.enabled !== false : true;
+    const exclude = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude || [];
+    const aggOn = Boolean(entry) && enabled && !exclude.includes(entry.id);
+    const directActive = profile
+      ? !gatewayMode && state.settings?.activeRelayId === profile.id
+      : isChatgpt && active.officialDirect && active.accountRef === entry.id;
+    const name = gw.maskAccountName(item.name);
+    const detail = entry && (!entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
+      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
+      : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
+    const badges = [
+      detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
+      !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
+      folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
+      !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile) !== "direct"
+        ? '<span class="codex-plus-provider-badge" data-tone="warn" title="这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连">需 Codex++</span>' : "",
+      entry?.owner && entry.owner !== "codex" ? `<span class="codex-plus-provider-badge">来自 ${escapeHtml(entry.owner === "claude" ? "Claude" : entry.owner)}</span>` : "",
+    ].join("");
+    const muted = folded || (mode === "aggregate" ? !aggOn : (!isChatgpt && !enabled));
+    let control = "";
+    if (!folded && mode === "aggregate" && entry) {
+      control = codexPlusProviderToggleHtml(aggOn, `给 Codex 用「${name}」`, `data-codex-gateway-member="${escapeHtml(entry.id)}" ${!enabled ? 'title="该供应商已停用，点击将重新启用"' : ""} ${busy ? "disabled" : ""} ${codexPlusGatewayPageState.busy === `member:${entry.id}` ? 'data-pending="true"' : ""}`);
+    } else if (!folded && mode === "direct" && profile) {
+      control = directActive
+        ? '<span class="codex-plus-provider-badge codex-plus-provider-in-use" data-tone="active">使用中</span>'
+        : `<button type="button" class="codex-plus-action-button" data-codex-provider-use="${escapeHtml(profile.id)}" ${busy ? "disabled" : ""}>使用</button>`;
+    }
+    // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；最后是删除。
+    const menu = profile
+      ? [["edit", "编辑"], ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
+      : entry
+        ? [["edit", "编辑"], ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
+        : [];
+    return `<div class="codex-plus-provider-item" role="listitem" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
+        <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
+        <div class="codex-plus-provider-item-main">
+          <div class="codex-plus-provider-item-name">${escapeHtml(name)}</div>
+          <div class="codex-plus-provider-item-meta">${badges}</div>
+        </div>${control}${menu.length ? codexPlusProviderRowMenu(item.key, menu, busy) : ""}
+      </div>`;
+  }
+
+  const codexPlusProviderMoreIcon = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>';
+
+  /** 行尾的三点菜单：和「+ 新建」同一套菜单（codexPlusProviderOpenMenu），按钮只放图标。选了交给 codexPlusProviderRowAction。 */
+  function codexPlusProviderRowMenu(key, options, busy) {
+    return `<div class="codex-plus-provider-menu codex-plus-provider-row-menu"><button type="button" class="codex-plus-provider-more" data-codex-provider-menu-toggle="row" data-row="${escapeHtml(key)}" data-fixed-label="true" data-value="" data-options="${escapeHtml(JSON.stringify(options))}" data-menu-label="供应商操作" aria-haspopup="menu" aria-expanded="false" aria-label="供应商操作" ${busy ? "disabled" : ""}>${codexPlusProviderMoreIcon}</button></div>`;
+  }
+
+  /** 三点菜单里选了一项。编辑、测试都进详情页做（测试结果贴在详情的标题行下面）。 */
+  async function codexPlusProviderRowAction(key, action) {
+    const state = codexPlusProviderPageState;
+    const [kind, ...rest] = String(key || "").split(":");
+    const id = rest.join(":");
+    if (action === "edit" || action === "test") {
+      await codexPlusProviderOpenDetail(key);
+      if (action === "test" && state.view === "detail") await (kind === "relay" ? codexPlusProviderProbe("test") : codexPlusGatewayProbe("test"));
+      return;
+    }
+    if (kind === "relay") {
+      if (action === "duplicate") {
+        if (!(await codexPlusProviderConfirmDiscard())) return;
+        return codexPlusProviderDuplicate(id);
+      }
+      if (action === "delete") return codexPlusProviderDelete(id);
+      return;
+    }
+    const entry = codexPlusGatewayEntries().find((item) => item.id === id);
+    if (!entry) return;
+    if (action === "toggle") {
+      const enabled = entry.enabled === false;
+      await codexPlusGatewayMutate("set_gateway_provider_enabled", { id, enabled }, { busy: `member:${id}`, success: enabled ? `已启用「${entry.name}」。` : `已停用「${entry.name}」。` });
+      return;
+    }
+    if (action === "delete") {
+      await codexPlusGatewayDelete(entry);
+      renderCodexPlusProviderPage();
+    }
+  }
+
+  /** 统一列表：当前模式能用的一卡，用不了的折叠在底下一行（点开仍能看、能进详情）。 */
+  function renderCodexPlusProviderUnifiedList(mode) {
+    const state = codexPlusProviderPageState;
+    const gateway = codexPlusGatewayPageState;
+    const { items, active } = codexPlusProviderUnifiedItems();
+    if (!items.length) {
+      if (!gateway.payload && gateway.busy === "load") return '<div class="codex-plus-provider-card"><div class="codex-plus-provider-help">正在读取供应商…</div></div>';
+      const hiddenOthers = codexPlusGatewayEntries().length > 0;
+      return `<div class="codex-plus-provider-card"><div class="codex-plus-provider-help">${hiddenOthers
+        ? "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。"
+        : "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。"}</div></div>`;
+    }
+    const supports = mode === "aggregate" ? codexPlusProviderEditingApi.unified.codexItemSupportsAggregate : codexPlusProviderEditingApi.unified.codexItemSupportsDirect;
+    const primary = items.filter((item) => supports(item));
+    const folded = items.filter((item) => !supports(item));
+    const primaryHtml = primary.length
+      ? `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${primary.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, false, active)).join("")}</div>`
+      : `<div class="codex-plus-provider-help">${mode === "direct"
+        ? "当前没有可直接直连的供应商。仅支持聚合模式的供应商需经本地服务转发或转换协议，切到「聚合」后即可启用。"
+        : "当前没有可用于聚合的供应商。仅支持直连模式的供应商不会经本地服务转发，切到「直连」后可点「使用」。"}</div>`;
+    const foldedHtml = folded.length
+      ? `<button type="button" class="codex-plus-provider-folded-toggle" aria-expanded="${state.foldedOpen}" data-codex-provider-action="toggle-folded"><span aria-hidden="true"></span>${folded.length} 家仅支持${mode === "direct" ? "聚合" : "直连"}模式</button>
+        ${state.foldedOpen ? `<div class="codex-plus-provider-card codex-plus-provider-list-card"><div class="codex-plus-provider-list" role="list" aria-label="仅支持另一种模式的供应商">${folded.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, true, active)).join("")}</div></div>` : ""}`
+      : "";
+    return `<div class="codex-plus-provider-card codex-plus-provider-list-card">${primaryHtml}</div>${foldedHtml}`;
+  }
+
+  /**
+   * 列表页（同管理器「连接与供应商」）：标题行放连接方式切换，「连接」一卡放默认模型和登录身份，
+   * 下面一份统一的供应商列表，聚合 / 直连只换右边的控件。
+   */
+  function renderCodexPlusProviderListView(gatewayMode) {
+    const state = codexPlusProviderPageState;
+    const busy = Boolean(state.busy || codexPlusGatewayPageState.busy);
+    const mode = codexPlusProviderViewMode();
+    const aggregate = mode === "aggregate";
+    // 「+ 新建」：聚合时加共享供应商；直连时加直连供应商，或直连专用的模型聚合 / 故障转移。
+    const newOptions = [
+      ...(aggregate ? [["shared", "添加供应商"]] : [["direct", "添加供应商"], ["model", "新建模型聚合"], ["failover", "新建故障转移"]]),
+      ["toggle-others", codexPlusGatewayPageState.showOthers ? "隐藏其他 Agent 的供应商" : "显示其他 Agent 的供应商"],
+    ];
+    const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
+    const connection = [
+      aggregate && gatewayMode && codexPlusGatewayPageState.payload ? renderCodexPlusGatewayDefaultModel(model, busy) : "",
+    ].filter(Boolean).join("");
+    const hint = !aggregate && gatewayMode
+      ? "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。"
+      : codexPlusProviderModeHint(aggregate);
+    return `<div class="codex-plus-provider-detail-header">
+        <div><div class="codex-plus-provider-title">供应商</div><div class="codex-plus-provider-subtitle">${escapeHtml(hint)}</div></div>
+        <div class="codex-plus-provider-actions">${renderCodexPlusProviderModeSwitch(aggregate, gatewayMode)}</div>
+      </div>
+      ${state.settings.relayProfilesEnabled ? "" : '<div class="codex-plus-provider-banner" data-tone="warn">供应商配置总开关已关闭：可以编辑，但不会写入 Codex。</div>'}
+      ${[state, codexPlusGatewayPageState].filter((source) => source.statusTone === "error" && source.status)
+        .map((source) => `<div class="codex-plus-provider-banner" data-tone="error" role="alert">${escapeHtml(source.status)}</div>`).join("")}
+      ${connection ? `<section class="codex-plus-provider-section codex-plus-provider-group"><div class="codex-plus-provider-section-title">连接</div><div class="codex-plus-provider-card codex-plus-provider-connection-card">${connection}</div></section>` : ""}
+      <section class="codex-plus-provider-section codex-plus-provider-group">
+        <div class="codex-plus-provider-section-title"><span>供应商</span>${codexPlusProviderActionMenu("new", "+ 新建", newOptions, busy ? "disabled" : "")}</div>
+        ${renderCodexPlusProviderUnifiedList(mode)}
+      </section>`;
+  }
+
+  /** 详情页：上面一个「‹ 供应商」回列表，下面是这一家的详情（直连供应商 / 共享供应商各一套）。 */
+  function renderCodexPlusProviderDetailView() {
+    return `<div class="codex-plus-provider-back-row"><button type="button" class="codex-plus-provider-back" data-codex-provider-action="back"><span aria-hidden="true">‹</span>供应商</button></div>
+      ${codexPlusProviderPageState.detailKind === "pool" ? renderCodexPlusGatewayDetail() : renderCodexPlusProviderDetail()}`;
+  }
+
+  /**
+   * 经本地服务时离开它（同管理器 switchDirectFromGateway）：先取还原预览，能还原就直接断开，不再弹确认框；
+   * 返回 true 已断开，false 断开失败（状态栏有原因），null 没法自动断开（交给预览框把原因列出来）。
+   */
+  async function codexPlusProviderLeaveGateway() {
+    const result = await codexPlusGatewayCall("preview_gateway_disconnect", { agent: "codex" });
+    const preview = result?.preview;
+    const token = String(preview?.previewToken || "").trim();
+    if (result?.status !== "ok" || !preview || !token || (!preview.canDisconnect && !preview.fullSwitch)) return null;
+    const command = preview.canDisconnect ? "disable_gateway_binding" : "disable_gateway_binding_full_switch";
+    const done = await codexPlusGatewayMutate(command, { agent: "codex", previewToken: token }, { busy: "disconnect", success: "已断开本地服务，Codex 改回直连。" });
+    return Boolean(done);
+  }
+
+  /** 直连某一家：经本地服务时先自动断开，再切到它（同管理器列表里的「使用」）。 */
+  async function codexPlusProviderSwitchDirect(id) {
+    const state = codexPlusProviderPageState;
+    if (state.data?.gatewayMode === true) {
+      const left = await codexPlusProviderLeaveGateway();
+      if (left === null) return codexPlusGatewayOpenDisconnect(() => codexPlusProviderSwitchDirect(id));
+      if (!left) return;
+      await codexPlusProviderLoad({ quiet: true });
+      if (state.data?.gatewayMode === true) return;
+      // 断开时完整切换已经切到了这一家，就不用再切一次。
+      if (state.settings.activeRelayId === id) {
+        const chosen = state.settings.relayProfiles.find((profile) => profile.id === id);
+        codexPlusProviderSetStatus(`已切换到「${chosen?.name || id}」。`, "ok");
+        return renderCodexPlusProviderPage();
+      }
+    }
+    state.viewMode = "";
+    await codexPlusProviderUse(id);
+  }
+
+  /**
+   * 直连某个 ChatGPT 账号（同管理器 switchChatgptDirect）：经本地服务时先自动断开，切到纯官方直连供应商
+   * （没有就建一个「OpenAI Official」），再把这个账号设成 Codex 的登录身份。登录身份重启 Codex 后生效。
+   */
+
+  /** 统一列表里点开一行：key 是 "relay:<直连供应商 id>" 或 "pool:<共享供应商 id>"。有没保存的修改先问。 */
+  async function codexPlusProviderOpenDetail(key) {
+    const state = codexPlusProviderPageState;
+    const [kind, ...rest] = String(key || "").split(":");
+    const id = rest.join(":");
+    if (!id) return;
+    if (kind === "relay") {
+      if (id !== state.selectedId || state.isNew || state.detailKind !== "profile") {
+        if (!(await codexPlusProviderConfirmDiscard())) return;
+        codexPlusProviderSelect(id);
+        codexPlusProviderSetStatus("");
+      }
+      state.detailKind = "profile";
+      state.tab = "direct";
+    } else {
+      const gateway = codexPlusGatewayPageState;
+      if (id !== gateway.selectedId || gateway.isNew || state.detailKind !== "pool") {
+        if (!(await codexPlusGatewayConfirmDiscard())) return;
+        codexPlusGatewaySelect(id);
+        codexPlusGatewaySetStatus("");
+      }
+      state.detailKind = "pool";
+      state.tab = "gateway";
+    }
+    state.view = "detail";
+    renderCodexPlusProviderPage();
+  }
+
+  /** 从详情回列表：有没保存的修改先问；放弃就把草稿换回保存的版本（新建的直接丢掉）。 */
+  async function codexPlusProviderBackToList() {
+    const state = codexPlusProviderPageState;
+    if (state.detailKind === "pool") {
+      const gateway = codexPlusGatewayPageState;
+      if (!(await codexPlusGatewayConfirmDiscard())) return;
+      if (gateway.isNew || gateway.dirty) {
+        gateway.isNew = false;
+        codexPlusGatewaySelect(gateway.selectedId && codexPlusGatewayEntries().some((entry) => entry.id === gateway.selectedId) ? gateway.selectedId : codexPlusGatewayEntries()[0]?.id || "");
+      }
+    } else {
+      if (!(await codexPlusProviderConfirmDiscard())) return;
+      if (state.isNew || state.dirty) codexPlusProviderSelect(state.isNew ? state.settings.activeRelayId : state.selectedId);
+    }
+    state.view = "list";
+    codexPlusProviderSetStatus("");
+    renderCodexPlusProviderPage();
   }
 
   async function codexPlusProviderConfirmDiscard() {
@@ -15896,12 +17427,57 @@ ${key} = ${value}`]);
     return false;
   }
 
+  /** 聚合编辑区的点击（成员开关、设为默认、同步登录、类型、删除路由）；是它的事件就处理并返回 true。 */
+  function codexPlusProviderHandleAggregateClick(target) {
+    const state = codexPlusProviderPageState;
+    if (!state.draft || !codexPlusProviderIsAggregate(state.draft)) return false;
+    const member = target.closest("[data-codex-provider-agg-member]");
+    const makeDefault = target.closest("[data-codex-provider-agg-default]");
+    const mode = target.closest("[data-codex-provider-agg-mode]");
+    const removeRoute = target.closest("[data-codex-provider-agg-route-remove]");
+    if (member) codexPlusProviderToggleMember(member.dataset.codexProviderAggMember);
+    else if (makeDefault) codexPlusProviderUpdateAggregate({ defaultRelayId: makeDefault.dataset.codexProviderAggDefault });
+    else if (target.closest("[data-codex-provider-agg-sync]")) {
+      codexPlusProviderUpdateAggregate({ syncDefaultMemberLogin: codexPlusProviderAggregateConfig(state.draft).syncDefaultMemberLogin !== true });
+    } else if (mode) {
+      const next = mode.dataset.codexProviderAggMode === "model" ? "model" : "provider";
+      state.draft = codexPlusProviderEditingApi.aggregateProfileForMode(state.draft, state.settings, next);
+      state.dirty = true;
+    } else if (removeRoute) {
+      const index = Number(removeRoute.dataset.codexProviderAggRouteRemove);
+      const routes = codexPlusProviderAggregateConfig(state.draft).routes || [];
+      codexPlusProviderUpdateAggregate({ routes: routes.filter((_, routeIndex) => routeIndex !== index) });
+    } else {
+      return false;
+    }
+    renderCodexPlusProviderPage();
+    return true;
+  }
+
   function codexPlusProviderHandleInput(event) {
     if (codexPlusGatewayHandleInput(event)) return;
     if (codexPlusProviderHandleModelEditor(event)) return;
     const target = event.target;
     const state = codexPlusProviderPageState;
     if (!state.draft || !(target instanceof HTMLElement)) return;
+    // 聚合的权重 / 路由：就地写回草稿不重绘（重绘会丢焦点）；清空时先不写，等填了数字再写。
+    const weightFor = target.dataset.codexProviderAggWeight;
+    const routeIndex = target.dataset.codexProviderAggRoutePattern ?? target.dataset.codexProviderAggRoutePriority;
+    if (weightFor !== undefined || routeIndex !== undefined) {
+      const number = Number.parseInt(target.value, 10);
+      if (target.dataset.codexProviderAggRoutePattern !== undefined) {
+        codexPlusProviderUpdateRoute(Number(routeIndex), { pattern: target.value });
+      } else if (Number.isFinite(number) && weightFor !== undefined) {
+        const aggregate = codexPlusProviderAggregateConfig(state.draft);
+        codexPlusProviderUpdateAggregate({
+          members: aggregate.members.map((member) => (member.profileId === weightFor
+            ? { ...member, weight: codexPlusProviderEditingApi.clampAggregateWeight(number) } : member)),
+        });
+      } else if (Number.isFinite(number)) {
+        codexPlusProviderUpdateRoute(Number(routeIndex), { priority: codexPlusProviderEditingApi.clampAggregateRoutePriority(number) });
+      }
+      return;
+    }
     const field = target.dataset.codexProviderField;
     if (field && field !== "protocol") {
       if (field === "name") {
@@ -15935,51 +17511,81 @@ ${key} = ${value}`]);
     const state = codexPlusProviderPageState;
     if (!target) return;
     if (codexPlusProviderHandleMenuClick(target)) return;
-    const tab = target.closest("[data-codex-provider-tab]");
-    if (tab) {
-      const next = tab.dataset.codexProviderTab === "gateway" ? "gateway" : "direct";
-      if (next === state.tab) return;
-      state.tab = next;
-      renderCodexPlusProviderPage();
-      if (next === "gateway" && !codexPlusGatewayPageState.payload && !codexPlusGatewayPageState.busy) void codexPlusGatewayLoad();
+    // 统一列表里一行的「使用」：直连供应商 / ChatGPT 账号（经本地服务时自动断开，同管理器）。
+    const useProfile = target.closest("[data-codex-provider-use]");
+    if (useProfile) {
+      if (!useProfile.disabled) await codexPlusProviderSwitchDirect(useProfile.dataset.codexProviderUse);
       return;
     }
-    if (target.closest("[data-codex-gateway-select], [data-codex-gateway-move], [data-codex-gateway-action], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
+    // 聚合开关点在已停用的一家上：先启用它，排除过的再放回来（同管理器）；其余开关交给 44。
+    const memberToggle = target.closest("[data-codex-gateway-member]");
+    if (memberToggle) {
+      const entry = codexPlusGatewayEntries().find((item) => item.id === memberToggle.dataset.codexGatewayMember);
+      if (entry && entry.enabled === false && !memberToggle.disabled) {
+        const enabled = await codexPlusGatewayMutate("set_gateway_provider_enabled", { id: entry.id, enabled: true }, { busy: `member:${entry.id}`, success: `已启用「${entry.name}」。` });
+        const exclude = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude || [];
+        if (enabled && exclude.includes(entry.id)) {
+          await codexPlusGatewayMutate("set_gateway_pool_member", { agents: ["codex"], id: entry.id, used: true }, { busy: `member:${entry.id}`, success: `Codex 开始用「${entry.name}」。` });
+        }
+        return;
+      }
+    }
+    // 共享供应商的点击都交给 44 分片。
+    const gatewayAction = target.closest("[data-codex-gateway-action]")?.dataset.codexGatewayAction || "";
+    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
+      const deletingId = gatewayAction === "delete" ? codexPlusGatewayPageState.selectedId : "";
+      if (gatewayAction === "cancel-new") state.view = "list";
+      if (gatewayAction === "new") {
+        state.view = "detail";
+        state.detailKind = "pool";
+        state.tab = "gateway";
+      }
       await codexPlusGatewayHandleClick(target);
+      // 删掉了就回列表，不停在另一家的详情上。
+      if (deletingId && !codexPlusGatewayEntries().some((entry) => entry.id === deletingId)) {
+        state.view = "list";
+        renderCodexPlusProviderPage();
+      }
       return;
     }
-    const move = target.closest("[data-codex-provider-move]");
-    if (move && !move.disabled) {
-      event.stopPropagation();
-      if (!(await codexPlusProviderConfirmDiscard())) return;
-      return codexPlusProviderMove(move.dataset.id, Number(move.dataset.codexProviderMove));
-    }
-    const select = target.closest("[data-codex-provider-select]");
-    if (select) {
-      const id = select.dataset.codexProviderSelect;
-      if (id === state.selectedId && !state.isNew) return;
-      if (!(await codexPlusProviderConfirmDiscard())) return;
-      codexPlusProviderSelect(id);
-      codexPlusProviderSetStatus("");
-      return renderCodexPlusProviderPage();
-    }
+    // 统一列表里点一行：进这一家的详情（直连供应商、和直连供应商连着的共享供应商看直连的编辑，其余看共享的）。
+    const open = target.closest("[data-codex-provider-open]");
+    if (open) return codexPlusProviderOpenDetail(open.dataset.codexProviderOpen);
     if (codexPlusProviderHandleModelEditor(event)) return;
+    if (codexPlusProviderHandleAggregateClick(target)) return;
     const removeKey = target.closest("[data-codex-provider-key-remove]");
     if (removeKey) return codexPlusProviderRemoveKey(removeKey.dataset.codexProviderKeyRemove);
     const action = target.closest("[data-codex-provider-action]")?.dataset.codexProviderAction;
     if (!action || target.closest("button")?.disabled) return;
     const id = state.draft?.id;
     switch (action) {
+      case "back": return codexPlusProviderBackToList();
+      case "toggle-folded":
+        state.foldedOpen = !state.foldedOpen;
+        return renderCodexPlusProviderPage();
       case "reload": return codexPlusProviderLoad();
-      case "new":
-        if (!(await codexPlusProviderConfirmDiscard())) return;
-        return codexPlusProviderStartNew();
+      case "agg-route-add": {
+        const aggregate = codexPlusProviderAggregateConfig(state.draft);
+        codexPlusProviderUpdateAggregate({ routes: [...(aggregate.routes || []), { pattern: "", profileId: aggregate.members[0]?.profileId ?? "", priority: 0 }] });
+        renderCodexPlusProviderPage();
+        const patterns = document.querySelectorAll("[data-codex-provider-agg-route-pattern]");
+        patterns[patterns.length - 1]?.focus();
+        return;
+      }
       case "cancel-new":
         codexPlusProviderSelect(state.settings.activeRelayId);
+        state.view = "list";
         return renderCodexPlusProviderPage();
       case "save": return codexPlusProviderSave();
-      case "use": return codexPlusProviderUse(id);
-      case "delete": return codexPlusProviderDelete(id);
+      case "use": return codexPlusProviderSwitchDirect(id);
+      case "delete":
+        await codexPlusProviderDelete(id);
+        // 删掉了就回列表，不停在另一家的详情上。
+        if (!state.settings.relayProfiles.some((profile) => profile.id === id)) {
+          state.view = "list";
+          renderCodexPlusProviderPage();
+        }
+        return;
       case "duplicate":
         if (!(await codexPlusProviderConfirmDiscard())) return;
         return codexPlusProviderDuplicate(id);
@@ -16008,7 +17614,7 @@ ${key} = ${value}`]);
   function codexPlusProviderPoll() {
     const state = codexPlusProviderPageState;
     if (!document.querySelector("[data-codex-provider-panel]")) return;
-    if (state.tab === "gateway") codexPlusGatewayPoll();
+    codexPlusGatewayPoll();
     if (state.dirty || state.busy || document.hidden) return;
     void postJson("/providers/list", {}).then((result) => {
       if (result?.status !== "ok" || result.revision === state.data?.revision) return;
@@ -16033,6 +17639,8 @@ ${key} = ${value}`]);
     overlay.addEventListener("change", codexPlusProviderHandleChange);
     overlay.addEventListener("click", (event) => { void codexPlusProviderHandleClick(event); });
     document.body.appendChild(overlay);
+    // 最左边保留 Codex++ 的分组栏：这一页是在 Codex++ 页面里面打开的（40-backend-settings.js）。
+    installCodexPlusEmbeddedNav(overlay);
     positionCodexPlusPage(overlay);
     observeCodexPlusPageLayout(overlay);
     document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
@@ -16058,17 +17666,21 @@ ${key} = ${value}`]);
     state.dirty = false;
     state.isNew = false;
     state.tab = "";
+    state.view = "list";
+    state.viewMode = "";
+    state.detailKind = "";
+    state.foldedOpen = false;
     Object.assign(codexPlusGatewayPageState, { payload: null, isNew: false, dirty: false, busy: "", status: "", disconnect: null, fetchedModels: [] });
     codexPlusProviderSetStatus("");
     renderCodexPlusProviderPage();
     void codexPlusProviderLoad({ keepSelection: Boolean(state.selectedId) });
   }
   /**
-   * 「供应商」页的网关页签：在 Codex 里管理 Codex++ 网关的供应商池，并在网关 / 直连之间切换。
+   * 「供应商」页的本地服务页签：在 Codex 里管理 Codex++ 本地服务的共享供应商，并在本地服务 / 直连之间切换。
    *
-   * - 全部操作经 /providers/gateway 转给管理器自己的网关命令（core provider_page 做白名单与脱敏），
+   * - 全部操作经 /providers/gateway 转给管理器自己的本地服务命令（core provider_page 做白名单与脱敏），
    *   所以生效方式与管理器完全一致：路由每次请求重读 gateway.json，模型变化由 refresh_agents 重写
-   *   Codex 的网关目录、心跳指纹变化后页面自动重载 model/list；已打开的对话下一条请求就用新的池。
+   *   Codex 的本地服务目录、心跳指纹变化后页面自动重载 model/list；已打开的对话下一条请求就用新的池。
    * - 表单逻辑用与管理器共用的 gateway-model.ts（42 分片的 codexPlusProviderEditing.gateway）。
    * - Key 只有打码视图：编辑时 Key 留空表示不改，新增 / 替换 / 删除各走单独命令。
    * - 账号 / 订阅类、Codex 原生登录、拓展提供的条目只读（管理器同样不给编辑），去 Codex++ 里管。
@@ -16087,6 +17699,11 @@ ${key} = ${value}`]);
     fetchedModels: [],
     disconnect: null,
     signature: "",
+    // 聚合列表是否也列别的 Agent（Claude）的供应商；和管理器一样默认不列。
+    showOthers: false,
+    // 「Codex 登录身份」：get_native_auth_state 的结果。
+    login: null,
+    loginBusy: false,
   };
 
   function codexPlusGatewayCall(command, args = {}) {
@@ -16095,6 +17712,12 @@ ${key} = ${value}`]);
 
   function codexPlusGatewayEntries() {
     return codexPlusGatewayPageState.payload?.pool || [];
+  }
+
+  /** 聚合列表要列的：不勾「显示其他 Agent 的供应商」时去掉别的 Agent 的（和管理器 entriesForPage 一致）。 */
+  function codexPlusGatewayVisibleEntries() {
+    const others = codexPlusGatewayPageState.showOthers;
+    return codexPlusGatewayEntries().filter((entry) => others || !entry.owner || entry.owner === "codex");
   }
 
   function codexPlusGatewaySelected() {
@@ -16111,14 +17734,6 @@ ${key} = ${value}`]);
   function codexPlusGatewaySetStatus(message, tone = "") {
     codexPlusGatewayPageState.status = String(message || "");
     codexPlusGatewayPageState.statusTone = tone;
-    // 同步底部状态栏（如果当前是网关页签）
-    if (codexPlusProviderPageState.tab === "gateway") {
-      const footer = document.querySelector("[data-codex-provider-footer]");
-      if (footer) {
-        footer.textContent = codexPlusGatewayPageState.status;
-        footer.dataset.tone = tone;
-      }
-    }
   }
 
   function codexPlusGatewaySelect(id) {
@@ -16131,13 +17746,13 @@ ${key} = ${value}`]);
     state.draft = entry && codexPlusGatewayEditable(entry) ? codexPlusGatewayModel.providerDraftFromEntry(entry) : null;
   }
 
-  /** 网关命令的返回（CommandResult 里平铺了 GatewayPayload）。没带 payload 的结果不覆盖现有列表。 */
+  /** 本地服务命令的返回（CommandResult 里平铺了 GatewayPayload）。没带 payload 的结果不覆盖现有列表。 */
   function codexPlusGatewayApplyResult(result, { keepSelection = true } = {}) {
     const state = codexPlusGatewayPageState;
     if (result?.gateway && Array.isArray(result.pool)) {
       state.payload = result;
       state.signature = codexPlusGatewaySignature(result);
-      const ids = result.pool.map((entry) => entry.id);
+      const ids = codexPlusGatewayVisibleEntries().map((entry) => entry.id);
       const keep = keepSelection && ids.includes(state.selectedId) ? state.selectedId : ids[0] || "";
       if (!state.isNew) codexPlusGatewaySelect(keep);
     }
@@ -16147,6 +17762,8 @@ ${key} = ${value}`]);
     return JSON.stringify([
       (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled, entry.models, entry.keys]),
       payload?.gateway?.bindings?.codex?.enabled,
+      payload?.gateway?.bindings?.codex?.model,
+      payload?.gateway?.bindings?.codex?.poolExclude,
     ]);
   }
 
@@ -16159,7 +17776,7 @@ ${key} = ${value}`]);
     const result = await codexPlusGatewayCall("load_gateway");
     state.busy = "";
     if (result?.status !== "ok" || !result.gateway) {
-      codexPlusGatewaySetStatus(result?.message || "读取网关供应商池失败", "error");
+      codexPlusGatewaySetStatus(result?.message || "读取共享供应商失败", "error");
     } else {
       codexPlusGatewayApplyResult(result);
     }
@@ -16177,8 +17794,8 @@ ${key} = ${value}`]);
     if (ok) {
       state.isNew = false;
       codexPlusGatewayApplyResult(result);
-      codexPlusGatewaySetStatus(`${success || result.message || "已保存。"} 已打开的对话下一条请求就用新的供应商池。`, "ok");
-      showToast(success || "网关供应商池已更新", { type: "success" });
+      codexPlusGatewaySetStatus(`${success || result.message || "已保存。"} 已打开的对话下一条请求就用新的共享供应商。`, "ok");
+      showToast(success || "共享供应商已更新", { type: "success" });
     } else {
       codexPlusGatewaySetStatus(result?.message || "操作失败", "error");
     }
@@ -16223,21 +17840,12 @@ ${key} = ${value}`]);
 
   async function codexPlusGatewayDelete(entry) {
     const answer = await codexPlusAsk({
-      title: "从网关删除供应商",
-      message: `确定从网关供应商池删除「${entry.name}」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。`,
+      title: "从共享供应商删除供应商",
+      message: `确定从共享供应商删除「${entry.name}」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。`,
       options: [{ value: "delete", label: "删除" }],
     });
     if (!answer) return;
     await codexPlusGatewayMutate("delete_gateway_provider", { id: entry.id }, { busy: "delete", success: `已删除「${entry.name}」。` });
-  }
-
-  async function codexPlusGatewayMove(id, offset) {
-    const ids = codexPlusGatewayEntries().map((entry) => entry.id);
-    const index = ids.indexOf(id);
-    const target = index + offset;
-    if (index < 0 || target < 0 || target >= ids.length) return;
-    [ids[index], ids[target]] = [ids[target], ids[index]];
-    await codexPlusGatewayMutate("reorder_gateway_providers", { ids }, { busy: "reorder", success: "顺序已更新（排在前面的先用）。" });
   }
 
   async function codexPlusGatewayReplaceKey(entry, keyId) {
@@ -16283,19 +17891,20 @@ ${key} = ${value}`]);
     renderCodexPlusProviderPage();
   }
 
-  /** 让 Codex 经网关接入：与管理器「连接与供应商 → 经网关」同一条命令，沿用上次的接入设置。 */
-  async function codexPlusGatewayConnect() {
+  /** 让 Codex 经共享供应商接入：与管理器「连接与供应商」的「共享」分页同一条命令，沿用上次的接入设置；
+   * 传了 `model`（`<供应商 id>/<模型>`）就把默认模型换成它。 */
+  async function codexPlusGatewayConnect(model = "") {
     const state = codexPlusGatewayPageState;
     const payload = state.payload;
     const previous = payload?.gateway?.bindings?.codex;
-    const draft = codexPlusGatewayModel.draftFromBinding(previous);
+    const draft = { ...codexPlusGatewayModel.draftFromBinding(previous), ...(model ? { model } : {}) };
     const issue = codexPlusGatewayModel.validateDraft(draft, payload);
     if (issue) {
-      codexPlusGatewaySetStatus(`${issue}（请先在供应商池里添加可用的供应商，或在 Codex++「Agent 接入」里调整默认模型）`, "error");
+      codexPlusGatewaySetStatus(`${issue}（请先在共享供应商里添加可用的供应商，或在 Codex++「Agent 接入」里调整默认模型）`, "error");
       return renderCodexPlusProviderPage();
     }
     const binding = { ...codexPlusGatewayModel.bindingFromDraft(draft, previous), enabled: true };
-    const result = await codexPlusGatewayMutate("save_gateway_binding", { agent: "codex", binding, reconnect: true }, { busy: "connect", success: "Codex 已经由网关接入。" });
+    const result = await codexPlusGatewayMutate("save_gateway_binding", { agent: "codex", binding, reconnect: true }, { busy: "connect", success: "Codex 已经经共享供应商接入。" });
     if (result) await codexPlusProviderLoad({ quiet: true });
   }
 
@@ -16324,7 +17933,7 @@ ${key} = ${value}`]);
     state.disconnect = { ...state.disconnect, applying: true };
     renderCodexPlusProviderPage();
     const command = fullSwitch ? "disable_gateway_binding_full_switch" : "disable_gateway_binding";
-    const result = await codexPlusGatewayMutate(command, { agent: "codex", previewToken: preview.previewToken }, { busy: "disconnect", success: "已断开网关，Codex 改回直连。" });
+    const result = await codexPlusGatewayMutate(command, { agent: "codex", previewToken: preview.previewToken }, { busy: "disconnect", success: "已断开本地服务，Codex 改回直连。" });
     state.disconnect = null;
     await codexPlusProviderLoad({ quiet: true });
     if (result && typeof then === "function") await then();
@@ -16341,10 +17950,10 @@ ${key} = ${value}`]);
         <div class="codex-plus-gateway-diff-head"><code>${escapeHtml(file.path)}</code><span>${escapeHtml(codexPlusGatewaySafety.disconnectFileLabel(file.kind))}</span></div>
         <pre>${file.diff ? file.diff.split("\n").map((line) => `<span data-kind="${line.startsWith("+") && !line.startsWith("+++") ? "add" : line.startsWith("-") && !line.startsWith("---") ? "remove" : "context"}">${escapeHtml(line)}\n</span>`).join("") : "文件内容无需修改"}</pre>
       </section>`).join("");
-    return `<div class="codex-plus-gateway-modal" data-codex-plus-ext="builtin-provider" role="dialog" aria-modal="true" aria-label="断开网关并还原">
+    return `<div class="codex-plus-gateway-modal" data-codex-plus-ext="builtin-provider" role="dialog" aria-modal="true" aria-label="断开本地服务并还原">
       <div class="codex-plus-gateway-modal-box">
-        <div class="codex-plus-provider-title">断开网关并还原为直连</div>
-        <div class="codex-plus-provider-help">Codex 会恢复接入网关之前的设置，下面是要改回的内容。</div>
+        <div class="codex-plus-provider-title">断开本地服务并还原为直连</div>
+        <div class="codex-plus-provider-help">Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。</div>
         ${dialog.loading ? '<div class="codex-plus-provider-note">正在检查文件与还原差异…</div>' : ""}
         ${dialog.error ? `<div class="codex-plus-provider-status" data-tone="error">${escapeHtml(dialog.error)}</div>` : ""}
         ${preview?.warnings?.length ? `<ul class="codex-plus-gateway-warnings">${preview.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>` : ""}
@@ -16358,49 +17967,81 @@ ${key} = ${value}`]);
       </div></div>`;
   }
 
-  function renderCodexPlusGatewayModeBar() {
-    const gatewayMode = codexPlusProviderPageState.data?.gatewayMode === true;
-    const busy = Boolean(codexPlusGatewayPageState.busy);
-    const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
-    return gatewayMode
-      ? `<div class="codex-plus-provider-mode-bar" data-codex-gateway-mode="gateway">
-          <span>Codex 正经 Codex++ 网关接入${model ? `，默认模型 ${escapeHtml(model)}` : ""}。已打开的对话下一条请求就生效。</span>
-          <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="disconnect" ${busy ? "disabled" : ""}>断开并还原为直连</button>
-        </div>`
-      : `<div class="codex-plus-provider-mode-bar" data-codex-gateway-mode="direct">
-          <span>Codex 现在是直连，这里的供应商池暂时不起作用。</span>
-          <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="connect" ${busy ? "disabled" : ""}>${codexPlusGatewayPageState.busy === "connect" ? "正在接入…" : "让 Codex 经网关接入"}</button>
-        </div>`;
+  /**
+   * 供应商列表页标题行的连接方式（和管理器同一个「聚合 / 直连」切换）。aggregate 是列表看的模式，gatewayMode 是 Codex 实际的连接方式。
+   * 和管理器一样：点「直连」只把列表换成直连视图，点某家「使用」才真的切过去（自动断开本地服务）；
+   * 点「聚合」时已经经本地服务就只换视图，没接入就接入。
+   */
+  function renderCodexPlusProviderModeSwitch(aggregate, gatewayMode = aggregate) {
+    const busy = Boolean(codexPlusGatewayPageState.busy || codexPlusProviderPageState.busy);
+    const canSwitch = codexPlusProviderPageState.settings?.relayProfilesEnabled !== false;
+    const button = (mode, label, title, active, enabled) => `<button type="button" role="radio" aria-checked="${active}" aria-selected="${active}" data-codex-gateway-action="mode-${mode}" title="${escapeHtml(title)}" ${active || busy || !enabled ? "disabled" : ""}>${escapeHtml(label)}</button>`;
+    return `<div class="codex-plus-provider-tabs codex-plus-provider-mode-switch">
+      <div class="codex-plus-provider-tab-group" role="radiogroup" aria-label="Codex 的连接方式">
+        ${button("aggregate", "聚合", canSwitch ? "聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行" : "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换", aggregate, canSwitch)}
+        ${button("direct", "直连", gatewayMode ? "查看直连供应商列表，点任一家「使用」即可直接切换过去" : "直连：Codex 直接连一家供应商，关掉 Codex++ 也能用（需协议转换的除外）；换供应商点「使用」", !aggregate, true)}
+      </div>
+    </div>`;
   }
 
-  function renderCodexPlusGatewayList() {
-    const state = codexPlusGatewayPageState;
-    const entries = codexPlusGatewayEntries();
-    const gatewayMode = codexPlusProviderPageState.data?.gatewayMode === true;
-    // 当前 Codex 绑定的模型（格式 "providerId/model"），用来标出活跃供应商。
-    const activeModel = state.payload?.gateway?.bindings?.codex?.model || "";
-    const activeProviderId = gatewayMode && activeModel.includes("/") ? activeModel.split("/")[0] : "";
-    const rows = entries.map((entry, index) => {
-      const selected = entry.id === state.selectedId && !state.isNew;
-      const enabled = entry.enabled !== false;
-      const isActive = gatewayMode && entry.id === activeProviderId;
-      const tag = entry.account ? (entry.plan || "账号") : String(entry.source || "").startsWith("extension:") ? "拓展" : String(entry.source || "").startsWith("native:") ? "原生登录" : ({ responses: "Responses", chatCompletions: "Chat", anthropicMessages: "Anthropic" }[entry.protocol] || entry.protocol);
-      return `<div class="codex-plus-provider-item" role="listitem" data-selected="${selected}" data-disabled="${!enabled}" data-codex-gateway-select="${escapeHtml(entry.id)}">
-        <div class="codex-plus-provider-item-main">
-          <div class="codex-plus-provider-item-name">${isActive ? '<span class="codex-plus-provider-item-dot" aria-hidden="true"></span>' : ""}${escapeHtml(entry.name || entry.id)}</div>
-          <div class="codex-plus-provider-item-meta"><span class="codex-plus-provider-badge">${escapeHtml(tag)}</span><span class="codex-plus-provider-badge">${entry.models?.length || 0} 个模型</span>${!enabled ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : isActive ? '<span class="codex-plus-provider-badge" data-tone="active">使用中</span>' : ""}</div>
-        </div>
-        <div class="codex-plus-provider-item-actions">
-          <button type="button" title="上移" aria-label="上移" data-codex-gateway-move="-1" data-id="${escapeHtml(entry.id)}" ${index === 0 ? "disabled" : ""}>↑</button>
-          <button type="button" title="下移" aria-label="下移" data-codex-gateway-move="1" data-id="${escapeHtml(entry.id)}" ${index === entries.length - 1 ? "disabled" : ""}>↓</button>
-        </div>
-      </div>`;
-    }).join("");
-    const draftRow = state.isNew
-      ? `<div class="codex-plus-provider-item" role="listitem" data-selected="true"><div class="codex-plus-provider-item-main"><div class="codex-plus-provider-item-name">${escapeHtml(state.draft?.name || "新供应商")}</div><div class="codex-plus-provider-item-meta"><span class="codex-plus-provider-badge" data-tone="new">未保存</span></div></div></div>`
-      : "";
-    return `<div class="codex-plus-provider-list" role="list" aria-label="网关供应商池">${rows}${draftRow}${rows || draftRow ? "" : '<div class="codex-plus-provider-help">供应商池是空的。</div>'}</div>`;
+  /** 当前连接方式的一句说明（供应商列表页的副标题）。 */
+  function codexPlusProviderModeHint(gatewayMode) {
+    const connecting = codexPlusGatewayPageState.busy === "connect" || codexPlusGatewayPageState.busy === "disconnect";
+    return connecting
+      ? "正在切换…"
+      : gatewayMode
+        ? "打开的供应商合在一起给 Codex 用，模型都列进模型选择器。需要 Codex++ 在后台运行。"
+        : "Codex 直接连一家，关掉 Codex++ 也能用（需协议转换的除外）；换一家点「使用」。";
   }
+
+  /** 当前连接方式的一句说明；聚合时上面再放「默认模型」。 */
+  function renderCodexPlusProviderModeInfo(gatewayMode) {
+    const busy = Boolean(codexPlusGatewayPageState.busy || codexPlusProviderPageState.busy);
+    const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
+    const hint = codexPlusProviderModeHint(gatewayMode);
+    return `<div class="codex-plus-provider-mode-info">
+      ${gatewayMode && codexPlusGatewayPageState.payload ? renderCodexPlusGatewayDefaultModel(model, busy) : ""}
+      <div class="codex-plus-provider-help">${escapeHtml(hint)}</div>
+    </div>`;
+  }
+
+  /**
+   * 聚合时的「默认模型」：和管理器顶部同一份候选（打开、没排除的供应商的模型 + 模型组），选了就改 Codex 绑定的默认模型。
+   * 候选跟列表一致：不勾「显示其他 Agent 的供应商」时不列别的 Agent 的供应商的模型；已选的模型能不能用仍按真实排除名单判断。
+   */
+  function renderCodexPlusGatewayDefaultModel(model, busy) {
+    const payload = codexPlusGatewayPageState.payload;
+    const exclude = payload?.gateway?.bindings?.codex?.poolExclude || [];
+    const visible = new Set(codexPlusGatewayVisibleEntries().map((entry) => entry.id));
+    const hidden = codexPlusGatewayEntries().filter((entry) => !visible.has(entry.id)).map((entry) => entry.id);
+    const models = codexPlusGatewayModel.agentModels(payload, [...exclude, ...hidden]);
+    const options = [
+      ...(model ? [] : [["", "选择默认模型"]]),
+      // 「供应商 id/模型」这种带前缀的写法不在候选里，但能路由就照常显示。
+      ...(model && !models.some((item) => item.toLowerCase() === model.toLowerCase())
+        ? [[model, codexPlusGatewayModel.modelRoutable(payload, model, exclude) ? model : `${model}（不可用）`]]
+        : []),
+      ...models.map((item) => [item, item]),
+    ];
+    if (!options.length || (!model && !models.length)) return "";
+    const current = models.find((item) => item.toLowerCase() === model.toLowerCase()) || model;
+    return `<div class="codex-plus-provider-default-model"><span>默认模型</span>${codexPlusProviderMenu("default-model", current, options, "Codex 默认模型", busy ? "disabled" : "")}</div>`;
+  }
+
+  /** 浏览器登录、能在 Codex 里直接加账号的种类；Copilot（验证码）和各订阅（要先选登录方式）去管理器加。 */
+
+  /** 额度的一句话：每个窗口「5 小时 32%」，用逗号分开。 */
+  function codexPlusGatewayQuotaText(quota) {
+    const windows = quota?.windows || [];
+    return windows.map((window) => {
+      const minutes = window.windowMinutes;
+      const name = minutes === 300 ? "5 小时" : minutes === 10080 ? "每周" : minutes ? `${Math.round(minutes / 60)} 小时` : "本期";
+      return `${name}已用 ${Math.round(Number(window.usedPercent) || 0)}%`;
+    }).join("，");
+  }
+
+  /** 一家里的多个账号 / 多个 Key：分配方式、逐个停用、移除和「添加账号」。账号只有一个、Key 不到两个时不显示。 */
+
 
   function renderCodexPlusGatewayDetail() {
     const state = codexPlusGatewayPageState;
@@ -16411,15 +18052,19 @@ ${key} = ${value}`]);
     const enabled = entry ? entry.enabled !== false : true;
     const header = `<div class="codex-plus-provider-detail-header">
       <div><div class="codex-plus-provider-title">${escapeHtml(state.isNew ? (state.draft?.name || "新供应商") : entry.name)}</div>
-        <div class="codex-plus-provider-subtitle">网关供应商${entry && !enabled ? " · 已停用" : ""}${state.dirty ? " · 有未保存的修改" : ""}</div></div>
+        <div class="codex-plus-provider-subtitle">共享供应商${entry && !enabled ? " · 已停用" : ""}${state.dirty ? " · 有未保存的修改" : ""}</div></div>
       <div class="codex-plus-provider-actions">
         ${entry ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="toggle" ${busy ? "disabled" : ""}>${enabled ? "停用" : "启用"}</button>` : ""}
         ${editable ? `<button type="button" class="codex-plus-action-button" data-primary="true" data-codex-gateway-action="save" ${busy || !state.dirty ? "disabled" : ""}>${state.busy === "save" ? "保存中…" : "保存"}</button>` : ""}
         ${entry ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="test" ${busy ? "disabled" : ""}>${state.busy === "test" ? "测试中…" : "测试"}</button>` : ""}
         ${state.isNew ? '<button type="button" class="codex-plus-action-button" data-codex-gateway-action="cancel-new">取消</button>' : ""}
       </div></div>`;
+    // 结果提示贴在标题行下面（和直连供应商的详情一样），不再只在底部状态栏的小字里。
+    const statusBanner = state.status
+      ? `<div class="codex-plus-provider-banner" data-tone="${escapeHtml(state.statusTone || "info")}" role="${state.statusTone === "error" ? "alert" : "status"}">${escapeHtml(state.status)}</div>`
+      : "";
     // 删除放到页面底部的「危险操作」卡片，与直连页一致。
-    const dangerCard = entry ? codexPlusProviderCard("危险操作", codexPlusProviderActionLine("从供应商池删除", "它的 Key 和模型配置会一起删掉；只想暂时不用可以点右上角「停用」。",
+    const dangerCard = entry ? codexPlusProviderCard("危险操作", codexPlusProviderActionLine("从共享供应商删除", "它的 Key 和模型配置会一起删掉；只想暂时不用可以点右上角「停用」。",
       `<button type="button" class="codex-plus-action-button" data-danger="true" data-codex-gateway-action="delete" ${busy ? "disabled" : ""}>删除</button>`)) : "";
     // 与直连页同一套卡片：小节标题 + 圆角卡片，卡片里一行一项（左标题右控件）。
     const testRow = entry
@@ -16429,12 +18074,12 @@ ${key} = ${value}`]);
     const managerRow = (title, help) => codexPlusProviderCard("更多设置", codexPlusProviderActionLine(title, help,
       '<button type="button" class="codex-plus-action-button" data-codex-gateway-action="open-manager">在 Codex++ 中打开</button>'));
     if (!editable) {
-      return `${header}
+      return `${header}${statusBanner}
         ${codexPlusProviderCard("模型", [
           codexPlusProviderActionLine("模型列表", (entry.models || []).join("、") || "（无）", ""),
           testRow,
         ].join(""), entry.account
-          ? "登录得到的账号（订阅额度、Token 刷新都由网关维护），在 Codex 里只能启停、排序和测试。"
+          ? "登录得到的账号（订阅额度、Token 刷新都由本地服务维护）；模型列表在 Codex++ 管理器里改。"
           : "这一项由 Codex 原生登录或拓展提供，在 Codex 里只能启停、排序和测试。")}
         ${managerRow("账号与订阅", "登录、额度和刷新在 Codex++ 管理器里管理。")}
         ${dangerCard}`;
@@ -16447,7 +18092,7 @@ ${key} = ${value}`]);
     const fetched = state.fetchedModels.length
       ? `上游有 ${state.fetchedModels.length} 个模型：${escapeHtml(state.fetchedModels.slice(0, 12).join("、"))}${state.fetchedModels.length > 12 ? "…" : ""} <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="fill-models">全部填入</button>`
       : "";
-    return `${header}
+    return `${header}${statusBanner}
       ${codexPlusProviderCard("连接", [
         codexPlusProviderLine("名称", `<input type="text" class="codex-plus-provider-input" data-codex-gateway-field="name" value="${escapeHtml(draft.name)}">`),
         codexPlusProviderActionLine("协议", "", codexPlusProviderMenu("gw-protocol", draft.protocol, codexPlusProviderProtocolOptions, "协议")),
@@ -16470,31 +18115,13 @@ ${key} = ${value}`]);
       ${dangerCard}`;
   }
 
-  function renderCodexPlusGatewayPane() {
-    const state = codexPlusGatewayPageState;
-    if (!state.payload) {
-      return `<div class="codex-plus-provider-empty">${state.busy === "load" ? "正在读取网关供应商池…" : escapeHtml(state.status || "还没有读取网关供应商池")}
-        <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="reload">重试</button></div>`;
-    }
-    return `<div class="codex-plus-provider-layout">
-      <aside class="codex-plus-provider-sidebar">
-        <div class="codex-plus-provider-sidebar-header"><span>供应商池</span>
-          <button type="button" class="codex-plus-action-button" data-codex-gateway-action="new" ${state.busy ? "disabled" : ""}>+ 新建</button></div>
-        ${renderCodexPlusGatewayList()}
-      </aside>
-      <section class="codex-plus-provider-detail">
-        ${renderCodexPlusGatewayModeBar()}
-        ${renderCodexPlusGatewayDetail()}
-      </section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
-  }
-
   async function codexPlusGatewayConfirmDiscard() {
     if (!codexPlusGatewayPageState.dirty) return true;
-    const answer = await codexPlusAsk({ title: "放弃修改？", message: "当前网关供应商有未保存的修改。", options: [{ value: "discard", label: "放弃修改" }] });
+    const answer = await codexPlusAsk({ title: "放弃修改？", message: "当前共享供应商有未保存的修改。", options: [{ value: "discard", label: "放弃修改" }] });
     return Boolean(answer);
   }
 
-  /** 网关页签的输入：只改草稿，不重绘（保持焦点）。 */
+  /** 本地服务页签的输入：只改草稿，不重绘（保持焦点）。 */
   function codexPlusGatewayHandleInput(event) {
     const target = event.target;
     const field = target?.dataset?.codexGatewayField;
@@ -16507,22 +18134,19 @@ ${key} = ${value}`]);
     return true;
   }
 
-  /** 网关页签的点击；处理了返回 true。 */
+  /** 本地服务页签的点击；处理了返回 true。 */
   async function codexPlusGatewayHandleClick(target) {
     const state = codexPlusGatewayPageState;
-    const move = target.closest("[data-codex-gateway-move]");
-    if (move) {
-      if (move.disabled || !(await codexPlusGatewayConfirmDiscard())) return true;
-      await codexPlusGatewayMove(move.dataset.id, Number(move.dataset.codexGatewayMove));
-      return true;
-    }
-    const select = target.closest("[data-codex-gateway-select]");
-    if (select) {
-      const id = select.dataset.codexGatewaySelect;
-      if ((id !== state.selectedId || state.isNew) && (await codexPlusGatewayConfirmDiscard())) {
-        codexPlusGatewaySelect(id);
-        codexPlusGatewaySetStatus("");
-        renderCodexPlusProviderPage();
+    const member = target.closest("[data-codex-gateway-member]");
+    if (member) {
+      const id = member.dataset.codexGatewayMember;
+      const entry = codexPlusGatewayEntries().find((item) => item.id === id);
+      if (!member.disabled && entry) {
+        const used = member.getAttribute("aria-checked") !== "true";
+        await codexPlusGatewayMutate("set_gateway_pool_member", { agents: ["codex"], id, used }, {
+          busy: `member:${id}`,
+          success: used ? `Codex 开始用「${entry.name}」。` : `Codex 不再用「${entry.name}」。`,
+        });
       }
       return true;
     }
@@ -16571,8 +18195,23 @@ ${key} = ${value}`]);
         if (entry && key) await codexPlusGatewayMutate("add_gateway_provider_key", { id: entry.id, key }, { success: "Key 已添加。" });
         break;
       }
+      case "cancel-login": void codexPlusGatewayCall("cancel_gateway_login"); break;
       case "connect": await codexPlusGatewayConnect(); break;
       case "disconnect": await codexPlusGatewayOpenDisconnect(); break;
+      case "mode-aggregate":
+        // 已经经本地服务：只把列表换回聚合视图；还没接入：接入。
+        if (codexPlusProviderPageState.data?.gatewayMode === true) {
+          codexPlusProviderPageState.viewMode = "aggregate";
+          renderCodexPlusProviderPage();
+        } else if (await codexPlusProviderConfirmDiscard()) await codexPlusGatewayConnect();
+        break;
+      case "mode-direct":
+        // 只换成直连视图；点某家「使用」才真的切过去（codexPlusProviderSwitchDirect）。
+        codexPlusProviderPageState.viewMode = "direct";
+        renderCodexPlusProviderPage();
+        break;
+      // 本地账号的名字、用户名、邮箱在管理器里改（和管理器「编辑资料」同一处）。
+      case "edit-local-profile": void postJson("/manager/open", { page: "relay" }); break;
       case "disconnect-cancel":
         state.disconnect = null;
         renderCodexPlusProviderPage();
@@ -16583,6 +18222,15 @@ ${key} = ${value}`]);
     }
     return true;
   }
+
+  /** 下拉的值：local 本地账号、none 不登录、account:<id> ChatGPT 账号、"" 尚未指定（和管理器 nativeAuthSelection 一致）。 */
+
+
+  /** 选了就写：后端一起改原生登录选择和解锁开关（先还原假登录再写真账号），重启 Codex 后生效。 */
+
+  /** 侧栏底部的「Codex 登录身份」：ChatGPT 账号 / 本地账号 / 不登录，和管理器同一个选择。 */
+
+  /** 别处（管理器）改了登录身份：变了才重绘；正在保存或菜单开着时不打断。 */
 
   /** 别处改了池子：没有未保存修改、也没有弹窗时静默刷新。 */
   function codexPlusGatewayPoll() {
@@ -16782,7 +18430,7 @@ ${key} = ${value}`]);
       </div>
     </section>`;
     const scroll = panel.closest(".codex-plus-modal-body")?.scrollTop || 0;
-    panel.innerHTML = `${header}${banner}${main}${phones}${deviceList}${help}`;
+    panel.innerHTML = `${banner}${codexPlusSectionGroupHtml("remote", main)}${codexPlusSectionGroupHtml("devices", phones + deviceList)}${codexPlusSectionGroupHtml("help", help)}`;
     const body = panel.closest(".codex-plus-modal-body");
     if (body) body.scrollTop = scroll;
   }
@@ -16872,6 +18520,16 @@ ${key} = ${value}`]);
     });
   }
 
+  const codexPlusRemoteSectionNav = {
+    title: "远程控制",
+    titleHtml: '远程控制<em class="codex-plus-feature-tag" data-tone="experimental">实验</em>',
+    groups: [
+      { id: "remote", label: "远程控制", icon: "core" },
+      { id: "devices", label: "手机与其它设备", icon: "standalone" },
+      { id: "help", label: "使用说明", icon: "tools" },
+    ],
+  };
+
   function openCodexPlusRemoteControlPage() {
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
@@ -16882,9 +18540,10 @@ ${key} = ${value}`]);
     applyCodexPlusTheme(overlay);
     applyCodexPlusZoom(overlay);
     overlay.innerHTML = `<div class="codex-plus-modal-content" role="region" aria-label="远程控制" data-codex-plus-active-tab="${codexPlusRemoteControlTab}">
-      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-remote-panel="true"></div></div></div>`;
+      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-plus-settings-paged="true" data-codex-remote-panel="true"></div></div></div>`;
     overlay.addEventListener("click", (event) => { void codexPlusRemoteHandleClick(event); });
     document.body.appendChild(overlay);
+    installCodexPlusEmbeddedNav(overlay, codexPlusRemoteSectionNav);
     positionCodexPlusPage(overlay);
     observeCodexPlusPageLayout(overlay);
     document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
@@ -17329,7 +18988,7 @@ ${key} = ${value}`]);
           '<button type="button" class="codex-plus-action-button" data-codex-weixin-action="openManager">在 Codex++ 管理工具里打开更多设置</button>')}
       </div>
     </section>`;
-    return `${header}${banner}${statusSection}${qrSection}${sessionSection}${jiajiaSection}${permissionSection}${moreSection}`;
+    return `${banner}${codexPlusSectionGroupHtml("connection", statusSection + qrSection + moreSection)}${codexPlusSectionGroupHtml("session", sessionSection)}${codexPlusSectionGroupHtml("jiajia", jiajiaSection)}${codexPlusSectionGroupHtml("permission", permissionSection)}`;
   }
 
   /** 正在编辑输入框或开着菜单时不重绘（会丢输入、收掉菜单），等编辑完再补画。 */
@@ -17457,6 +19116,16 @@ ${key} = ${value}`]);
     }).catch(() => {});
   }
 
+  const codexPlusWeixinSectionNav = {
+    title: "微信连接",
+    groups: [
+      { id: "connection", label: "连接", icon: "core" },
+      { id: "session", label: "对话", icon: "chat" },
+      { id: "jiajia", label: "加加", icon: "pet" },
+      { id: "permission", label: "权限", icon: "feature-lab" },
+    ],
+  };
+
   function openCodexPlusWeixinConnectPage() {
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
@@ -17467,7 +19136,7 @@ ${key} = ${value}`]);
     applyCodexPlusTheme(overlay);
     applyCodexPlusZoom(overlay);
     overlay.innerHTML = `<div class="codex-plus-modal-content" role="region" aria-label="微信连接" data-codex-plus-active-tab="${codexPlusWeixinConnectTab}">
-      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-weixin-panel="true"></div></div></div>`;
+      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-plus-settings-paged="true" data-codex-weixin-panel="true"></div></div></div>`;
     overlay.addEventListener("click", (event) => { void codexPlusWeixinHandleClick(event); });
     overlay.addEventListener("change", codexPlusWeixinHandleChange);
     // 输入框失焦后补画轮询期间攒下的变化（没改内容时不会有 change）。
@@ -17476,6 +19145,7 @@ ${key} = ${value}`]);
       if (panel && codexPlusWeixinPageState.renderPending && !codexPlusWeixinEditing(panel)) renderCodexPlusWeixinPage();
     }, 0));
     document.body.appendChild(overlay);
+    installCodexPlusEmbeddedNav(overlay, codexPlusWeixinSectionNav);
     positionCodexPlusPage(overlay);
     observeCodexPlusPageLayout(overlay);
     document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {

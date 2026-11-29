@@ -1,0 +1,86 @@
+import { useEffect, useState } from "react";
+import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
+import { AgentRow } from "./GatewayAgents";
+import { ProvidersView } from "./GatewayProviders";
+import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
+import { makeRun, type Notify } from "./gateway-ui";
+import type { GatewayAgentId } from "./gateway-model";
+import { bindingFromDraft, draftFromBinding, groupModelId, maskAccountName, validateDraft } from "./gateway-model";
+import { t } from "./i18n";
+
+/** Read the same pool as the local service. Each Agent controls only its own binding. */
+export function AgentProviders({ agent, notify, listedIds, showConnection = true }: {
+  agent: GatewayAgentId;
+  notify: Notify;
+  listedIds?: ReadonlySet<string>;
+  showConnection?: boolean;
+}) {
+  const payload = useGatewayPayload(10000);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [tab, setTab] = useState<"providers" | "groups">("providers");
+  const [expanded, setExpanded] = useState(false);
+  const run = makeRun(setBusy, publishGatewayPayload, notify);
+  const client = payload?.agents.find((item) => item.agent === agent);
+  const code = agent === "claude";
+  const connected = client?.enabled === true;
+  const [direct, setDirect] = useState(false);
+  useEffect(() => { setDirect(code && client !== undefined && !connected); }, [code, client?.agent, connected]);
+  const [pendingProvider, setPendingProvider] = useState<string | null>(null);
+  const useDirect = (id: string, previewToken?: string) =>
+    run("direct:" + id, "use_claude_code_pool_provider", { id, previewToken }, t("Claude Code 直连"));
+  const pickDirect = (id: string) => {
+    if (connected || client?.requiresDisconnectPreview) setPendingProvider(id);
+    else void useDirect(id);
+  };
+  const selectGroup = async (id: string) => {
+    const previous = payload?.gateway.bindings[agent];
+    const next = { ...draftFromBinding(previous), model: groupModelId(id) };
+    const issue = validateDraft(next, payload, connected ? previous?.model : undefined, null);
+    if (issue) { await notify(t("还不能接入"), t(issue), "warning"); return; }
+    await run("group:" + id, "save_gateway_binding", { agent, binding: bindingFromDraft(next, previous) }, t("保存本地服务绑定"), connected);
+  };
+  return (
+    <div className="cx-page gw-page" data-provider-agent={agent}>
+      {showConnection && client ? (
+        <div className="gw-card">
+          <AgentRow agent={client} busy={busy} expanded={expanded} notify={notify}
+            onManage={() => setExpanded(false)} onToggleExpand={() => setExpanded(!expanded)} payload={payload} run={run} />
+        </div>
+      ) : null}
+      {code && client ? (
+        <div className="mg-segmented cx-connection-switch" role="radiogroup" aria-label={t("连接方式")}>
+          <button type="button" role="radio" aria-checked={!direct} data-active={!direct} onClick={() => setDirect(false)}>{t("聚合")}</button>
+          <button type="button" role="radio" aria-checked={direct} data-active={direct} onClick={() => setDirect(true)}>{t("直连")}</button>
+        </div>
+      ) : null}
+      {pendingProvider && client ? <AgentDisconnectDialog agent={client} busy={busy !== null}
+        onApply={(token) => useDirect(pendingProvider, token)} onClose={() => setPendingProvider(null)} /> : null}
+      {payload && !direct ? <nav role="tablist" aria-label={t("供应商")} className="tp-tabs cx-pills">
+        {(["providers", "groups"] as const).map((id) => <button key={id} role="tab" type="button" aria-selected={tab === id}
+          className={tab === id ? "active" : ""} onClick={() => setTab(id)}>{id === "providers" ? t("供应商") : t("模型组")}</button>)}
+      </nav> : null}
+      {payload && !direct && tab === "groups" ? (
+        <div className="gw-card">{payload.groups.length ? payload.groups.map((group) => {
+          const selected = connected && payload.gateway.bindings[agent]?.model === groupModelId(group.id);
+          return <div className="cx-row" key={group.id}><strong>{group.name}</strong>
+            <button type="button" disabled={busy !== null || !group.members.length || group.disabled || selected} className="cx-secondary" onClick={() => void selectGroup(group.id)}>
+              {selected ? t("使用中") : connected ? t("设为默认模型") : t("接入并设为默认模型")}
+            </button></div>;
+        }) : <p>{t("还没有模型组")}</p>}</div>
+      ) : payload && direct ? (
+        <div className="gw-card gw-pool-card">{payload.pool.map((entry) => {
+          const supported = entry.protocol === "anthropicMessages" && !entry.account && entry.enabled !== false && Boolean(entry.baseUrl.trim()) && !entry.baseUrl.trim().endsWith("#");
+          const current = client?.directPoolProvider === entry.id;
+          return <div className="cx-row" key={entry.id}>
+            <strong>{maskAccountName(entry.name)}</strong>
+            {supported ? <button type="button" className="cx-secondary" disabled={busy !== null || current} onClick={() => pickDirect(entry.id)}>
+              {current ? t("使用中") : t("使用")}
+            </button> : <span>{t("需 Codex++ 本地服务")}</span>}
+          </div>;
+        })}</div>
+      ) : payload ? (
+        <ProvidersView agentScope={agent} listedIds={listedIds} busy={busy} notify={notify} payload={payload} run={run} />
+      ) : <p role="status">{t("正在读取供应商")}</p>}
+    </div>
+  );
+}

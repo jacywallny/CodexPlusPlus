@@ -37,6 +37,7 @@ import {
   quotaSupported,
   subscriptionBlockReason,
   maskAccountText,
+  agentName,
   type GatewayAgentId,
   type GatewayPayload,
   type GatewayPoolEntry,
@@ -112,11 +113,15 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 供应商池上次用的视图（切页再回来保持）。 */
 
 export function ProvidersView({
+  agentScope,
+  listedIds,
   payload,
   busy,
   run,
   notify,
 }: {
+  agentScope?: GatewayAgentId;
+  listedIds?: ReadonlySet<string>;
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
@@ -157,13 +162,14 @@ export function ProvidersView({
   const needle = query.trim().toLowerCase();
   const ordered = order ? order.map((id) => pool.find((entry) => entry.id === id)).filter((entry): entry is GatewayPoolEntry => Boolean(entry)) : pool;
   // 开启 / 关闭两组只是展示上的分组，不改池里的调度顺序（搜索也匹配地址和模型）。
-  const { active: onList, inactive: offList } = providerPoolSections(ordered, query);
+  const { active: onList, inactive: offList } = providerPoolSections(listedIds ? ordered.filter((entry) => listedIds.has(entry.id)) : ordered, query);
   const visible = ordered.filter((entry) => onList.includes(entry) || offList.includes(entry));
   // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。从别的页跳到某家时先展开，免得它正好藏在折叠里。
   const [offOpen, setOffOpen] = useState(Boolean(expanded));
   const collapseOff = onList.length > 0 && offList.length > 0 && !needle;
   const renderRow = (entry: GatewayPoolEntry) => (
     <PoolRow
+      agentScope={agentScope}
       busy={busy}
       dragging={dragging === entry.id}
       entry={entry}
@@ -584,6 +590,7 @@ export function ProviderAdder({
 }
 
 function PoolRow({
+  agentScope,
   entry,
   payload,
   busy,
@@ -595,6 +602,7 @@ function PoolRow({
   onRelogin,
   loggingIn,
 }: {
+  agentScope?: GatewayAgentId;
   entry: GatewayPoolEntry;
   payload: GatewayPayload | null;
   busy: string | null;
@@ -608,6 +616,7 @@ function PoolRow({
   loggingIn: boolean;
 }) {
   const enabled = providerEnabled(entry);
+  const included = !agentScope || !(payload?.gateway.bindings[agentScope]?.poolExclude ?? []).includes(entry.id);
   // 拖动中跟手移动，松手时 200ms 滑到新位置；拖着的那一行本身不加过渡，免得跟不上指针。
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: entry.id });
   const status = memberStatus(payload, entry.id);
@@ -749,9 +758,9 @@ function PoolRow({
           )}
           <Switch
             pending={busy !== null}
-            label={tf("{0} 参与调度", [maskAccountName(entry.name)])}
-            on={enabled}
-            onToggle={() => void run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: !enabled }, t("切换供应商"), true)}
+            label={agentScope ? tf("给 {0} 使用", [agentName(agentScope)]) : tf("{0} 参与调度", [maskAccountName(entry.name)])}
+            on={agentScope ? included : enabled}
+            onToggle={agentScope ? () => void run("member:" + entry.id, "set_gateway_pool_member", { agents: [agentScope], id: entry.id, used: !included }, t("保存供应商开关"), true) : () => void run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: !enabled }, t("切换供应商"), true)}
           />
         </span>
         <button aria-expanded={expanded} aria-label={t("详情")} className="gw-chevron" data-open={expanded} onClick={onToggleExpand} type="button">

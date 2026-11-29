@@ -36,16 +36,10 @@ export const TOUR_STEPS: TourStep[] = [
     body: "任意 Agent 经 Codex++ 接入任意供应商：一个 Agent 可以同时用多家，按模型路由、出错自动换下一家。总览里一屏看全谁在用、走哪家。",
   },
   {
-    id: "providers",
-    target: "nav-gatewayProviders",
-    title: "第一步：添加供应商",
-    body: "把 API Key 或 ChatGPT、Copilot 等订阅加进供应商池，所有 Agent 共用这一个池子。",
-  },
-  {
     id: "agents-connect",
-    target: "nav-gateway",
-    title: "第二步：接入 Agent",
-    body: "给 Agent 选一个默认模型、打开接入开关；供应商池里的模型就会出现在它自己的模型列表里。",
+    target: "local-service",
+    title: "本地服务",
+    body: "在各 Agent 的供应商页维护连接。在本地服务中查看接入状态、配置路由和模型组。",
   },
   {
     id: "agents",

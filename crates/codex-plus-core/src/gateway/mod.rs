@@ -30,6 +30,7 @@ pub mod activity;
 pub mod anthropic_inbound;
 pub mod anthropic_outbound;
 pub mod apply;
+pub mod claude_direct;
 pub mod balance;
 pub mod chat_inbound;
 pub mod chat_outbound;

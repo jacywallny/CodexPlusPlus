@@ -58,7 +58,7 @@ test("Computer Use 放在设置模式的 Beta 分组，不再出现在每个 Age
   assert.match(globalNavigation, /"computerUse"/);
   // 推荐内容并进了首页（侧栏第一项），「工具」组从 Computer Use 开始；网关自己一组。
   assert.match(globalNavigation, /const toolNavigationRoutes: Route\[\] = \["computerUse", "agentCollaboration",/);
-  assert.match(globalNavigation, /const gatewayNavigationRoutes: Route\[\] = \["hub", "gatewayProviders", "gateway", "gatewayRouting",/);
+  assert.match(globalNavigation, /const gatewayNavigationRoutes: Route\[\] = \["gateway", "gatewayRouting"\]/);
   const entries = text.slice(text.indexOf("function settingsNavEntries"), text.indexOf("const settingsModeRoutes"));
   assert.match(entries, /\{ key: "computerUse", label: "Computer Use", icon: MousePointerClick, route: "computerUse", group: "beta"/);
   assert.match(entries, /entries\.filter\(\(entry\) => routeVisible\(focus, entry\.route\)/);
@@ -77,16 +77,15 @@ test("标题：设置模式用分类名，Agent 自己的页面和其余页面�
 
 test("只用增强功能：隐藏供应商页面，配置保存成功后才提交模式", () => {
   const helpers = text.slice(text.indexOf("const multiAgentRoutes"), text.indexOf("function agentFocusDescription"));
-  assert.match(helpers, /const providerRoutes = new Set<Route>\(\["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch"\]\);/);
+  assert.match(helpers, /const providerRoutes = new Set<Route>\(\["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders"\]\);/);
   assert.match(helpers, /providersHidden\(focus\) && providerRoutes\.has\(routeId\)/);
   // 侧栏、页签、命令面板都按同一条规则过滤。
   // 聚合网关整组按模式过滤，一项都不剩时连标题一起隐藏。
-  assert.match(functionSource("AppSidebar"), /const shownGateway = gatewayEntries\.filter\(\(item\) => routeVisible\(focus, item\.route\)\);/);
-  assert.match(functionSource("AppSidebar"), /\{shownGateway\.length \? \(/);
+  assert.match(functionSource("AppSidebar"), /const shownGeneral = general\.filter\(\(item\) => routeVisible\(focus, item\.route\)\);/);
   assert.match(functionSource("AppSidebar"), /\.flatMap\(\(entry\) => visibleRoutes\(focus, entry\.routes\)\)/);
   assert.match(text, /if \(!item \|\| !routeVisible\(agentFocus, routeId\)\) return null;/);
   // 启动默认停在网关总览：模式不让看就回落脚页。
-  assert.match(text, /if \(!routeVisible\(agentFocus, route\)\) void navigate\(agentHomeRoute\[activeTool\] \?\? "overview"\);/);
+  assert.match(text, /if \(!routeVisible\(agentFocus, route\)\) void navigate\(agentRoutes\(activeTool\)\.find\(\(item\) => routeVisible\(agentFocus, item\)\) \?\? "home"\);/);
   assert.match(text, /closeAgentFocus = \(mode: FocusMode\) => commitAgentFocusSelection\(mode,/);
   assert.match(text, /normalizeSettings\(\{ \.\.\.latest\.settings, relayProfilesEnabled: false \}\)/);
   assert.match(text, /rebaseSettingsEdits\(normalizeSettings\(current\), previous, saved\)/);

@@ -413,7 +413,7 @@
           '<button type="button" class="codex-plus-action-button" data-codex-weixin-action="openManager">在 Codex++ 管理工具里打开更多设置</button>')}
       </div>
     </section>`;
-    return `${header}${banner}${statusSection}${qrSection}${sessionSection}${jiajiaSection}${permissionSection}${moreSection}`;
+    return `${banner}${codexPlusSectionGroupHtml("connection", statusSection + qrSection + moreSection)}${codexPlusSectionGroupHtml("session", sessionSection)}${codexPlusSectionGroupHtml("jiajia", jiajiaSection)}${codexPlusSectionGroupHtml("permission", permissionSection)}`;
   }
 
   /** 正在编辑输入框或开着菜单时不重绘（会丢输入、收掉菜单），等编辑完再补画。 */
@@ -541,6 +541,16 @@
     }).catch(() => {});
   }
 
+  const codexPlusWeixinSectionNav = {
+    title: "微信连接",
+    groups: [
+      { id: "connection", label: "连接", icon: "core" },
+      { id: "session", label: "对话", icon: "chat" },
+      { id: "jiajia", label: "加加", icon: "pet" },
+      { id: "permission", label: "权限", icon: "feature-lab" },
+    ],
+  };
+
   function openCodexPlusWeixinConnectPage() {
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
@@ -551,7 +561,7 @@
     applyCodexPlusTheme(overlay);
     applyCodexPlusZoom(overlay);
     overlay.innerHTML = `<div class="codex-plus-modal-content" role="region" aria-label="微信连接" data-codex-plus-active-tab="${codexPlusWeixinConnectTab}">
-      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-weixin-panel="true"></div></div></div>`;
+      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-plus-settings-paged="true" data-codex-weixin-panel="true"></div></div></div>`;
     overlay.addEventListener("click", (event) => { void codexPlusWeixinHandleClick(event); });
     overlay.addEventListener("change", codexPlusWeixinHandleChange);
     // 输入框失焦后补画轮询期间攒下的变化（没改内容时不会有 change）。
@@ -560,6 +570,7 @@
       if (panel && codexPlusWeixinPageState.renderPending && !codexPlusWeixinEditing(panel)) renderCodexPlusWeixinPage();
     }, 0));
     document.body.appendChild(overlay);
+    installCodexPlusEmbeddedNav(overlay, codexPlusWeixinSectionNav);
     positionCodexPlusPage(overlay);
     observeCodexPlusPageLayout(overlay);
     document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {

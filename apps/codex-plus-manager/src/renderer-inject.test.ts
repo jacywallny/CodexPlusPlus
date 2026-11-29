@@ -1048,7 +1048,7 @@ describe("renderer injection header compatibility", () => {
     assert.match(renderer, /id: codexPlusRailSponsorId, label: "推荐内容"/);
     assert.match(renderer, /\.filter\(\(spec\) => codexPlusPromotionsEnabled \|\| spec\.id !== codexPlusRailSponsorId\)/);
     // 三个入口都要参与选中态映射，否则「推荐内容」亮不起来。
-    assert.match(renderer, /\[codexPlusRailSponsorId, "sponsor"\],/);
+    assert.match(renderer, /\[codexPlusRailSponsorId, \["sponsor"\]\],/);
     assert.match(renderer, /if \(tab === codexPlusSponsorTab\) return "sponsor";/);
 
     // 弹窗里的 tab 条已随入口外移删除，不该再有残留。

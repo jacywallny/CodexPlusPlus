@@ -98,31 +98,18 @@ function harness() {
   };
 }
 
-test("拓展管理只向 Codex 和 Claude 开放，保留原本 Codex 主归属", () => {
+test("Codex 和 Claude Desktop 分别打开自己的拓展页", () => {
   const h = harness();
-  const page = h.routes.find((route) => route.id === "userScripts");
-  assert.ok(page);
-  assert.equal(page.tool, "codex");
-  assert.deepEqual(Array.from(page.tools!), ["codex", "claude"]);
-  assert.deepEqual(Array.from(h.routes).filter((route) => route.tools).map((route) => route.id), ["userScripts"]);
-  for (const tool of ["codex", "claude"]) assert.equal(pageVisibleForTool(page, tool), true);
-  for (const tool of ["grok", "opencode", "unknown"]) assert.equal(pageVisibleForTool(page, tool), false);
-  assert.equal(pageVisibleForTool(h.routes.find((route) => route.id === "enhance"), "claude"), false);
-});
-
-test("万物皆拓展是独立入口，不随侧栏当前 Agent 显隐；宿主在页内切换，和侧栏不联动", () => {
-  // 「万物皆拓展」是侧栏第一个入口，无论侧栏选的是哪个 Agent 都在，点了都去同一页。
-  const extensions = (sidebar: Element) => elements(sidebar).find((node) => node.props["data-nav"] === "extensions");
-  for (const activeTool of ["codex", "claude", "grok", "opencode"]) {
-    const h = harness();
-    const entry = extensions(h.sidebar(activeTool));
-    assert.ok(entry, activeTool);
-    entry.props.onClick();
-    assert.deepEqual(h.navigations, ["userScripts"]);
+  for (const [id, owner] of [["userScripts", "codex"], ["claudeExtensions", "claude-desktop"]]) {
+    const page = h.routes.find((route) => route.id === id);
+    assert.ok(page);
+    for (const agent of ["codex", "claude", "claude-desktop", "grok"]) {
+      assert.equal(pageVisibleForTool(page, agent), agent === owner);
+    }
   }
-  const h = harness();
-  assert.ok(extensions(h.sidebar("claude", "enhance")), "只用增强功能时也保留万物皆拓展");
-  assert.equal(agentVisible("codex", "claude"), false, "原来的只管理 Codex 模式仍不显示 Claude");
+  const entries = elements(h.sidebar("codex"));
+  assert.ok(entries.some((node) => node.props["data-nav"] === "localService"));
+  assert.ok(!entries.some((node) => node.props["data-nav"] === "extensions"));
 });
 
 test("只有显式 tools 限定的入口按宿主过滤，其余全局管理保持原行为", () => {
@@ -252,8 +239,8 @@ function extensionScreenProps(h: ReturnType<typeof extensionHarness>, host: Exte
 }
 
 test("页内宿主切换绑定共享路由并传递当前宿主", () => {
-  // 宿主是页面自己的状态：切宿主不调 switchTool，不改侧栏当前的 Agent。
-  assert.match(text, /<UserScriptsScreen host=\{extensionHost\} focus=\{agentFocus\} onHostChange=\{setExtensionHost\}/);
+  // 宿主由所选 Agent 页面确定。
+  assert.match(text, /<UserScriptsScreen host=\{route === "claudeExtensions" \? "claude" : "codex"\}/);
   assert.doesNotMatch(text, /switchTool\(host, "userScripts"\)/);
   for (const host of ["codex", "claude"] as const) {
     const h = extensionHarness();

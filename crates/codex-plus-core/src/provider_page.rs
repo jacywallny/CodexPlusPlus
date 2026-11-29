@@ -64,6 +64,7 @@ pub const GATEWAY_PAGE_COMMANDS: &[&str] = &[
     "update_gateway_provider",
     "delete_gateway_provider",
     "set_gateway_provider_enabled",
+    "set_gateway_pool_member",
     "reorder_gateway_providers",
     "add_gateway_provider_key",
     "replace_gateway_provider_key",
@@ -88,6 +89,9 @@ const GATEWAY_AGENT_COMMANDS: &[&str] = &[
 pub fn gateway_command_allowed(command: &str, args: &Value) -> Result<(), String> {
     if !GATEWAY_PAGE_COMMANDS.contains(&command) {
         return Err(format!("Codex 页面不支持网关命令 {command}"));
+    }
+    if command == "set_gateway_pool_member" && args.get("agents") != Some(&serde_json::json!(["codex"])) {
+        return Err("Codex 页面只能设置自己的供应商开关".to_string());
     }
     if GATEWAY_AGENT_COMMANDS.contains(&command)
         && args.get("agent").and_then(Value::as_str) != Some(ToolId::Codex.as_str())

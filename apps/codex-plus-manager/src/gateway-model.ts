@@ -220,6 +220,7 @@ export type GatewayDisconnectPreview = {
 };
 
 export type GatewayAgentView = {
+  directPoolProvider?: string | null;
   agent: GatewayAgentId;
   name: string;
   /** 本机 CLI 版本，后台探测完成前为空。 */

@@ -184,7 +184,7 @@
       </div>
     </section>`;
     const scroll = panel.closest(".codex-plus-modal-body")?.scrollTop || 0;
-    panel.innerHTML = `${header}${banner}${main}${phones}${deviceList}${help}`;
+    panel.innerHTML = `${banner}${codexPlusSectionGroupHtml("remote", main)}${codexPlusSectionGroupHtml("devices", phones + deviceList)}${codexPlusSectionGroupHtml("help", help)}`;
     const body = panel.closest(".codex-plus-modal-body");
     if (body) body.scrollTop = scroll;
   }
@@ -274,6 +274,16 @@
     });
   }
 
+  const codexPlusRemoteSectionNav = {
+    title: "远程控制",
+    titleHtml: '远程控制<em class="codex-plus-feature-tag" data-tone="experimental">实验</em>',
+    groups: [
+      { id: "remote", label: "远程控制", icon: "core" },
+      { id: "devices", label: "手机与其它设备", icon: "standalone" },
+      { id: "help", label: "使用说明", icon: "tools" },
+    ],
+  };
+
   function openCodexPlusRemoteControlPage() {
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
@@ -284,9 +294,10 @@
     applyCodexPlusTheme(overlay);
     applyCodexPlusZoom(overlay);
     overlay.innerHTML = `<div class="codex-plus-modal-content" role="region" aria-label="远程控制" data-codex-plus-active-tab="${codexPlusRemoteControlTab}">
-      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-remote-panel="true"></div></div></div>`;
+      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-plus-settings-paged="true" data-codex-remote-panel="true"></div></div></div>`;
     overlay.addEventListener("click", (event) => { void codexPlusRemoteHandleClick(event); });
     document.body.appendChild(overlay);
+    installCodexPlusEmbeddedNav(overlay, codexPlusRemoteSectionNav);
     positionCodexPlusPage(overlay);
     observeCodexPlusPageLayout(overlay);
     document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {

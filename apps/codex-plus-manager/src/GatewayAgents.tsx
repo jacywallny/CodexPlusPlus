@@ -178,7 +178,7 @@ export function AgentConnectDialog({
   );
 }
 
-function AgentRow({
+export function AgentRow({
   agent,
   payload,
   busy,

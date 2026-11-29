@@ -41,7 +41,7 @@ test("路由页：「我的组」和「自动组」两段卡片，卡片上直�
 
 test("侧栏顺序：供应商池 → Agent 接入 → 路由；供应商池只有按供应商的列表（「按模型」矩阵已去掉）", () => {
   const app = read("App.tsx");
-  assert.match(app, /const gatewayNavigationRoutes: Route\[\] = \["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings"\];/);
+  assert.ok(app.includes('const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"]'));
   const providers = read("GatewayProviders.tsx");
   assert.doesNotMatch(providers, /<ModelMatrix\s|t\("按模型"\)/);
   assert.match(providers, /placeholder=\{t\("查找供应商"\)\}/);

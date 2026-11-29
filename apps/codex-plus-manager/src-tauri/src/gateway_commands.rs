@@ -102,6 +102,7 @@ pub struct GatewayAgentView {
     pub version: Option<String>,
     /// 开启网关时改写的配置文件，界面上展示给用户。
     pub config_path: String,
+    pub direct_pool_provider: Option<String>,
     /// 通用 Agent：在 Agent 里怎么切模型、接入后要不要重启等提示。
     pub hint: String,
     pub enabled: bool,
@@ -403,6 +404,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                 name: codex_plus_core::tools::tool_display_name(agent).to_string(),
                 version: agent_version(agent),
                 config_path: agent_config_path(agent),
+                direct_pool_provider: (*agent == ToolId::Claude && !enabled)
+                    .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx)).flatten(),
                 hint: codex_plus_core::gateway::agents::spec(agent.as_str())
                     .map(|spec| spec.hint.to_string())
                     .unwrap_or_default(),
@@ -2038,6 +2041,54 @@ pub fn set_gateway_provider_enabled(
     )
 }
 
+/// 给哪几个 Agent 用某个共享供应商（Claude 的「供应商」页一次管 Claude Desktop 和 Claude Code）。
+/// 只改排除名单，不接入也不断开；接入着的 Agent 重写配置，让模型列表跟上。
+#[tauri::command]
+pub fn set_gateway_pool_member(
+    agents: Vec<String>,
+    id: String,
+    used: bool,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = agents
+        .iter()
+        .map(|agent| parse_agent(agent))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .and_then(|agents| apply::set_pool_member(&GatewayStore::default(), &agents, &id, used));
+    respond(
+        if used { "已打开，新开的会话就能用它的模型。" } else { "已关闭，不再用它的模型。" },
+        "保存供应商开关失败",
+        refresh_agents(result),
+    )
+}
+
+#[tauri::command]
+pub fn use_claude_code_pool_provider(
+    id: String,
+    model: Option<String>,
+    preview_token: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| {
+        let agent = ToolId::Claude;
+        let settings = SettingsStore::default().load()?;
+        let connected = GatewayStore::default()
+            .load()?
+            .binding(&agent)
+            .is_some_and(|binding| binding.enabled);
+        let managed = claude::current_provider_id(&ClaudeContext::default_paths())? == GATEWAY_PROVIDER_ID;
+        let (ctx, settings) = if connected || managed || preview_token.is_some() {
+            validate_disconnect_preview(&agent, preview_token.as_deref())?
+        } else {
+            (context(), settings)
+        };
+        codex_plus_core::gateway::claude_direct::use_pool_provider(&ctx, &settings, &id, model.as_deref())
+    })();
+    respond(
+        "Claude Code 已改为直连这家供应商，不经 Codex++，新开的会话生效。",
+        "切换失败",
+        result,
+    )
+}
+
 /// 调整供应商池顺序。
 #[tauri::command]
 pub fn reorder_gateway_providers(ids: Vec<String>) -> CommandResult<Option<GatewayPayload>> {
@@ -3500,6 +3551,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
             }
+            "set_gateway_pool_member" => to_value(set_gateway_pool_member(arg(&args, "agents")?, arg(&args, "id")?, arg(&args, "used")?)),
             "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),
             "replace_gateway_provider_key" => to_value(replace_gateway_provider_key(

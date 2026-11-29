@@ -510,6 +510,8 @@ pub fn run() {
             gateway_commands::refresh_gateway_quota,
             gateway_commands::sync_gateway_provider_prices,
             gateway_commands::set_gateway_provider_enabled,
+            gateway_commands::use_claude_code_pool_provider,
+            gateway_commands::set_gateway_pool_member,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
             gateway_commands::set_gateway_group_enabled,

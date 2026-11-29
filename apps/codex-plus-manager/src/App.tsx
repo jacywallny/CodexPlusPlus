@@ -1,3 +1,5 @@
+import { buildCodexUnifiedProviders } from "./codex-unified-providers";
+import { gatewayJump } from "./gateway-store";
 import {
   closestCenter,
   DndContext,
@@ -137,6 +139,7 @@ import { ExtensionCard, githubAvatar } from "./ExtensionCard";
 import { CuratedPackagesSection, type BlockedInstall, type CuratedPackage } from "./CuratedPackages";
 import { ExtensionPublishDialog } from "./ExtensionPublishDialog";
 import { MyPublishedPanel } from "./MyPublishedPanel";
+import { AgentProviders } from "./AgentProviders";
 import { AgentIcon, SectionLabel, Switch } from "./gateway-ui";
 import { MAIN_WINDOW_READY_EVENT, parseTrayRequest, TRAY_REQUEST_EVENT, TRAY_RESULT_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -378,7 +381,6 @@ import {
   relayProfileDeleteIssue,
   aggregateStrategyOptions,
   isAggregateRelayProfile,
-  relayProviderView,
   normalizeAggregateRelayProfile,
   aggregateProfileForMode,
   normalizeAggregateConfig,
@@ -405,7 +407,6 @@ import {
   normalizeAnthropicMaxTokens,
   hydrateAggregateRelayProfile,
   normalizeRelayProfile,
-  type ProviderViewKind,
 } from "./relay-profile-editing";
 import { vlmTestTranslation } from "./vlm-test-translation";
 import {
@@ -1502,7 +1503,7 @@ type ToolId = string;
 /** Codex++ 自己的 logo：与应用图标（src-tauri/icons/icon.png）同一张图。 */
 const APP_LOGO_URL = new URL("./assets/codex-plus-logo.png", import.meta.url).href;
 
-type Route = "home" | "overview" | "relay" | "multiLaunch" | "claude" | "claudePatch" | "relayEnvironment" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "pluginMarket" | "recommendations" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "maintenance" | "about" | "settings" | "agentSettings" | "extension";
+type Route = "claudeExtensions" | "claudeProviders" | "claudeDesktopProviders" | "home" | "overview" | "relay" | "multiLaunch" | "claude" | "claudePatch" | "relayEnvironment" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "pluginMarket" | "recommendations" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "maintenance" | "about" | "settings" | "agentSettings" | "extension";
 type Theme = "dark" | "light";
 
 const MANAGER_NAVIGATION_EVENT = "manager-navigation-requested";
@@ -1524,12 +1525,15 @@ const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string
   { id: "overview", get label() { return t("概览"); }, icon: LayoutDashboard },
   // 「Codex 连接」：连接方式（经网关 / 直连）+ 直连供应商 + 高级；原「旧版供应商配置」「旧版代理设置」合成这一页。
   { id: "relay", get label() { return t("连接与供应商"); }, icon: Cable, tool: "codex" },
+  { id: "claudeExtensions", get label() { return t("万物皆拓展"); }, icon: Blocks, tool: "claude-desktop" },
+  { id: "claudeProviders", get label() { return t("供应商"); }, icon: Cable, tool: "claude" },
+  { id: "claudeDesktopProviders", get label() { return t("供应商"); }, icon: Cable, tool: "claude-desktop" },
   { id: "multiLaunch", get label() { return t("多开"); }, icon: Layers3, tool: "codex" },
   // 增强针对的是 Claude Desktop（汉化、Cowork 时限等），名字写明，免得和 Claude Code 命令行的概览混在一起（#2913）。
-  { id: "claude", get label() { return t("Desktop 增强"); }, icon: Languages, tool: "claude" },
+  { id: "claude", get label() { return t("Desktop 增强"); }, icon: Languages, tool: "claude-desktop" },
   // 补丁 Desktop：专门给「改过代码的 Desktop 副本」用（制作/更新/检查/启动增强版副本），
   // 完整功能模式留在「Desktop 增强」页，两页同一个组件按 mode 分渲染。
-  { id: "claudePatch", get label() { return t("补丁 Desktop"); }, icon: PackageOpen, tool: "claude" },
+  { id: "claudePatch", get label() { return t("补丁 Desktop"); }, icon: PackageOpen, tool: "claude-desktop" },
   // 请求日志、会话、MCP、Skills 管理所有 Agent，不属于某一个 Agent。
   { id: "sessions", get label() { return t("会话"); }, icon: MessagesSquare },
   { id: "context", label: "MCP", icon: Network },
@@ -1538,7 +1542,7 @@ const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string
   { id: "enhance", get label() { return t("内置拓展"); }, icon: Hammer, tool: "codex" },
   { id: "dreamSkin", get label() { return t("皮肤管理"); }, icon: Palette, tool: "codex" },
   // Codex / Claude 共用拓展管理入口；tool 保留 codex，让 Codex 下的顶栏继续提供重启。
-  { id: "userScripts", get label() { return t("万物皆拓展"); }, icon: FileCode2, tool: "codex", tools: ["codex", "claude"] },
+  { id: "userScripts", get label() { return t("万物皆拓展"); }, icon: FileCode2, tool: "codex" },
   { id: "pluginMarket", get label() { return t("插件市场"); }, icon: Store, tool: "codex" },
   // 旧入口：并进了首页（拓展深链仍可能用到这条路由）。
   { id: "recommendations", get label() { return t("推荐内容"); }, icon: ExternalLink },
@@ -1576,8 +1580,8 @@ const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string
  */
 const navigationSections: Array<{ id: string; routes: Route[] }> = [
   // 「连接与供应商」紧跟概览：直连模式的老用户每天在这里切供应商，想改用网关也从这里开始。
-  { id: "overview", routes: ["overview", "relay"] },
-  { id: "enhance", routes: ["claude", "claudePatch", "enhance", "dreamSkin", "pluginMarket", "weixin", "remoteControl", "multiLaunch"] },
+  { id: "providers", routes: ["relay", "claudeProviders", "claudeDesktopProviders"] },
+  { id: "enhance", routes: ["claude", "claudePatch", "claudeExtensions", "enhance", "dreamSkin", "pluginMarket", "userScripts", "weixin", "remoteControl", "multiLaunch"] },
   // Codex 设置（含安装维护）在齿轮的设置模式里，不再占 Agent 的页签。
 ];
 const routeTool = (routeId: Route) => routes.find((candidate) => candidate.id === routeId)?.tool;
@@ -1591,12 +1595,12 @@ const lastAgentRoute = new Map<string, Route>();
  * Computer Use 同时接入 Claude Code / Claude Desktop / DSH 等多个客户端，不属于任何一个 Agent，
  * 所以和 Agent 协作一样放在「工具」里，而不是重复出现在每个 Agent 的「扩展」分组里。
  */
-const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "userScripts", "computerUse", "agentCollaboration", "agentCache", "recommendations", "about", "settings"];
+const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "computerUse", "agentCollaboration", "agentCache", "recommendations", "about", "settings"];
 /** 侧栏「网关」分组：任意 Agent 经 Codex++ 接入任意供应商。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
-const gatewayNavigationRoutes: Route[] = ["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings"];
+const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
 /** 侧栏「全局管理」分组：万物皆拓展置顶，其后是用量、会话、MCP、Skills。 */
-const managementNavigationRoutes: Route[] = ["userScripts", "gatewayUsage", "sessions", "context", "skills"];
+const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
 const navAliasRoute: Partial<Record<Route, Route>> = { requestLog: "gatewayUsage" };
 /** 侧栏「工具」分组：服务所有 Agent，但与供应商无关。关于、整体设置放在侧栏底部。 */
@@ -1610,7 +1614,7 @@ const multiAgentRoutes = new Set<Route>(["agentCollaboration", "computerUse"]);
  * 和供应商有关的页面：只用增强功能（供应商交给别的工具）时全部隐藏。
  * 网关一整组、用量与请求日志、旧版供应商配置 / 代理设置，以及按供应商多开。
  */
-const providerRoutes = new Set<Route>(["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch"]);
+const providerRoutes = new Set<Route>(["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders"]);
 /** 当前使用模式下这一页是否显示：侧栏、页签、命令面板都按它过滤，停在隐藏页面上时自动离开。 */
 const routeVisible = (focus: AgentFocus, routeId: Route) =>
   !(singleAgent(focus) && multiAgentRoutes.has(routeId)) && !(providersHidden(focus) && providerRoutes.has(routeId));
@@ -1636,7 +1640,36 @@ const gatewayRouteByTab = { ...Object.fromEntries(Object.entries(gatewayTabByRou
  * Claude Code / Grok 的供应商不再在 Codex++ 里单独配置：要么经网关接入供应商池（「Agent 接入」），
  * 要么不接入、照它自己的配置文件直连。
  */
-const agentHomeRoute: Record<string, Route> = { codex: "overview", claude: "claude", grok: "overview" };
+const agentHomeRoute: Record<string, Route> = {
+  codex: "relay",
+  claude: "claudeProviders",
+  "claude-desktop": "claudeDesktopProviders",
+  grok: "gateway",
+};
+/**
+ * 侧栏 Agent 列表展开：后端 `list_tools` 把 Claude Code 与 Claude Desktop 合在 `claude` 一项下，
+ * 侧栏与导航把它们拆成 `claude`（Claude Code）与 `claude-desktop`（Claude Desktop）两个独立 Agent，
+ * 对应 `gateway.json` 里本来就分开的两份绑定。
+ */
+function expandSidebarTools<T extends { id: string; name: string }>(tools: readonly T[]): T[] {
+  const hasDesktop = tools.some((tool) => tool.id === "claude-desktop");
+  const result: T[] = [];
+  for (const tool of tools) {
+    if (tool.id === "claude") {
+      result.push({ ...tool, name: "Claude Code" });
+      if (!hasDesktop) {
+        result.push({ ...tool, id: "claude-desktop", name: "Claude Desktop" });
+      }
+    } else {
+      result.push(tool);
+    }
+  }
+  return result;
+}
+/**
+ * 侧栏 Agent 列表里不显示的工具。Grok 在 Codex++ 里没有专属的增强页面，只经网关接入，
+ * 在「Agent 接入」里管理；请求日志、MCP 等跨 Agent 的页面照常支持它。
+ */
 /**
  * 侧栏 Agent 列表里不显示的工具。Grok 在 Codex++ 里没有专属的增强页面，只经网关接入，
  * 在「Agent 接入」里管理；请求日志、MCP 等跨 Agent 的页面照常支持它。
@@ -2081,7 +2114,7 @@ export function App() {
   const refreshTools = async (silent = true) => {
     const result = await run(() => call<ToolsResult>("list_tools"));
     if (result) {
-      setToolEntries((result.tools ?? []).filter((tool) => !hiddenSidebarTools.has(tool.id)));
+      setToolEntries(expandSidebarTools(result.tools ?? []).filter((tool) => !hiddenSidebarTools.has(tool.id)));
       setActiveTool(visibleActiveTool(result.activeTool));
       if (!silent) showResultNotice(t("工具列表"), result, { silentSuccess: true });
     }
@@ -3066,7 +3099,7 @@ export function App() {
     if (target === "about") setSettingsFocus("app-settings-update");
     // 旧版代理设置并进了「连接与供应商」页底部的「高级」：旧入口打开那一页并展开「高级」。
     setRelayAdvancedOpen(target === "relayEnvironment");
-    const next: Route = target === "maintenance" ? "agentSettings" : target === "about" ? "settings" : target === "relayEnvironment" ? "relay" : target === "recommendations" ? "home" : target;
+    const next: Route = target === "overview" ? agentEntryRoute(activeTool) : target === "maintenance" ? "agentSettings" : target === "about" ? "settings" : target === "relayEnvironment" ? "relay" : target === "recommendations" ? "home" : target;
     if (!skipDreamSkinDraftGuard && route === "dreamSkin" && next !== "dreamSkin" && dreamSkinDraftDirty) {
       runAfterDreamSkinDraftGuard(() => void navigate(next, true));
       return;
@@ -5135,7 +5168,7 @@ export function App() {
   const onCodexPage = (routeTool(route) === "codex" && (route !== "userScripts" || extensionHost === "codex")) || (route === "overview" && activeTool === "codex");
   const activeToolName = toolEntries.find((entry) => entry.id === activeTool)?.name ?? t("当前 Agent");
   // 没勾选的 Agent 不进侧栏和命令面板；只影响显示，它的配置和网关接入照旧。
-  const shownTools = toolEntries.filter((entry) => agentVisible(agentFocus, entry.id));
+  const shownTools = toolEntries.filter((entry) => agentVisible(agentFocus, entry.id === "claude-desktop" ? "claude" : entry.id));
   const soloAgent = singleAgent(agentFocus);
   const shownSessionTab: SessionTab = soloAgent === "codex" ? "codex" : sessionTab;
   // 侧栏聚焦的 Agent 被隐藏了：换到第一个还显示的 Agent，免得停在一个看不见的 Agent 的页面上。
@@ -5147,7 +5180,7 @@ export function App() {
   }, [agentFocus, activeTool, fallbackTool]);
   // 停在当前模式下隐藏的页面上（启动默认的网关总览、托盘跳过来的请求日志等）：回到当前 Agent 的落脚页。
   useEffect(() => {
-    if (!routeVisible(agentFocus, route)) void navigate(agentHomeRoute[activeTool] ?? "overview");
+    if (!routeVisible(agentFocus, route)) void navigate(agentRoutes(activeTool).find((item) => routeVisible(agentFocus, item)) ?? "home");
     const currentRoute = routes.find((candidate) => candidate.id === route);
     if (currentRoute?.tools && currentRoute.id !== "userScripts" && !pageVisibleForTool(currentRoute, activeTool)) void navigate(agentHomeRoute[activeTool] ?? "overview");
     // navigate 每次渲染都是新函数，只在模式或页面变化时检查。
@@ -5533,7 +5566,7 @@ export function App() {
               actions={actions}
             />
           ) : null}
-          {route === "userScripts" ? <UserScriptsScreen host={extensionHost} focus={agentFocus} onHostChange={setExtensionHost} settings={settings} market={scriptMarket} onOpenBuiltins={() => void navigate("enhance")} onOpenClaude={() => void switchTool("claude", "claude")} actions={actions} /> : null}
+          {route === "userScripts" || route === "claudeExtensions" ? <UserScriptsScreen host={route === "claudeExtensions" ? "claude" : "codex"} focus={agentFocus} onHostChange={(host) => void switchTool(host === "claude" ? "claude-desktop" : "codex", host === "claude" ? "claudeExtensions" : "userScripts")} settings={settings} market={scriptMarket} onOpenBuiltins={() => void navigate("enhance")} onOpenClaude={() => void switchTool("claude-desktop", "claude")} actions={actions} /> : null}
           {route === "pluginMarket" ? <PluginMarketScreen /> : null}
           {route === "home" ? (
             <HomeScreen
@@ -5559,6 +5592,18 @@ export function App() {
               onNavigate={(next) => void navigate(next)}
               onOpenAgent={(agent) => void switchTool(agent, agentHomeRoute[agent] ?? "overview")}
             />
+          ) : null}
+          {(["gateway", "gatewayRouting", "gatewaySettings", "gatewayProviders"] as Route[]).includes(route) ? (
+            <nav aria-label={t("本地服务")} className="tp-tabs cx-pills" role="tablist">
+              {(["gateway", "gatewayRouting", "gatewaySettings"] as Route[]).map((item) => (
+                <button key={item} type="button" role="tab" className={route === item ? "active" : ""} aria-selected={route === item} onClick={() => void navigate(item)}>
+                  {item === "gateway" ? t("服务与接入") : item === "gatewayRouting" ? t("路由") : t("设置")}
+                </button>
+              ))}
+            </nav>
+          ) : null}
+          {route === "claudeProviders" || route === "claudeDesktopProviders" ? (
+            <AgentProviders key={route} agent={route === "claudeProviders" ? "claude" : "claude-desktop"} notify={actions.showMessage} />
           ) : null}
           {gatewayTabByRoute[route] ? (
             <GatewayPage
@@ -7834,7 +7879,7 @@ function LegacyRelayGatewayHint({
         type="button"
       >
         {connecting ? <Loader2 className="animate-spin" /> : <Waypoints />}
-        {t("经网关")}
+        {t("聚合")}
       </button>
       <button
         aria-checked={!onGateway}
@@ -7918,6 +7963,7 @@ function useCodexPoolLink(actions: Actions, profileIds: string[]) {
   };
   return {
     ready: payload !== null,
+    payload,
     stateOf,
     pending,
     importing,
@@ -7980,6 +8026,7 @@ function RelayScreen({
   const takenOverByGateway = normalized.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   // 直连供应商和网关供应商池打通：每行标出是否已在池里，没进池的可以一键复制进去。
   const poolLink = useCodexPoolLink(actions, normalized.relayProfiles.map((profile) => profile.id));
+  const gatewayPayload = poolLink.payload;
   // 直连用户点过「不再提示」就不再提醒加入供应商池。hook 必须在下面编辑页 / 目录页的提前返回之前。
   const [nudgeDismissed, setNudgeDismissed] = useState(() => {
     try { return window.localStorage.getItem(DIRECT_POOL_NUDGE_KEY) === "1"; } catch { return false; }
@@ -7993,14 +8040,6 @@ function RelayScreen({
   const [providerCatalogOpen, setProviderCatalogOpen] = useState(false);
   // 目录页的搜索词放在这里：从模板进入编辑页再返回时，目录页会重新挂载，搜索不能丢。
   const [providerCatalogQuery, setProviderCatalogQuery] = useState("");
-  // 进入时停在当前供应商所在的分区；找不到当前供应商时，没有直连项就展示协议转换分区。
-  const initialProviderView = (): ProviderViewKind => {
-    const active = normalized.relayProfiles.find((profile) => profile.id === normalized.activeRelayId);
-    if (active) return relayProviderView(active);
-    const views = normalized.relayProfiles.map(relayProviderView);
-    return !views.includes("direct") && views.includes("routing") ? "routing" : "direct";
-  };
-  const [providerView, setProviderView] = useState<ProviderViewKind>(initialProviderView);
   const [newAggregateMode, setNewAggregateMode] = useState<AggregateMode | null>(null);
   const [thirdPartyImportOpen, setThirdPartyImportOpen] = useState(false);
   const thirdPartyImportTriggerRef = useRef<HTMLDivElement>(null);
@@ -8081,23 +8120,6 @@ function RelayScreen({
       );
     }
   };
-  const visibleProfiles = normalized.relayProfiles.filter((profile) => (
-    relayProviderView(profile) === providerView
-  ));
-  // 分区只在首次进入时自动选择；之后尊重用户点击，避免只有协议转换供应商时
-  // 「直连」分页被强制弹回、看起来像切换按钮点不动（#2470/#2481/#2495）。
-  const providerViewAutoSelectedRef = useRef(false);
-  const selectProviderView = (view: ProviderViewKind) => {
-    providerViewAutoSelectedRef.current = true;
-    setProviderView(view);
-  };
-  useEffect(() => {
-    // 设置读回之前表单是默认值（自带一个 default 供应商），不能据此定分区。
-    if (providerViewAutoSelectedRef.current) return;
-    if (!settings || !normalized.relayProfiles.length) return;
-    providerViewAutoSelectedRef.current = true;
-    setProviderView(initialProviderView());
-  }, [settings, normalized.relayProfiles, normalized.activeRelayId]);
   // 分页仅控制渲染。卡片的删除、复制和排序必须基于完整配置，避免隐藏的
   // 当前供应商被 syncLegacyRelayFields 当成不存在，改写成直连列表第一项。
   const switchRelayProfileFromList = (profileId: string) => {
@@ -8209,24 +8231,7 @@ function RelayScreen({
   }
 
   const directProfiles = normalized.relayProfiles.filter((profile) => profile.id !== CODEX_GATEWAY_RELAY_ID);
-  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setProviderCatalogOpen(true); };
-  const viewCount = (view: ProviderViewKind) => normalized.relayProfiles.filter((profile) => relayProviderView(profile) === view).length;
-  const viewTip: Record<ProviderViewKind, string> = {
-    direct: t("直接访问 Responses API 供应商：只写入 Base URL 与 Key，不做协议转换。"),
-    modelAggregation: t("Codex 专用的小网关：把几家的模型合并到 Codex 的模型列表，选哪个模型就发到哪家。网关的供应商池默认就是这样分发，而且所有 Agent 都能用。"),
-    routing: t("供应商只支持 Chat Completions（或配置了模型路由）：由本地协议代理转换后转发。"),
-    failover: t("Codex 专用的小网关：几家组成一个池，出错换下一家、按会话或请求轮换、按权重分。网关的「路由」里用模型组做同样的事，而且所有 Agent 都能用。"),
-  };
-  const emptyView: Record<ProviderViewKind, { title: string; detail: string; action: string; run: () => void }> = {
-    direct: { title: t("这个分页还没有直连供应商"), detail: t("直连分页只显示 Responses 直连且未配置模型路由的供应商；其他供应商在其余分页，配置不会丢失。"), action: t("添加供应商"), run: openCatalog },
-    routing: { title: t("这个分页还没有需协议转换的供应商"), detail: t("Chat Completions 协议或配置了模型路由的供应商会显示在这里；其他供应商在其余分页。"), action: t("添加供应商"), run: openCatalog },
-    // 新用户优先推荐网关（所有 Agent 都能用）；只想让 Codex 用的，仍可以在这里建。
-    failover: { title: t("还没有故障转移配置"), detail: t("推荐用网关「路由」里的模型组：所有 Agent 都能用。只想给 Codex 直连用，在这里建。"), action: t("创建故障转移配置"), run: () => createNewAggregateProfile("provider") },
-    modelAggregation: { title: t("还没有模型聚合配置"), detail: t("推荐用网关的供应商池：本身就按模型分发，所有 Agent 都能用。只想给 Codex 直连用，在这里建。"), action: t("创建模型聚合配置"), run: () => createNewAggregateProfile("model") },
-  };
-  // 「加入供应商池」的提示：还有直连供应商没进池就提一次；网关接管期间同样可以迁移。
-  // 不想换到网关的直连用户可以「不再提示」（只关提示，每行的「加入供应商池」照旧在）；已经在用网关的总是提示。
-  // 收在「直连供应商」标题右侧的一行：几个还没进池 · 全部加入 · ×（不再提示）。
+  const providerRows = buildCodexUnifiedProviders(directProfiles, gatewayPayload?.pool ?? []);
   const poolHint = normalized.relayProfilesEnabled && poolLink.pending.length && (takenOverByGateway || !nudgeDismissed) ? (
     <span className="cx-pool-hint" title={t("加入后 Codex、Claude Code 等所有接入网关的 Agent 都能用，支持多 Key 轮换和故障转移；直连配置照旧保留。")}>
       <Waypoints aria-hidden="true" />
@@ -8372,73 +8377,30 @@ function RelayScreen({
           <button className="cx-primary" onClick={() => void saveRelaySettings({ ...normalized, relayProfilesEnabled: true })} type="button">{t("打开配置切换")}</button>
         </CxBanner>
       ) : null}
-      {/* Codex 被网关接管：直连供应商整块隐藏，只留一行说明被谁接管、怎么回到直连。
-          直连供应商在接入期间不生效，改它们会让「断开并还原」出错；要编辑、删除去「多开」页，
-          要迁到网关去「供应商池」→「添加供应商 → 导入」。 */}
-      {normalized.relayProfilesEnabled && takenOverByGateway ? (
-        <CxCard className="cx-takeover">
-          <CxEmpty
-            detail={tf("{0} 个直连供应商在接入网关期间不生效，已隐藏。点上方「直连」断开网关后恢复；要把它们加进供应商池，去「供应商池」→「添加供应商」→「导入」。", [directProfiles.length])}
-            title={t("Codex 正由 Codex++ 网关接管")}
-          >
-            {onOpenGateway ? <button className="cx-secondary" onClick={onOpenGateway} type="button">{t("打开供应商池")}</button> : null}
-          </CxEmpty>
-        </CxCard>
-      ) : null}
-      {/* 总开关关闭时供应商切换不会写入 Codex：分页和列表都没有意义，整块隐藏，只留上方提示条。 */}
-      {normalized.relayProfilesEnabled && !takenOverByGateway ? (
-        <CxSection
-          aside={(
-            <>
-              {poolHint}
-              {(providerView === "failover" || providerView === "modelAggregation") && visibleProfiles.length ? (
-                <button className="cx-secondary" onClick={() => createNewAggregateProfile(providerView === "failover" ? "provider" : "model")} type="button">
-                  <Plus />
-                  {providerView === "failover" ? t("新建故障转移") : t("新建模型聚合")}
-                </button>
-              ) : null}
-            </>
+      {normalized.relayProfilesEnabled ? (
+        <CxSection title={t("供应商")} aside={poolHint}>
+          {takenOverByGateway ? (
+            <AgentProviders agent="codex" notify={actions.showMessage} />
+          ) : (
+            <RelayProfileList form={normalized} visibleProfiles={directProfiles}
+              onEdit={(id) => void editRelayProfile(id)} onFormChange={saveRelaySettings} onReorder={reorderRelaySettings}
+              onSwitchProfile={switchRelayProfileFromList} disabled={actions.relaySwitching} poolLink={poolLink} actions={actions} />
           )}
-          count={directProfiles.length}
-          title={t("直连供应商")}
-        >
-          <CxFilters
-            items={(["direct", "modelAggregation", "routing", "failover"] as ProviderViewKind[]).map((view) => ({
-              id: view,
-              label: <span title={viewTip[view]}>{view === "direct" ? t("直连") : view === "modelAggregation" ? t("模型聚合") : view === "routing" ? t("需协议转换") : t("故障转移")}</span>,
-              count: viewCount(view),
-            }))}
-            label={t("供应商配置模式")}
-            onChange={selectProviderView}
-            value={providerView}
-          />
-          {(providerView === "modelAggregation" || providerView === "failover") && visibleProfiles.length ? (
-            <p className="cx-aggregate-note">
-              <Waypoints aria-hidden="true" />
-              <span>{providerView === "modelAggregation"
-                ? t("模型聚合是 Codex 专用的小网关。网关的供应商池本身就按模型分发，所有 Agent 都能用；在下面点「加入供应商池」，成员就进了池子。")
-                : t("故障转移是 Codex 专用的小网关。网关「路由」里的模型组做的是同一件事，所有 Agent 都能用；在下面点「加入供应商池」，会建好同名模型组。")}</span>
-              {onOpenGateway ? <button className="cx-link" onClick={onOpenGateway} type="button">{t("打开供应商池")}</button> : null}
-            </p>
+          {takenOverByGateway ? providerRows.flatMap((row) => row.profile && !row.poolEntry ? [row.profile] : []).map((profile) => (
+            <CxRow key={profile.id} title={profile.name} detail={t("直连供应商")}>
+              <PoolLinkControl link={poolLink} profileId={profile.id} />
+            </CxRow>
+          )) : providerRows.flatMap((row) => row.poolEntry && !row.profile ? [row.poolEntry] : []).map((entry) => (
+            <CxRow key={entry.id} title={maskAccountName(entry.name)} detail={t("需 Codex++ 本地服务")}>
+              <button className="cx-secondary" type="button" onClick={() => { gatewayJump.provider = entry.id; onOpenGateway?.(); }}>{t("管理")}</button>
+            </CxRow>
+          ))}
+          {!takenOverByGateway ? (
+            <div className="cx-section-actions">
+              <button className="cx-secondary" type="button" onClick={() => createNewAggregateProfile("model")}>{t("新建模型聚合")}</button>
+              <button className="cx-secondary" type="button" onClick={() => createNewAggregateProfile("provider")}>{t("新建故障转移")}</button>
+            </div>
           ) : null}
-          {!visibleProfiles.length ? (
-            <CxCard>
-              <CxEmpty detail={emptyView[providerView].detail} title={emptyView[providerView].title}>
-                <button className="cx-secondary" onClick={emptyView[providerView].run} type="button">{emptyView[providerView].action}</button>
-              </CxEmpty>
-            </CxCard>
-          ) : null}
-          <RelayProfileList
-            form={normalized}
-            visibleProfiles={visibleProfiles}
-            onEdit={(profileId) => void editRelayProfile(profileId)}
-            onFormChange={saveRelaySettings}
-            onReorder={reorderRelaySettings}
-            onSwitchProfile={switchRelayProfileFromList}
-            disabled={actions.relaySwitching}
-            poolLink={poolLink}
-            actions={actions}
-          />
         </CxSection>
       ) : null}
       {/* 「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程），
@@ -17203,26 +17165,18 @@ function AppSidebar({
   // 主模式的入口：每项对应一条路由，match 里的路由都算选中（用量的两个页签、MCP 与 Skills 的两个胶囊）。
   // 第一组是首页（赞助商推荐）、万物皆拓展（Codex / Claude 下）、MCP 与 Skills、会话；第二组是聚合网关：一个 Agent 经网关同时用多家供应商。
   type SideEntry = { key: string; route: Route; label: string; icon: LucideIcon; match: Route[]; tour?: string };
-  // 万物皆拓展是独立入口，不随侧栏当前选的 Agent 显隐；宿主在页内切换。
-  const extensionsShown = true;
   const general: SideEntry[] = [
     { key: "home", route: "home", label: t("首页"), icon: House, match: ["home", "recommendations"] },
-    ...(extensionsShown ? [{ key: "extensions", route: "userScripts" as Route, label: t("万物皆拓展"), icon: Blocks, match: ["userScripts" as Route], tour: "management" }] : []),
-    { key: "customize", route: "context", label: t("MCP 与 Skills"), icon: Network, match: customizeRoutes, tour: extensionsShown ? undefined : "management" },
+    { key: "customize", route: "context", label: t("MCP 与 Skills"), icon: Network, match: customizeRoutes, tour: "management" },
     { key: "sessions", route: "sessions", label: t("会话"), icon: MessagesSquare, match: ["sessions"] },
-  ];
-  const gatewayEntries: SideEntry[] = [
-    { key: "hub", route: "hub", label: t("总览"), icon: Waypoints, match: ["hub"], tour: "hub" },
-    { key: "providers", route: "gatewayProviders", label: t("供应商池"), icon: Server, match: ["gatewayProviders"], tour: "nav-gatewayProviders" },
-    { key: "gateway", route: "gateway", label: soloAgent ? tf("{0} 接入", [agentName(soloAgent)]) : t("Agent 接入"), icon: Plug, match: ["gateway"], tour: "nav-gateway" },
-    { key: "routing", route: "gatewayRouting", label: t("路由"), icon: Split, match: ["gatewayRouting"] },
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
+    // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
+    { key: "localService", tour: "local-service", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["hub", "gatewaySettings", "gateway", "gatewayRouting", "gatewayProviders"] },
   ];
+  // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
+  // `gateway` 是已发布的清单分组名，照旧认。
+  const extensionItems = (["gateway", "management", "tools"] as ManagerNavGroup[]).flatMap((group) => managerNavPages(extensionPages, group));
   const shownGeneral = general.filter((item) => routeVisible(focus, item.route));
-  const shownGateway = gatewayEntries.filter((item) => routeVisible(focus, item.route));
-  // 声明在网关分组的拓展页面跟在聚合网关后面，其余的单独一节。
-  const gatewayExtensionItems = managerNavPages(extensionPages, "gateway");
-  const extensionItems = (["management", "tools"] as ManagerNavGroup[]).flatMap((group) => managerNavPages(extensionPages, group));
   const renderEntry = (item: SideEntry) => {
     const Icon = item.icon;
     const selected = item.match.includes(route);
@@ -17273,16 +17227,6 @@ function AppSidebar({
       <nav aria-label={t("主导航")} className="cx-side-nav">
         <div className="cx-side-group">{shownGeneral.map(renderEntry)}</div>
 
-        {shownGateway.length ? (
-          <div className="cx-side-group" data-group="gateway">
-            <div className="cx-side-heading" title={t("任意 Agent 经 Codex++ 接入任意供应商：一个 Agent 可以同时用多家，按模型路由、出错自动换下一家")}>
-              <span>{t("聚合网关")}</span>
-            </div>
-            {shownGateway.map(renderEntry)}
-            {gatewayExtensionItems.map(renderExtensionPage)}
-          </div>
-        ) : null}
-
         <div className="cx-side-group" data-tour="agents">
           <div className="cx-side-heading">
             <span>{t("Agent 增强")}</span>
@@ -17297,7 +17241,7 @@ function AppSidebar({
             const current = tool.id === activeTool && !onGlobalPage;
             const expanded = current && collapsedAgent !== tool.id;
             // 这一行同时管 Claude Code（命令行配置概览）和 Claude Desktop（增强），侧栏只写 Claude，免得误以为增强针对的是命令行（#2913）。
-            const displayName = tool.id === "claude" ? "Claude" : tool.name;
+            const displayName = tool.name;
             const title = tool.switchable
               ? tf("{0}｜{1}｜{2} 个供应商", [tool.name, tool.homeDir || t("未配置目录"), tool.relayCount])
               : tf("{0}｜{1}｜供应商配置尚未接入", [tool.name, tool.homeDir || t("未配置目录")]);
@@ -17352,7 +17296,7 @@ function AppSidebar({
                     </button>
                   );
                 })() : null}
-                {tool.id === "claude" ? (() => {
+                {tool.id === "claude-desktop" ? (() => {
                   // Claude Desktop 本地模式：和 Codex 行同一套播放键，启动 / 停止本地服务。
                   const label = claudeRun.running ? t("停止本地服务") : t("启动 Claude");
                   return (
@@ -17849,7 +17793,10 @@ function routeSubtitle(route: Route, soloAgent: string | null = null) {
   if (soloAgent && route === "hub") return tf("{0} 经 Codex++ 接入任意供应商：走哪家、是否健康，一屏看全", [agentName(soloAgent)]);
   if (soloAgent && route === "gateway") return tf("让 {0} 经 Codex++ 网关接入供应商池，并选它默认用的模型", [agentName(soloAgent)]);
   const subtitles: Record<Route, string> = {
-    home: t("赞助商推荐：支持 Codex++ 的服务"),
+    claudeExtensions: t("Claude Desktop 拓展"),
+    claudeProviders: t("Claude Code 的连接方式、供应商与默认模型"),
+    claudeDesktopProviders: t("Claude Desktop 的供应商与默认模型"),
+    home: t("查看 Agent 状态与常用操作"),
     overview: t("检查问题、启动与快速修复"),
     relay: t("管理 API 供应商、协议、Key 与配置文件"),
     multiLaunch: t("为不同供应商启动相互隔离的 Codex 实例"),

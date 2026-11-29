@@ -24,7 +24,7 @@ const fixture=():any=>({activeRelayId:"agg",relayProfiles:[{id:"default",relayMo
 test("provider page passes complete settings to mutations and filters only visible cards",()=>{
   const parent=text.slice(text.indexOf("  const saveRelaySettings ="),text.indexOf("function multiLaunchSupported("));
   const list=parent.slice(parent.indexOf("<RelayProfileList"),parent.indexOf("/>",parent.indexOf("<RelayProfileList")));
-  assert.match(list,/form=\{normalized\}/);assert.match(list,/visibleProfiles=\{visibleProfiles\}/);
+  assert.match(list,/form=\{normalized\}/);assert.match(list,/visibleProfiles=\{directProfiles\}/);
   assert.match(list,/onFormChange=\{saveRelaySettings\}/);assert.match(list,/onReorder=\{reorderRelaySettings\}/);
   const form=fixture(),visible=form.relayProfiles.slice(0,3);let saved:any;let savedViaFormChange=false;
   const tree=ctx.RelayProfileList({form,visibleProfiles:visible,onFormChange:()=>{savedViaFormChange=true},onReorder:(v:any)=>{saved=v}});

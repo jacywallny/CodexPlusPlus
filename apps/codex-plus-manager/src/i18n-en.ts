@@ -5,6 +5,19 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "在各 Agent 的供应商页维护连接。在本地服务中查看接入状态、配置路由和模型组。": "Manage connections on each agent’s providers page. Open Local service to see connections, routing and model groups.",
+  "保存本地服务绑定": "Save local service binding",
+  "接入并设为默认模型": "Connect and set as default model",
+  "给 {0} 使用": "Use with {0}",
+  "保存供应商开关": "Save provider selection",
+  "Claude Code 直连": "Claude Code direct connection",
+  "需 Codex++ 本地服务": "Requires the Codex++ local service",
+  "正在读取供应商": "Loading providers",
+  "查看 Agent 状态与常用操作": "Agent status and common actions",
+  "Claude Desktop 拓展": "Claude Desktop extensions",
+  "Claude Code 的连接方式、供应商与默认模型": "Connection mode, providers and default model for Claude Code",
+  "Claude Desktop 的供应商与默认模型": "Providers and default model for Claude Desktop",
+  "服务与接入": "Service and connections",
   "多个 Agent 安装": "Installed in multiple agents",
   "仅保留本地版本，不再跟随 GitHub 更新？": "Keep this as a local version and stop receiving GitHub updates?",
   "仅本地管理": "Manage locally",
