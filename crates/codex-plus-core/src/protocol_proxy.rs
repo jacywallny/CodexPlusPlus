@@ -1645,6 +1645,9 @@ pub fn responses_to_chat_completions_with_options(
     // #3106：剩下的是原生上游签发的加密压缩项，Chat 协议无法表达，换成占位说明，其余历史照常转换。
     // 代理入口已按候选决定过是切换还是降级（见 open_responses_proxy_request_once），这里兜底。
     degrade_native_compaction_history(&mut body);
+    // #3288：上一家 Responses 上游签发的加密 agent 消息，Chat 协议同样无法表达，
+    // 与加密压缩项一致换成占位说明继续对话；已确认明文形态的片段仍按文本透传。
+    degrade_unreadable_encrypted_agent_history(&mut body);
     // agent_message 的 encrypted_content 片段在 multi_agent v2 里实际承载明文任务；
     // 转换时按文本透传，opaque 内容则明确失败，避免静默发空任务。
     let mut result = json!({});
@@ -2154,6 +2157,15 @@ fn chat_completion_to_response_with_context(
 
     if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
         response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+    }
+    // issue #3301：非流式路径同样不能把 content_filter 当 completed；用
+    // invalid_prompt + 上游 refusal 文本（没有就给固定说明），Codex 原样展示不重试。
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
+        let refusal = message.get("refusal").and_then(Value::as_str);
+        response["error"] = json!({
+            "code": "invalid_prompt",
+            "message": content_filter_message(refusal),
+        });
     }
     copy_response_request_fields(&mut response, original_request);
 
@@ -3591,6 +3603,97 @@ fn degrade_native_compaction_history(body: &mut Value) -> usize {
         }
         Some(input @ Value::Object(_)) if is_native(input) => {
             *input = json!([placeholder()]);
+            degraded = 1;
+        }
+        _ => {}
+    }
+    degraded
+}
+
+/// 加密 agent 消息（#3288）降级成的占位说明，措辞对齐 [`NATIVE_COMPACTION_PLACEHOLDER`]。
+const ENCRYPTED_AGENT_PLACEHOLDER: &str = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
+
+/// 判断一条消息的 content 是否携带当前协议读不了的加密 agent 内容。
+/// 与 `responses_content_to_chat_content` 的 fail-closed 判定保持一致：
+/// 只有已确认明文形态且每个片段都非 opaque 的 agent_message 才能透传，其余一律不可读。
+fn message_content_has_unreadable_encrypted_content(content: &Value) -> bool {
+    // 对象形态的 content 无法透传 encrypted_content（fail closed）。
+    if content.get("type").and_then(Value::as_str) == Some("encrypted_content") {
+        return true;
+    }
+    let Some(parts) = content.as_array() else {
+        return false;
+    };
+    let mut fragments: Vec<&str> = Vec::new();
+    for part in parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"))
+    {
+        match part
+            .get("encrypted_content")
+            .or_else(|| part.get("text"))
+            .and_then(Value::as_str)
+        {
+            Some(value) => fragments.push(value),
+            // 缺失或非字符串的加密片段同样读不了（转换层会 fail closed）。
+            None => return true,
+        }
+    }
+    if fragments.is_empty() {
+        return false;
+    }
+    !agent_message_has_confirmed_plaintext_shape(content)
+        || fragments
+            .iter()
+            .any(|value| value.is_empty() || encrypted_content_value_is_opaque(value))
+}
+
+fn unreadable_agent_message_placeholder() -> Value {
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": ENCRYPTED_AGENT_PLACEHOLDER }]
+    })
+}
+
+/// 把上一家 Responses 上游签发、当前协议读不了的加密 agent 消息（#3288：切换供应商后
+/// 残留在历史里）换成一条 user 占位说明，返回替换了几项。占位说明留在原处，
+/// 前后消息顺序与工具调用配对不受影响。已确认明文形态的 multi_agent v2 消息不受影响。
+fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
+    fn unreadable(item: &Value) -> bool {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type == "encrypted_content" {
+                return true;
+            }
+            // 只有 agent_message 的已确认明文形态才允许透传加密片段（见转换层）；
+            // 其余 item 类型一律读不了。
+            if item_type != "agent_message" {
+                return item
+                    .get("content")
+                    .is_some_and(|content| {
+                        content.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                            || content.as_array().is_some_and(|parts| {
+                                parts.iter().any(|part| {
+                                    part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                                })
+                            })
+                    });
+            }
+            item.get("content")
+                .is_some_and(message_content_has_unreadable_encrypted_content)
+        };
+    let mut degraded = 0;
+    match body.get_mut("input") {
+        Some(Value::Array(items)) => {
+            for item in items.iter_mut() {
+                if unreadable(item) {
+                    *item = unreadable_agent_message_placeholder();
+                    degraded += 1;
+                }
+            }
+        }
+        Some(input @ Value::Object(_)) if unreadable(input) => {
+            *input = json!([unreadable_agent_message_placeholder()]);
             degraded = 1;
         }
         _ => {}
@@ -6393,11 +6496,13 @@ async fn open_official_image_proxy_request(
     })
 }
 
+/// 模型请求等上游响应头的上限。非流式请求要整段生成完才回响应头，和压缩是同一种情况：
+/// 按探测类请求的 30 秒等，大上下文的非流式调用必然超时，客户端重试同一请求就一直 502（#3164）。
 fn response_header_timeout(is_stream: bool) -> Duration {
     if is_stream {
         stream_header_timeout()
     } else {
-        UPSTREAM_HEADER_TIMEOUT
+        UPSTREAM_SLOW_HEADER_TIMEOUT
     }
 }
 
@@ -6782,6 +6887,17 @@ async fn upstream_request_parts(
                     "action": "declare_web_search",
                     "source": if official_auto_repair { "official_login" } else { "provider_opt_in" },
                     "inputContainsWebSearchCall": true
+                }),
+            );
+        }
+        let orphan_calls = downgrade_orphan_function_calls(&mut body);
+        if orphan_calls > 0 {
+            // 只记录条数，不记录 call_id / 工具名之外的请求内容。
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.orphan_function_call_downgraded",
+                json!({
+                    "relayId": relay.id,
+                    "count": orphan_calls,
                 }),
             );
         }
@@ -7549,6 +7665,17 @@ mod image_proxy_tests {
     }
 
     #[test]
+    fn non_stream_model_requests_wait_for_the_whole_generation() {
+        // 非流式请求整段生成完才回响应头，不能按探测类请求的 30 秒等（#3164）。
+        assert_eq!(super::response_header_timeout(false), Duration::from_secs(600));
+        assert_eq!(
+            super::responses_request_header_timeout(false, false, false),
+            Duration::from_secs(600)
+        );
+        assert_eq!(super::upstream_header_timeout(), Duration::from_secs(30));
+    }
+
+    #[test]
     fn local_protocol_proxy_detection_covers_common_loopback_forms() {
         for base_url in [
             "http://127.0.0.1:57321",
@@ -7706,6 +7833,8 @@ struct ChatSseState {
     /// 上游原始 usage，逐块合并：Anthropic 的输入在 message_start、输出在 message_delta 里分开到。
     upstream_usage: Option<Value>,
     finish_reason: Option<String>,
+    /// 上游拒绝说明（delta.refusal），issue #3301：结束时透给用户。
+    refusal: Option<String>,
     tool_context: CodexToolContext,
     original_request: Option<Value>,
 }
@@ -7727,6 +7856,7 @@ impl Default for ChatSseState {
             latest_usage: None,
             upstream_usage: None,
             finish_reason: None,
+            refusal: None,
             tool_context: CodexToolContext::default(),
             original_request: None,
         }
@@ -7783,6 +7913,12 @@ impl ChatSseState {
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {
                     self.push_content_delta_into(content, output);
+                }
+            }
+
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                if !refusal.is_empty() {
+                    self.refusal = Some(refusal.to_string());
                 }
             }
 
@@ -8149,17 +8285,33 @@ impl ChatSseState {
             return;
         }
 
-        let status = response_status(self.finish_reason.as_deref());
+        let finish_reason = self.finish_reason.as_deref();
+        let status = response_status(finish_reason);
         let mut response = self.base_response(status, self.completed_output_items());
         if status == "incomplete" {
             response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
         }
+        // issue #3301：content_filter 用 invalid_prompt 发 response.failed，
+        // Codex 会原样展示 message 且不重试，不再把拒绝当正常结束。
+        if finish_reason == Some("content_filter") {
+            response["error"] = json!({
+                "code": "invalid_prompt",
+                "message": content_filter_message(self.refusal.as_deref()),
+            });
+        }
         copy_response_request_fields(&mut response, self.original_request.as_ref());
+        // issue #3301：Codex 只认 response.incomplete 事件为「不完整」，
+        // length 时必须发 response.incomplete 而不是带着 incomplete 状态的 completed。
+        let event_name = match finish_reason {
+            Some("length") => "response.incomplete",
+            Some("content_filter") => "response.failed",
+            _ => "response.completed",
+        };
         push_sse(
             output,
-            "response.completed",
+            event_name,
             json!({
-                "type": "response.completed",
+                "type": event_name,
                 "response": response
             }),
         );
@@ -8648,6 +8800,66 @@ fn normalize_responses_item_ids(body: &mut Value) {
         Value::Object(_) => normalize_responses_item_id(input),
         _ => {}
     }
+}
+
+/// Responses 上游（包括内部再把 Responses 转成 Chat Completions 的中转站）要求
+/// 每个 `function_call` 都有对应 `function_call_output`，否则按
+/// 「an assistant message with 'tool_calls' must be followed by tool messages」
+/// 拒绝整轮请求。中断/回滚过的会话在历史**中段**留下没有 output 的
+/// `function_call`（后面还有新一轮的 user 消息等条目），转发后就是 issue #3289。
+/// Chat 转换路径已有 `enforce_tool_call_pairing` 兜底；Responses 直通路径此前没有。
+///
+/// input 末尾的未应答 `function_call` 是「刚发起、结果还没回来」的正常在途形态，
+/// 必须保留；只降级中段的孤立 call —— 原位换成一条 user 消息，保留「模型曾试图
+/// 调用某工具」的信息，与 Chat 路径的处理语义一致。
+/// 返回降级条数。
+fn downgrade_orphan_function_calls(body: &mut Value) -> usize {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    if items.len() < 2 {
+        return 0;
+    }
+    let answered: std::collections::BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| {
+            if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+                return None;
+            }
+            item.get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    let last_index = items.len() - 1;
+    let mut downgraded = 0;
+    for index in 0..last_index {
+        let item = &items[index];
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            continue;
+        }
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if answered.contains(call_id) {
+            continue;
+        }
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let note = if call_id.is_empty() {
+            format!("Abandoned function call: {name}")
+        } else {
+            format!("Abandoned function call ({call_id}): {name}")
+        };
+        items[index] = json!({
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": note }]
+        });
+        downgraded += 1;
+    }
+    downgraded
 }
 
 /// Codex Desktop 在跨任务委派（`create_thread` / `send_message_to_thread`）和定时任务
@@ -11707,7 +11919,20 @@ fn effective_cache_creation_tokens(
 fn response_status(finish_reason: Option<&str>) -> &'static str {
     match finish_reason {
         Some("length") => "incomplete",
+        // issue #3301：content_filter 不能映射成 completed，Codex 只认
+        // response.incomplete / response.failed 事件，completed 会被当正常结束静默吞掉。
+        Some("content_filter") => "failed",
         _ => "completed",
+    }
+}
+
+/// issue #3301：上游拒绝（finish_reason=content_filter）时，优先透出上游的
+/// refusal 文本；没有就用一条明确的中文说明，Codex 对 invalid_prompt 会
+/// 原样展示 message 且不重试。
+fn content_filter_message(refusal: Option<&str>) -> String {
+    match refusal {
+        Some(text) if !text.trim().is_empty() => text.trim().to_string(),
+        _ => "上游拒绝了这次请求（finish_reason=content_filter）".to_string(),
     }
 }
 
@@ -15433,5 +15658,49 @@ mod callless_function_output_tests {
         );
         assert_eq!(input[1]["type"], "message");
         assert_eq!(input[1]["content"][0]["text"], "delegate");
+    }
+
+    /// issue #3289：历史中段孤立（无 output）的 function_call 会被 Responses 上游
+    /// （含内部转 Chat 的中转）以 tool_call_id 校验拒绝整轮请求。出站前应降级成
+    /// user 消息；末尾的未应答 call 是在途形态，必须保留。
+    #[test]
+    fn responses_upstream_never_sees_a_mid_history_orphan_function_call() {
+        let mut body = json!({"model": "kimi", "input": [
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+            {"type":"function_call","id":"fc_a","call_id":"exec_command:51","name":"exec_command","arguments":"{}"},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+        ]});
+        assert_eq!(downgrade_orphan_function_calls(&mut body), 1);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(
+            input[1]["content"][0]["text"],
+            "Abandoned function call (exec_command:51): exec_command"
+        );
+
+        // 已配对的 call 不动。
+        let mut body = json!({"input": [
+            {"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"ok"},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}
+        ]});
+        assert_eq!(downgrade_orphan_function_calls(&mut body), 0);
+        assert_eq!(body["input"][0]["type"], "function_call");
+
+        // 末尾未应答的 call 是在途形态，保留。
+        let mut body = json!({"input": [
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+            {"type":"function_call","call_id":"call_2","name":"exec","arguments":"{}"}
+        ]});
+        assert_eq!(downgrade_orphan_function_calls(&mut body), 0);
+        assert_eq!(body["input"][1]["type"], "function_call");
+
+        // input 非数组 / 单条时不改任何东西。
+        let mut body = json!({"input": "text"});
+        let before = body.clone();
+        assert_eq!(downgrade_orphan_function_calls(&mut body), 0);
+        assert_eq!(body, before);
     }
 }
