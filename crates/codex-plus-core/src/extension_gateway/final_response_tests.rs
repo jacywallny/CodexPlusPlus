@@ -202,7 +202,7 @@ async fn final_response_grants_only_target_the_pinned_codex_gateway() {
 }
 
 #[tokio::test]
-async fn existing_transport_refreshes_consumed_grant_on_transparent_retry() {
+async fn disconnect_stops_replay_and_a_new_request_gets_a_fresh_grant() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -223,7 +223,7 @@ async fn existing_transport_refreshes_consumed_grant_on_transparent_retry() {
             assert!(verified);
             if attempt == 0 {
                 previous_headers = Some(headers);
-                // 内层已消费凭据，但尚未返回响应头时断开，触发实际传输层透明重发。
+                // 已消费凭据后断开。只有调用方显式发起的新请求才能抵达第二次 accept。
                 drop(stream);
                 continue;
             }
@@ -255,6 +255,14 @@ async fn existing_transport_refreshes_consumed_grant_on_transparent_retry() {
             .unwrap()
             .post(format!("http://{address}{CODEX_PATH}"))
             .header(EXTENSIONS_APPLIED_HEADER, "1");
+        let stopped = crate::protocol_proxy::send_upstream_request_with_header_timeout(
+            request.try_clone().unwrap(),
+            Duration::from_secs(5),
+        ).await.unwrap_err();
+        assert!(matches!(
+            stopped.downcast_ref::<crate::gateway::http_wait::HeaderWaitError>(),
+            Some(crate::gateway::http_wait::HeaderWaitError::Disconnected { .. })
+        ));
         let response = crate::protocol_proxy::send_upstream_request_with_header_timeout(
             request,
             Duration::from_secs(5),
