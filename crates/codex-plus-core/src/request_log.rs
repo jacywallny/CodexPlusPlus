@@ -251,8 +251,9 @@ pub fn update_running(entry: &RequestLogEntry) {
         updated.estimated_output_tokens = current
             .estimated_output_tokens
             .or(updated.estimated_output_tokens);
-        if current.first_token_ms.is_some() {
+        if current.first_token_ms.is_some() || current.retry_at_ms.is_some() {
             updated.phase = current.phase.clone();
+            updated.retry_at_ms = current.retry_at_ms;
         }
         *current = updated;
     }
@@ -302,6 +303,7 @@ pub fn update_running_first_token(id: &str) {
         if entry.first_token_ms.is_none() {
             entry.first_token_ms = Some(crate::request_log::current_time_ms_since(entry.started_at_ms));
         }
+        entry.retry_at_ms = None;
         entry.phase = Some("generating".to_string());
     }
 }
@@ -974,6 +976,12 @@ mod tests {
         start_request(&running);
         update_running_output_estimate("live-1", 42);
         update_running_retry("live-1", 2, 1, vec!["upstream_buffered_overload".to_string()]);
+        update_running_backoff("live-1", "retrying", std::time::Duration::from_secs(2));
+        let backoff = running_request("live-1").unwrap();
+        assert_eq!(backoff.phase.as_deref(), Some("retrying"));
+        assert!(backoff.retry_at_ms.is_some());
+        update_running_phase("live-1", "requesting");
+        assert!(running_request("live-1").unwrap().retry_at_ms.is_none());
         let visible = read_request_logs(10).unwrap();
         assert!(visible.iter().any(|item| item.id == "live-1" && item.state.as_deref() == Some("running")));
         assert!(visible.iter().any(|item| item.estimated_output_tokens == Some(42)));

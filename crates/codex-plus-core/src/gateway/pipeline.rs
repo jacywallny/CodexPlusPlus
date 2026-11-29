@@ -822,6 +822,9 @@ async fn wait_for_cooling_key<'a>(
             return Ok(None);
         };
         if remaining.is_zero() {
+            if let Some(id) = request.live_request_id {
+                crate::request_log::update_running_phase(id, "requesting");
+            }
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "gateway.cooling_wait",
                 serde_json::json!({

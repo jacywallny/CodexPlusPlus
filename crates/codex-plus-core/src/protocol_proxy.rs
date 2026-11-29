@@ -2450,10 +2450,13 @@ pub async fn send_upstream_request_with_header_timeout(
                 return Err(anyhow::Error::new(error).context("上游请求失败"));
             }
             Err(_) => {
-                return Err(anyhow::anyhow!(
-                    "上游请求超过 {} 秒未返回响应头",
-                    timeout.as_secs()
-                ));
+                return Err(crate::gateway::http_wait::HeaderWaitError::Timeout {
+                    provider,
+                    elapsed_ms: timeout.as_millis() as u64,
+                    scope: "协议代理",
+                    eligible_for_backup: false,
+                    upstream_model: String::new(),
+                }.into());
             }
         }
     }

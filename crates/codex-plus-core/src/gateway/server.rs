@@ -425,6 +425,10 @@ async fn handle_images(
             Ok(upstream) => upstream,
             Err(error) => {
                 last_error = format!("{}：{error:#}", target.relay.name);
+                if error.is::<crate::gateway::http_wait::HeaderWaitError>() {
+                    log.record_error("400", last_error.clone());
+                    return write_error(stream, agent, 400, &last_error).await;
+                }
                 continue;
             }
         };
