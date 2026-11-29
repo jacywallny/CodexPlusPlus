@@ -214,6 +214,11 @@ async fn open_candidates(
             }
             None => {
                 recorder.cooling(wait.as_millis() as u64);
+                if let Some(first) = plan.waiting.first() {
+                    trace.relay_id = first.candidate.relay.id.clone();
+                    trace.relay_name = first.candidate.relay.name.clone();
+                    trace.upstream_model = first.candidate.upstream_model.clone();
+                }
                 return Ok(GatewayOutcome {
                     upstream: GatewayUpstream::Cooling(wait),
                     trace,
@@ -447,7 +452,7 @@ async fn open_candidates(
                             key_conversation: conversation.map(str::to_owned),
                         });
                     } else {
-                        key_pool::record_success(&candidate.key, conversation);
+                        key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
                         crate::gateway::speed::record(
                             &candidate.relay.id, &candidate.upstream_model, started.elapsed(),
                         );
@@ -501,7 +506,7 @@ async fn open_candidates(
                     let failover = if scoped_health && matches!(&class, FailureClass::ServerError) {
                         class.should_failover()
                     } else {
-                        record_key_failure(&candidate.key, &class)
+                        record_key_failure(&candidate.key, &candidate.upstream_model, &class)
                     };
                     // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
                     crate::gateway::speed::record_failure(
@@ -543,7 +548,7 @@ async fn open_candidates(
                     }
                     if !matches!(wait_error, Some(HeaderWaitError::BudgetExhausted { .. } | HeaderWaitError::Redirect { .. })) {
                         if !(scoped_health && (wait_error.is_some() || connect_error)) {
-                            record_key_failure(&candidate.key, &FailureClass::ServerError);
+                            record_key_failure(&candidate.key, &candidate.upstream_model, &FailureClass::ServerError);
                         }
                         if !scoped_health || end != Some(StreamEnd::RouteHeaderTimeout) {
                             crate::gateway::speed::record_failure(&candidate.relay.id, &candidate.upstream_model);
@@ -735,7 +740,7 @@ async fn open_header_backup(
         }
     };
     recorder.step(&candidate, "answered", Some("header_backup"), Some(upstream.status_code));
-    key_pool::record_success(&candidate.key, None);
+    key_pool::record_success(&candidate.key, &candidate.upstream_model, None);
     let mut trace = upstream.request_trace.take().unwrap_or_default();
     trace.model = original_trace.model.clone();
     trace.attempts = original_trace.attempts + 1;
@@ -754,7 +759,11 @@ async fn open_header_backup(
 /// 拓展用 `gateway.replaces` 关掉 `builtin:key-cooldown` 时 429 / 额度耗尽不再让 Key 冷却，
 /// 关掉 `builtin:key-breaker` 时 5xx / 连接失败不再计入供应商熔断；换不换下一个候选照旧按分类定，
 /// 要不要避开这个 Key / 供应商由拓展在 route 段自己决定。
-pub(crate) fn record_key_failure(key: &key_pool::KeyRef, class: &FailureClass) -> bool {
+pub(crate) fn record_key_failure(
+    key: &key_pool::KeyRef,
+    upstream_model: &str,
+    class: &FailureClass,
+) -> bool {
     let replaced = match class {
         FailureClass::RateLimited { .. } | FailureClass::QuotaExhausted { .. } => {
             crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
@@ -765,7 +774,7 @@ pub(crate) fn record_key_failure(key: &key_pool::KeyRef, class: &FailureClass) -
     if replaced {
         return class.should_failover();
     }
-    key_pool::record_failure(key, class, Instant::now())
+    key_pool::record_failure(key, upstream_model, class, Instant::now())
 }
 
 /// 所有 Key 都在冷却时，最早恢复的那个最多等这么久（#2802）。
@@ -800,8 +809,12 @@ async fn wait_for_cooling_key<'a>(
             .waiting
             .iter()
             .map(|item| {
-                let remaining =
-                    key_pool::cooling_remaining(&item.candidate.key, now).unwrap_or_default();
+                let remaining = key_pool::cooling_remaining(
+                    &item.candidate.key,
+                    &item.candidate.upstream_model,
+                    now,
+                )
+                .unwrap_or_default();
                 (&item.candidate, remaining)
             })
             .min_by_key(|(_, remaining)| *remaining);

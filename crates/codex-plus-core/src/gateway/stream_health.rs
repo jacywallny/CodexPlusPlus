@@ -344,6 +344,7 @@ impl Body {
             if end == End::Completed {
                 super::key_pool::record_success(
                     &complete.candidate.key,
+                    &complete.candidate.upstream_model,
                     complete.key_conversation.as_deref(),
                 );
                 super::speed::record(
