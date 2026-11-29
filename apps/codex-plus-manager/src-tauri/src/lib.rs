@@ -15,6 +15,7 @@ mod gateway_commands;
 mod global_dictation;
 pub mod install;
 mod lightweight;
+mod manager_theme;
 mod provider_lookup_commands;
 mod remote_control_commands;
 mod runtime_health;
@@ -399,6 +400,8 @@ pub fn run() {
             commands::startup_options,
             commands::consume_pending_manager_navigation,
             commands::load_overview,
+            manager_theme::load_manager_theme,
+            manager_theme::save_manager_theme,
             commands::codex_app_running,
             commands::launch_codex_plus,
             commands::launch_codex_multi_instance,

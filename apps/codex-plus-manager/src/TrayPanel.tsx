@@ -94,11 +94,11 @@ import {
 } from "./tray-panel-model";
 import { agentVisible, providersHidden, singleAgent, visibleAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
-import { applyResolvedTheme, loadThemePreference, resolveTheme, systemPrefersDark, watchSystemTheme } from "./theme-mode";
+import { applyResolvedTheme, loadThemePreference, observeThemeStorage, resolveTheme, restoreManagerTheme, systemPrefersDark, watchSystemTheme } from "./theme-mode";
 import "./GatewayPage.css";
 import "./TrayPanel.css";
 
-/** 面板与主窗口共用主题设置（主窗口写在 localStorage 里），跟随系统时按当前系统外观。 */
+/** 系统外观变化时，使用面板当前偏好重新计算颜色。 */
 function applyTheme() {
   applyResolvedTheme(resolveTheme(loadThemePreference(), systemPrefersDark()));
 }
@@ -233,16 +233,15 @@ export function TrayPanel() {
   useEffect(() => {
     applyTheme();
     void loadTab(tabRef.current);
-    const onStorage = () => applyTheme();
     const onFocus = () => {
-      applyTheme();
+      void restoreManagerTheme(false);
       void loadTab(tabRef.current);
     };
-    window.addEventListener("storage", onStorage);
+    window.addEventListener("storage", observeThemeStorage);
     window.addEventListener("focus", onFocus);
     const stopWatchingSystemTheme = watchSystemTheme(() => applyTheme());
     return () => {
-      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("storage", observeThemeStorage);
       window.removeEventListener("focus", onFocus);
       stopWatchingSystemTheme();
     };

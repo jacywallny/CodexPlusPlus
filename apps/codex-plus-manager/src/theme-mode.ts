@@ -1,12 +1,14 @@
 // 界面主题（#2825）：除了固定深色 / 浅色，还能跟随系统外观。
-// 主窗口和托盘面板共用 localStorage 里的同一个键；老用户存的 "dark" / "light" 原样沿用，
-// 没存过（新装）的默认跟随系统。
+// 桌面版将选择保存在管理器状态目录；WebView 缓存用于旧版迁移和网页预览。
+import { invoke } from "@tauri-apps/api/core";
 
 export type ThemePreference = "system" | "dark" | "light";
 export type ResolvedTheme = "dark" | "light";
 
 export const THEME_STORAGE_KEY = "codex-plus-theme";
 const SYSTEM_DARK_QUERY = "(prefers-color-scheme: dark)";
+let currentPreference: ThemePreference | null = null;
+let preferenceRevision = 0;
 
 export function parseThemePreference(raw: string | null | undefined): ThemePreference {
   return raw === "dark" || raw === "light" ? raw : "system";
@@ -22,20 +24,58 @@ export function toggledThemePreference(current: ResolvedTheme): ThemePreference 
   return current === "dark" ? "light" : "dark";
 }
 
-export function loadThemePreference(): ThemePreference {
+function cachedPreference(): ThemePreference | null {
   try {
-    return parseThemePreference(window.localStorage.getItem(THEME_STORAGE_KEY));
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return raw === "light" || raw === "dark" || raw === "system" ? raw : null;
   } catch {
-    return "system";
+    return null;
   }
 }
 
-export function storeThemePreference(preference: ThemePreference) {
+export function loadThemePreference(): ThemePreference {
+  return currentPreference ?? cachedPreference() ?? "system";
+}
+
+function cachePreference(preference: ThemePreference) {
+  currentPreference = preference;
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, preference);
   } catch {
-    // 存不下就只在本次生效。
+    // WebView 存储不可用时，仍可使用当前值和原生配置。
   }
+}
+
+export function observeThemeStorage(event: StorageEvent) {
+  if (event.key !== THEME_STORAGE_KEY || event.newValue === null) return;
+  preferenceRevision++;
+  currentPreference = parseThemePreference(event.newValue);
+  applyResolvedTheme(resolveTheme(currentPreference, systemPrefersDark()));
+}
+
+export async function restoreManagerTheme(migrateLegacy: boolean) {
+  const cached = cachedPreference();
+  const revision = preferenceRevision;
+  if ("__TAURI_INTERNALS__" in window) {
+    try {
+      const preference = await invoke<ThemePreference | null>("load_manager_theme", {
+        legacy: migrateLegacy ? cached : null,
+      });
+      if (revision !== preferenceRevision) return;
+      if (preference) cachePreference(preference);
+    } catch (error) {
+      console.warn("读取管理器主题失败", error);
+    }
+  } else {
+    currentPreference = cached;
+  }
+  applyResolvedTheme(resolveTheme(loadThemePreference(), systemPrefersDark()));
+}
+
+export async function storeThemePreference(preference: ThemePreference) {
+  preferenceRevision++;
+  cachePreference(preference);
+  if ("__TAURI_INTERNALS__" in window) await invoke("save_manager_theme", { preference });
 }
 
 export function systemPrefersDark(): boolean {

@@ -4613,9 +4613,11 @@ export function App() {
     applyResolvedTheme(theme);
   }, [theme]);
 
-  useEffect(() => {
-    storeThemePreference(themePreference);
-  }, [themePreference]);
+  function chooseThemePreference(preference: ThemePreference) {
+    setThemePreference(preference);
+    void storeThemePreference(preference).catch((error) =>
+      showNotice(t("界面主题"), stringifyError(error), "failed"));
+  }
 
   useEffect(() => {
     const refresh = () => { void refreshOverview(true); };
@@ -4938,8 +4940,8 @@ export function App() {
       refreshAutoTakeover: () => refreshAutoTakeover(false),
       takeOverNow: () => runAutoTakeoverCommand("take_over_codex_now"),
       pauseAutoTakeover: () => runAutoTakeoverCommand("pause_auto_takeover_for_instance"),
-      toggleTheme: () => setThemePreference(toggledThemePreference(theme)),
-      setThemePreference,
+      toggleTheme: () => chooseThemePreference(toggledThemePreference(theme)),
+      setThemePreference: chooseThemePreference,
     }),
     [route, launchForm, settingsForm, settings, overview, update, updateInstallProgress.active, logs, diagnostics, theme, relayFiles, localSessions, selectedProviderSyncTarget, envConflicts, relayEnvironment, ccsProviders, multiLaunchPending, multiLaunchInstances, multiLaunchInstancesLoading, multiLaunchActionPending, dreamSkinLibrary, dreamSkinMarket, dreamSkinCommunity, selectedDreamSkinTheme, savedDreamSkinThemeDraft, dreamSkinThemeDraft, dreamSkinDraftDirty, pendingDreamSkinRestart, getLanguage()],
   );

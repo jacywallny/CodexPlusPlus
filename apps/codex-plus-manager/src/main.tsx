@@ -6,6 +6,7 @@ import { App } from "./App";
 import { CuPipWindow } from "./CuPipWindow";
 import { TrayPanel } from "./TrayPanel";
 import { applyMacTitlebarClass } from "./mac-titlebar";
+import { restoreManagerTheme } from "./theme-mode";
 import "./styles.css";
 // Cursor 风格层必须最后加载，压过前面的组件样式。
 import "./cursor-ui.css";
@@ -61,7 +62,8 @@ class StartupErrorBoundary extends Component<{ children: ReactNode }, { error: E
 
 const app = document.getElementById("app");
 
-if (app instanceof HTMLElement) {
+async function mount(app: HTMLElement) {
+  if (window.location.hash !== "#cu-pip") await restoreManagerTheme(window.location.hash !== "#tray-panel");
   // 只有主窗口去掉了系统标题栏；托盘面板、悬浮预览本来就没有标题栏。
   if (window.location.hash !== "#tray-panel" && window.location.hash !== "#cu-pip") applyMacTitlebarClass();
   // 同一个前端也用于 Computer Use 的悬浮预览窗口（`#cu-pip`）和托盘快捷面板（`#tray-panel`）。
@@ -71,3 +73,5 @@ if (app instanceof HTMLElement) {
     </StartupErrorBoundary>,
   );
 }
+
+if (app instanceof HTMLElement) void mount(app);
