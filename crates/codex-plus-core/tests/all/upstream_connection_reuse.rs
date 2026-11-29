@@ -213,22 +213,14 @@ async fn changing_relay_proxy_switches_to_new_client() {
 }
 
 #[tokio::test]
-async fn request_on_connection_closed_by_upstream_is_resent_once() {
-    // 第 2 个请求落在复用的连接上，对端读完不回应就关了：换新连接重发，调用方无感。
+async fn immediate_disconnect_after_receiving_post_is_not_replayed() {
     let upstream = mock_upstream(Some(2)).await;
-    let relay = relay(
-        "stale-2761",
-        format!("http://{}/v1", upstream.addr),
-        "direct",
-    );
+    let relay = relay("stale-2761", format!("http://{}/v1", upstream.addr), "direct");
     send_once(&relay, None).await;
-    send_once(&relay, None).await;
-    assert_eq!(
-        upstream.request_lines.lock().unwrap().len(),
-        3,
-        "被丢掉的请求重发了一次"
-    );
-    assert_eq!(upstream.accepts.load(Ordering::SeqCst), 2);
+    let error = try_send_once(&relay, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("已停止自动重发"));
+    assert_eq!(upstream.request_lines.lock().unwrap().len(), 2);
+    assert_eq!(upstream.accepts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

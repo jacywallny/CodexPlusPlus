@@ -442,6 +442,7 @@ mod tests {
             first_token_ms: None,
             estimated_output_tokens: None,
             phase: None,
+            retry_at_ms: None,
             error: None,
             stream_outcome: None,
             usage: Some(RequestUsage {

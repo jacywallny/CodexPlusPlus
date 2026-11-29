@@ -835,6 +835,9 @@ async fn wait_for_cooling_key<'a>(
         if now + remaining > deadline {
             return Ok(None);
         }
+        if let Some(id) = request.live_request_id {
+            crate::request_log::update_running_backoff(id, "key_cooling", remaining);
+        }
         tokio::select! {
             _ = tokio::time::sleep(remaining) => {}
             _ = client_gone(request.client) => {

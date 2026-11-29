@@ -550,13 +550,6 @@ const UPSTREAM_SLOW_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
 /// 会让采样/压缩无故失败，两次短退避能把大部分瞬时故障挡在本地。
 const UPSTREAM_CONNECT_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(150), Duration::from_millis(400)];
-/// 复用连接被对端关闭时，只有请求发出后这么短时间内就断开才换新连接重发（#2761）。
-///
-/// 空闲连接早已被对端关掉、本地还没察觉时，请求一写出去就会读到 EOF，几乎是立刻失败；
-/// 而上游收全请求、处理到一半才被中转或 NAT 断开时，往往已经过了一段时间，
-/// 这时重发会让非流式 / 压缩请求在上游完整执行两次（重复计费），所以超过这个时长断开的原样报错。
-/// 请求根本没发出去的情况由底层 HTTP 库自己重试，不归这里管。
-const UPSTREAM_STALE_CONNECTION_RETRY_WINDOW: Duration = Duration::from_secs(1);
 
 /// 容量错误自动重试：单次等待上限，避免把 Codex 的请求挂太久。
 const PROXY_AUTO_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
@@ -659,6 +652,11 @@ async fn wait_scheduled_proxy_auto_retry(
     retry_reasons: &mut Vec<String>,
     live_request_id: Option<&str>,
 ) {
+    let delay = crate::gateway::http_wait::HTTP_ATTEMPT
+        .try_with(|scope| {
+            delay.min(scope.deadline().saturating_duration_since(tokio::time::Instant::now()))
+        })
+        .unwrap_or(delay);
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "protocol_proxy.upstream_auto_retry",
         json!({
@@ -679,13 +677,8 @@ async fn wait_scheduled_proxy_auto_retry(
             next_reasons.len() as u32,
             next_reasons,
         );
-        crate::request_log::update_running_phase(id, "retrying");
+        crate::request_log::update_running_backoff(id, "retrying", delay);
     }
-    let delay = crate::gateway::http_wait::HTTP_ATTEMPT
-        .try_with(|scope| {
-            delay.min(scope.deadline().saturating_duration_since(tokio::time::Instant::now()))
-        })
-        .unwrap_or(delay);
     tokio::time::sleep(delay).await;
     retry_reasons.push(reason.to_string());
 }
@@ -2399,25 +2392,6 @@ pub async fn send_upstream_request_for_responses(
     send_upstream_request_with_header_timeout(request, timeout).await
 }
 
-/// 连接在收到任何响应字节前就被对端关闭（hyper 的 IncompleteMessage）。
-/// hyper 不是直接依赖，按错误链里的固定文案识别。
-fn is_closed_before_response(error: &reqwest::Error) -> bool {
-    if error.is_connect() || error.is_timeout() || error.is_status() {
-        return false;
-    }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if current
-            .to_string()
-            .contains("connection closed before message completed")
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    false
-}
-
 pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
     timeout: Duration,
@@ -2434,40 +2408,19 @@ pub async fn send_upstream_request_with_header_timeout(
     let retry_source = request.try_clone();
     let mut pending = Some(request);
     let mut retries = 0_usize;
-    let mut stale_connection_retried = false;
-    // 复用连接失效后的重发不重新计满响应头超时：重发那次只等首次剩下的时间。
-    let mut attempt_timeout = timeout;
     loop {
         let builder = pending.take().expect("upstream request builder missing");
         let (client, request) = builder.build_split();
         let mut request = request.context("构造上游请求失败")?;
         crate::extension_gateway::refresh_response_passthrough(&mut request);
-        let attempt_started = Instant::now();
-        match tokio::time::timeout(attempt_timeout, client.execute(request)).await {
+        let provider = request.url().host_str().unwrap_or("upstream").to_owned();
+        match tokio::time::timeout(timeout, client.execute(request)).await {
             Ok(Ok(response)) => return Ok(response),
             Ok(Err(error)) => {
-                // 上游 client 复用连接（#2761）后，空闲连接可能刚被对端关掉、本地还没察觉：
-                // 请求写出去后连一个响应字节都没收到就断了。只有发出后很快就断开（见
-                // UPSTREAM_STALE_CONNECTION_RETRY_WINDOW）才认为是旧连接失效、换新连接重发一次；
-                // 过了这段时间才断开的，可能是上游已收全请求、处理到一半被中间设备断开，
-                // 重发会让请求在上游执行两次，原样报错。只重发一次，再断就照常报错。
-                let elapsed = attempt_started.elapsed();
-                if !stale_connection_retried
-                    && elapsed < UPSTREAM_STALE_CONNECTION_RETRY_WINDOW
-                    && is_closed_before_response(&error)
-                    && let Some(retry) = retry_source.as_ref().and_then(|source| source.try_clone())
-                {
-                    stale_connection_retried = true;
-                    attempt_timeout = attempt_timeout.saturating_sub(elapsed);
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "protocol_proxy.upstream_stale_connection_retry",
-                        json!({
-                            "elapsedMs": elapsed.as_millis(),
-                            "error": error_chain(&anyhow::Error::new(error))
-                        }),
-                    );
-                    pending = Some(retry);
-                    continue;
+                // 对端可能已收到 POST。断开的快慢不能证明请求尚未执行。
+                if !error.is_connect() {
+                    let unknown = crate::gateway::http_wait::HeaderWaitError::Disconnected { provider };
+                    return Err(anyhow::Error::new(error).context(unknown));
                 }
                 // 只重试连接/TLS 握手失败：此时请求体尚未送达上游，重试是幂等的。
                 // 超时和其它错误可能已经在上游产生副作用，原样返回。
@@ -4786,14 +4739,14 @@ async fn open_responses_proxy_request_once(
                         "attempt": attempt + 1,
                         "candidateCount": relay_count,
                         "headerTimeoutSeconds": header_timeout.as_secs(),
-                        "willFailover": has_more_candidates,
+                        "willFailover": has_more_candidates && !error.is::<crate::gateway::http_wait::HeaderWaitError>(),
                         "error": error_chain(&error)
                     }),
                 );
                 if !strict_aggregate_model {
                     crate::relay_rotation::record_relay_request_failure(&settings);
                 }
-                if has_more_candidates {
+                if has_more_candidates && !error.is::<crate::gateway::http_wait::HeaderWaitError>() {
                     continue;
                 }
 
@@ -4869,7 +4822,7 @@ async fn open_responses_proxy_request_once(
                             if !strict_aggregate_model {
                                 crate::relay_rotation::record_relay_request_failure(&settings);
                             }
-                            if has_more_candidates {
+                            if has_more_candidates && !error.is::<crate::gateway::http_wait::HeaderWaitError>() {
                                 continue;
                             }
 
@@ -4972,7 +4925,7 @@ async fn open_responses_proxy_request_once(
                     if !strict_aggregate_model {
                         crate::relay_rotation::record_relay_request_failure(&settings);
                     }
-                    if has_more_candidates {
+                    if has_more_candidates && !error.is::<crate::gateway::http_wait::HeaderWaitError>() {
                         continue;
                     }
 
@@ -5022,7 +4975,7 @@ async fn open_responses_proxy_request_once(
                     if !strict_aggregate_model {
                         crate::relay_rotation::record_relay_request_failure(&settings);
                     }
-                    if has_more_candidates {
+                    if has_more_candidates && !error.is::<crate::gateway::http_wait::HeaderWaitError>() {
                         continue;
                     }
 
@@ -5289,7 +5242,7 @@ async fn open_responses_proxy_request_once(
                     if !strict_aggregate_model {
                         crate::relay_rotation::record_relay_request_failure(&settings);
                     }
-                    if has_more_candidates {
+                    if has_more_candidates && !error.is::<crate::gateway::http_wait::HeaderWaitError>() {
                         continue;
                     }
                     return Err(error).with_context(|| {

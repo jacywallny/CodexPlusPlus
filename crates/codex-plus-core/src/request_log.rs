@@ -125,6 +125,8 @@ pub struct RequestLogEntry {
     /// 请求进行中的阶段：requesting / waiting / retrying / generating。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    #[serde(skip)]
+    pub retry_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,7 +279,18 @@ pub fn update_running_phase(id: &str, phase: &str) {
         if entry.first_token_ms.is_some() && phase == "waiting" {
             return;
         }
+        entry.retry_at_ms = None;
         entry.phase = Some(phase.to_string());
+    }
+}
+
+/// 状态条只在后端实际等待时显示倒计时；旧请求日志无需迁移。
+pub(crate) fn update_running_backoff(id: &str, phase: &str, delay: std::time::Duration) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.phase = Some(phase.to_owned());
+        entry.retry_at_ms = Some(current_time_ms_since(0).saturating_add(delay.as_millis() as u64));
     }
 }
 
@@ -732,6 +745,7 @@ mod tests {
             first_token_ms: Some(120),
             estimated_output_tokens: None,
             phase: None,
+            retry_at_ms: None,
             error: None,
             stream_outcome: None,
             usage: Some(RequestUsage {

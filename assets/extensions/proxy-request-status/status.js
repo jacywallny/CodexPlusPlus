@@ -91,7 +91,9 @@
       ? {
           requesting: "正在请求",
           waiting: "等待上游返回",
-          retrying: (count) => `正在重试 ×${count}`,
+          retrying: (count) => `代理正在准备第 ${count} 次重试`,
+          cooling: "等待候选 Key 冷却",
+          delay: (seconds) => `剩余 ${seconds} 秒`,
           generating: "正在生成",
           fallback: "请求进行中",
           lastError: "上次",
@@ -100,7 +102,9 @@
       : {
           requesting: "Requesting",
           waiting: "Waiting for upstream",
-          retrying: (count) => `Retrying ×${count}`,
+          retrying: (count) => `Proxy retry ${count} pending`,
+          cooling: "Waiting for candidate key cooldown",
+          delay: (seconds) => `${seconds}s remaining`,
           generating: "Generating",
           fallback: "Request in progress",
           lastError: "Last",
@@ -203,6 +207,7 @@
     if (phase === "requesting") label = text.requesting;
     else if (phase === "waiting") label = text.waiting;
     else if (phase === "retrying") label = text.retrying(Math.max(1, retries));
+    else if (phase === "key_cooling") label = text.cooling;
     else if (phase === "generating") label = text.generating;
     else if (retries > 0) label = text.retrying(retries);
 
@@ -210,9 +215,13 @@
     const lastAttempt = attemptDetails.length ? attemptDetails[attemptDetails.length - 1] : null;
     const lastErrorCode = String(lastAttempt?.code || "").trim();
     const lastErrorMessage = String(lastAttempt?.message || "").trim();
-    const lastError = lastErrorCode || lastErrorMessage.slice(0, 80);
+    const retryReason = phase === "retrying" && Array.isArray(request.retryReasons) ? request.retryReasons.at(-1) : "";
+    const lastError = lastErrorCode || String(retryReason || lastErrorMessage).slice(0, 80);
 
     const meta = [];
+    if ((phase === "retrying" || phase === "key_cooling") && Number(request.retryAtMs) > 0) {
+      meta.push(text.delay(Math.max(0, Math.ceil((request.retryAtMs - codexPlusProxyStatusState.nowMs) / 1000))));
+    }
     if (request.model) meta.push(String(request.model));
     const startedAtMs = Number(request.startedAtMs) || 0;
     if (startedAtMs > 0) meta.push(codexPlusProxyStatusFormatDuration(codexPlusProxyStatusState.nowMs - startedAtMs));
