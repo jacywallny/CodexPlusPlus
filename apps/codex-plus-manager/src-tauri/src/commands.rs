@@ -378,7 +378,11 @@ fn serialize_manager_settings<S: serde::Serializer>(
         settings: &'a BackendSettings,
         local_proxy_by_profile: std::collections::BTreeMap<&'a str, bool>,
     }
-    View { settings, local_proxy_by_profile: codex_plus_core::provider_page::local_proxy_by_profile(settings) }.serialize(serializer)
+    View {
+        settings,
+        local_proxy_by_profile: codex_plus_core::provider_page::local_proxy_by_profile(settings),
+    }
+    .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -582,6 +586,7 @@ pub struct RelayFilesPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelaySwitchPayload {
+    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     pub relay: RelayPayload,
     pub settings_path: String,
@@ -601,6 +606,7 @@ pub struct LiveConflictPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsBackfillPayload {
+    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     /// 回填因实时 endpoint 被外部改过而停下（#2666）；随后的切换会弹窗处理，前端不必再提示一次。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -610,6 +616,7 @@ pub struct SettingsBackfillPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextEntriesPayload {
+    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     pub entries: codex_plus_core::relay_config::CodexContextEntries,
 }
