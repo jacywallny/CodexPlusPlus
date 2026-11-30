@@ -20,6 +20,7 @@ export type RelayModelRouteProfile = {
   stripResponsesImageDetail?: boolean;
   imageCompress?: boolean;
   pureApiImageGeneration?: boolean;
+  autoReviewModel?: string;
   modelMetadata?: string;
   modelRoutes?: RelayModelRoute[];
 };
@@ -148,25 +149,30 @@ export function pureApiImageGenerationEnabled(
   return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
 }
 
+/** 与 Rust 的协议转换和请求处理条件一致，也用于尚未提交的供应商草稿。 */
+export function profileRequiresLocalProxy(profile: RelayModelRouteProfile): boolean {
+  if (profile.relayMode === "aggregate") return true;
+  if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+  return profile.protocol !== "responses"
+    || (profile.relayMode === "pureApi" && profile.noAuth === true)
+    || independentProxyEnabled(profile)
+    || webSearchHistoryCompatEnabled(profile)
+    || localCompactionPromptAtEndEnabled(profile)
+    || requestCompatibilityEnabled(profile)
+    || stripImageGenerationToolEnabled(profile)
+    || stripResponsesImageDetailEnabled(profile)
+    || imageCompressEnabled(profile)
+    || pureApiImageGenerationEnabled(profile)
+    || Boolean(profile.autoReviewModel?.trim())
+    || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
+}
+
 export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): boolean {
   if (settings.enhancementsEnabled) return true;
   const active = settings.relayProfiles.find((profile) => profile.id === settings.activeRelayId)
     ?? settings.relayProfiles[0];
   if (!active) return false;
-  return active.relayMode === "aggregate"
-    || active.protocol === "chatCompletions"
-    || (active.relayMode === "pureApi" && active.noAuth === true)
-    || (active.relayMode === "official" && active.officialMixApiKey)
-    || independentProxyEnabled(active)
-    || webSearchHistoryCompatEnabled(active)
-    || localCompactionPromptAtEndEnabled(active)
-    || requestCompatibilityEnabled(active)
-    || stripImageGenerationToolEnabled(active)
-    || imageCompressEnabled(active)
-    || pureApiImageGenerationEnabled(active)
-    || normalizeRelayModelRoutes(active.modelRoutes).some(
-      (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),
-    );
+  return profileRequiresLocalProxy(active) || (active.relayMode === "official" && active.officialMixApiKey);
 }
 
 export function requestCompatibilityEnabled(profile: Pick<RelayModelRouteProfile, "protocol" | "relayMode" | "officialMixApiKey" | "strictResponsesReasoning" | "modelMetadata">): boolean {

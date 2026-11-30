@@ -2053,17 +2053,7 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         return true;
     }
     let proxy_mode = profile.requires_protocol_proxy_conversion()
-        || profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.compresses_large_images()
+        || profile.requires_local_request_processing()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -6464,17 +6454,7 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
             crate::protocol_proxy::is_managed_protocol_proxy_base_url(&base_url)
                 || saved_proxy_endpoint_has_real_upstream(profile, &base_url)
         });
-    if profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.compresses_large_images()
+    if profile.requires_local_request_processing()
         || has_managed_proxy_config
     {
         if !profile.upstream_base_url.trim().is_empty() {
@@ -6721,6 +6701,29 @@ fn complete_relay_profile_config(profile: &RelayProfile) -> anyhow::Result<Strin
     )
 }
 
+pub fn profile_requires_local_service(profile: &RelayProfile) -> bool {
+    if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key {
+        return false;
+    }
+    if profile.relay_mode == RelayMode::Aggregate
+        || profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        || profile.requires_protocol_proxy_conversion()
+        || profile.requires_local_request_processing()
+    {
+        return true;
+    }
+    // OpenAI 会话身份可单独指定服务地址。显式外部地址不依赖本地网关。
+    let Ok(doc) = parse_toml_document(&profile.config_contents) else { return false };
+    if active_session_provider_id(&doc) != "openai" {
+        return false;
+    }
+    doc.get(OPENAI_BASE_URL_KEY).and_then(Item::as_str).is_none_or(|url| {
+        let url = normalize_relay_endpoint(url);
+        managed_proxy_base_urls_for_profile(profile).iter().any(|known| normalize_relay_endpoint(known) == url)
+            || url == normalize_relay_endpoint(&managed_openai_base_url())
+    })
+}
+
 fn complete_relay_profile_config_with_proxy_port(
     profile: &RelayProfile,
     proxy_port: u16,
@@ -6848,17 +6851,7 @@ fn complete_relay_profile_config_with_proxy_port(
         provider["requires_openai_auth"] =
             toml_edit::value(aggregate_syncs_member_login(profile));
     }
-    let provider_base_url = if profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.compresses_large_images()
+    let provider_base_url = if profile.requires_local_request_processing()
     {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
@@ -7955,6 +7948,33 @@ requires_openai_auth = false
     }
 
     #[test]
+    fn provider_badge_matches_written_endpoint_after_compatibility_is_disabled() {
+        let state = tempfile::tempdir().unwrap();
+        let _scope = crate::relay_proxy::ProxyPathTestScope::new(state.path());
+        let upstream = "http://127.0.0.1:8000/v1";
+        let mut profile = RelayProfile {
+            id: "local-model".into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            base_url: upstream.into(),
+            api_key: "fixture".into(),
+            ..RelayProfile::default()
+        };
+        for enabled in [false, true, false] {
+            profile.web_search_history_compat = enabled;
+            normalize_relay_profile_for_storage(&mut profile).unwrap();
+            let expected = if enabled { managed_openai_base_url() } else { upstream.into() };
+            assert_eq!(provider_string_from_config(&profile.config_contents, "base_url"), Some(expected));
+            assert_eq!(profile_requires_local_service(&profile), enabled);
+            assert_eq!(relay_profile_base_url(&profile), upstream);
+        }
+        profile.relay_mode = RelayMode::Official;
+        profile.official_mix_api_key = false;
+        profile.web_search_history_compat = true;
+        assert!(!profile_requires_local_service(&profile));
+    }
+
+    #[test]
     fn independent_proxy_routes_responses_and_preserves_the_real_upstream() {
         let state = tempfile::tempdir().unwrap();
         let _scope = crate::relay_proxy::ProxyPathTestScope::new(state.path());
@@ -7979,6 +7999,7 @@ requires_openai_auth = false
             ..BackendSettings::default()
         };
         assert!(settings.active_relay_transport_uses_protocol_proxy());
+        assert_eq!(crate::provider_page::local_proxy_by_profile(&settings).get(profile.id.as_str()), Some(&true));
         assert!(settings.active_relay_uses_protocol_proxy());
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -7994,6 +8015,7 @@ requires_openai_auth = false
         assert_eq!(relay_profile_base_url(&profile), "https://upstream.example/v1");
         assert!(profile.config_contents.contains("base_url = \"https://upstream.example/v1\""));
         assert!(!settings.active_relay_transport_uses_protocol_proxy());
+        assert!(!profile_requires_local_service(&profile));
 
         // 同一个 sidecar 配置不能接管纯官方 OAuth。
         crate::relay_proxy::set_proxy_for_profile(&profile.id, "http://127.0.0.1:17890").unwrap();

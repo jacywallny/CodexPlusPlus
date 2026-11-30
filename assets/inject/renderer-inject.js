@@ -12998,6 +12998,12 @@ var codexPlusProviderEditing = (() => {
     }
     return null;
   }
+  function webSearchHistoryCompatEnabled(profile) {
+    return profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function localCompactionPromptAtEndEnabled(profile) {
+    return profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
   function stripImageGenerationToolEnabled(profile) {
     return profile.stripImageGenerationTool === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
@@ -13009,6 +13015,11 @@ var codexPlusProviderEditing = (() => {
   }
   function pureApiImageGenerationEnabled(profile) {
     return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
+  }
+  function profileRequiresLocalProxy(profile) {
+    if (profile.relayMode === "aggregate") return true;
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
   }
   function requestCompatibilityEnabled(profile) {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
@@ -13153,9 +13164,7 @@ var codexPlusProviderEditing = (() => {
     };
   }
   function buildRelayConfigToml(profile, options) {
-    const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const baseUrl = profileRequiresLocalProxy(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -13282,10 +13291,8 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
-      const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || imageCompressEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+      const baseUrlForConfig = profileRequiresLocalProxy(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -14062,11 +14069,12 @@ ${key} = ${value}`]);
   function isAggregateRelayProfile(profile) {
     return isAggregateProfile(profile);
   }
-  function relayProviderView(profile) {
+  function relayProviderView(profile, localProxyByProfile) {
     if (isAggregateRelayProfile(profile)) {
       return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
     }
-    return profile.protocol !== "responses" || normalizeRelayModelRoutes(profile.modelRoutes).length ? "routing" : "direct";
+    const saved = localProxyByProfile?.[profile.id];
+    return (typeof saved === "boolean" ? saved : profileRequiresLocalProxy(profile)) ? "routing" : "direct";
   }
   function normalizeAggregateRelayProfile(profile, settings) {
     const candidates = settings ? aggregateMemberCandidates(settings.relayProfiles, profile.id) : [];
@@ -17128,7 +17136,7 @@ ${key} = ${value}`]);
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
       !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
       folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
-      !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile) !== "direct"
+      !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile, state.settings?.localProxyByProfile) !== "direct"
         ? '<span class="codex-plus-provider-badge" data-tone="warn" title="这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连">需 Codex++</span>' : "",
       entry?.owner && entry.owner !== "codex" ? `<span class="codex-plus-provider-badge">来自 ${escapeHtml(entry.owner === "claude" ? "Claude" : entry.owner)}</span>` : "",
     ].join("");

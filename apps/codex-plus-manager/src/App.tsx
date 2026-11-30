@@ -406,6 +406,7 @@ import {
   normalizeAnthropicThinkingMode,
   normalizeAnthropicMaxTokens,
   hydrateAggregateRelayProfile,
+  relayProviderView,
   normalizeRelayProfile,
 } from "./relay-profile-editing";
 import { vlmTestTranslation } from "./vlm-test-translation";
@@ -545,6 +546,7 @@ type MultiLaunchInstancesResult = CommandResult<{
 
 /** 顶层的 `codexAppWhaleBalance*` 是大肥鱼（Agent 桌宠类型之一）的余额配置。 */
 export type BackendSettings = WhaleBalanceSettings & {
+  localProxyByProfile?: Record<string, boolean>;
   revision?: string;
   /** 旧版内置桌宠的设置（与 Rust `agent_pet` 对应）。桌宠已改成拓展、设置在拓展配置里，这里只原样带回给后端。 */
   agentPet?: unknown;
@@ -11795,6 +11797,9 @@ function SortableRelayProfileCard({
           )}
           {!gatewayManaged && !isAggregateRelayProfile(profile) && profile.protocol !== "responses" ? (
             <span className="relay-tag" data-tone="protocol">{relayProtocolShortLabel(profile.protocol)}</span>
+          ) : null}
+          {!gatewayManaged && relayProviderView(profile, form.localProxyByProfile) !== "direct" ? (
+            <span className="relay-tag" data-tone="gateway">{t("需 Codex++ 本地服务")}</span>
           ) : null}
           {active ? <span className="relay-active-badge">{t("使用中")}</span> : null}
           {!billing.probe && billing.settled ? (

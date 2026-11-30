@@ -52,6 +52,27 @@ describe("供应商编辑函数打包（42 分片）", () => {
     assert.deepEqual(api.parseModelSuffix("deepseek-v4-pro[1M]"), { slug: "deepseek-v4-pro", window: 1000000 });
   });
 
+  it("供应商标签与配置预览使用同一条请求路径，已保存的独立代理由后端判定", () => {
+    const api = loadEditing();
+    const original = api.normalizeRelayProfile(pureProfile("local", "http://127.0.0.1:8000/v1", "fixture"));
+    assert.equal(api.relayProviderView(original), "direct");
+    assert.equal(api.relayProviderView(original, { local: true }), "routing");
+    for (const patch of [
+      { webSearchHistoryCompat: true }, { localCompactionPromptAtEnd: true }, { noAuth: true },
+      { strictResponsesReasoning: true }, { autoReviewModel: "review" }, { pureApiImageGeneration: true },
+      { stripImageGenerationTool: true }, { stripResponsesImageDetail: true }, { imageCompress: true },
+      { modelMetadata: '{"a":{"codex_plus_reasoning_parameters":"omit"}}' },
+      { modelMetadata: '{"a":{"codex_plus_reasoning_parameters":"passthrough"}}' },
+      { modelRoutes: [{ model: "a", targetRelayId: "b", targetModel: "" }] },
+    ]) {
+      const draft = api.applyRelayProfilePatchToFiles(original, patch);
+      assert.equal(api.relayProviderView(draft), "routing");
+      assert.ok(draft.configContents.includes('base_url = "http://127.0.0.1:57321/v1"'));
+    }
+    assert.equal(api.relayProviderView({ ...original, modelMetadata: "{", modelRoutes: [{ model: " ", targetRelayId: "b" }] }), "direct");
+    assert.equal(api.relayProviderView({ ...original, relayMode: "official", officialMixApiKey: false, imageCompress: true }), "direct");
+  });
+
   it("大图压缩为直连 Responses 启用本地代理，关闭后恢复直连", () => {
     const api = loadEditing();
     const upstream = "https://a.example/v1";

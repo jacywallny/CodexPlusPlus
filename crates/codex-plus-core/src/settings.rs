@@ -549,6 +549,21 @@ impl RelayProfile {
         )
     }
 
+    /// Responses 直连也可能需要本地转发；配置生成、启动判断与供应商列表共用此规则。
+    pub fn requires_local_request_processing(&self) -> bool {
+        self.has_model_routes()
+            || self.uses_no_auth()
+            || self.uses_independent_proxy()
+            || self.web_search_history_compat_enabled()
+            || self.local_compaction_prompt_at_end_enabled()
+            || self.request_compatibility_enabled()
+            || self.rewrites_auto_review_model()
+            || self.strips_image_generation_tool()
+            || self.enables_pure_api_image_generation()
+            || self.strips_responses_image_detail()
+            || self.compresses_large_images()
+    }
+
     /// Anthropic 上游的认证字段，空值表示默认的 `x-api-key`。
     pub fn anthropic_auth_header(&self) -> &str {
         let value = self.anthropic_auth_header.trim();
@@ -1926,19 +1941,10 @@ impl BackendSettings {
     }
 
     pub fn active_relay_transport_uses_protocol_proxy(&self) -> bool {
+        let profile = self.active_relay_profile();
         self.active_aggregate_relay_profile().is_some()
-            || self.active_relay_profile().requires_protocol_proxy_conversion()
-            || self.active_relay_profile().has_model_routes()
-            || self.active_relay_profile().uses_no_auth()
-            || self.active_relay_profile().uses_independent_proxy()
-            || self.active_relay_profile().web_search_history_compat_enabled()
-            || self.active_relay_profile().local_compaction_prompt_at_end_enabled()
-            || self.active_relay_profile().request_compatibility_enabled()
-            || self.active_relay_profile().rewrites_auto_review_model()
-            || self.active_relay_profile().strips_image_generation_tool()
-            || self.active_relay_profile().enables_pure_api_image_generation()
-            || self.active_relay_profile().strips_responses_image_detail()
-            || self.active_relay_profile().compresses_large_images()
+            || profile.requires_protocol_proxy_conversion()
+            || profile.requires_local_request_processing()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {

@@ -204,6 +204,7 @@ pub fn provider_list_value(settings: &BackendSettings) -> anyhow::Result<Value> 
         "message": "",
         "revision": settings.settings_revision,
         "settings": {
+            "localProxyByProfile": local_proxy_by_profile(settings),
             "relayProfiles": profiles,
             "activeRelayId": settings.active_relay_id,
             "aggregateRelayProfiles": serde_json::to_value(&settings.aggregate_relay_profiles)?,
@@ -220,6 +221,13 @@ pub fn provider_list_value(settings: &BackendSettings) -> anyhow::Result<Value> 
         },
         "gatewayRelayId": CODEX_GATEWAY_RELAY_ID,
     }))
+}
+
+/// 仅返回运行时判定，不把独立代理的凭据或环境变量暴露给页面。
+pub fn local_proxy_by_profile(settings: &BackendSettings) -> BTreeMap<&str, bool> {
+    settings.relay_profiles.iter().map(|profile| {
+        (profile.id.as_str(), crate::relay_config::profile_requires_local_service(profile))
+    }).collect()
 }
 
 /// 把页面提交的供应商里打码的 Key 还原成库里的真值。

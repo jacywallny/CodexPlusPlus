@@ -361,9 +361,24 @@ pub struct OverviewPayload {
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingsPayload {
     pub revision: String,
+    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     pub settings_path: String,
     pub user_scripts: Value,
+}
+
+fn serialize_manager_settings<S: serde::Serializer>(
+    settings: &BackendSettings,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct View<'a> {
+        #[serde(flatten)]
+        settings: &'a BackendSettings,
+        local_proxy_by_profile: std::collections::BTreeMap<&'a str, bool>,
+    }
+    View { settings, local_proxy_by_profile: codex_plus_core::provider_page::local_proxy_by_profile(settings) }.serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize)]
