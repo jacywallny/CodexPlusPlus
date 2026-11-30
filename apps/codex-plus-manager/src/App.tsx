@@ -5210,6 +5210,7 @@ export function App() {
   };
   const pushCommand = (command: PaletteCommand | null) => { if (command) paletteCommands.push(command); };
   pushCommand(routeCommand("home", t("全局管理"), () => void navigate("home"), "home"));
+  pushCommand(routeCommand("hub", t("网关"), () => void navigate("hub"), t("网关总览") + " gateway overview"));
   gatewayNavigationRoutes.forEach((routeId) => pushCommand(routeCommand(routeId, t("网关"), () => void navigate(routeId), "gateway")));
   managementNavigationRoutes.forEach((routeId) => pushCommand(routeCommand(routeId, t("全局管理"), () => void navigate(routeId))));
   pushCommand(routeCommand("requestLog", t("全局管理"), () => void navigate("requestLog"), "usage requests"));
@@ -17170,8 +17171,8 @@ function AppSidebar({
     { key: "customize", route: "context", label: t("MCP 与 Skills"), icon: Network, match: customizeRoutes, tour: "management" },
     { key: "sessions", route: "sessions", label: t("会话"), icon: MessagesSquare, match: ["sessions"] },
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
-    // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
-    { key: "localService", tour: "local-service", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["hub", "gatewaySettings", "gateway", "gatewayRouting", "gatewayProviders"] },
+    { key: "hub", route: "hub", label: t("网关总览"), icon: Waypoints, match: ["hub"] },
+    { key: "localService", tour: "local-service", route: "gateway", label: t("本地服务"), icon: Server, match: ["gatewaySettings", "gateway", "gatewayRouting", "gatewayProviders"] },
   ];
   // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
   // `gateway` 是已发布的清单分组名，照旧认。

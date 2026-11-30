@@ -88,15 +88,30 @@ function harness() {
     context,
     routes: context.routes as Array<{ id: string; tool?: string; tools?: string[] }>,
     navigations,
-    sidebar: (activeTool: string, focus: "all" | "enhance" | "codex" = "all") => context.sidebar({
+    sidebar: (activeTool: string, focus: "all" | "enhance" | "codex" = "all", route = "overview") => context.sidebar({
       tools: [{ id: activeTool, name: activeTool, switchable: true, relayCount: 0 }],
-      activeTool, focus, soloAgent: singleAgent(focus), route: "overview", theme: "light", version: "test",
+      activeTool, focus, soloAgent: singleAgent(focus), route, theme: "light", version: "test",
       codexRun: { running: true, busy: false, unavailableReason: null, onStart: () => {}, onStop: () => {} },
       claudeRun: { running: false, busy: false, unavailableReason: null, onStart: () => {}, onStop: () => {} },
       onNavigate: (route: string) => navigations.push(route),
     }) as Element,
   };
 }
+
+test("网关总览独立导航，与本地服务分别选中，遵循增强模式可见性", () => {
+  const h = harness();
+  for (const route of ["hub", "gateway"]) {
+    const items = elements(h.sidebar("codex", "all", route));
+    for (const [key, target] of [["hub", "hub"], ["localService", "gateway"]]) {
+      const item = items.find((node) => node.props["data-nav"] === key);
+      assert.ok(item);
+      assert.equal(item.props["aria-current"], route === target ? "page" : undefined);
+      item.props.onClick();
+      assert.equal(h.navigations.at(-1), target);
+    }
+  }
+  assert.ok(!elements(h.sidebar("codex", "enhance")).some((node) => node.props["data-nav"] === "hub"));
+});
 
 test("Codex 和 Claude Desktop 分别打开自己的拓展页", () => {
   const h = harness();
