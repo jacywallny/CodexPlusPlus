@@ -372,7 +372,7 @@ async fn helper_reported_usage_marks_websocket_handshake() {
         ("Codex Desktop", true, false, false),
     ] {
         let upstream = MockServer::start().await;
-        write_settings(&path, &upstream.uri(), enabled, master, false, false);
+        write_settings(&path, &upstream.uri(), enabled, master, false, false, false);
         crate::builtin_takeover::invalidate();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
