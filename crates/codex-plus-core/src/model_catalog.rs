@@ -1514,6 +1514,11 @@ fn filter_model_entries(payload: &mut Value, protocol: Option<RelayProtocol>) {
 }
 
 fn model_entry_is_usable(object: &Map<String, Value>, protocol: Option<RelayProtocol>) -> bool {
+    // 共享名单只有模型 ID。纯生图条目必须能被现有生图选择器接收，否则会落入聊天候选。
+    let image_option = || ["id", "model", "name"].iter()
+        .filter_map(|key| object.get(*key).and_then(Value::as_str))
+        .find(|id| !id.trim().is_empty())
+        .is_some_and(crate::gateway::images::is_image_model);
     let endpoints = object.get("supported_endpoints").and_then(Value::as_array);
     if let Some(endpoints) = endpoints {
         let mut declared = endpoints.iter().filter_map(Value::as_str)
@@ -1523,7 +1528,7 @@ fn model_entry_is_usable(object: &Map<String, Value>, protocol: Option<RelayProt
             let path = endpoint.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
             let matches = |suffix: &str| path == suffix || path.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('/'));
             // 生图名单也从供应商获取列表生成，在 Agent 聊天列表中单独过滤。
-            matches("images/generations") || matches("images/edits") || matches("images/variations")
+            ((matches("images/generations") || matches("images/edits") || matches("images/variations")) && image_option())
                 || match protocol {
                     Some(RelayProtocol::Responses) => matches("responses"),
                     Some(RelayProtocol::ChatCompletions) => matches("chat/completions"),
@@ -1540,7 +1545,7 @@ fn model_entry_is_usable(object: &Map<String, Value>, protocol: Option<RelayProt
         let mut declared = modalities.iter().filter_map(Value::as_str)
             .map(str::trim).filter(|value| !value.is_empty()).peekable();
         if declared.peek().is_some() {
-            return declared.any(|value| value.eq_ignore_ascii_case("text") || value.eq_ignore_ascii_case("image"));
+            return declared.any(|value| value.eq_ignore_ascii_case("text") || (value.eq_ignore_ascii_case("image") && image_option()));
         }
     }
     true
@@ -2044,6 +2049,8 @@ mod model_fetch_tests {
             {"id":"video","architecture":{"output_modalities":["video"]}},
             {"id":"voice","supported_endpoints":["/v1/responses"],"output_modalities":["audio"]},
             {"id":"gpt-image-2","supported_endpoints":["/v1/images/generations"]},
+            {"id":"opaque-art","supported_endpoints":["/v1/images/generations"]},
+            {"id":"opaque-art-v2","supported_endpoints":["/v1/responses"],"output_modalities":["image"]},
             {"id":"unknown","supported_endpoints":[]}, "legacy"
         ]});
         for (protocol, mut expected) in [
