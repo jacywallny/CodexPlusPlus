@@ -103,6 +103,7 @@ fn write_settings(
         "relayProfiles":[{"id":"usage-fixture","name":"Usage fixture",
             "upstreamBaseUrl":format!("{url}/v1"),"baseUrl":format!("{url}/v1"),
             "apiKey":"fixture-only","protocol":"responses","relayMode":"pureApi",
+            "configContents":"model_provider = 'fixture'\n[model_providers.fixture]\nsupports_websockets = true\n",
             "localCompactionPromptAtEnd":local,"webSearchHistoryCompat":search}]
     });
     std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
