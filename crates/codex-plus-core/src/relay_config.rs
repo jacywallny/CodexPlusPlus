@@ -4934,6 +4934,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     } else {
         catalog_json
     };
+    let catalog_json = fill_required_catalog_fields_json(&catalog_json)?;
     validate_managed_model_catalog(&catalog_json)?;
     crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
     let mut doc = parse_toml_document(&config_text)?;
@@ -5313,6 +5314,37 @@ pub(crate) fn apply_model_metadata_overrides(
     Ok(serde_json::to_string_pretty(&catalog)?)
 }
 
+/// 补齐 Codex 解析目录时必填、但借来的模板里可能没有的字段。
+///
+/// `supports_reasoning_summaries` 在部分 Codex 版本里是必填布尔：缺了整份目录解析失败、
+/// 回退默认配置，对话开不起来（#3342）。新版 Codex 的模型缓存里已经没有这个字段，
+/// 从缓存借模板时就会缺；缺省按 Codex 新版自己的默认值 `false` 补上，已有的值不动。
+pub(crate) fn fill_required_catalog_fields(catalog: &mut Value) -> bool {
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for model in models {
+        let Some(model) = model.as_object_mut() else {
+            continue;
+        };
+        if !model.get("supports_reasoning_summaries").is_some_and(Value::is_boolean) {
+            model.insert("supports_reasoning_summaries".to_string(), json!(false));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn fill_required_catalog_fields_json(catalog_json: &str) -> anyhow::Result<String> {
+    let mut catalog: Value = serde_json::from_str(catalog_json)
+        .map_err(|error| anyhow::anyhow!("catalog JSON 解析失败：{error}"))?;
+    if !fill_required_catalog_fields(&mut catalog) {
+        return Ok(catalog_json.to_string());
+    }
+    Ok(serde_json::to_string_pretty(&catalog)?)
+}
+
 fn validate_catalog_model_fields(slug: &str, model: &Value, require_fields: bool) -> anyhow::Result<()> {
     for (field, valid) in [
         ("base_instructions", Value::is_string as fn(&Value) -> bool),
@@ -5622,6 +5654,7 @@ fn copy_standard_responses_catalog(
             changed = true;
         }
     }
+    changed |= fill_required_catalog_fields(&mut catalog);
     if !changed {
         return Ok(false);
     }

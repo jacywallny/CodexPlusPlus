@@ -31,6 +31,7 @@ mod builtin_extensions;
 mod bundled_extensions;
 mod bundled_builtins;
 mod capacity_auto_retry_settings;
+mod catalog_required_fields;
 mod gateway_stream_health_settings;
 mod cdp_bridge;
 mod codex_app_state;
