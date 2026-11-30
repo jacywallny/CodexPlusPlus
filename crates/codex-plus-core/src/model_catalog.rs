@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::settings::{BackendSettings, RelayProfile, SettingsStore};
+use crate::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
 use serde_json::{Map, Value, json};
 
 const BASE_URL_ENV_KEYS: &[&str] = &[
@@ -30,8 +30,8 @@ struct ModelSource {
     api_key: String,
     /// 供应商自定义请求头（issue #1685）。非供应商来源为空。
     headers: Vec<crate::settings::RelayHeaderKeyValue>,
-    /// Anthropic Messages 协议：模型列表要 `x-api-key` + `anthropic-version`，且默认只返回 20 条。
-    anthropic: bool,
+    /// 配置了供应商协议时按实际端点过滤；环境变量等来源没有协议声明。
+    protocol: Option<RelayProtocol>,
 }
 
 #[derive(Debug, Default)]
@@ -989,7 +989,7 @@ fn model_sources_from_environment(
             api_key
         },
         headers: Vec::new(),
-        anthropic: false,
+        protocol: None,
     }]
 }
 
@@ -1027,7 +1027,7 @@ fn model_source_from_config(
         base_url,
         api_key,
         headers: Vec::new(),
-        anthropic: false,
+        protocol: None,
     })
 }
 
@@ -1099,8 +1099,9 @@ async fn fetch_models_payload_from_source(
     source: &ModelSource,
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
+    let anthropic = source.protocol == Some(RelayProtocol::AnthropicMessages);
     let mut endpoint = models_endpoint(&source.base_url);
-    if source.anthropic && !endpoint.is_empty() {
+    if anthropic && !endpoint.is_empty() {
         // Anthropic 的 /v1/models 默认一页 20 条，一次取满（上限 1000）。
         endpoint.push(if endpoint.contains('?') { '&' } else { '?' });
         endpoint.push_str("limit=1000");
@@ -1125,11 +1126,11 @@ async fn fetch_models_payload_from_source(
         .header(reqwest::header::ACCEPT, "application/json");
     // 与协议代理、供应商测试共用 relay_headers：显式 Authorization 优先于 API Key。
     let has_header = |name: &str| source.headers.iter().any(|header| header.key.trim().eq_ignore_ascii_case(name));
-    let official_anthropic = source.anthropic && endpoint.contains("anthropic.com");
+    let official_anthropic = anthropic && endpoint.contains("anthropic.com");
     if !source.api_key.is_empty() && !crate::relay_headers::has_authorization(&source.headers) && !official_anthropic {
         request = request.bearer_auth(&source.api_key);
     }
-    if source.anthropic {
+    if anthropic {
         // 官方只认 x-api-key；第三方中转常常两种都收，Bearer 已在上面带上。
         if !source.api_key.is_empty() && !has_header("x-api-key") {
             request = request.header("x-api-key", &source.api_key);
@@ -1148,37 +1149,22 @@ async fn fetch_models_payload_from_source(
     })
     .await
     {
-        Err(_elapsed) => {
-            let (models, status) = failed_source(
-                safe_source,
-                format!(
-                    "上游 {} 秒内未返回模型列表（已超时中断）",
-                    timeout.as_secs()
-                ),
-            );
-            (models, status, None)
-        }
-        Ok(Err(error)) => {
-            let (models, status) = failed_source(safe_source, error.to_string());
-            (models, status, None)
-        }
+        Err(_elapsed) => failed_source(safe_source, format!(
+            "上游 {} 秒内未返回模型列表（已超时中断）", timeout.as_secs()
+        )),
+        Ok(Err(error)) => failed_source(safe_source, error.to_string()),
         Ok(Ok((status_code, body))) => {
-            let (models, status) = interpret_models_response(status_code, &body, safe_source);
-            let payload = if models.is_empty() {
-                None
-            } else {
-                serde_json::from_str::<Value>(body.trim()).ok()
-            };
-            (models, status, payload)
+            interpret_models_response(source.protocol, status_code, &body, safe_source)
         }
     }
 }
 
 fn interpret_models_response(
+    protocol: Option<RelayProtocol>,
     status_code: u16,
     body: &str,
     mut safe_source: Value,
-) -> (Vec<String>, Value) {
+) -> (Vec<String>, Value, Option<Value>) {
     let payload = serde_json::from_str::<Value>(body.trim()).ok();
     if !(200..300).contains(&status_code) {
         return failed_source(
@@ -1186,7 +1172,7 @@ fn interpret_models_response(
             format!("HTTP {status_code}{}", upstream_error_detail(body)),
         );
     }
-    let Some(payload) = payload else {
+    let Some(mut payload) = payload else {
         return failed_source(
             safe_source,
             format!(
@@ -1203,24 +1189,20 @@ fn interpret_models_response(
     if let Some(message) = business_error_message(&payload) {
         return failed_source(safe_source, message);
     }
+    filter_model_entries(&mut payload, protocol);
     let models = unique_strings(parse_model_payload(&payload));
-    if !models.is_empty() {
-        safe_source["status"] = json!("ok");
-        safe_source["models"] = json!(models.len());
-        return (models, safe_source);
-    }
-    // HTTP 200 且无业务错误信封：维持既有语义，按“网关可达但 0 个模型”处理
     safe_source["status"] = json!("ok");
-    safe_source["models"] = json!(0);
-    (Vec::new(), safe_source)
+    safe_source["models"] = json!(models.len());
+    let payload = (!models.is_empty()).then_some(payload);
+    (models, safe_source, payload)
 }
 
-fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value) {
+fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value, Option<Value>) {
     source["status"] = json!("failed");
     source["message"] = json!(message);
     source["models"] = json!(0);
     source["responses_api"] = responses_api_status("unknown", "", "");
-    (Vec::new(), source)
+    (Vec::new(), source, None)
 }
 
 /// 部分网关用 HTTP 200 + 业务信封承载失败。智谱 Codex 专属端点（/api/v1）在 key
@@ -1381,7 +1363,7 @@ fn relay_profile_model_source(profile: &RelayProfile) -> anyhow::Result<ModelSou
         },
         api_key: crate::relay_config::relay_profile_api_key(profile),
         headers: profile.custom_headers.clone(),
-        anthropic: profile.protocol == crate::settings::RelayProtocol::AnthropicMessages,
+        protocol: Some(profile.protocol),
     };
     if source.base_url.is_empty() {
         anyhow::bail!("Base URL 不能为空");
@@ -1509,6 +1491,61 @@ fn models_endpoint(base_url: &str) -> String {
     crate::protocol_proxy::models_url(&cleaned)
 }
 
+// 供应商获取列表和元数据同步共用过滤后的原始条目，保留上下文和价格等元数据。
+fn filter_model_entries(payload: &mut Value, protocol: Option<RelayProtocol>) {
+    match payload {
+        Value::Array(items) => items.retain(|item| {
+            item.as_object().is_none_or(|object| model_entry_is_usable(object, protocol))
+        }),
+        Value::Object(object) => {
+            let mut envelope = false;
+            for key in ["data", "models", "items"] {
+                if let Some(entries) = object.get_mut(key) {
+                    filter_model_entries(entries, protocol);
+                    envelope = true;
+                }
+            }
+            if !envelope && !model_entry_is_usable(object, protocol) {
+                *payload = Value::Null;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn model_entry_is_usable(object: &Map<String, Value>, protocol: Option<RelayProtocol>) -> bool {
+    let endpoints = object.get("supported_endpoints").and_then(Value::as_array);
+    if let Some(endpoints) = endpoints {
+        let mut declared = endpoints.iter().filter_map(Value::as_str)
+            .map(str::trim).filter(|value| !value.is_empty()).peekable();
+        if declared.peek().is_some() && !declared.any(|endpoint| {
+            let endpoint = endpoint.to_ascii_lowercase();
+            let path = endpoint.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+            let matches = |suffix: &str| path == suffix || path.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('/'));
+            // 生图名单也从供应商获取列表生成，在 Agent 聊天列表中单独过滤。
+            matches("images/generations") || matches("images/edits") || matches("images/variations")
+                || match protocol {
+                    Some(RelayProtocol::Responses) => matches("responses"),
+                    Some(RelayProtocol::ChatCompletions) => matches("chat/completions"),
+                    Some(RelayProtocol::AnthropicMessages) => matches("messages"),
+                    None => matches("responses") || matches("chat/completions") || matches("messages"),
+                }
+        }) {
+            return false;
+        }
+    }
+    let modalities = object.get("architecture").and_then(|arch| arch.get("output_modalities"))
+        .and_then(Value::as_array).or_else(|| object.get("output_modalities").and_then(Value::as_array));
+    if let Some(modalities) = modalities {
+        let mut declared = modalities.iter().filter_map(Value::as_str)
+            .map(str::trim).filter(|value| !value.is_empty()).peekable();
+        if declared.peek().is_some() {
+            return declared.any(|value| value.eq_ignore_ascii_case("text") || value.eq_ignore_ascii_case("image"));
+        }
+    }
+    true
+}
+
 fn parse_model_payload(payload: &Value) -> Vec<String> {
     if let Some(array) = payload.as_array() {
         return array
@@ -1535,13 +1572,18 @@ fn parse_model_payload(payload: &Value) -> Vec<String> {
     let Some(object) = payload.as_object() else {
         return Vec::new();
     };
+    let mut has_list = false;
     for key in ["data", "models", "items"] {
         if let Some(value) = object.get(key) {
+            has_list |= value.is_array() || value.is_object();
             let nested = parse_model_payload(value);
             if !nested.is_empty() {
                 return nested;
             }
         }
+    }
+    if has_list {
+        return Vec::new();
     }
     ["id", "model", "name"]
         .iter()
@@ -1902,8 +1944,8 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_keeps_ok_semantics_when_200_has_no_models() {
-        let (models, status) =
-            interpret_models_response(200, r#"{"object":"list","data":[]}"#, json!({"id": "t"}));
+        let (models, status, _) =
+            interpret_models_response(None, 200, r#"{"object":"list","data":[]}"#, json!({"id": "t"}));
         assert!(models.is_empty());
         assert_eq!(status["status"], "ok");
         assert_eq!(status["models"], 0);
@@ -1911,7 +1953,8 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_surfaces_business_error_on_http_200() {
-        let (models, status) = interpret_models_response(
+        let (models, status, _) = interpret_models_response(
+            None,
             200,
             r#"{"code":401,"msg":"令牌已过期或验证不正确","success":false}"#,
             json!({"id": "t"}),
@@ -1925,7 +1968,8 @@ mod model_fetch_tests {
     fn interpret_models_response_prefers_business_error_over_a_returned_model_list() {
         // 网关在错误态下回了一个列表时，错误必须优先——否则用户看到「获取成功」
         // 但令牌其实已失效，排查会往错误方向走。
-        let (models, status) = interpret_models_response(
+        let (models, status, _) = interpret_models_response(
+            None,
             200,
             r#"{"code":401,"msg":"令牌已过期","success":false,"data":[{"id":"glm-5.3"}]}"#,
             json!({"id": "t"}),
@@ -1945,7 +1989,7 @@ mod model_fetch_tests {
             r#"{"code":200,"success":true,"data":[{"id":"glm-5.3"}]}"#,
             r#"{"code":0,"msg":"ok","data":[{"id":"deepseek-v4"}]}"#,
         ] {
-            let (models, status) = interpret_models_response(200, body, json!({"id": "t"}));
+            let (models, status, _) = interpret_models_response(None, 200, body, json!({"id": "t"}));
             assert!(!models.is_empty(), "{body}");
             assert_eq!(status["status"], "ok", "{body}");
         }
@@ -1953,7 +1997,8 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_appends_upstream_reason_on_http_error() {
-        let (_, status) = interpret_models_response(
+        let (_, status, _) = interpret_models_response(
+            None,
             401,
             r#"{"error":{"code":"1001","message":"Header中未收到Authorization参数，无法进行身份验证。"}}"#,
             json!({"id": "t"}),
@@ -1969,7 +2014,7 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_reports_invalid_json_body() {
-        let (_, status) = interpret_models_response(200, "<html>502</html>", json!({"id": "t"}));
+        let (_, status, _) = interpret_models_response(None, 200, "<html>502</html>", json!({"id": "t"}));
         assert_eq!(status["status"], "failed");
         let message = status["message"].as_str().unwrap();
         assert!(message.contains("不是有效 JSON"), "{message}");
@@ -1986,6 +2031,42 @@ mod model_fetch_tests {
         let long_body = "x".repeat(500);
         let detail = upstream_error_detail(&long_body);
         assert!(detail.chars().count() < 260, "{}", detail.chars().count());
+    }
+
+    #[test]
+    fn discovery_filters_ids_and_metadata_by_protocol_and_output() {
+        let response = json!({"id":"envelope","data":[
+            {"id":"r","supported_endpoints":["/v1/responses"],"context_length":500000},
+            {"id":"c","supported_endpoints":["/v1/chat/completions"]},
+            {"id":"a","supported_endpoints":["/v1/messages"]},
+            {"id":"both","supported_endpoints":["/v1/responses","/v1/chat/completions"]},
+            {"id":"vector","supported_endpoints":["/v1/embeddings"]},
+            {"id":"video","architecture":{"output_modalities":["video"]}},
+            {"id":"voice","supported_endpoints":["/v1/responses"],"output_modalities":["audio"]},
+            {"id":"gpt-image-2","supported_endpoints":["/v1/images/generations"]},
+            {"id":"unknown","supported_endpoints":[]}, "legacy"
+        ]});
+        for (protocol, mut expected) in [
+            (RelayProtocol::Responses, vec!["r","both"]),
+            (RelayProtocol::ChatCompletions, vec!["c","both"]),
+            (RelayProtocol::AnthropicMessages, vec!["a"]),
+        ] {
+            expected.extend(["gpt-image-2","unknown","legacy"]);
+            let (ids, status, metadata) =
+                interpret_models_response(Some(protocol), 200, &response.to_string(), json!({}));
+            assert_eq!(ids, expected);
+            assert_eq!(status["models"], ids.len());
+            let metadata = metadata.unwrap();
+            assert_eq!(parse_model_payload(&metadata), ids);
+            if protocol == RelayProtocol::Responses {
+                assert_eq!(metadata["data"][0]["context_length"], 500000);
+            }
+        }
+        let (ids, status, _) = interpret_models_response(Some(RelayProtocol::Responses), 200,
+            r#"{"id":"envelope","data":[{"id":"v","supported_endpoints":["/v1/embeddings"]}]}"#,
+            json!({}));
+        assert!(ids.is_empty());
+        assert_eq!(status["status"], "ok");
     }
 
     #[test]
@@ -2020,7 +2101,7 @@ mod model_fetch_tests {
             base_url: format!("http://{address}"),
             api_key: "key".to_string(),
             headers: Vec::new(),
-            anthropic: false,
+            protocol: None,
         };
         let (_, status) = fetch_models_from_source_with_timeout(
             &client,
