@@ -873,7 +873,12 @@ fn image_overlay_extension_installs_from_data_uri() {
     assert_eq!(overlay_script.matches("mask-image:").count(), 1);
     assert!(!overlay_script.contains("ScrollTimeline"));
     assert!(!overlay_script.contains("cloneNode"));
-    assert!(script.contains("URL.createObjectURL(new Blob([bytes], { type: data[1] }))"));
+    assert!(script.contains("if (data) blobUrl = URL.createObjectURL(new Blob(["));
+    assert!(script.contains("Uint8Array.fromBase64?.(data[2])"));
+    assert!(script.contains("Uint8Array.from(atob(data[2])"));
+    assert!(script.contains("], { type: data[1] }));"));
+    assert!(script.contains("imageSource: blobUrl || source"));
+    assert!(script.contains("URL.revokeObjectURL(resource.blobUrl)"));
     assert!(script.contains("image.src = resource.imageSource"));
     assert!(!script.contains("JSON.stringify(source)"));
     assert!(overlay_script.contains("zIndex: String(wallpaperLayer)"));
