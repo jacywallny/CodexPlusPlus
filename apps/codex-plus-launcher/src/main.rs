@@ -2163,7 +2163,7 @@ mod tests {
             .unwrap()
             + start;
         let body = &source[start..end];
-        let launched = body.find("launcher_session(options.clone()").unwrap();
+        let launched = body.find("let result = match launcher_session(").unwrap();
         let checked = body.find("repair_session_index_automatically(").unwrap();
         assert!(launched < checked);
         assert_eq!(
