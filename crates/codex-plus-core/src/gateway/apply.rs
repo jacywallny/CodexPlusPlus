@@ -827,6 +827,9 @@ fn codex_model_metadata(
         }
         metadata.insert(model, Value::Object(fields));
     }
+    if let Some(fields) = metadata.get_mut(&binding_default_model(gateway, binding)) {
+        fields["codex_plus_agent_default"] = json!(true);
+    }
     if metadata.is_empty() {
         return String::new();
     }
@@ -4393,6 +4396,33 @@ pub fn save_group(
     input: &GroupInput,
 ) -> anyhow::Result<(GatewaySettings, String)> {
     store.update(|gateway| save_group_in(gateway, input))
+}
+
+/// 只修改当前成员顺序。成员增删时让界面刷新后再拖动。
+pub fn reorder_group_members(
+    store: &GatewayStore,
+    id: &str,
+    order: &[String],
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        let group = gateway.groups.iter_mut().find(|group| group.id == id)
+            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        if !matches!(group.mode, GroupMode::InOrder | GroupMode::Rotate) {
+            bail!("当前路由方式不支持手动调整成员顺序");
+        }
+        if order.len() != group.members.len() {
+            bail!("模型组成员已变更，请刷新后重试");
+        }
+        let mut remaining = group.members.clone();
+        let members = order.iter().map(|model| {
+            let index = remaining.iter().position(|member| member.model == *model)
+                .ok_or_else(|| anyhow::anyhow!("模型组成员已变更，请刷新后重试"))?;
+            Ok(remaining.remove(index))
+        }).collect::<anyhow::Result<_>>()?;
+        group.members = members;
+        Ok(())
+    })?;
+    Ok(gateway)
 }
 
 /// 只更新模型组开关，避免使用旧界面快照覆盖其它设置。

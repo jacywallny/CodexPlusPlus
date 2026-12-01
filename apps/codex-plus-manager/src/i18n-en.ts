@@ -2410,6 +2410,7 @@ export const EN_PLAIN: Record<string, string> = {
   "未记录会话": "No conversation recorded",
   "会话 ID": "Conversation ID",
   "首字耗时": "Time to first token",
+  "显示的 Agent": "Visible agents",
   "转发前耗时": "Time before forwarding",
   "首字 {0}": "First token {0}",
   "查看代理请求的状态、模型、重试、token 用量与缓存命中":
@@ -3552,6 +3553,7 @@ export const EN_PLAIN: Record<string, string> = {
   "暂时获取不到倍率和余额，点击重试": "Rate and balance are temporarily unavailable. Click to retry",
   "没有识别出 sub2api / new-api 中转站，点击重新识别": "Not recognized as a sub2api / new-api relay. Click to check again",
   // new-api 访问令牌查账户余额、厂商余额显示在供应商池卡片上（#2793）
+  "new-api 访问令牌": "new-api access token",
   "配置访问令牌后可显示余额（展开供应商详情，在「访问令牌」里填写）":
     "Set an access token to show the balance (expand the provider details and fill in \"Access token\")",
   "余额查询失败": "Balance check failed",

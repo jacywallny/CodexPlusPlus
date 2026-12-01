@@ -142,6 +142,7 @@ async fn try_send_once(relay: &RelayProfile, user_agent: Option<&str>) -> anyhow
         BackendSettings::default(),
         ForcedRelay {
             pre_output_failover: false,
+            gateway_retry: None,
             relay: relay.clone(),
             upstream_model: None,
             auto_retry: false,

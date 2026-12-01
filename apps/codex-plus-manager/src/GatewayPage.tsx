@@ -342,6 +342,10 @@ function RoutingView({ payload, busy, run }: { payload: GatewayPayload | null; b
           group={group}
           key={group.id}
           onChange={(patch) => saveMine(group, patch)}
+          onReorder={(members) => void run(
+            `group:${group.id}`, "reorder_gateway_group_members",
+            { id: group.id, order: members.map((member) => member.model) }, t("调整顺序"), true,
+          )}
           onDelete={() => void remove(group)}
           onEdit={() => setEditing(group)}
           onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled) }, t("保存组"), true)}
@@ -412,6 +416,7 @@ function GroupCard({
   busy,
   auto = false,
   onChange,
+  onReorder,
   onEdit,
   onDelete,
   onToggleEnabled,
@@ -422,12 +427,15 @@ function GroupCard({
   busy: string | null;
   auto?: boolean;
   onChange: (patch: Partial<GatewayGroupEntry>) => void;
+  onReorder?: (members: GroupMember[]) => void;
   onEdit?: () => void;
   onDelete?: () => void;
   onToggleEnabled: () => void;
   onReset?: () => void;
 }) {
   const manual = group.mode === "manual";
+  const sortable = group.members.length > 1 && (auto || group.mode === "inOrder" || group.mode === "rotate");
+  const memberIds = group.members.map((member, index) => `${index}:${member.model}`);
   const enabledMembers = group.members.filter((member) => !member.disabled);
   const picked = manual ? (enabledMembers.find((member) => member.model.toLowerCase() === (group.pick ?? "").toLowerCase()) ?? enabledMembers[0])?.model : "";
   const disabled = busy !== null;
@@ -485,27 +493,31 @@ function GroupCard({
         collisionDetection={closestCenter}
         id={group.id}
         onDragEnd={({ active, over }) => {
-          if (disabled || !auto || !over || active.id === over.id) return;
-          const from = group.members.findIndex((member) => member.model === active.id);
-          const to = group.members.findIndex((member) => member.model === over.id);
-          if (from >= 0 && to >= 0) onChange({ members: arrayMove(group.members, from, to) });
+          if (disabled || !sortable || !over || active.id === over.id) return;
+          const from = memberIds.indexOf(String(active.id));
+          const to = memberIds.indexOf(String(over.id));
+          if (from < 0 || to < 0) return;
+          const members = arrayMove(group.members, from, to);
+          if (onReorder) onReorder(members);
+          else onChange({ members });
         }}
         sensors={sensors}
       >
-      <SortableContext items={group.members.map((member) => member.model)} strategy={verticalListSortingStrategy}>
+      <SortableContext items={memberIds} strategy={verticalListSortingStrategy}>
       <ol className="gw-route-members" data-manual={manual}>
         {group.members.map((member, index) => (
           <RouteMember
             disabled={disabled}
             index={index}
-            key={member.model}
+            key={memberIds[index]}
             manual={manual}
             member={member}
             mode={group.mode}
             onPick={() => onChange({ pick: member.model })}
             onToggle={() => editMember(member.model, { disabled: !member.disabled })}
             onWeight={auto ? (weight) => editMember(member.model, { weight }) : undefined}
-            sortable={auto && group.members.length > 1}
+            sortable={sortable}
+            sortableId={memberIds[index]}
             payload={payload}
             picked={picked === member.model}
           />
@@ -531,6 +543,7 @@ function RouteMember({
   onToggle,
   onWeight,
   sortable,
+  sortableId,
 }: {
   member: GroupMember;
   index: number;
@@ -543,6 +556,7 @@ function RouteMember({
   onToggle: () => void;
   onWeight?: (weight: number) => void;
   sortable: boolean;
+  sortableId: string;
 }) {
   const target = memberTarget(payload, member.model);
   const view = modelDisplay(payload, member.model);
@@ -551,7 +565,7 @@ function RouteMember({
   const quota = target?.entry.quota ?? null;
   const memberName = target ? `${maskAccountName(shortProviderName(target.entry.name))} · ${prettyModelName(target.model)}` : view.title;
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
-    useSortable({ id: member.model, disabled: disabled || !sortable });
+    useSortable({ id: sortableId, disabled: disabled || !sortable });
   const body = (
     <>
       <span className="gw-route-member-mark">

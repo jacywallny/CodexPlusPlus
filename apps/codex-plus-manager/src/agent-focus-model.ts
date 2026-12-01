@@ -81,6 +81,13 @@ export function singleAgent(focus: AgentFocus): string | null {
   return focus === "codex" ? "codex" : null;
 }
 
+export const sidebarAgentIds = ["codex", "claude", "claude-desktop"] as const;
+
+export function normalizeHiddenSidebarAgents(input?: readonly string[]): string[] {
+  const hidden = sidebarAgentIds.filter((id) => input?.includes(id));
+  return hidden.length === sidebarAgentIds.length ? hidden.filter((id) => id !== "codex") : hidden;
+}
+
 /** 按使用模式过滤带 `agent` 字段的列表；全部功能时原样返回。 */
 export function visibleAgents<T extends { agent: string }>(focus: AgentFocus, items: T[]): T[] {
   return focus === "codex" || focus === "enhance" ? items.filter((item) => agentVisible(focus, item.agent)) : items;

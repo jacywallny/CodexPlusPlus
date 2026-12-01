@@ -1023,11 +1023,6 @@
     return { items: codexPlusProviderEditingApi.unified.buildCodexUnifiedProviders(profiles, entries), active };
   }
 
-  /** 行上那句「2 个账号 · 额度优先」：一家只有一个账号 / Key 时为空（同管理器 credentialSummary）。 */
-  function codexPlusProviderCredentialSummary(entry) {
-    return entry.keyCount > 1 ? `${entry.keyCount} 个 Key` : "";
-  }
-
   /** 直连供应商的一句配置摘要（同管理器 relayProfileConfigBrief）。 */
   function codexPlusProviderConfigBrief(profile) {
     if (codexPlusProviderIsAggregate(profile)) {
@@ -1057,10 +1052,14 @@
       : isChatgpt && active.officialDirect && active.accountRef === entry.id;
     const name = gw.maskAccountName(item.name);
     const detail = entry && (!entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
-      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
+      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`].filter(Boolean).join(" · ")
       : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
+    const quota = entry?.account ? [entry.plan, codexPlusGatewayQuotaText(entry.quota)].filter(Boolean).join(" · ") : "";
+    const keyCount = Number(entry?.keyCount) || 0;
     const badges = [
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
+      quota ? `<span class="codex-plus-provider-badge">${escapeHtml(quota)}</span>` : "",
+      keyCount > 1 ? `<span class="codex-plus-provider-badge" title="${keyCount} 个 Key">🔑 ${keyCount}</span>` : "",
       !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
       folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
       !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile, state.settings?.localProxyByProfile) !== "direct"

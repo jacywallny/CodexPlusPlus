@@ -1331,6 +1331,8 @@ pub struct BackendSettings {
     /// WebView 数据目录不同），这里再存一份，启动时用它补回，问卷不再每次都弹（#2902）。
     #[serde(rename = "managerAgentFocus", default)]
     pub manager_agent_focus: String,
+    #[serde(rename = "hiddenSidebarAgents", default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_sidebar_agents: Vec<String>,
     #[serde(rename = "codexAppPetRealMouseLook", default)]
     pub codex_app_pet_real_mouse_look: bool,
     #[serde(rename = "codexAppActivityOverlayRight", default)]
@@ -1663,6 +1665,7 @@ impl Default for BackendSettings {
             codex_app_statsig_gate_overrides: BTreeMap::new(),
             codex_app_reported_usage_compaction: false,
             manager_agent_focus: String::new(),
+            hidden_sidebar_agents: Vec::new(),
             codex_app_pet_real_mouse_look: false,
             codex_app_activity_overlay_right: false,
             codex_app_capacity_auto_retry: false,
@@ -1742,6 +1745,11 @@ impl Default for BackendSettings {
 }
 
 impl BackendSettings {
+    pub fn native_model_modules_requested(&self) -> bool {
+        self.enhancements_enabled && (self.codex_app_native_fast_unlock
+            || self.codex_app_native_predictions)
+    }
+
     /// 当前设置对应的本地代理请求体上限（字节），已夹取到 32~512 MiB。
     pub fn helper_max_request_body_bytes(&self) -> usize {
         clamp_helper_max_request_body_mib(self.helper_max_request_body_mib) as usize * 1024 * 1024
@@ -2585,6 +2593,22 @@ impl SettingsStore {
         operation()
     }
 
+    fn parse_contents(&self, contents: &str) -> anyhow::Result<BackendSettings> {
+        serde_json::from_str(contents).with_context(|| {
+            format!(
+                "settings {} 解析失败，拒绝退回默认设置以免覆盖用户配置",
+                self.path.display()
+            )
+        })
+    }
+
+    pub(crate) fn usage_history_enabled(&self) -> anyhow::Result<bool> {
+        match self.read_contents()? {
+            Some(contents) => Ok(self.parse_contents(&contents)?.usage_history_enabled),
+            None => Ok(BackendSettings::default().usage_history_enabled),
+        }
+    }
+
     /// 读取设置。**嵌套调用只解析、不再归一化**。
     ///
     /// 归一化会走到 `complete_relay_profile_config`，它对聚合供应商会回头读全量设置
@@ -2603,12 +2627,7 @@ impl SettingsStore {
             }
         };
 
-        let mut parsed: BackendSettings = serde_json::from_str(&contents).with_context(|| {
-            format!(
-                "settings {} 解析失败，拒绝退回默认设置以免覆盖用户配置",
-                self.path.display()
-            )
-        })?;
+        let mut parsed = self.parse_contents(&contents)?;
         parsed.settings_revision = settings_revision(Some(contents.as_bytes()));
         // 旧用量挂件开关迁移：只有文件里确实出现旧键时才多解析一遍。
         if contents.contains(LEGACY_PET_WIDGET_KEY) {
@@ -3157,6 +3176,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         source.get("managerAgentFocus").and_then(Value::as_str)
     {
         target.insert("managerAgentFocus".to_string(), Value::String(value.to_string()));
+    }
+    if let Some(hidden) = source.get("hiddenSidebarAgents").and_then(Value::as_array) {
+        let mut valid: Vec<_> = ["codex", "claude", "claude-desktop"].into_iter()
+            .filter(|id| hidden.iter().any(|value| value.as_str() == Some(*id)))
+            .collect();
+        if valid.len() == 3 {
+            valid.retain(|id| *id != "codex");
+        }
+        target.insert("hiddenSidebarAgents".into(), json!(valid));
     }
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");

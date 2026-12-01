@@ -2261,6 +2261,18 @@ pub fn save_gateway_group(group: GroupInput) -> CommandResult<Option<GatewayPayl
 }
 
 #[tauri::command]
+pub fn reorder_gateway_group_members(
+    id: String,
+    order: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "模型组成员顺序已保存。",
+        "模型组成员排序未完成",
+        refresh_group_agents(apply::reorder_group_members(&GatewayStore::default(), &id, &order)),
+    )
+}
+
+#[tauri::command]
 pub fn set_gateway_group_enabled(id: String, enabled: bool) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已保存。",

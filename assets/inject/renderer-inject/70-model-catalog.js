@@ -276,7 +276,10 @@
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
         codexModelCatalogRuntime.retryAt = 0;
         codexModelCatalogRuntime.failure = null;
-        if (changed) refreshCodexNativeModelQueries();
+        if (changed) {
+          refreshCodexNativeModelQueries();
+          codexPlusEmitExtensionEvent("session-context/changed");
+        }
         renderCodexPlusMenu();
         syncCodexPlusGroupModelQueries();
         scheduleCodexModelWhitelistRefresh();
@@ -514,6 +517,19 @@
         changed = true;
       }
     });
+    if (hostId === "local" && codexModelCatalog?.model_provider === "codex-plus-gateway") {
+      const defaultModel = typeof codexModelCatalog.default_model === "string"
+        ? codexModelCatalog.default_model.trim() : "";
+      if (defaultModel) {
+        models.forEach((item) => {
+          const nextDefault = item.model === defaultModel;
+          if (item.isDefault !== nextDefault) {
+            item.isDefault = nextDefault;
+            changed = true;
+          }
+        });
+      }
+    }
     finishModelCollection(models);
     return changed;
   }
@@ -528,6 +544,17 @@
     const matches = profiles.filter((profile) => id && String(profile?.id || "") === id);
     return matches.length === 1 && matches[0]?.relayMode === "pureApi" ? matches[0] : null;
   }
+
+  window.__codexPlusGatewayPickerDefault = (conversationHost, modelHost, teamCatalog) => {
+    if (conversationHost !== "local" || modelHost !== "local" || teamCatalog) return undefined;
+    if (!codexPlusBackendSettingsLoaded) return "";
+    const profile = codexModelCatalogActiveProfile();
+    if (profile?.id !== "codex-plus-gateway") return undefined;
+    if (codexPlusBackendSettings.codexMultiInstance && codexModelCatalog.model_provider === profile.id) {
+      return codexModelCatalog.default_model;
+    }
+    return codexPlusBackendSettings.activeRelayProfilePublic?.model ?? profile.model;
+  };
 
   function codexModelCatalogBelongsToProfile(profile) {
     const profileId = String(profile?.id || "").trim();
@@ -1043,6 +1070,133 @@
       && (!!codexModelCatalog.runtimeContext || ["pureApi", "aggregate"].includes(profile?.relayMode));
   }
 
+  const codexThreadContextOverridePrefix = "codex-plus:thread-context:";
+  const codexThreadContextOverrideLifetime = 90 * 24 * 60 * 60 * 1000;
+  const codexThreadContextOverrideLimit = 256;
+
+  function codexThreadContextOverrideKey(threadId, model) {
+    return codexThreadContextOverridePrefix + JSON.stringify([threadId, model]);
+  }
+
+  function codexThreadContextOverrideRecord(raw, now) {
+    if (raw === null) return null;
+    const [value, savedAt = "0"] = raw.split(":");
+    const tokens = Number(value);
+    const time = Number(savedAt);
+    // 旧版本只存 token 数；保留原设置，容量清理时优先淘汰。
+    if (!Number.isSafeInteger(tokens) || tokens < 1 || !Number.isSafeInteger(time) || time < 0
+        || (time !== 0 && now - time >= codexThreadContextOverrideLifetime)) return null;
+    return { tokens, time };
+  }
+
+  function pruneCodexThreadContextOverrides(storage, keep, now) {
+    const records = [];
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    for (const key of keys) {
+      if (!key.startsWith(codexThreadContextOverridePrefix) || key === keep) continue;
+      const record = codexThreadContextOverrideRecord(storage.getItem(key), now);
+      if (!record) storage.removeItem(key);
+      else records.push({ key, time: record.time });
+    }
+    records.sort((a, b) => b.time - a.time);
+    for (const { key } of records.slice(codexThreadContextOverrideLimit - (keep ? 1 : 0))) {
+      storage.removeItem(key);
+    }
+  }
+
+  function codexThreadContextFromCatalog(runtime, threadId, model) {
+    if (runtime?.status !== "ok" || !Object.hasOwn(runtime.models, model)) return null;
+    const defaults = runtime.models[model];
+    const defaultWindow = defaults.model_context_window;
+    const key = threadId && codexThreadContextOverrideKey(threadId, model);
+    const override = key ? codexThreadContextOverrideRecord(window.localStorage.getItem(key), Date.now())?.tokens ?? null : null;
+    const config = override === null ? { ...defaults } : {
+      model_context_window: override,
+      model_auto_compact_token_limit: Math.min(override, Math.max(1,
+        Math.floor(override * (defaults.model_auto_compact_token_limit / defaultWindow)))),
+    };
+    const percent = runtime.effectiveWindowPercents?.[model];
+    const effectiveWindow = percent === undefined ? config.model_context_window
+      : Math.floor(config.model_context_window * (percent / 100));
+    return { model, config, defaultWindow, override, effectiveWindow, signature: codexThreadContextSignature(config) };
+  }
+
+  function codexSessionContextSelection() {
+    const composer = [...document.querySelectorAll("[data-codex-composer-root]")]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const trigger = [...(composer?.querySelectorAll('[data-composer-navigation-target="reasoning"]') || [])]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const label = trigger?.querySelector('[data-tooltip-overflow-target] span.truncate.whitespace-nowrap')?.textContent.trim();
+    const runtime = codexModelCatalog.runtimeContext;
+    if (!label || runtime?.status !== "ok") return null;
+    const models = Object.keys(runtime.models);
+    const exact = models.includes(label) ? [label]
+      : models.filter((model) => codexPlusModelMetadata(model)?.displayName === label);
+    const labelKey = codexPlusModelPickerNativeLabelKey(label);
+    const matches = exact.length ? exact : models.filter((model) =>
+      codexPlusModelPickerNativeLabelKey(codexPlusModelMetadata(model)?.displayName || model) === labelKey);
+    if (matches.length !== 1) return null;
+    const threadId = composer.getAttribute("data-composer-placement") === "home" ? "" : codexPlusCurrentSessionId();
+    if (threadId) {
+      const ref = currentSessionRef();
+      const refId = normalizedCodexThreadUuid(ref?.session_id) || String(ref?.session_id || "");
+      if (refId !== threadId || ref?.host_id !== "local") return null;
+    }
+    const { signature, ...context } = codexThreadContextFromCatalog(runtime, threadId, matches[0]);
+    return { ...context, effectiveWindow: context.effectiveWindow ?? context.config.model_context_window, threadId, label };
+  }
+
+  function codexSessionContextService() {
+    async function refresh() {
+      const catalog = await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs);
+      if (catalog.status === "failed") throw new Error(catalog.message);
+      if (catalog.runtimeContext && catalog.runtimeContext.status !== "ok") {
+        throw new Error(catalog.runtimeContext.message);
+      }
+      return codexSessionContextSelection();
+    }
+
+    return Object.freeze({
+      read: codexSessionContextSelection,
+      refresh,
+      async set(threadId, model, value) {
+        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
+          throw new Error("会话已切换，请重新打开上下文设置");
+        }
+        if (value !== null && (!Number.isSafeInteger(value) || value < 1)) {
+          throw new Error("上下文窗口必须是正整数");
+        }
+        return codexPlusRpcSerializeTurn(threadId, async () => {
+          const client = await codexPlusAppServerClient("local");
+          const selected = await refresh();
+          if (selected?.threadId !== threadId || selected.model !== model) {
+            throw new Error("会话或模型已切换，请重新打开上下文设置");
+          }
+          const storage = window.localStorage;
+          const key = codexThreadContextOverrideKey(threadId, model);
+          const previous = storage.getItem(key);
+          const now = Date.now();
+          if (value === null) storage.removeItem(key);
+          else storage.setItem(key, `${value}:${now}`);
+          let result;
+          try {
+            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
+              "turn/start", { threadId, model }, {
+                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
+              });
+          } catch (error) {
+            if (previous === null) storage.removeItem(key);
+            else storage.setItem(key, previous);
+            throw error;
+          }
+          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+          codexPlusEmitExtensionEvent("session-context/changed");
+          return result;
+        });
+      },
+    });
+  }
+
   function codexThreadModelRequestState(method, params, result) {
     if (method === "send-cli-request-for-host" && params?.method) {
       return codexThreadModelRequestState(String(params.method), params.params, result);
@@ -1091,7 +1245,7 @@
     return snapshot;
   }
 
-  async function codexThreadRuntimeContext(params) {
+  async function codexThreadRuntimeContext(params, useThreadOverride = false) {
     const catalog = codexModelCatalogSnapshotAfterFailure(
       await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
     const runtime = catalog.runtimeContext;
@@ -1100,9 +1254,8 @@
     }
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
-    const model = codexThreadModelRequestState("", params).model || catalog.model;
-    const config = runtime.models[model];
-    return config ? { model, config, signature: codexThreadContextSignature(config) } : null;
+    const { threadId, model } = codexThreadModelRequestState("", params);
+    return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
   async function prepareCodexThreadContextStart(method, params, hostId) {
@@ -1147,7 +1300,7 @@
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = await codexThreadRuntimeContext(params);
+    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
     if (codexThreadContextMatches(contexts.get(threadId), context)) return null;
@@ -1162,10 +1315,12 @@
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
+        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
         contexts.set(threadId, context.signature);
         return null;
       }
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
+        if (options?.sessionContext) return null;
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
@@ -1178,7 +1333,10 @@
         return null;
       }
       const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) throw new Error("请先等待当前回复结束，再应用上下文配置");
+      if (!["idle", "systemError"].includes(current.thread.status.type)) {
+        if (options?.sessionContext) return null;
+        throw new Error("请先等待当前回复结束，再应用上下文配置");
+      }
       let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
       resumeParams.modelProvider = current.modelProvider;
       resumeParams.config = { ...resumeParams.config, ...context.config };

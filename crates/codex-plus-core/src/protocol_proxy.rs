@@ -568,6 +568,7 @@ struct ProxyAutoRetry {
     next_delay: Duration,
     waited: Duration,
     status_codes: Vec<u16>,
+    gateway: Option<GatewayRetryScope>,
 }
 
 impl ProxyAutoRetry {
@@ -586,6 +587,7 @@ impl ProxyAutoRetry {
             next_delay: base,
             waited: Duration::ZERO,
             status_codes: settings.protocol_proxy_auto_retry_status_codes.clone(),
+            gateway: None,
         })
     }
 
@@ -593,10 +595,16 @@ impl ProxyAutoRetry {
         self.status_codes.contains(&status_code)
     }
 
+    fn blocked(&self) -> bool {
+        self.gateway.as_ref().is_some_and(|scope| {
+            crate::gateway::key_pool::blocks_local_retry(&scope.key, &scope.upstream_model, Instant::now())
+        })
+    }
+
     /// 返回本次应等待的时长；None 表示重试预算已用尽。
     /// Retry-After 是最早可重试的时间。上游要求的等待超过单次上限时停止本地重试。
     fn schedule(&mut self, retry_after: Option<Duration>) -> Option<Duration> {
-        if self.remaining == 0 {
+        if self.remaining == 0 || self.blocked() {
             return None;
         }
         let delay = self.next_delay.max(retry_after.unwrap_or_default());
@@ -641,6 +649,10 @@ async fn schedule_proxy_auto_retry(
         live_request_id,
     )
     .await;
+    if state.blocked() {
+        retry_reasons.pop();
+        return None;
+    }
     Some(delay)
 }
 
@@ -683,6 +695,74 @@ async fn wait_scheduled_proxy_auto_retry(
     }
     tokio::time::sleep(delay).await;
     retry_reasons.push(reason.to_string());
+}
+
+/// 上游错误是否明确是额度耗尽或登录失效：这类错误重试也不会好，「请求避震」一律不重试。
+/// HTTP 错误按网关同一套分类（[`crate::gateway::key_pool::classify_failure`]）判断；
+/// 流内失败事件只有 code / message，按同样的关键字认。
+fn failure_is_quota_or_auth(code: Option<&str>, message: Option<&str>) -> bool {
+    let text = format!(
+        "{} {}",
+        code.unwrap_or_default(),
+        message.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    [
+        "insufficient_quota",
+        "usage_limit_reached",
+        "usage_limit_exceeded",
+        "quota exceeded",
+        "quota_exceeded",
+        "exceeded your current quota",
+        "billing_hard_limit",
+        "insufficient balance",
+        "insufficient_balance",
+        "credit balance is too low",
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "token_expired",
+        "token_invalidated",
+        "unauthorized",
+    ]
+    .iter()
+    .any(|hint| text.contains(hint))
+}
+
+/// 把上游错误响应体先读进内存（最多 `limit` 字节），再按原状态码、响应头重建一个响应：
+/// 决定不重试时原样交回，调用方看到的和没预读一样。
+async fn buffer_upstream_error_response(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> (Vec<u8>, reqwest::Response) {
+    let status = response.status();
+    let version = response.version();
+    let headers = response.headers().clone();
+    let mut body: Vec<u8> = Vec::new();
+    let mut chunks = Vec::new();
+    while body.len() < limit {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                body.extend_from_slice(&chunk);
+                chunks.push(Ok(chunk));
+            }
+            Ok(None) => break,
+            Err(error) => {
+                chunks.push(Err(error));
+                break;
+            }
+        }
+    }
+    // 读到上限还没完的部分接着流式交回；已到 EOF 时后面的流是空的。
+    let stream = futures_util::StreamExt::chain(
+        futures_util::stream::iter(chunks),
+        response.bytes_stream(),
+    );
+    let mut rebuilt = http::Response::new(reqwest::Body::wrap_stream(stream));
+    *rebuilt.status_mut() = status;
+    *rebuilt.version_mut() = version;
+    *rebuilt.headers_mut() = headers;
+    (body, reqwest::Response::from(rebuilt))
 }
 
 /// 构造一次失败尝试的日志摘要；message 只保留前 200 字符，避免日志膨胀。
@@ -1139,6 +1219,9 @@ fn stream_failure_detail(code: Option<&str>, message: Option<&str>) -> String {
 
 /// 流内终态失败是否值得重试。只认容量/过载，避免把上下文超限等永久错误重放。
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
+    if failure_is_quota_or_auth(code, message) {
+        return false;
+    }
     let code = code.unwrap_or("").trim().to_ascii_lowercase();
     // 官方至少见过两种拼法：server_overloaded 与 server_is_overloaded；
     // 其它上游也会用 capacity / overloaded 系列 code。
@@ -2233,6 +2316,14 @@ pub struct ForcedRelay {
     /// 是否启用「请求避震」自动重试（参数仍读设置）。
     pub auto_retry: bool,
     pub pre_output_failover: bool,
+    pub gateway_retry: Option<GatewayRetryScope>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayRetryScope {
+    pub key: crate::gateway::key_pool::KeyRef,
+    pub upstream_model: String,
+    pub has_more_candidates: bool,
 }
 
 /// 客户端会话头白名单；不接受鉴权或任意其他客户端请求头。
@@ -4315,6 +4406,8 @@ async fn open_responses_proxy_request_once(
     // 网关模式（#2802）：上游 429 不在这里对同一个 Key 退避重发——那只会让同一个 Key 在限流中
     // 再挨几次、拖住换 Key；交给网关去冷却这个 Key、换下一个，或都在冷却时等最早恢复的那个。
     let gateway_forced = forced.is_some();
+    let gateway_retry = forced.as_ref().and_then(|forced| forced.gateway_retry.clone());
+    let gateway_has_more = gateway_retry.as_ref().is_some_and(|scope| scope.has_more_candidates);
     let pre_output_failover = forced.as_ref().is_some_and(|forced| forced.pre_output_failover);
     // 拓展用 gateway.replaces 关掉了「请求避震」：上游错误原样交回，要不要重发交给拓展的 gateway.error。
     let mut auto_retry = if forced.as_ref().is_some_and(|forced| !forced.auto_retry)
@@ -4324,6 +4417,9 @@ async fn open_responses_proxy_request_once(
     } else {
         ProxyAutoRetry::from_settings(&settings)
     };
+    if let Some(retry) = auto_retry.as_mut() {
+        retry.gateway = gateway_retry;
+    }
     let mut request_attempt = 0_usize;
     let buffered_mode = settings.protocol_proxy_auto_retry_mode == "buffered";
     let commit_policy = StreamStartCommitPolicy::from_settings(&settings);
@@ -4339,7 +4435,7 @@ async fn open_responses_proxy_request_once(
         ..Default::default()
     };
     // 外层循环负责两件事：按候选成员顺序尝试（成员间失败切换仍是立即的），
-    // 以及全部候选都失败且错误可重试时退避后从第一个成员重新开始一轮。
+    // 以及当前候选的错误可重试时退避后留在同一个成员。
     let mut candidate_index = 0_usize;
     'request_attempts: loop {
         if candidate_index >= relay_count {
@@ -5347,48 +5443,44 @@ async fn open_responses_proxy_request_once(
                 );
                 continue;
             }
-            // 已经没有可切换的成员：命中用户所选状态码（默认 429/5xx）就退避后
-            // 从第一个成员重来一轮。此时还没向 Codex 写出任何字节，可以整次重发。
-            // 先占用预算再读错误体，预算用尽时响应体原样交给 Codex。
-            let retry_after = exec_retry_after_duration(upstream.headers(), SystemTime::now());
-            let scheduled = auto_retry
-                .as_mut()
-                .filter(|retry| {
-                    retry.retries_status(status_code) && !(gateway_forced && status_code == 429)
-                })
-                .and_then(|retry| {
-                    retry
-                        .schedule(retry_after)
-                        .map(|delay| (delay, retry.remaining))
-                });
-            if let Some((delay, retries_remaining)) = scheduled {
-                let body = read_limited_upstream_body(
-                    &mut upstream,
-                    PROXY_AUTO_RETRY_ERROR_BODY_LIMIT,
-                )
-                .await
-                .unwrap_or_default();
-                drop(upstream);
+            // 其他网关候选优先；429 交给单模型冷却，额度耗尽和认证失败交回原响应。
+            if auto_retry.as_ref().is_some_and(|retry| {
+                retry.retries_status(status_code)
+                    && retry.remaining > 0
+                    && !retry.blocked()
+                    && !(gateway_forced && status_code == 429)
+                    && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
+            }) {
+                let headers = upstream.headers().clone();
+                let (body, rebuilt) =
+                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
+                upstream = rebuilt;
                 let (message, _, code, _) =
                     upstream_error_parts(status_code, &content_type, &body);
                 let code = code.unwrap_or_else(|| status_code.to_string());
-                wait_scheduled_proxy_auto_retry(
-                    delay,
-                    retries_remaining,
-                    &relay,
-                    request_attempt,
-                    &format!("upstream_http_status:{status_code}"),
-                    &mut retry_reasons,
-                    live_request_id,
-                )
-                .await;
-                let detail = attempt_detail(request_attempt, Some(&code), Some(&message), delay);
-                if let Some(id) = live_request_id {
-                    crate::request_log::update_running_attempt_detail(id, detail.clone());
+                let class = crate::gateway::key_pool::classify_failure(status_code, &headers, &body);
+                if !matches!(class, crate::gateway::key_pool::FailureClass::QuotaExhausted { .. }
+                    | crate::gateway::key_pool::FailureClass::AuthInvalid)
+                    && !failure_is_quota_or_auth(Some(&code), Some(&message))
+                    && let Some(delay) = schedule_proxy_auto_retry(
+                        &mut auto_retry,
+                        &relay,
+                        request_attempt,
+                        &format!("upstream_http_status:{status_code}"),
+                        exec_retry_after_duration(&headers, SystemTime::now()),
+                        &mut retry_reasons,
+                        live_request_id,
+                    )
+                    .await
+                {
+                    let detail = attempt_detail(request_attempt, Some(&code), Some(&message), delay);
+                    if let Some(id) = live_request_id {
+                        crate::request_log::update_running_attempt_detail(id, detail.clone());
+                    }
+                    request_trace.attempt_details.push(detail);
+                    candidate_index = attempt;
+                    continue 'request_attempts;
                 }
-                request_trace.attempt_details.push(detail);
-                candidate_index = 0;
-                continue 'request_attempts;
             }
         }
         if (200..300).contains(&status_code)
@@ -5477,7 +5569,8 @@ async fn open_responses_proxy_request_once(
                         candidate_index = attempt;
                         continue 'request_attempts;
                     }
-                    if let Some((code, message)) = terminal_failure
+                    if !gateway_has_more
+                        && let Some((code, message)) = terminal_failure
                         && stream_failure_is_retryable(code.as_deref(), message.as_deref())
                     {
                         let reason = format!(
@@ -5508,7 +5601,7 @@ async fn open_responses_proxy_request_once(
                             if !strict_aggregate_model {
                                 crate::relay_rotation::record_relay_request_failure(&settings);
                             }
-                            candidate_index = 0;
+                            candidate_index = attempt;
                             continue 'request_attempts;
                         }
                     }
@@ -5657,7 +5750,7 @@ async fn open_responses_proxy_request_once(
                             Some(code) => format!("upstream_stream_failed:{code}"),
                             None => "upstream_stream_failed:unknown".to_string(),
                         };
-                        if let Some(delay) = schedule_proxy_auto_retry(
+                        if !gateway_has_more && let Some(delay) = schedule_proxy_auto_retry(
                             &mut auto_retry,
                             &relay,
                             request_attempt,
@@ -5678,7 +5771,7 @@ async fn open_responses_proxy_request_once(
                                 crate::request_log::update_running_attempt_detail(id, detail.clone());
                             }
                             request_trace.attempt_details.push(detail);
-                            candidate_index = 0;
+                            candidate_index = attempt;
                             continue 'request_attempts;
                         }
                     }
@@ -15411,10 +15504,16 @@ mod parallel_tool_call_pairing_tests {
             "type": "message", "role": "user", "content": [{"type": "input_image", "image_url": image}]
         }]});
         let chat = prepare_image_compression_request(&relay, &body, Some("glm-test")).await;
-        let encoded = chat["messages"][0]["content"][0]["image_url"]["url"].as_str().unwrap();
+        let encoded = chat["messages"][0]["content"][0]["image_url"]["url"]
+            .as_str().unwrap().strip_prefix("data:image/jpeg;base64,").unwrap();
         assert!(encoded.starts_with("/9j/"));
         assert!(encoded.len() < image.len() / 2);
 
+        relay.base_url = "https://open.bigmodel.cn/api/paas/v4".into();
+        let official = prepare_image_compression_request(&relay, &body, Some("glm-test")).await;
+        assert_eq!(official["messages"][0]["content"][0]["image_url"]["url"], encoded);
+
+        relay.base_url = "https://example.com/v1".into();
         relay.protocol = RelayProtocol::AnthropicMessages;
         let mut anthropic = prepare_image_compression_request(&relay, &body, Some("claude-test")).await;
         let source = &anthropic["messages"][0]["content"][0]["source"];

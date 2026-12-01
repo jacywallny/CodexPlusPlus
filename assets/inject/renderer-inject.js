@@ -444,7 +444,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "48";
+  const codexAppServerModelRequestPatchVersion = "49";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -17096,11 +17096,6 @@ ${key} = ${value}`]);
     return { items: codexPlusProviderEditingApi.unified.buildCodexUnifiedProviders(profiles, entries), active };
   }
 
-  /** 行上那句「2 个账号 · 额度优先」：一家只有一个账号 / Key 时为空（同管理器 credentialSummary）。 */
-  function codexPlusProviderCredentialSummary(entry) {
-    return entry.keyCount > 1 ? `${entry.keyCount} 个 Key` : "";
-  }
-
   /** 直连供应商的一句配置摘要（同管理器 relayProfileConfigBrief）。 */
   function codexPlusProviderConfigBrief(profile) {
     if (codexPlusProviderIsAggregate(profile)) {
@@ -17130,10 +17125,14 @@ ${key} = ${value}`]);
       : isChatgpt && active.officialDirect && active.accountRef === entry.id;
     const name = gw.maskAccountName(item.name);
     const detail = entry && (!entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
-      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
+      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`].filter(Boolean).join(" · ")
       : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
+    const quota = entry?.account ? [entry.plan, codexPlusGatewayQuotaText(entry.quota)].filter(Boolean).join(" · ") : "";
+    const keyCount = Number(entry?.keyCount) || 0;
     const badges = [
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
+      quota ? `<span class="codex-plus-provider-badge">${escapeHtml(quota)}</span>` : "",
+      keyCount > 1 ? `<span class="codex-plus-provider-badge" title="${keyCount} 个 Key">🔑 ${keyCount}</span>` : "",
       !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
       folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
       !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile, state.settings?.localProxyByProfile) !== "direct"
@@ -23989,7 +23988,10 @@ ${key} = ${value}`]);
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
         codexModelCatalogRuntime.retryAt = 0;
         codexModelCatalogRuntime.failure = null;
-        if (changed) refreshCodexNativeModelQueries();
+        if (changed) {
+          refreshCodexNativeModelQueries();
+          codexPlusEmitExtensionEvent("session-context/changed");
+        }
         renderCodexPlusMenu();
         syncCodexPlusGroupModelQueries();
         scheduleCodexModelWhitelistRefresh();
@@ -24227,6 +24229,19 @@ ${key} = ${value}`]);
         changed = true;
       }
     });
+    if (hostId === "local" && codexModelCatalog?.model_provider === "codex-plus-gateway") {
+      const defaultModel = typeof codexModelCatalog.default_model === "string"
+        ? codexModelCatalog.default_model.trim() : "";
+      if (defaultModel) {
+        models.forEach((item) => {
+          const nextDefault = item.model === defaultModel;
+          if (item.isDefault !== nextDefault) {
+            item.isDefault = nextDefault;
+            changed = true;
+          }
+        });
+      }
+    }
     finishModelCollection(models);
     return changed;
   }
@@ -24241,6 +24256,17 @@ ${key} = ${value}`]);
     const matches = profiles.filter((profile) => id && String(profile?.id || "") === id);
     return matches.length === 1 && matches[0]?.relayMode === "pureApi" ? matches[0] : null;
   }
+
+  window.__codexPlusGatewayPickerDefault = (conversationHost, modelHost, teamCatalog) => {
+    if (conversationHost !== "local" || modelHost !== "local" || teamCatalog) return undefined;
+    if (!codexPlusBackendSettingsLoaded) return "";
+    const profile = codexModelCatalogActiveProfile();
+    if (profile?.id !== "codex-plus-gateway") return undefined;
+    if (codexPlusBackendSettings.codexMultiInstance && codexModelCatalog.model_provider === profile.id) {
+      return codexModelCatalog.default_model;
+    }
+    return codexPlusBackendSettings.activeRelayProfilePublic?.model ?? profile.model;
+  };
 
   function codexModelCatalogBelongsToProfile(profile) {
     const profileId = String(profile?.id || "").trim();
@@ -24756,6 +24782,133 @@ ${key} = ${value}`]);
       && (!!codexModelCatalog.runtimeContext || ["pureApi", "aggregate"].includes(profile?.relayMode));
   }
 
+  const codexThreadContextOverridePrefix = "codex-plus:thread-context:";
+  const codexThreadContextOverrideLifetime = 90 * 24 * 60 * 60 * 1000;
+  const codexThreadContextOverrideLimit = 256;
+
+  function codexThreadContextOverrideKey(threadId, model) {
+    return codexThreadContextOverridePrefix + JSON.stringify([threadId, model]);
+  }
+
+  function codexThreadContextOverrideRecord(raw, now) {
+    if (raw === null) return null;
+    const [value, savedAt = "0"] = raw.split(":");
+    const tokens = Number(value);
+    const time = Number(savedAt);
+    // 旧版本只存 token 数；保留原设置，容量清理时优先淘汰。
+    if (!Number.isSafeInteger(tokens) || tokens < 1 || !Number.isSafeInteger(time) || time < 0
+        || (time !== 0 && now - time >= codexThreadContextOverrideLifetime)) return null;
+    return { tokens, time };
+  }
+
+  function pruneCodexThreadContextOverrides(storage, keep, now) {
+    const records = [];
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    for (const key of keys) {
+      if (!key.startsWith(codexThreadContextOverridePrefix) || key === keep) continue;
+      const record = codexThreadContextOverrideRecord(storage.getItem(key), now);
+      if (!record) storage.removeItem(key);
+      else records.push({ key, time: record.time });
+    }
+    records.sort((a, b) => b.time - a.time);
+    for (const { key } of records.slice(codexThreadContextOverrideLimit - (keep ? 1 : 0))) {
+      storage.removeItem(key);
+    }
+  }
+
+  function codexThreadContextFromCatalog(runtime, threadId, model) {
+    if (runtime?.status !== "ok" || !Object.hasOwn(runtime.models, model)) return null;
+    const defaults = runtime.models[model];
+    const defaultWindow = defaults.model_context_window;
+    const key = threadId && codexThreadContextOverrideKey(threadId, model);
+    const override = key ? codexThreadContextOverrideRecord(window.localStorage.getItem(key), Date.now())?.tokens ?? null : null;
+    const config = override === null ? { ...defaults } : {
+      model_context_window: override,
+      model_auto_compact_token_limit: Math.min(override, Math.max(1,
+        Math.floor(override * (defaults.model_auto_compact_token_limit / defaultWindow)))),
+    };
+    const percent = runtime.effectiveWindowPercents?.[model];
+    const effectiveWindow = percent === undefined ? config.model_context_window
+      : Math.floor(config.model_context_window * (percent / 100));
+    return { model, config, defaultWindow, override, effectiveWindow, signature: codexThreadContextSignature(config) };
+  }
+
+  function codexSessionContextSelection() {
+    const composer = [...document.querySelectorAll("[data-codex-composer-root]")]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const trigger = [...(composer?.querySelectorAll('[data-composer-navigation-target="reasoning"]') || [])]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const label = trigger?.querySelector('[data-tooltip-overflow-target] span.truncate.whitespace-nowrap')?.textContent.trim();
+    const runtime = codexModelCatalog.runtimeContext;
+    if (!label || runtime?.status !== "ok") return null;
+    const models = Object.keys(runtime.models);
+    const exact = models.includes(label) ? [label]
+      : models.filter((model) => codexPlusModelMetadata(model)?.displayName === label);
+    const labelKey = codexPlusModelPickerNativeLabelKey(label);
+    const matches = exact.length ? exact : models.filter((model) =>
+      codexPlusModelPickerNativeLabelKey(codexPlusModelMetadata(model)?.displayName || model) === labelKey);
+    if (matches.length !== 1) return null;
+    const threadId = composer.getAttribute("data-composer-placement") === "home" ? "" : codexPlusCurrentSessionId();
+    if (threadId) {
+      const ref = currentSessionRef();
+      const refId = normalizedCodexThreadUuid(ref?.session_id) || String(ref?.session_id || "");
+      if (refId !== threadId || ref?.host_id !== "local") return null;
+    }
+    const { signature, ...context } = codexThreadContextFromCatalog(runtime, threadId, matches[0]);
+    return { ...context, effectiveWindow: context.effectiveWindow ?? context.config.model_context_window, threadId, label };
+  }
+
+  function codexSessionContextService() {
+    async function refresh() {
+      const catalog = await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs);
+      if (catalog.status === "failed") throw new Error(catalog.message);
+      if (catalog.runtimeContext && catalog.runtimeContext.status !== "ok") {
+        throw new Error(catalog.runtimeContext.message);
+      }
+      return codexSessionContextSelection();
+    }
+
+    return Object.freeze({
+      read: codexSessionContextSelection,
+      refresh,
+      async set(threadId, model, value) {
+        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
+          throw new Error("会话已切换，请重新打开上下文设置");
+        }
+        if (value !== null && (!Number.isSafeInteger(value) || value < 1)) {
+          throw new Error("上下文窗口必须是正整数");
+        }
+        return codexPlusRpcSerializeTurn(threadId, async () => {
+          const client = await codexPlusAppServerClient("local");
+          const selected = await refresh();
+          if (selected?.threadId !== threadId || selected.model !== model) {
+            throw new Error("会话或模型已切换，请重新打开上下文设置");
+          }
+          const storage = window.localStorage;
+          const key = codexThreadContextOverrideKey(threadId, model);
+          const previous = storage.getItem(key);
+          const now = Date.now();
+          if (value === null) storage.removeItem(key);
+          else storage.setItem(key, `${value}:${now}`);
+          let result;
+          try {
+            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
+              "turn/start", { threadId, model }, {
+                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
+              });
+          } catch (error) {
+            if (previous === null) storage.removeItem(key);
+            else storage.setItem(key, previous);
+            throw error;
+          }
+          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+          codexPlusEmitExtensionEvent("session-context/changed");
+          return result;
+        });
+      },
+    });
+  }
+
   function codexThreadModelRequestState(method, params, result) {
     if (method === "send-cli-request-for-host" && params?.method) {
       return codexThreadModelRequestState(String(params.method), params.params, result);
@@ -24804,7 +24957,7 @@ ${key} = ${value}`]);
     return snapshot;
   }
 
-  async function codexThreadRuntimeContext(params) {
+  async function codexThreadRuntimeContext(params, useThreadOverride = false) {
     const catalog = codexModelCatalogSnapshotAfterFailure(
       await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
     const runtime = catalog.runtimeContext;
@@ -24813,9 +24966,8 @@ ${key} = ${value}`]);
     }
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
-    const model = codexThreadModelRequestState("", params).model || catalog.model;
-    const config = runtime.models[model];
-    return config ? { model, config, signature: codexThreadContextSignature(config) } : null;
+    const { threadId, model } = codexThreadModelRequestState("", params);
+    return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
   async function prepareCodexThreadContextStart(method, params, hostId) {
@@ -24860,7 +25012,7 @@ ${key} = ${value}`]);
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = await codexThreadRuntimeContext(params);
+    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
     if (codexThreadContextMatches(contexts.get(threadId), context)) return null;
@@ -24875,10 +25027,12 @@ ${key} = ${value}`]);
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
+        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
         contexts.set(threadId, context.signature);
         return null;
       }
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
+        if (options?.sessionContext) return null;
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
@@ -24891,7 +25045,10 @@ ${key} = ${value}`]);
         return null;
       }
       const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) throw new Error("请先等待当前回复结束，再应用上下文配置");
+      if (!["idle", "systemError"].includes(current.thread.status.type)) {
+        if (options?.sessionContext) return null;
+        throw new Error("请先等待当前回复结束，再应用上下文配置");
+      }
       let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
       resumeParams.modelProvider = current.modelProvider;
       resumeParams.config = { ...resumeParams.config, ...context.config };
@@ -25753,8 +25910,9 @@ ${key} = ${value}`]);
 
   /** 完整默认身份只读有效配置字段；缺失时不按供应商或目录顺序猜测。 */
   function codexPlusModelPickerDefaultModelName() {
-    const model = typeof codexModelCatalog?.effective_config_model === "string"
-      ? codexModelCatalog.effective_config_model.trim() : "";
+    const configured = codexModelCatalog?.model_provider === "codex-plus-gateway"
+      ? codexModelCatalog.default_model : codexModelCatalog?.effective_config_model;
+    const model = typeof configured === "string" ? configured.trim() : "";
     if (!model) return codexPlusModelPickerText().defaultUnavailable;
     const metadata = codexModelCatalog?.modelMetadata || codexModelCatalog?.model_metadata;
     const entry = metadata?.[model];
@@ -32409,6 +32567,9 @@ ${key} = ${value}`]);
     if (!codexPlusServices.has("themes") && typeof codexPlusThemesService === "function") codexPlusProvideService("themes", codexPlusThemesService(), "builtin");
     if (!codexPlusServices.has("sessions")) codexPlusProvideService("sessions", codexPlusSessionsService(), "builtin");
     if (!codexPlusServices.has("sessionQuery")) codexPlusProvideService("sessionQuery", codexPlusSessionQueryService(), "builtin");
+    if (!codexPlusServices.has("codexpp.sessionContext")) {
+      codexPlusProvideService("codexpp.sessionContext", codexSessionContextService(), "builtin");
+    }
     // 全局的多语言服务：写成 inject: ["locale"] 的拓展也能用（ctx.locale 是按实例自动撤销的同一套接口）。
     if (!codexPlusServices.has("locale")) {
       codexPlusProvideService("locale", Object.freeze({
@@ -33508,6 +33669,21 @@ ${key} = ${value}`]);
     return typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled();
   }
 
+  function codexPlusRpcContextSendRequest(client, signal) {
+    return async (method, params, options) => {
+      signal?.throwIfAborted();
+      if (method === "thread/unsubscribe") {
+        await client.unsubscribeInactiveConversation(params.threadId);
+        signal?.throwIfAborted();
+        // 原生方法会记录并吞掉失败；幂等请求让调用方收到错误。
+      }
+      const result = method === "thread/resume" && params.config
+        ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
+      signal?.throwIfAborted();
+      return result;
+    };
+  }
+
   function codexPlusRpcReceiverHost(port, expr) {
     let receivers = codexPlusRpcHostReceivers.get(port);
     if (expr[2][0] === "subscribe") {
@@ -33964,19 +34140,7 @@ ${key} = ${value}`]);
             (method, params, options) => client.sendRequest(method, params, options), client, signal);
         }
         if (!refreshContext) return nextFrame;
-        const sendRequest = async (method, params, options) => {
-          signal?.throwIfAborted();
-          if (method === "thread/unsubscribe") {
-            await client.unsubscribeInactiveConversation(params.threadId);
-            signal?.throwIfAborted();
-            // 宿主方法会内部记录并吞掉失败；原始请求幂等，确保原生错误传回当前发送。
-          }
-          const result = method === "thread/resume" && params.config
-            ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
-          signal?.throwIfAborted();
-          return result;
-        };
-        await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, sendRequest,
+        await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client, signal),
           "turn/start", decoded.start.request);
         signal?.throwIfAborted();
         return nextFrame;

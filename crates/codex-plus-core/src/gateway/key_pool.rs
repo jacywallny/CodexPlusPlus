@@ -572,6 +572,16 @@ pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Op
         .and_then(|health| health.cooling_for(upstream_model, now))
 }
 
+pub(crate) fn blocks_local_retry(key: &KeyRef, upstream_model: &str, now: Instant) -> bool {
+    let state = lock();
+    let key_blocked = state.keys.get(&(key.relay_id.clone(), key.key_id.clone())).is_some_and(|health| {
+        health.disabled_fingerprint == Some(key.fingerprint)
+            || health.cooling_for(upstream_model, now).is_some()
+    });
+    key_blocked || state.providers.get(&key.relay_id).and_then(|health| health.open_until)
+        .is_some_and(|until| until > now)
+}
+
 /// 记一次失败。返回是否应该换下一个候选。
 ///
 /// 429 限流只冷却 `upstream_model` 这一个模型（#3229）；额度耗尽、官方登录 401 仍冷却整个 Key，

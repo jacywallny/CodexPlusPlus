@@ -60,6 +60,7 @@ pub struct RoutePlan {
     pub conversation: Option<String>,
     /// 模型组「固定」的有效期；不是模型组或组设成不固定时为 None（不记会话）。
     pub sticky_ttl: Option<Duration>,
+    pub sticky_revision: Option<String>,
     /// 「依次」组本来该先试的上游 (供应商 id, 模型)，不管它是否在冷却；别的成员回答时只算临时顶替。
     /// 其余模式为 None。
     pub preferred: Option<(String, String)>,
@@ -1587,7 +1588,7 @@ fn sort_by_speed(relays: &mut [(RelayProfile, String)]) {
 }
 
 /// (组 id, 会话) → (供应商 id, 模型, 记下的时间, 这条的有效期, 是否临时顶替)。
-type StickyTable = HashMap<(String, String), (String, String, Instant, Duration, bool)>;
+type StickyTable = HashMap<(String, String, Option<String>), (String, String, Instant, Duration, bool)>;
 
 fn sticky_table() -> &'static Mutex<StickyTable> {
     static TABLE: OnceLock<Mutex<StickyTable>> = OnceLock::new();
@@ -1607,7 +1608,7 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
     let mut table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = (group.clone(), conversation.clone());
+    let key = (group.clone(), conversation.clone(), plan.sticky_revision.clone());
     if table.len() >= STICKY_LIMIT && !table.contains_key(&key) {
         trim_sticky(&mut table, now);
     }
@@ -1674,6 +1675,7 @@ fn trim_sticky(table: &mut StickyTable, now: Instant) {
 fn recall_answer(
     group: &GatewayGroup,
     conversation: &str,
+    revision: Option<&str>,
     now: Instant,
 ) -> Option<(String, String)> {
     let ttl = sticky_ttl(group.sticky)?;
@@ -1681,7 +1683,7 @@ fn recall_answer(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (relay, model, at, stored_ttl, _) =
-        table.get(&(group.id.clone(), conversation.to_string()))?;
+        table.get(&(group.id.clone(), conversation.to_string(), revision.map(str::to_owned)))?;
     // 临时顶替记的有效期比组的短，按两者中短的算。
     (now.duration_since(*at) < ttl.min(*stored_ttl)).then(|| (relay.clone(), model.clone()))
 }
@@ -1886,10 +1888,11 @@ fn resolve_plan_with(
         && group
             .as_ref()
             .is_some_and(|group| group.mode == GroupMode::Usage);
+    let sticky_revision = group.as_ref().and_then(|group| gateway.group_sticky_revisions.get(&group.id));
     if let (Some(group), Some(conversation)) = (group.as_ref(), conversation.as_deref())
         && image_group.is_none()
         && group.mode != GroupMode::Manual
-        && let Some(remembered) = recall_answer(group, conversation, Instant::now())
+        && let Some(remembered) = recall_answer(group, conversation, sticky_revision.map(String::as_str), Instant::now())
     {
         prefer_remembered(&mut relays, &remembered);
     }
@@ -2080,6 +2083,7 @@ fn resolve_plan_with(
         group_id,
         conversation,
         sticky_ttl,
+        sticky_revision: sticky_revision.cloned(),
         preferred,
         hold_on_switch,
         candidates,
@@ -3316,7 +3320,7 @@ mod tests {
         let plan = |conversation: &str| {
             resolve_plan(&gateway, &ToolId::Claude, "group/prio", Some(conversation)).unwrap()
         };
-        let key = ("prio".to_string(), "prio-conv".to_string());
+        let key = ("prio".to_string(), "prio-conv".to_string(), None);
 
         let first = plan("prio-conv");
         assert_eq!(
@@ -3382,7 +3386,7 @@ mod tests {
         let plan = |gateway: &GatewaySettings| {
             resolve_plan(gateway, &ToolId::Claude, "group/usage-pin", Some("usage-conv")).unwrap()
         };
-        let key = ("usage-pin".to_string(), "usage-conv".to_string());
+        let key = ("usage-pin".to_string(), "usage-conv".to_string(), None);
         let entry = || sticky_table().lock().unwrap().get(&key).cloned().unwrap();
 
         record("us-a", quota(20.0));
@@ -3441,10 +3445,50 @@ mod tests {
         remember_answer(&first, &first.candidates[1].clone());
         let table = sticky_table().lock().unwrap();
         let entry = table
-            .get(&("spin-session".to_string(), "spin-conv".to_string()))
+            .get(&("spin-session".to_string(), "spin-conv".to_string(), None))
             .unwrap();
         assert_eq!(entry.3, SESSION_STICKY_TTL);
         assert!(!entry.4);
+    }
+
+    #[test]
+    fn reordering_keeps_current_stickiness_but_recreating_the_group_does_not() {
+        use crate::gateway::apply::{GroupInput, delete_group, reorder_group_members, save_group};
+        use crate::gateway::store::GatewayStore;
+
+        let id = "sticky-order-revision";
+        let model = "group/sticky-order-revision";
+        let first = "ds/deepseek-v4-flash";
+        let second = "kimi/kimi-k3";
+        let mut initial = gateway(model);
+        let mut original = group(id, GroupMode::InOrder, vec![member(first), member(second)]);
+        original.sticky = GroupSticky::Session;
+        initial.groups.push(original);
+        let directory = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(directory.path().join("gateway.json"));
+        store.save(&initial).unwrap();
+        let plan = || {
+            resolve_plan(&store.load().unwrap(), &ToolId::Claude, model, Some("sticky-order-conversation")).unwrap()
+        };
+        let before = plan();
+        assert_eq!(before.candidates[0].relay.id, "ds");
+        remember_answer(&before, &before.candidates[0]);
+
+        let reordered = reorder_group_members(&store, id, &[second.to_string(), first.to_string()]).unwrap();
+        assert_eq!(reordered.group(id).unwrap().members[0].model, second);
+        assert_eq!(plan().candidates[0].relay.id, "ds");
+
+        delete_group(&store, id).unwrap();
+        let (_, recreated) = save_group(&store, &GroupInput {
+            name: id.to_string(),
+            mode: GroupMode::InOrder,
+            sticky: GroupSticky::Session,
+            members: vec![member(second), member(first)],
+            ..GroupInput::default()
+        }).unwrap();
+        assert_eq!(recreated, id);
+        remember_answer(&before, &before.candidates[0]);
+        assert_eq!(plan().candidates[0].relay.id, "kimi");
     }
 
     #[test]
@@ -3469,7 +3513,7 @@ mod tests {
         remember_answer(&plan, &answered);
         let table = sticky_table().lock().unwrap();
         assert!(
-            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string())),
+            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string(), None)),
             "不固定的组不记会话"
         );
         drop(table);
@@ -3479,7 +3523,7 @@ mod tests {
         let start = Instant::now();
         for index in 0..STICKY_LIMIT {
             table.insert(
-                ("g".to_string(), format!("c{index}")),
+                ("g".to_string(), format!("c{index}"), None),
                 (
                     "r".to_string(),
                     "m".to_string(),
@@ -3491,12 +3535,12 @@ mod tests {
         }
         trim_sticky(&mut table, start + Duration::from_secs(1));
         assert!(table.len() < STICKY_TRIM_TO, "{}", table.len());
-        assert!(table.contains_key(&("g".to_string(), format!("c{}", STICKY_LIMIT - 1))));
-        assert!(!table.contains_key(&("g".to_string(), "c0".to_string())));
+        assert!(table.contains_key(&("g".to_string(), format!("c{}", STICKY_LIMIT - 1), None)));
+        assert!(!table.contains_key(&("g".to_string(), "c0".to_string(), None)));
         // 短有效期的条目过期后直接清掉。
         let mut table = StickyTable::new();
         table.insert(
-            ("g".to_string(), "short".to_string()),
+            ("g".to_string(), "short".to_string(), None),
             ("r".to_string(), "m".to_string(), start, CACHE_STICKY_TTL, false),
         );
         trim_sticky(

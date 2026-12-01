@@ -114,6 +114,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 
 export function ProvidersView({
   agentScope,
+  connectionAction,
   listedIds,
   payload,
   busy,
@@ -121,6 +122,7 @@ export function ProvidersView({
   notify,
 }: {
   agentScope?: GatewayAgentId;
+  connectionAction?: (entry: GatewayPoolEntry) => ReactNode;
   listedIds?: ReadonlySet<string>;
   payload: GatewayPayload | null;
   busy: string | null;
@@ -171,6 +173,7 @@ export function ProvidersView({
     <PoolRow
       agentScope={agentScope}
       busy={busy}
+      connectionAction={connectionAction?.(entry)}
       dragging={dragging === entry.id}
       entry={entry}
       expanded={expanded === entry.id}
@@ -296,6 +299,7 @@ export function ProvidersView({
         <ProviderFormDialog
           agentPicks={<EditAgentPicks busy={busy} entry={editingEntry ?? form.entry} payload={payload} run={run} />}
           busy={busy}
+          credentialSettings={<ProviderAccessEditor busy={busy} entry={editingEntry ?? form.entry} run={run} />}
           form={form}
           onCancel={closeForm}
           onEditWindows={(models) => setFormWindows(models)}
@@ -313,6 +317,40 @@ export function ProvidersView({
         />
       ) : null}
     </>
+  );
+}
+
+function ProviderAccessEditor({ busy, entry, run }: { busy: string | null; entry: GatewayPoolEntry; run: Run }) {
+  const [open, setOpen] = useState(false);
+  const cacheKey = relayBillingGatewayCacheKey(entry);
+  const billing = useRelayBillingProbe(
+    cacheKey,
+    () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
+  );
+  if (!cacheKey || (billing.probe?.platform === "sub2api" && !entry.newapiAccess)) return null;
+  const save = async (token: string | null, userId: string, clear: boolean) => {
+    const title = clear ? t("清除访问令牌") : t("保存访问令牌");
+    if (await run(`newapi-access:${entry.id}`, "save_gateway_provider_newapi_access", { id: entry.id, token, userId, clear }, title)) {
+      setOpen(false);
+    }
+  };
+  return (
+    <section className="pf-section">
+      <h4>{t("new-api 访问令牌")}</h4>
+      {entry.newapiAccess ? <code className="gw-chip">{entry.newapiAccess.masked}</code> : null}
+      <button className="cx-secondary" disabled={busy !== null} onClick={() => setOpen(true)} type="button">
+        {t("编辑访问令牌")}
+      </button>
+      {open ? (
+        <ProviderNewApiAccessDialog
+          busy={busy !== null}
+          entry={entry}
+          onCancel={() => setOpen(false)}
+          onClear={() => void save(null, "", true)}
+          onSave={(token, userId) => void save(token, userId, false)}
+        />
+      ) : null}
+    </section>
   );
 }
 
@@ -596,6 +634,7 @@ function PoolRow({
   busy,
   run,
   expanded,
+  connectionAction,
   dragging,
   onToggleExpand,
   onEdit,
@@ -608,6 +647,7 @@ function PoolRow({
   busy: string | null;
   run: Run;
   expanded: boolean;
+  connectionAction?: ReactNode;
   dragging: boolean;
   onToggleExpand: () => void;
   onEdit: () => void;
@@ -734,7 +774,8 @@ function PoolRow({
           {!enabled ? t("已关闭") : status.state === "idle" && entry.account && entry.plan ? entry.plan
             : status.state === "idle" && billing.probe?.rate ? <RelayBillingPoolLabel probe={billing.probe} />
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
-            : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? t("可用") : <MemberStatusLabel status={status} />}
+            : status.text === "{0} 个 Key" ? entry.keyCount <= 1 ? t("可用") : <KeyCount count={entry.keyCount} />
+            : <MemberStatusLabel status={status} />}
           {enabled && billing.probe ? <RelayBillingPoolBadge failure={billing.failure} loading={billing.loading} onRefresh={billing.refresh} probe={billing.probe} /> : null}
           {vendorBalance.balance ? <ProviderBalancePoolBadge balance={vendorBalance.balance} loading={vendorBalance.loading} onRefresh={vendorBalance.refresh} /> : null}
           {enabled && !billing.probe && billing.settled ? (
@@ -756,12 +797,12 @@ function PoolRow({
               <Pencil className="h-4 w-4" />
             </button>
           )}
-          <Switch
+          {connectionAction ?? <Switch
             pending={busy !== null}
             label={agentScope ? tf("给 {0} 使用", [agentName(agentScope)]) : tf("{0} 参与调度", [maskAccountName(entry.name)])}
             on={agentScope ? included : enabled}
             onToggle={agentScope ? () => void run("member:" + entry.id, "set_gateway_pool_member", { agents: [agentScope], id: entry.id, used: !included }, t("保存供应商开关"), true) : () => void run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: !enabled }, t("切换供应商"), true)}
-          />
+          />}
         </span>
         <button aria-expanded={expanded} aria-label={t("详情")} className="gw-chevron" data-open={expanded} onClick={onToggleExpand} type="button">
           <ChevronRight className="h-4 w-4" />

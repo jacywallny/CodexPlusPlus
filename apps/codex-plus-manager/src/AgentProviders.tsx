@@ -5,7 +5,7 @@ import { ProvidersView } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { makeRun, type Notify } from "./gateway-ui";
 import type { GatewayAgentId } from "./gateway-model";
-import { bindingFromDraft, draftFromBinding, groupModelId, maskAccountName, validateDraft } from "./gateway-model";
+import { bindingFromDraft, draftFromBinding, groupModelId, validateDraft } from "./gateway-model";
 import { t } from "./i18n";
 
 /** Read the same pool as the local service. Each Agent controls only its own binding. */
@@ -68,16 +68,13 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
             </button></div>;
         }) : <p>{t("还没有模型组")}</p>}</div>
       ) : payload && direct ? (
-        <div className="gw-card gw-pool-card">{payload.pool.map((entry) => {
+        <ProvidersView busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
           const supported = entry.protocol === "anthropicMessages" && !entry.account && entry.enabled !== false && Boolean(entry.baseUrl.trim()) && !entry.baseUrl.trim().endsWith("#");
           const current = client?.directPoolProvider === entry.id;
-          return <div className="cx-row" key={entry.id}>
-            <strong>{maskAccountName(entry.name)}</strong>
-            {supported ? <button type="button" className="cx-secondary" disabled={busy !== null || current} onClick={() => pickDirect(entry.id)}>
+          return supported ? <button type="button" className="cx-secondary" disabled={busy !== null || current} onClick={() => pickDirect(entry.id)}>
               {current ? t("使用中") : t("使用")}
-            </button> : <span>{t("需 Codex++ 本地服务")}</span>}
-          </div>;
-        })}</div>
+            </button> : <span>{t("需 Codex++ 本地服务")}</span>;
+        }} />
       ) : payload ? (
         <ProvidersView agentScope={agent} listedIds={listedIds} busy={busy} notify={notify} payload={payload} run={run} />
       ) : <p role="status">{t("正在读取供应商")}</p>}

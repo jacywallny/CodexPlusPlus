@@ -370,7 +370,7 @@ async fn open_candidates(
                 }
                 None => {
                     let dispatched = Box::pin(attempt_pipeline(
-                        settings, candidate, &request, same_model_group && has_more,
+                        settings, candidate, &request, same_model_group && has_more, has_more,
                     ));
                     match header_deadline {
                         Some(deadline) => {
@@ -699,7 +699,7 @@ async fn open_header_backup(
         request.live_request_id, original_trace.attempts + 1, Duration::ZERO, true).as_backup();
     let result = HTTP_ATTEMPT.scope(scope, async {
         let generation = tokio::time::timeout_at(deadline, async {
-            let attempt = Box::pin(attempt_pipeline(settings, &candidate, &backup, false)).await;
+            let attempt = Box::pin(attempt_pipeline(settings, &candidate, &backup, false, false)).await;
             let mut upstream = match attempt {
                 Ok(Attempt::Success(GatewayUpstream::Pipeline(upstream))) => upstream,
                 Ok(Attempt::Failed { upstream, .. }) => anyhow::bail!("备用供应商返回 {:?}", upstream.status_code()),
@@ -986,6 +986,7 @@ async fn attempt_pipeline(
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
     allow_stream_failover: bool,
+    has_more_candidates: bool,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
     if candidate.auto_priority == Some(false) && let Some(object) = body.as_object_mut() {
@@ -1113,6 +1114,11 @@ async fn attempt_pipeline(
         upstream_model: Some(candidate.upstream_model.clone()),
         auto_retry: request.auto_retry,
         pre_output_failover,
+        gateway_retry: Some(crate::protocol_proxy::GatewayRetryScope {
+            key: candidate.key.clone(),
+            upstream_model: candidate.upstream_model.clone(),
+            has_more_candidates,
+        }),
     };
     let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
         &body,
@@ -1172,7 +1178,7 @@ pub(crate) async fn attempt_once(
             .context("读取网关额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false).await {
+    let upstream = match attempt_pipeline(settings, candidate, request, false, false).await {
         Ok(Attempt::Success(upstream)) => (upstream, None),
         Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
         Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
@@ -1517,6 +1523,7 @@ mod limit_tests {
             group_id: None,
             conversation: None,
             sticky_ttl: None,
+            sticky_revision: None,
             preferred: None,
             hold_on_switch: false,
             candidates: vec![

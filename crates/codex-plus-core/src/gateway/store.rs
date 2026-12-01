@@ -703,6 +703,9 @@ pub struct GatewaySettings {
     /// 网关的路由组。
     #[serde(default)]
     pub groups: Vec<GatewayGroup>,
+    /// 区分同名重建的路由组，防止在途请求把旧会话固定写入新组。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_sticky_revisions: BTreeMap<String, String>,
     /// 左键点托盘图标弹出快捷面板（默认开）；关掉时托盘保持原来的点击行为。
     #[serde(default = "enabled_by_default")]
     pub tray_panel: bool,
@@ -782,6 +785,7 @@ impl Default for GatewaySettings {
             local_login_discovery: false,
             responses_websocket: false,
             auto_groups: BTreeMap::new(),
+            group_sticky_revisions: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
             image_keep_urls: Vec::new(),
@@ -1070,6 +1074,18 @@ impl GatewayStore {
         let before = read_store(&self.path)?;
         let mut settings = before.clone();
         let value = edit(&mut settings)?;
+        if settings.groups != before.groups {
+            settings.group_sticky_revisions.retain(|id, _| {
+                settings.groups.iter().any(|group| group.id == *id)
+            });
+            for group in &settings.groups {
+                if before.group(&group.id).is_none_or(|old| {
+                    group.mode == GroupMode::InOrder && old.mode != GroupMode::InOrder
+                }) {
+                    settings.group_sticky_revisions.insert(group.id.clone(), uuid::Uuid::new_v4().to_string());
+                }
+            }
+        }
         if let Some(previous) = before.active_binding(&ToolId::Codex)
             && let Some(binding) = settings.active_binding(&ToolId::Codex)
             && (before.providers != settings.providers || before.groups != settings.groups

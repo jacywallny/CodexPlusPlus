@@ -165,7 +165,7 @@ import { OnboardingSetup } from "./OnboardingSetup";
 import { hasCodexEnhancements, SETUP_STORAGE_KEY, serializeSetupState, shouldShowSetup } from "./onboarding-setup-model";
 import { AgentFocusDialog } from "./AgentFocusDialog";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
-import { agentVisible, commitAgentFocusSelection, providersHidden, singleAgent, type AgentFocus, type FocusMode } from "./agent-focus-model";
+import { agentVisible, commitAgentFocusSelection, normalizeHiddenSidebarAgents, providersHidden, sidebarAgentIds, singleAgent, type AgentFocus, type FocusMode } from "./agent-focus-model";
 import { backupAgentFocus, needAgentFocusPrompt, resolveAgentFocusPrompt, restoreAgentFocusFromSettings, saveAgentFocus, useAgentFocus } from "./agent-focus-store";
 import { AgentDashboard, type DashboardAgent, type DashboardStat, type DashboardStatus } from "./AgentDashboard";
 import { TOUR_STORAGE_KEY, TOUR_VERSION } from "./onboarding-model";
@@ -281,6 +281,8 @@ import {
 import { relayAuthForLiveDraft, shouldBackfillRelayProfileBeforeSwitch } from "./relay-live-files";
 import { NativeAuthControl, SavedAuthAccountField } from "./NativeAuthControls";
 import { RelayHeaderRows } from "./RelayHeaderRows";
+import { ModelPicker, type PickerState } from "./ProviderFormDialog";
+import { pickerRows } from "./provider-sync-model";
 import { relayBillingCacheKey, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
 import { RelayBillingLine, RelayBillingRetry, useRelayBillingProbe } from "./RelayBillingLine";
 import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, relayProfileWithNormalizedApiKeys, relayProfileWithUpdatedApiKey, type RelayApiKey } from "./provider-api-keys";
@@ -564,6 +566,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   sessionIndexRepairEnabled?: boolean;
   /** 使用模式在设置文件里的备份（#2902），本地存储丢了时用它补回。 */
   managerAgentFocus?: string;
+  hiddenSidebarAgents?: string[];
   threadModelFollowSwitchEnabled?: boolean;
   /** 非官方登录时保留本地项目（#2947 / #3018）：启动前挪走 Codex 的账号隔离容器，切回官方登录时放回。 */
   keepProjectsWithoutAccount?: boolean;
@@ -5172,16 +5175,22 @@ export function App() {
   const onCodexPage = (routeTool(route) === "codex" && (route !== "userScripts" || extensionHost === "codex")) || (route === "overview" && activeTool === "codex");
   const activeToolName = toolEntries.find((entry) => entry.id === activeTool)?.name ?? t("当前 Agent");
   // 没勾选的 Agent 不进侧栏和命令面板；只影响显示，它的配置和网关接入照旧。
-  const shownTools = toolEntries.filter((entry) => agentVisible(agentFocus, entry.id === "claude-desktop" ? "claude" : entry.id));
+  const modeTools = toolEntries.filter((entry) => agentVisible(agentFocus, entry.id === "claude-desktop" ? "claude" : entry.id));
+  const hiddenSidebarAgents = normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents);
+  const visibleTools = modeTools.filter((entry) => !hiddenSidebarAgents.includes(entry.id));
+  const shownTools = visibleTools.some((entry) => entry.switchable) ? visibleTools : modeTools;
   const soloAgent = singleAgent(agentFocus);
   const shownSessionTab: SessionTab = soloAgent === "codex" ? "codex" : sessionTab;
   // 侧栏聚焦的 Agent 被隐藏了：换到第一个还显示的 Agent，免得停在一个看不见的 Agent 的页面上。
   const fallbackTool = shownTools.find((entry) => entry.switchable)?.id;
+  const activeToolVisible = shownTools.some((entry) => entry.id === activeTool);
   useEffect(() => {
-    if (agentFocus && fallbackTool && !agentVisible(agentFocus, activeTool)) void switchTool(fallbackTool);
+    if (fallbackTool && !activeToolVisible) {
+      void switchTool(fallbackTool, route === "settings" ? route : undefined);
+    }
     // switchTool 每次渲染都是新函数，只在选择或聚焦变化时检查。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentFocus, activeTool, fallbackTool]);
+  }, [activeTool, fallbackTool, activeToolVisible]);
   // 停在当前模式下隐藏的页面上（启动默认的网关总览、托盘跳过来的请求日志等）：回到当前 Agent 的落脚页。
   useEffect(() => {
     if (!routeVisible(agentFocus, route)) void navigate(agentRoutes(activeTool).find((item) => routeVisible(agentFocus, item)) ?? "home");
@@ -5680,6 +5689,7 @@ export function App() {
                   onOpenTour={() => setSetupOpen(true)}
                   agentFocus={agentFocus}
                   onOpenAgentFocus={() => setAgentFocusOpen(true)}
+                  onFormChange={setSettingsForm}
                   dirty={settingsDirty}
                   form={settingsForm}
                   settings={settings}
@@ -11477,10 +11487,12 @@ function GlobalSettingsScreen({
   onOpenTour,
   agentFocus,
   onOpenAgentFocus,
+  onFormChange,
 }: {
   onOpenTour: () => void;
   agentFocus: AgentFocus;
   onOpenAgentFocus: () => void;
+  onFormChange: React.Dispatch<React.SetStateAction<BackendSettings>>;
   dirty: boolean;
   form: BackendSettings;
   settings: SettingsResult | null;
@@ -11490,6 +11502,7 @@ function GlobalSettingsScreen({
   onOpenAgentSettings: () => void;
 }) {
   const settingsPath = settings?.settings_path ?? "";
+  const hidden = normalizeHiddenSidebarAgents(form.hiddenSidebarAgents);
   const trayPanel = useTrayPanelSetting();
   const lightweight = useLightweightModeSetting();
   const themeOptions: AppSelectOption<ThemePreference>[] = [
@@ -11541,6 +11554,25 @@ function GlobalSettingsScreen({
             <CxRow detail={t("完成配置、验证连接并开始使用，也可以查看各个入口的导览。")} title={t("新手引导")}>
               <button className="cx-secondary" onClick={onOpenTour} type="button">{t("重新打开引导")}</button>
             </CxRow>
+          </CxCard>
+        </CxSection>
+        <CxSection title={t("显示的 Agent")}>
+          <CxCard>
+            {sidebarAgentIds.map((id) => {
+              const label = id === "codex" ? "Codex" : id === "claude" ? "Claude Code" : "Claude Desktop";
+              const visible = !hidden.includes(id);
+              return (
+                <CxRow key={id} title={label}>
+                  <Switch disabled={visible && hidden.length === sidebarAgentIds.length - 1} label={label} on={visible} onToggle={() => {
+                    onFormChange((current) => {
+                      const previous = normalizeHiddenSidebarAgents(current.hiddenSidebarAgents);
+                      const next = previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id];
+                      return next.length < sidebarAgentIds.length ? { ...current, hiddenSidebarAgents: next } : current;
+                    });
+                  }} />
+                </CxRow>
+              );
+            })}
           </CxCard>
         </CxSection>
       </div>
@@ -12448,6 +12480,8 @@ function RelayProfileEditor({
   setModelWindowRows: (value: SortableModelWindowRow[]) => void;
 }) {
   const [vlmTestOpen, setVlmTestOpen] = useState(false);
+  const [upstreamPicker, setUpstreamPicker] = useState<(PickerState & { profileId: string }) | null>(null);
+  const [fetchingUpstreamModels, setFetchingUpstreamModels] = useState(false);
   const [relayProxyUrl, setRelayProxyUrl] = useState("");
   const [relayProxyBusy, setRelayProxyBusy] = useState(false);
   const relayProxyProfileRef = useRef(profile);
@@ -13326,16 +13360,30 @@ function RelayProfileEditor({
                       {t("添加模型")}
                     </Button>
                     <Button
+                      disabled={fetchingUpstreamModels}
                       onClick={async () => {
                         const serializedRows = serializeModelWindowRows(modelWindowRows);
-                        const models = await actions.fetchRelayProfileModels({
-                          ...profile,
-                          modelList: serializedRows.modelList,
-                          modelWindows: serializedRows.modelWindows,
-                          modelAutoCompact: serializedRows.modelAutoCompact,
-                        });
-                        if (models?.length) {
-                          addModelWindowRows(models.map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" })));
+                        setFetchingUpstreamModels(true);
+                        setUpstreamPicker(null);
+                        try {
+                          const models = await actions.fetchRelayProfileModels({
+                            ...profile,
+                            modelList: serializedRows.modelList,
+                            modelWindows: serializedRows.modelWindows,
+                            modelAutoCompact: serializedRows.modelAutoCompact,
+                          });
+                          if (models?.length) {
+                            const existing = new Set(modelWindowRows.map((row) => row.model.trim()));
+                            setUpstreamPicker({
+                              profileId: profile.id,
+                              rows: pickerRows([], models.filter((model) => !existing.has(model))),
+                              selected: new Set(),
+                              query: "",
+                              fetched: models.length,
+                            });
+                          }
+                        } finally {
+                          setFetchingUpstreamModels(false);
                         }
                       }}
                       size="sm"
@@ -13358,6 +13406,16 @@ function RelayProfileEditor({
                     </Button>
                   </div>
                 </div>
+                {upstreamPicker?.profileId === profile.id ? (
+                  <ModelPicker
+                    onApply={(models) => {
+                      addModelWindowRows(models.map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" })));
+                      setUpstreamPicker(null);
+                    }}
+                    picker={upstreamPicker}
+                    setPicker={(next) => setUpstreamPicker(next && { ...next, profileId: profile.id })}
+                  />
+                ) : null}
                 <div className="relay-model-row-editor">
                   {modelWindowRows.length ? <div className="relay-model-row relay-model-row-head">
                     <span aria-hidden="true" />

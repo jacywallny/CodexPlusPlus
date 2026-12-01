@@ -57,6 +57,7 @@ export function ProviderFormDialog({
   agentPicks,
   windowsEntry,
   onEditWindows,
+  credentialSettings,
 }: {
   form: ProviderFormState;
   busy: string | null;
@@ -68,6 +69,7 @@ export function ProviderFormDialog({
   windowsEntry?: GatewayPoolEntry;
   /** 编辑时打开上下文窗口弹窗，按弹窗里正在编辑的模型列表列出。 */
   onEditWindows?: (models: string[]) => void;
+  credentialSettings?: ReactNode;
 }) {
   const editing = form.mode === "edit";
   const subscriptionEditing = form.mode === "edit" && form.entry.account === "chatgpt";
@@ -352,6 +354,7 @@ export function ProviderFormDialog({
           {subscriptionEditing ? (
             <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}
+          {credentialSettings}
         </div>
 
         {agentPicks ? <div className="pf-agents">{agentPicks}</div> : null}
@@ -366,11 +369,11 @@ export function ProviderFormDialog({
   );
 }
 
-type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
+export type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
 
 /** 「从上游获取」的勾选列表：先列已在列表里的（默认勾上，取消勾选表示移除；上游没有的标出来），
  * 再列上游新增的（默认不勾）。可搜索，「全选 / 全不选」只作用于搜索结果里的新增模型。 */
-function ModelPicker({
+export function ModelPicker({
   picker,
   setPicker,
   onApply,

@@ -514,6 +514,7 @@ pub fn run() {
             gateway_commands::set_gateway_pool_member,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
+            gateway_commands::reorder_gateway_group_members,
             gateway_commands::set_gateway_group_enabled,
             gateway_commands::delete_gateway_group,
             gateway_commands::reveal_gateway_agent_config,

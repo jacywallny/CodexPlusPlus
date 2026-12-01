@@ -120,6 +120,7 @@ async fn send_forced_with(
         settings,
         ForcedRelay {
             pre_output_failover: false,
+            gateway_retry: None,
             relay: relay.clone(),
             upstream_model: None,
             auto_retry,
@@ -603,6 +604,7 @@ async fn send_forced_traced(
         BackendSettings::default(),
         ForcedRelay {
             pre_output_failover: false,
+            gateway_retry: None,
             relay: relay.clone(),
             upstream_model: None,
             auto_retry: false,
