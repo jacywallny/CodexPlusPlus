@@ -222,6 +222,7 @@
         return names.length ? `${names.join(" / ")} 浏览器可用` : "浏览器状态检测失败";
       }
       case "disconnected": return "浏览器未连接";
+      case "session_required": return "浏览器连接需在使用时确认";
       case "checking": return "正在检测浏览器连接";
       case "unsupported": return "此平台不支持浏览器连接检测";
       default: return "浏览器状态检测失败";
@@ -260,7 +261,8 @@
       lines.push(`${browser.family === "edge" ? "Edge" : "Chrome"} · ${codexPlusBrowserHeaderLabel(browser.headerEnabled ?? null)}${browser.recognized === false ? "（扩展版本未登记）" : ""}`);
     }
     const details = [codexPlusNativeBrowserPatchLabel(compatibility.state)];
-    if (compatibility.detail) details.push(compatibility.detail);
+    if (connection.state === "session_required") details.unshift("当前端点要求原生浏览器会话，请在 Codex 发起浏览器操作时确认连接");
+    if (compatibility.detail && compatibility.state !== "restored") details.push(compatibility.detail);
     if (connection.failedChecks > 0) details.push(`${connection.failedChecks} 个原生连接端点未通过检测`);
     const busy = state.nativeBrowserBusy ? " disabled" : "";
     return `

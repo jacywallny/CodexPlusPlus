@@ -380,7 +380,34 @@
     return null;
   }
 
+  function codexHostServicesFromRspackCache(cache) {
+    for (const entry of Object.values(cache || {})) {
+      const exports = entry?.exports;
+      if (!exports || typeof exports !== "object" || !Object.hasOwn(exports, "appServices")) continue;
+      try {
+        const host = codexHostServicesFromModule({ appServices: exports.appServices });
+        if (host) return host;
+      } catch { /* 尚未初始化的活绑定，保留后续重试。 */ }
+    }
+    return null;
+  }
+
+  async function codexHostServicesFromRspack() {
+    // 只从当前页面已加载的本地入口读取已执行模块，不运行其他工厂。
+    for (const script of document.scripts || []) {
+      if (script.type !== "module" || !script.src.startsWith("app://-/assets/")) continue;
+      try {
+        const runtime = (await import(script.src)).__webpack_require__;
+        const host = codexHostServicesFromRspackCache(runtime?.c);
+        if (host) return host;
+      } catch { /* 旧版客户端仍从其原生模块导出查找。 */ }
+    }
+    return null;
+  }
+
   async function codexHostServices() {
+    const rspackHost = await codexHostServicesFromRspack();
+    if (rspackHost) return rspackHost;
     const errors = [];
     for (const assetPrefix of ["app-shared-", "app-initial-"]) {
       try {

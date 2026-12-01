@@ -3901,6 +3901,7 @@ describe("#686 上下文感知建议开关读写 Codex 自己的设置", () => {
       `${renderer.slice(start, end)}
 return {
   hostFromModule: codexHostServicesFromModule,
+  hostFromRspackCache: codexHostServicesFromRspackCache,
   load: loadCodexAmbientSuggestionsSetting,
   set: setCodexAmbientSuggestionsEnabled,
   state: () => codexAmbientSuggestionsState,
@@ -3924,6 +3925,7 @@ return {
       (message: string) => { toasts.push(message); },
     ) as {
       hostFromModule: (module: unknown) => Host | null;
+      hostFromRspackCache: (cache: unknown) => Host | null;
       load: () => Promise<void>;
       set: (enabled: boolean) => Promise<void>;
       state: () => { status: string; enabled: boolean; message: string };
@@ -3951,6 +3953,18 @@ return {
     const { api } = await runtime({});
     assert.equal(api.hostFromModule({ a: stub, b: { settings: host.settings }, c: host }), host);
     assert.equal(api.hostFromModule({ a: stub, b: { applicationState: {} } }), null);
+  });
+
+  it("新版从已执行模块的 appServices 活绑定取得设置服务", async () => {
+    const { host } = hostWith({});
+    const pending = { get appServices() { throw new Error("uninitialized"); } };
+    const { api } = await runtime({});
+    assert.equal(api.hostFromRspackCache({
+      pending: { exports: pending },
+      other: { exports: { appServices: { settings: host.settings } } },
+      current: { exports: { appServices: host } },
+    }), host);
+    assert.equal(api.hostFromRspackCache({ pending: { exports: pending } }), null);
   });
 
   it("读写 ambient-suggestions-enabled，默认开启，只认明确的 false", async () => {
