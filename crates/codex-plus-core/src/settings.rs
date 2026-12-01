@@ -3184,7 +3184,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         if valid.len() == 3 {
             valid.retain(|id| *id != "codex");
         }
-        target.insert("hiddenSidebarAgents".into(), json!(valid));
+        target.insert("hiddenSidebarAgents".into(), serde_json::json!(valid));
     }
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");
