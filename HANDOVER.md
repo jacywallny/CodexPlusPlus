@@ -4,6 +4,7 @@
 
 ### Windows x64 个人版 v2.9.8 · 直连登录和额度
 
+- 2026-12-01 18:46:55（Asia/Shanghai）[v2.9.8 Windows x64](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.8) 公开发布并设为 Latest。发布运行 `46629593207` 复用已验证的云端 EXE，标签指向 `cb2282eb`。公开附件五份均匹配 GitHub SHA-256，便携包内 EXE 与原构建一致。正式安装包 SHA-256 为 `cc138fc19d2f52878fc3c42be41787ea235d529ebb38eac7ffc5206d4a482051`，`latest.json` 指向个人仓库的 2.9.8 安装包。用户将实测桌面发送。
 - 2026-12-01（Asia/Shanghai）修复纯 API 直连同时保留 ChatGPT 登录时的配置与发送限制。登录选择同步到当前有效的供应商配置，第三方 bearer 保持不变。常规增强根据实际生效的第三方连接判断是否解除订阅额度对发送的限制。
 - 个人提交 `cb2282eb91b6ff76b1405f06e39c1890d81e2970` 的 [Windows 全量构建 46621832852](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46621832852) 已通过测试、打包和交付。EXE SHA-256 为 `45de4b45ac26e46e4682fe3ae919916477de5bd22d0ebc445502a14ff54701dd`，安装包为 `193cd0c606fed0aba94de2f864d4bf5967930a8e6745235bdf361f3bd9bee13d`。本地校验副本在 `D:/codex_cli/tmp/codexplus-direct-auth-20261201/dist/cloud-46621832852`。
 - 云端产物隔离验证 NaNLab 登录、取消登录、供应商 Key 保留，以及 `gpt-6.2-astra` 实际响应完成。模拟 ChatGPT 额度已用 100%，验证发布版额度策略保留原读数并允许第三方 API 发送。结果在 `D:/codex_cli/tmp/codexplus-direct-validation-ojNuo8/result.json`。按用户要求仅请求 NaNLab。
