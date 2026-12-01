@@ -1339,6 +1339,7 @@ fn settings_payload_value(
     );
     settings.dictation = crate::dictation::effective_settings(&settings);
     let native_fast = crate::native_fast::runtime_settings(&settings);
+    let native_predictions = crate::native_predictions::runtime_settings(&settings);
     let direct_api_uses_native_login = crate::relay_config::active_direct_api_native_login(
         &crate::relay_config::default_codex_home_dir(),
         &settings,
@@ -1413,7 +1414,7 @@ fn settings_payload_value(
         );
         object.insert(
             "nativePredictionsLocalApiConfigured".to_string(),
-            Value::Bool(crate::native_predictions::runtime_settings(&settings).native_predictions_local_api_configured),
+            Value::Bool(native_predictions.native_predictions_local_api_configured),
         );
     }
     Ok(value)
