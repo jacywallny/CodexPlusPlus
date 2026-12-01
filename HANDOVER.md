@@ -2,6 +2,11 @@
 
 ## Active Work
 
+### Codex 直连列表精简
+
+- 2026-12-02（Asia/Shanghai）用户确认隐藏直连页底部重复的网关专用供应商。改动在 `fix/codex-direct-provider-list`，底部「需 Codex++ 本地服务 / 管理」行移除，专用供应商仍可在供应商池管理。聚合模式和现有供应商配置的行为保留。
+- TypeScript 和前端全量通过，2368 项通过、16 项跳过。当前正式安装已核对为 v2.9.9.3，这次界面调整尚未打包。
+
 ### v2.9.9.1 网关供应商启用入口
 
 - 2026-12-01 23:18（Asia/Shanghai）。基于本机安装的个人版 v2.9.9.1（`5cab4b7f`）在 `D:/github/CodexPlusPlus-provider-switch-2991` 的 `fix/gateway-provider-switch-2991` 分支修复。Agent 页的绿色开关此前只写 Agent 排除名单，全局关闭的供应商继续无法调度。新版为全局关闭的行提供「全局启用」，复用已存在的网关启用命令，并在「本地服务」增加「供应商池」页签。

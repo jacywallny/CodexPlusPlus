@@ -68,7 +68,6 @@ import { ProviderMetaSyncDialog } from "./ProviderMetaSyncDialog";
 import type { MetaSyncKind } from "./provider-meta-sync-model";
 import { ProviderKeyList } from "./ProviderKeyList";
 import { ProviderTestDialog } from "./ProviderTestDialog";
-import { gatewayJump } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { singleAgent, visibleAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
@@ -131,18 +130,7 @@ export function ProvidersView({
 }) {
   const pool = payload?.pool ?? [];
   const [query, setQuery] = useState("");
-  // 从别的页跳过来指定了供应商：展开那一家并滚到它。读完就清掉。
-  const [expanded, setExpanded] = useState<string | null>(() => {
-    const jumped = gatewayJump.provider;
-    gatewayJump.provider = null;
-    return jumped;
-  });
-  const jumpedTo = useRef(expanded);
-  useEffect(() => {
-    const id = jumpedTo.current;
-    jumpedTo.current = null;
-    if (id) document.querySelector(`[data-pool-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "center" });
-  }, []);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [adding, setAdding] = useState<false | "catalog" | "import">(false);
   const pendingImports = pendingImportCount(payload);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -166,8 +154,8 @@ export function ProvidersView({
   // 开启 / 关闭两组只是展示上的分组，不改池里的调度顺序（搜索也匹配地址和模型）。
   const { active: onList, inactive: offList } = providerPoolSections(listedIds ? ordered.filter((entry) => listedIds.has(entry.id)) : ordered, query);
   const visible = ordered.filter((entry) => onList.includes(entry) || offList.includes(entry));
-  // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。从别的页跳到某家时先展开，免得它正好藏在折叠里。
-  const [offOpen, setOffOpen] = useState(Boolean(expanded));
+  // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。
+  const [offOpen, setOffOpen] = useState(false);
   const collapseOff = onList.length > 0 && offList.length > 0 && !needle;
   const renderRow = (entry: GatewayPoolEntry) => (
     <PoolRow

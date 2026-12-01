@@ -1,5 +1,4 @@
 import { buildCodexUnifiedProviders } from "./codex-unified-providers";
-import { gatewayJump } from "./gateway-store";
 import {
   closestCenter,
   DndContext,
@@ -5421,7 +5420,6 @@ export function App() {
               ccsProviders={ccsProviders}
               form={settingsForm}
               actions={actions}
-              onOpenGateway={() => void navigate("gatewayProviders")}
               advancedOpen={route === "relayEnvironment" || relayAdvancedOpen}
               connection={(
                 <LegacyRelayGatewayHint
@@ -8037,7 +8035,6 @@ function RelayScreen({
   connection,
   advanced,
   advancedOpen = false,
-  onOpenGateway,
 }: {
   settings: SettingsResult | null;
   relayFiles: RelayFilesResult | null;
@@ -8051,8 +8048,6 @@ function RelayScreen({
   advanced?: ReactNode;
   /** 从「旧版代理设置」的旧入口进来时直接展开「高级」。 */
   advancedOpen?: boolean;
-  /** 打开网关的供应商池。 */
-  onOpenGateway?: () => void;
 }) {
   const normalized = normalizeSettings(form);
   const takenOverByGateway = normalized.activeRelayId === CODEX_GATEWAY_RELAY_ID;
@@ -8263,7 +8258,7 @@ function RelayScreen({
   }
 
   const directProfiles = normalized.relayProfiles.filter((profile) => profile.id !== CODEX_GATEWAY_RELAY_ID);
-  const providerRows = buildCodexUnifiedProviders(directProfiles, gatewayPayload?.pool ?? []);
+  const providerRows = takenOverByGateway ? buildCodexUnifiedProviders(directProfiles, gatewayPayload?.pool ?? []) : [];
   const poolHint = normalized.relayProfilesEnabled && poolLink.pending.length && (takenOverByGateway || !nudgeDismissed) ? (
     <span className="cx-pool-hint" title={t("加入后 Codex、Claude Code 等所有接入网关的 Agent 都能用，支持多 Key 轮换和故障转移；直连配置照旧保留。")}>
       <Waypoints aria-hidden="true" />
@@ -8422,11 +8417,7 @@ function RelayScreen({
             <CxRow key={profile.id} title={profile.name} detail={t("直连供应商")}>
               <PoolLinkControl link={poolLink} profileId={profile.id} />
             </CxRow>
-          )) : providerRows.flatMap((row) => row.poolEntry && !row.profile ? [row.poolEntry] : []).map((entry) => (
-            <CxRow key={entry.id} title={maskAccountName(entry.name)} detail={t("需 Codex++ 本地服务")}>
-              <button className="cx-secondary" type="button" onClick={() => { gatewayJump.provider = entry.id; onOpenGateway?.(); }}>{t("管理")}</button>
-            </CxRow>
-          ))}
+          )) : null}
           {!takenOverByGateway ? (
             <div className="cx-section-actions">
               <button className="cx-secondary" type="button" onClick={() => createNewAggregateProfile("model")}>{t("新建模型聚合")}</button>

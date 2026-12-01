@@ -459,8 +459,10 @@ test("Codex 被网关接管时隐藏旧版供应商功能；总开关关闭时�
   assert.doesNotMatch(header, /takenOverByGateway \? null : \(?\s*<div className="third-party-import"/);
   assert.match(header, /<div className="third-party-import" ref=\{thirdPartyImportTriggerRef\}>/);
   assert.doesNotMatch(screen, /disabled=\{takenOverByGateway\}/);
-  // #2801：列表藏起来后给出去处：点「直连」断开后恢复，迁移到供应商池走「添加供应商 → 导入」。
-  assert.match(screen, /需 Codex\+\+ 本地服务/);
+  // 直连页只列可直接选用的配置，网关专用项通过供应商池管理。
+  assert.match(screen, /<RelayProfileList form=\{normalized\} visibleProfiles=\{directProfiles\}/);
+  assert.doesNotMatch(screen, /需 Codex\+\+ 本地服务|row\.poolEntry && !row\.profile/);
+  assert.match(functionSource("LegacyRelayGatewayHint"), /<MenuItem onClick=\{onOpenGateway\}>\{t\("打开供应商池"\)\}/);
 });
 
 test("多开页可以直接编辑、删除供应商：删除先查占用再二次确认，网关托管项不给入口（#2801）", () => {
