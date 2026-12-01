@@ -6,7 +6,10 @@
 
 - 2026-12-01（Asia/Shanghai）用户确认将另一台电脑的重启修复与官方 v2.9.1 的 Windows 适用改动一起发版，并升级版本号。截图给出的 `24f846b4` 已由合并提交 `8bd0a626` 纳入，GitHub 比较确认是个人 `main` 的祖先。
 - 另一台机器的隔离验收记录比较了旧版 90.8 秒等待，以及修复后的同端口 0.08 秒和不同端口 0.72 秒。验收覆盖旧挂载取消、断开和端口重绑。管理器整个窗口未响应的根因仍待确认。
-- 升级到 v2.9.7 后重新走个人仓库全量 Windows 构建，使用其精确提交的产物发布。只有正式 Release、版本和安装包校验通过后才按已发布记录。
+- 2026-12-01 17:11:27（Asia/Shanghai）已公开发布 [v2.9.7 Windows x64](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.7) 且 API 确认为 Latest。标签精确指向 `13bf020ce09205dc9bf67fe877e00158ee17478e`，同一提交已正常推进个人 main。
+- [全量 Windows 云构建 46609926971](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46609926971) 和 [正式发布 46613615764](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46613615764) 均通过。Rust 全量为 5643 通过、0 失败、47 忽略，重启取消旧注入回归通过。前端 2377 通过、2 跳过，Native Fast 27 项通过。六处版本文件、主 EXE 和安装包的产品版本均为 2.9.7。
+- 正式五个附件已下载并逐一匹配 GitHub digest。安装包 SHA-256 为 `42a8321321a8f997a3b187bc549b86862cf13b621e466e2ece74bd840f731332`，便携 ZIP 为 `0974c9f5ebf4929c84efeb4317c5863e4e448475e4bb65ee13173b4dfbcf6975`，两者均与 `SHA256SUMS.txt` 一致。ZIP 里的 EXE SHA-256 `9539291463bb6f14f930204f9a19cd4573ac2ced91c6b235b258622a71da694d` 与全量构建和 `build-info.json` 一致。
+- 隔离启动验证新版的 Agent 显隐、模型组顺序和 Node 显式路径。隔离的旧 v2.9.6.4 管理器调用「检查更新」读到 v2.9.7，并选择正确的 Windows x64 安装包。本机正式安装仍登记为 v2.9.6.4。流程参考 `D:/note/work-notes/07-🛠-软件工具/编程与构建/Codex++ Windows云端构建工作流.md`。
 
 ### 官方 v2.9.1 的 Windows 适用改动
 
