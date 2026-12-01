@@ -826,7 +826,9 @@
       }
     }).slice(0, 12);
     const rspack = root.__codexPlusNativeFastRspack;
-    if ((features.fast || features.picker) && rspack) {
+    const predictions = active.some(item => item.id === "predictions")
+      ? root.__codexPlusNativePredictions : null;
+    if ((features.fast || features.picker || predictions) && rspack) {
       const candidates = [];
       for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url))) {
         let source;
@@ -837,12 +839,26 @@
       if (candidates.length === 1) {
         const { url, source } = candidates[0];
         try {
-          const factories = await (options.readRspackFactories ?? rspack.readFactories)(url, 50, features);
           const chunkUrl = rspack.registrationChunk(source, url);
           if (!chunkUrl) return { ok: false, modules: [], diagnostics: { reason: "unsupported-rspack-register", rewriters: { fast: "unsupported-rspack-register" } } };
-          const chunk = await (options.fetchText ?? defaultFetchText)(chunkUrl);
-          const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource, features);
-          for (const rewriter of active.filter(item => item.id !== "fast")) prepared.diagnostics.rewriters[rewriter.id] = "unsupported-rspack";
+          const fetchText = options.fetchText ?? defaultFetchText;
+          const [factories, chunk, predictionPlan] = await Promise.all([
+            features.fast || features.picker
+              ? (options.readRspackFactories ?? rspack.readFactories)(url, 50, features) : [],
+            fetchText(chunkUrl),
+            predictions?.prepareRspackAssets(options.predictionAssets, fetchText),
+          ]);
+          const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource, {
+            ...features, predictions: predictionPlan?.ok === true,
+          });
+          if (predictionPlan) {
+            prepared.diagnostics.rewriters.predictions = prepared.ok && predictionPlan.ok
+              ? "patched" : predictionPlan.reason ?? prepared.diagnostics.reason;
+            if (prepared.ok && predictionPlan.ok) prepared.modules.push(...predictionPlan.modules);
+          }
+          for (const rewriter of active.filter(item => !["fast", "predictions"].includes(item.id))) {
+            prepared.diagnostics.rewriters[rewriter.id] = "unsupported-rspack";
+          }
           return prepared;
         } catch {
           return { ok: false, modules: [], diagnostics: { reason: "rspack-modules-unavailable", rewriters: { fast: "rspack-modules-unavailable" } } };

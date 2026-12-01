@@ -91,6 +91,14 @@ pub fn extract_versions(source: &str) -> anyhow::Result<IpcVersions> {
 /// 头部：u32 魔数、u32 headerSize、u32、u32 jsonSize，JSON 目录从偏移 16 开始，
 /// 文件数据从 `8 + headerSize` 开始（不是 16 + headerSize）。
 pub fn read_asar_file(asar: &Path, inner_path: &str) -> anyhow::Result<Vec<u8>> {
+    let (mut file, data_start, node) = open_asar_node(asar, inner_path)?;
+    read_asar_entry(&mut file, data_start, &node, 256 * 1024 * 1024)
+}
+
+pub(crate) fn open_asar_node(
+    asar: &Path,
+    inner_path: &str,
+) -> anyhow::Result<(File, u64, Value)> {
     let mut file = File::open(asar).with_context(|| format!("打不开 {}", asar.display()))?;
     let mut head = [0u8; 16];
     file.read_exact(&mut head)?;
@@ -109,8 +117,17 @@ pub fn read_asar_file(asar: &Path, inner_path: &str) -> anyhow::Result<Vec<u8>> 
             .map(Value::take)
             .with_context(|| format!("asar 里没有 {inner_path}"))?;
     }
+    Ok((file, 8 + header_size, node))
+}
+
+pub(crate) fn read_asar_entry(
+    file: &mut File,
+    data_start: u64,
+    node: &Value,
+    size_limit: u64,
+) -> anyhow::Result<Vec<u8>> {
     if node.get("unpacked").and_then(Value::as_bool) == Some(true) {
-        bail!("{inner_path} 在 app.asar.unpacked 里");
+        bail!("asar 条目未打包");
     }
     let size = node.get("size").and_then(Value::as_u64).context("asar 条目缺少 size")?;
     let offset = match node.get("offset") {
@@ -118,10 +135,10 @@ pub fn read_asar_file(asar: &Path, inner_path: &str) -> anyhow::Result<Vec<u8>> 
         Some(Value::Number(number)) => number.as_u64().context("asar offset 无效")?,
         _ => bail!("asar 条目缺少 offset"),
     };
-    if size > 256 * 1024 * 1024 {
-        bail!("{inner_path} 过大：{size}");
+    if size > size_limit {
+        bail!("asar 条目过大：{size}");
     }
-    file.seek(SeekFrom::Start(8 + header_size + offset))?;
+    file.seek(SeekFrom::Start(data_start.checked_add(offset).context("asar offset 越界")?))?;
     let mut data = vec![0u8; size as usize];
     file.read_exact(&mut data)?;
     Ok(data)
