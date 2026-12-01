@@ -36,6 +36,8 @@ async function runtime() {
     `${source}\nreturn {
       normalize: codexPlusFeatureLabNormalizeFeature,
       fetch: codexPlusFeatureLabFetch,
+      visible: codexPlusFeatureLabVisibleFeatures,
+      defaultStage: codexPlusFeatureLabDefaultStage,
       write: codexPlusFeatureLabWrite,
       verify: codexPlusFeatureLabVerify,
       catalog: codexPlusFeatureLabCatalog,
@@ -50,6 +52,8 @@ async function runtime() {
   )() as {
     normalize(raw: unknown): Feature | null;
     fetch(client: unknown): Promise<Feature[]>;
+    visible(state: { features: Feature[]; stage: string; knownOnly: boolean; query: string }): Feature[];
+    defaultStage: string;
     write(client: unknown, feature: Feature, enabled: boolean): Promise<unknown>;
     verify(client: unknown, name: string): Promise<boolean | null>;
     catalog: Record<string, { title: string; description: string }>;
@@ -92,10 +96,35 @@ it("归一化 feature：缺字段给空值，未知 stage 按开发中处理", a
   assert.equal(unknown.risky, true);
   assert.equal(unknown.title, "mystery");
 
-  // removed 阶段不静态锁：实测有的写了会生效（search_tool），有的不会，交给写后回读判断。
   const removed = api.normalize({ name: "removed_one", stage: "removed" });
   assert.equal(removed?.locked, false);
   assert.equal(removed?.risky, true);
+  assert.match(removed?.description ?? "", /暂未核实原用途/);
+});
+
+it("默认隐藏已移除项，按阶段或全部查看时仍可搜索中文说明", async () => {
+  const api = await runtime();
+  const names = ["code_mode", "image_detail_original", "search_tool"];
+  const features = names.map((name, index) => api.normalize({ name, stage: index === 0 ? "beta" : "removed" })!);
+  const state = { features, stage: api.defaultStage, query: "", knownOnly: false };
+  assert.deepEqual(api.visible(state).map((feature) => feature.name), ["code_mode"]);
+  assert.deepEqual(api.visible({ ...state, stage: "all" }).map((feature) => feature.name), names);
+  assert.deepEqual(api.visible({ ...state, stage: "removed", query: "细节级别" }).map((feature) => feature.name), ["image_detail_original"]);
+  assert.deepEqual(api.visible({ ...state, stage: "removed", knownOnly: true }).map((feature) => feature.name), ["search_tool"]);
+});
+
+it("确认失效的旧项在 removed 阶段只读，兼容写入和较早阶段的开关依旧可写", async () => {
+  const api = await runtime();
+  for (const name of ["js_repl", "remote_control", "tool_search_always_defer_mcp_tools", "guardianv2.thread_context"]) {
+    const feature = api.normalize({ name, stage: "removed", enabled: true })!;
+    assert.equal(feature.locked, true, name);
+    assert.equal(feature.enabled, true, name);
+    assert.equal(feature.pushNote, "", name);
+    await assert.rejects(() => api.write(null, feature, false), /只读/);
+  }
+  assert.equal(api.normalize({ name: "js_repl", stage: "beta" })?.locked, false);
+  assert.equal(api.normalize({ name: "search_tool", stage: "removed" })?.locked, false);
+  assert.equal(api.normalize({ name: "unknown.dotted", stage: "removed" }), null);
 });
 
 it("服务端没给说明时用内置中文说明，服务端给了以服务端为准", async () => {

@@ -19,6 +19,71 @@
   const codexPlusFeatureLabStageOrder = ["stable", "beta", "underDevelopment", "deprecated", "removed"];
   const codexPlusFeatureLabRiskyStages = new Set(["underDevelopment", "deprecated", "removed"]);
   const codexPlusFeatureLabNamePattern = /^[A-Za-z][A-Za-z0-9_]*$/;
+  const codexPlusFeatureLabDefaultStage = "hideRemoved";
+
+  // 已核对 Codex 0.171.0-alpha.13.2 的配置回读及上游兼容处理。仅在 stage 为 removed 时锁定。
+  const codexPlusFeatureLabReadOnlyRemoved = new Set([
+    "apply_patch_freeform", "apps_mcp_path_override", "guardianv2.thread_context", "image_detail_original",
+    "item_ids", "js_repl", "js_repl_tools_only", "personality", "plugin_discovery_prefetch", "plugin_hooks",
+    "realtime_conversation", "remote_compaction_v2", "remote_control", "resize_all_images", "shell_zsh_fork",
+    "skill_env_var_dependency_prompt", "terminal_resize_reflow", "tool_search", "tool_search_always_defer_mcp_tools",
+    "transcript_v2", "tui_app_server", "undo", "unified_exec_zsh_fork", "worktrees",
+  ]);
+
+  // 仅在 Codex 将条目标为 removed 时显示这些历史用途说明。
+  const codexPlusFeatureLabRemovedCatalog = {
+    apply_patch_freeform: { title: "自由格式补丁", description: "旧版 apply_patch 的自由格式输入方案，用于直接传入补丁文本。" },
+    apply_patch_preserve_line_endings: { title: "补丁保留换行符", description: "控制打补丁时是否保留文件原有的 CRLF 或 LF 换行格式。" },
+    apps_mcp_path_override: { title: "自定义 Apps MCP 路径", description: "覆盖早期 Apps 功能使用的 MCP 接口路径。" },
+    code_mode_buffered_exec: { title: "Code Mode 执行等待时间", description: "实验性地调整 Code Mode 执行返回中间结果前的等待时间。" },
+    code_mode_host_grpc: { title: "Code Mode 宿主 gRPC", description: "早期用于选择 Code Mode 宿主传输方式。上游已固定为经标准输入输出传输 gRPC。" },
+    code_mode_tool_description_first: { title: "Code Mode 工具说明前置", description: "试验将工具说明放在工具定义的前面。" },
+    codex_git_commit: { title: "Git 提交署名提示", description: "向模型添加 Git 提交署名相关指引的旧开关。" },
+    collaboration_modes: { title: "协作模式", description: "早期用于启用 Plan 和 Default 协作模式。" },
+    elevated_windows_sandbox: { title: "Windows 提权沙箱", description: "旧版 Windows 沙箱选项，使用带提权初始化的沙箱流程。" },
+    enable_fanout: { title: "批量分派代理任务", description: "旧版代理任务工具使用此开关启用批量分派，例如按 CSV 行分派任务。" },
+    experimental_windows_sandbox: { title: "Windows 受限令牌沙箱", description: "早期通过 Windows 受限令牌运行沙箱内的命令。" },
+    external_migration: { title: "外部设置迁移", description: "外部设置迁移实验的旧标志。上游将其作为兼容键保留。" },
+    guardian_ext: { title: "Guardian 扩展原型", description: "Codex 审批审查组件 Guardian 的早期扩展原型。" },
+    guardian_native_action_framing: { title: "Guardian 原生操作审查上下文", description: "早期控制 Guardian 审查多代理操作时如何描述待审批的调用。上游已自动构造这段上下文。" },
+    "guardianv2.thread_context": { title: "Guardian 会话级审查上下文", description: "早期控制 Guardian 是否使用所属会话维护的审查上下文。该行为在上游已固定启用。" },
+    image_detail_original: { title: "图片原始细节", description: "早期为图片输入启用 original 细节级别的选项。" },
+    item_ids: { title: "会话条目 ID", description: "为响应条目分配 ID。上游已把分配 ID 作为固定行为。" },
+    js_repl: { title: "JavaScript REPL", description: "曾为模型提供可在多次调用之间保留变量的 JavaScript 交互式执行工具。" },
+    js_repl_tools_only: { title: "仅通过 JavaScript REPL 调用工具", description: "早期限制模型经 JavaScript REPL 调用其他工具。" },
+    local_thread_store_shared_compression: { title: "共享会话记录压缩", description: "控制共享本地会话记录压缩。上游改由 local_thread_store_compression 控制会话记录压缩。" },
+    multi_agent_mode: { title: "多代理模式", description: "早期多代理实验的开关。上游将其作为兼容键保留。" },
+    personality: { title: "回复风格设置", description: "早期用于启用 Codex 的回复风格选项。" },
+    plugin_discovery_prefetch: { title: "插件发现预取", description: "曾用于提前加载插件发现数据。" },
+    plugin_hooks: { title: "插件自带钩子", description: "早期允许插件附带随会话生命周期事件触发的钩子。" },
+    realtime_conversation: { title: "实时语音对话", description: "早期控制终端界面的实时语音入口。上游按平台支持情况决定语音是否可用。" },
+    remote_compaction_v2: { title: "远程上下文压缩 v2", description: "曾用于选择 Responses API 的远程上下文压缩方案。" },
+    remote_control: { title: "旧版远程控制", description: "用于早期的会话远程控制实验。当前远程访问能力由各客户端自己的入口和设置决定。" },
+    remote_models: { title: "远程模型列表", description: "早期用于从远端获取模型列表的选项。" },
+    request_rule: { title: "审批时建议命令规则", description: "早期允许模型在请求批准运行命令时，同时提出后续可用的执行规则。" },
+    resize_all_images: { title: "统一处理图片尺寸", description: "早期用于统一缩放图片。上游已把集中处理图片作为固定行为。" },
+    responses_websockets: { title: "Responses WebSocket", description: "Responses API 经 WebSocket 传输的早期实验开关。" },
+    responses_websockets_v2: { title: "Responses WebSocket v2", description: "Responses API 经 WebSocket 传输的第二版实验开关。" },
+    search_tool: { title: "早期搜索工具", description: "独立搜索工具的早期选项。此版本仍可能回读到配置值，具体行为取决于 Codex 版本。" },
+    send_async_message: { title: "异步通知用户", description: "早期允许模型在任务继续运行时发消息给用户。" },
+    shell_zsh_fork: { title: "Shell 的旧版 zsh 后端", description: "曾为普通 Shell 调用启用打过补丁的 zsh。上游已改用标准 Shell 执行器。" },
+    skill_env_var_dependency_prompt: { title: "技能依赖变量提示", description: "早期在技能需要环境变量时提示用户补齐。" },
+    skill_search: { title: "技能搜索排序实验", description: "曾在后台试跑技能匹配排序，用于比较召回结果。" },
+    sqlite: { title: "本地 SQLite 索引", description: "早期控制是否用 SQLite 记录和索引本地会话记录的元数据。" },
+    stable_environment_tools: { title: "提前提供环境工具说明", description: "曾允许 Codex 在执行环境就绪前提供相应的工具签名和 Shell 参数说明。" },
+    steer: { title: "运行中发送新指令", description: "曾控制任务运行期间按 Enter 是立即发送指令还是进入队列。" },
+    terminal_resize_reflow: { title: "终端缩放重排", description: "终端宽度变化时重新折行历史输出。上游已把重排作为默认行为。" },
+    tool_search: { title: "工具检索", description: "早期控制按需检索工具的能力。是否可用由当前运行环境决定。" },
+    tool_search_always_defer_mcp_tools: { title: "MCP 工具一律延迟暴露", description: "工具检索可用时，MCP 工具在检索后按需提供。上游已将它作为固定行为。" },
+    transcript_v2: { title: "终端会话记录视图 v2", description: "终端会话记录视图的旧版实验开关。上游改用 tui.fullscreen_transcript 设置。" },
+    tui_app_server: { title: "终端界面使用 app-server", description: "早期用于切换终端界面的运行后端。上游终端界面已固定使用 app-server。" },
+    unavailable_dummy_tools: { title: "不可用工具占位", description: "早期为不可用的工具补充占位定义的兼容方案。" },
+    undo: { title: "基于 Git 快照的撤销", description: "早期通过临时 Git 快照记录工作区变更并支持撤销。" },
+    unified_exec_zsh_fork: { title: "统一 exec 的旧版 zsh 后端", description: "曾为统一命令执行工具启用打过补丁的 zsh。上游已改用标准 Shell 执行器。" },
+    use_linux_sandbox_bwrap: { title: "Linux 用 bwrap 沙箱", description: "早期用于在 Linux 启用基于 bubblewrap 的沙箱。" },
+    workspace_owner_usage_nudge: { title: "工作区用量提醒", description: "早期控制是否向工作区所有者显示用量提醒。" },
+    worktrees: { title: "Git Worktree 会话", description: "早期用于启用独立 Git 工作树会话。上游已把托管工作树纳入常规功能。" },
+  };
 
   /**
    * Codex 应用启动时经 experimentalFeature/enablement/set 推送的 feature（26.1111 应用包里的白名单）。
@@ -238,9 +303,13 @@
   function codexPlusFeatureLabNormalizeFeature(raw) {
     if (!raw || typeof raw !== "object" || typeof raw.name !== "string") return null;
     const name = raw.name.trim();
-    if (!codexPlusFeatureLabNamePattern.test(name)) return null;
     const stage = codexPlusFeatureLabStage(raw.stage);
+    const locked = stage === "removed" && codexPlusFeatureLabReadOnlyRemoved.has(name);
+    if (!locked && !codexPlusFeatureLabNamePattern.test(name)) return null;
     const known = codexPlusFeatureLabCatalogEntry(name);
+    const removedEntry = stage === "removed" && Object.hasOwn(codexPlusFeatureLabRemovedCatalog, name)
+      ? codexPlusFeatureLabRemovedCatalog[name]
+      : null;
     const serverTitle = typeof raw.displayName === "string" && raw.displayName.trim()
       ? raw.displayName.trim()
       : typeof raw.title === "string" && raw.title.trim()
@@ -249,21 +318,20 @@
     const serverDescription = typeof raw.description === "string" && raw.description.trim()
       ? raw.description.trim()
       : typeof raw.announcement === "string" ? raw.announcement.trim() : "";
-    const title = serverTitle || known?.title || name;
-    const description = serverDescription || known?.description || "";
+    const title = serverTitle || removedEntry?.title || known?.title || name;
+    const description = serverDescription || removedEntry?.description || known?.description
+      || (stage === "removed" ? "Codex 保留的旧版开关。暂未核实原用途。" : "");
     return {
       name,
       title,
       stage,
       description,
       known: Boolean(known),
-      pushNote: codexPlusFeatureLabPushNote(name),
+      pushNote: locked ? "" : codexPlusFeatureLabPushNote(name),
       enabled: raw.enabled === true,
       defaultEnabled: raw.defaultEnabled === true,
-      // removed 阶段不能直接判定为不可写：实测 search_tool 写了会生效，js_repl / remote_control 不会。
-      // 所以不做静态锁定，交给写入后的回读校验（codexPlusFeatureLabWrite 后对比 enabled）。
       risky: codexPlusFeatureLabRiskyStages.has(stage),
-      locked: false,
+      locked,
     };
   }
 
@@ -296,6 +364,7 @@
 
   /** 写入 `features.<name>`。原生 Fast 补丁用同一条 config/batchWrite 路径。 */
   async function codexPlusFeatureLabWrite(client, feature, enabled) {
+    if (feature?.locked) throw new Error("此旧开关为只读");
     if (!feature || !codexPlusFeatureLabNamePattern.test(String(feature.name || ""))) {
       throw new Error("feature 名称不合法");
     }
@@ -308,6 +377,16 @@
       filePath: null,
       expectedVersion: null,
       reloadUserConfig: true,
+    });
+  }
+
+  function codexPlusFeatureLabVisibleFeatures({ features, stage, knownOnly, query }) {
+    const term = query.trim().toLowerCase();
+    return features.filter((feature) => {
+      if (stage === codexPlusFeatureLabDefaultStage && feature.stage === "removed") return false;
+      if (stage !== codexPlusFeatureLabDefaultStage && stage !== "all" && feature.stage !== stage) return false;
+      if (knownOnly && !feature.known) return false;
+      return !term || `${feature.name} ${feature.title} ${feature.description}`.toLowerCase().includes(term);
     });
   }
 
@@ -470,6 +549,7 @@
       <div class="cpl-toolbar">
         <input type="search" placeholder="搜索名称或说明" aria-label="搜索 feature" />
         <select aria-label="按阶段过滤">
+          <option value="${codexPlusFeatureLabDefaultStage}">隐藏已移除</option>
           <option value="all">全部阶段</option>
           <option value="stable">稳定</option>
           <option value="beta">Beta</option>
@@ -486,7 +566,7 @@
       </div>
       <div class="cpl-status" role="status"></div>
       <div class="cpl-list"></div>
-      <div class="cpl-note">开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。</div>
+      <div class="cpl-note">开发中或已弃用的开关可能影响会话。已移除条目可按阶段查看，确认失效的旧开关仅显示状态。可编辑的旧开关写入后会回读配置状态。中文说明由 Codex++ 补充，服务端提供说明时优先显示。</div>
     `;
     container.replaceChildren(root);
 
@@ -497,7 +577,7 @@
     const count = root.querySelector(".cpl-count");
     const list = root.querySelector(".cpl-list");
     const knownOnly = root.querySelector(".cpl-known-input");
-    const state = { features: [], query: "", stage: "all", knownOnly: false, loading: false };
+    const state = { features: [], query: "", stage: stageSelect.value, knownOnly: false, loading: false };
 
     const setStatus = (message, tone = "") => {
       if (!status.isConnected) return;
@@ -505,19 +585,9 @@
       status.dataset.tone = tone;
     };
 
-    const visibleFeatures = () => {
-      const query = state.query.trim().toLowerCase();
-      return state.features.filter((feature) => {
-        if (state.stage !== "all" && feature.stage !== state.stage) return false;
-        if (state.knownOnly && !feature.known) return false;
-        if (!query) return true;
-        return `${feature.name} ${feature.title} ${feature.description}`.toLowerCase().includes(query);
-      });
-    };
-
     const draw = () => {
       if (!list.isConnected) return;
-      const features = visibleFeatures();
+      const features = codexPlusFeatureLabVisibleFeatures(state);
       count.textContent = state.loading
         ? ""
         : `${features.length} / ${state.features.length} 项`;
@@ -561,7 +631,12 @@
         const meta = document.createElement("div");
         meta.className = "cpl-meta";
         const defaultText = feature.defaultEnabled ? "开" : "关";
-        meta.textContent = `默认${defaultText}${feature.stage === "removed" ? " · 已移除，写入后不一定生效" : ""}`;
+        meta.textContent = `默认${defaultText}`;
+        if (feature.locked) {
+          meta.textContent += ` · 回读${feature.enabled ? "开" : "关"} · 只读`;
+        } else if (feature.stage === "removed") {
+          meta.textContent += " · 写入后不一定生效";
+        }
 
         main.append(title, desc, meta);
         if (feature.pushNote) {
@@ -571,18 +646,19 @@
           main.appendChild(push);
         }
 
-        const toggle = document.createElement("button");
-        toggle.type = "button";
-        toggle.className = "cpl-switch";
-        toggle.setAttribute("role", "switch");
-        toggle.setAttribute("aria-checked", feature.enabled ? "true" : "false");
-        toggle.setAttribute("aria-label", `${feature.title} 开关`);
-        toggle.disabled = feature.locked;
-        toggle.addEventListener("click", () => {
-          void toggleFeature(feature, toggle);
-        });
-
-        row.append(main, toggle);
+        row.appendChild(main);
+        if (!feature.locked) {
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "cpl-switch";
+          toggle.setAttribute("role", "switch");
+          toggle.setAttribute("aria-checked", feature.enabled ? "true" : "false");
+          toggle.setAttribute("aria-label", `${feature.title} 开关`);
+          toggle.addEventListener("click", () => {
+            void toggleFeature(feature, toggle);
+          });
+          row.appendChild(toggle);
+        }
         fragment.appendChild(row);
       }
       list.replaceChildren(fragment);
@@ -613,7 +689,10 @@
           setStatus(`已写入 features.${feature.name} = ${next}，但列表里没有这一项，无法确认是否生效。`, "warn");
         } else if (actual === next) {
           feature.enabled = next;
-          setStatus(`已${next ? "开启" : "关闭"} ${feature.name}，重启 Codex 后生效。`, "ok");
+          const message = feature.stage === "removed"
+            ? `已写入 ${feature.name}，回读为${next ? "开" : "关"}。实际行为取决于当前 Codex 版本。`
+            : `已${next ? "开启" : "关闭"} ${feature.name}，重启 Codex 后生效。`;
+          setStatus(message, "ok");
         } else {
           feature.enabled = actual;
           setStatus(
