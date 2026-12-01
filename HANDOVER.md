@@ -2,6 +2,13 @@
 
 ## Active Work
 
+### Windows x64 个人版 v2.9.8 · 直连登录和额度
+
+- 2026-12-01（Asia/Shanghai）修复纯 API 直连同时保留 ChatGPT 登录时的配置与发送限制。登录选择同步到当前有效的供应商配置，第三方 bearer 保持不变。常规增强根据实际生效的第三方连接判断是否解除订阅额度对发送的限制。
+- 个人提交 `cb2282eb91b6ff76b1405f06e39c1890d81e2970` 的 [Windows 全量构建 46621832852](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46621832852) 已通过测试、打包和交付。EXE SHA-256 为 `45de4b45ac26e46e4682fe3ae919916477de5bd22d0ebc445502a14ff54701dd`，安装包为 `193cd0c606fed0aba94de2f864d4bf5967930a8e6745235bdf361f3bd9bee13d`。本地校验副本在 `D:/codex_cli/tmp/codexplus-direct-auth-20261201/dist/cloud-46621832852`。
+- 云端产物隔离验证 NaNLab 登录、取消登录、供应商 Key 保留，以及 `gpt-6.2-astra` 实际响应完成。模拟 ChatGPT 额度已用 100%，验证发布版额度策略保留原读数并允许第三方 API 发送。结果在 `D:/codex_cli/tmp/codexplus-direct-validation-ojNuo8/result.json`。按用户要求仅请求 NaNLab。
+- 独立桌面实例接入时的增强注入达到 90 秒启动预算，发送按钮端到端实测未完成。失败证据在 `D:/codex_cli/tmp/codexplus-direct-validation-pXrNnP/result.json`。本次验收使用云端构建，正式运行实例未替换。
+
 ### Windows x64 个人版 v2.9.7
 
 - 2026-12-01（Asia/Shanghai）用户确认将另一台电脑的重启修复与官方 v2.9.1 的 Windows 适用改动一起发版，并升级版本号。截图给出的 `24f846b4` 已由合并提交 `8bd0a626` 纳入，GitHub 比较确认是个人 `main` 的祖先。
