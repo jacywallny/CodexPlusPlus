@@ -59,6 +59,7 @@ test("a connected Edge or Chrome is explicitly available regardless of patch or 
 test("disconnect, check failure, and header setting have distinct labels", async () => {
   const { codexPlusBrowserConnectionLabel: connection, codexPlusBrowserHeaderLabel: header } = await shardLabels();
   assert.equal(connection({ state: "disconnected", failedChecks: 0, browsers: [] }), "浏览器未连接");
+  assert.equal(connection({ state: "session_required", failedChecks: 0, browsers: [] }), "浏览器连接需在使用时确认");
   assert.equal(connection({ state: "check_failed", failedChecks: 1, browsers: [] }), "浏览器状态检测失败");
   assert.match(header(true), /已开启.*扩展报告/);
   assert.match(header(false), /已关闭.*扩展报告/);

@@ -5070,7 +5070,34 @@
     return null;
   }
 
+  function codexHostServicesFromRspackCache(cache) {
+    for (const entry of Object.values(cache || {})) {
+      const exports = entry?.exports;
+      if (!exports || typeof exports !== "object" || !Object.hasOwn(exports, "appServices")) continue;
+      try {
+        const host = codexHostServicesFromModule({ appServices: exports.appServices });
+        if (host) return host;
+      } catch { /* 尚未初始化的活绑定，保留后续重试。 */ }
+    }
+    return null;
+  }
+
+  async function codexHostServicesFromRspack() {
+    // 只从当前页面已加载的本地入口读取已执行模块，不运行其他工厂。
+    for (const script of document.scripts || []) {
+      if (script.type !== "module" || !script.src.startsWith("app://-/assets/")) continue;
+      try {
+        const runtime = (await import(script.src)).__webpack_require__;
+        const host = codexHostServicesFromRspackCache(runtime?.c);
+        if (host) return host;
+      } catch { /* 旧版客户端仍从其原生模块导出查找。 */ }
+    }
+    return null;
+  }
+
   async function codexHostServices() {
+    const rspackHost = await codexHostServicesFromRspack();
+    if (rspackHost) return rspackHost;
     const errors = [];
     for (const assetPrefix of ["app-shared-", "app-initial-"]) {
       try {
@@ -19412,6 +19439,7 @@ ${key} = ${value}`]);
         return names.length ? `${names.join(" / ")} 浏览器可用` : "浏览器状态检测失败";
       }
       case "disconnected": return "浏览器未连接";
+      case "session_required": return "浏览器连接需在使用时确认";
       case "checking": return "正在检测浏览器连接";
       case "unsupported": return "此平台不支持浏览器连接检测";
       default: return "浏览器状态检测失败";
@@ -19450,7 +19478,8 @@ ${key} = ${value}`]);
       lines.push(`${browser.family === "edge" ? "Edge" : "Chrome"} · ${codexPlusBrowserHeaderLabel(browser.headerEnabled ?? null)}${browser.recognized === false ? "（扩展版本未登记）" : ""}`);
     }
     const details = [codexPlusNativeBrowserPatchLabel(compatibility.state)];
-    if (compatibility.detail) details.push(compatibility.detail);
+    if (connection.state === "session_required") details.unshift("当前端点要求原生浏览器会话，请在 Codex 发起浏览器操作时确认连接");
+    if (compatibility.detail && compatibility.state !== "restored") details.push(compatibility.detail);
     if (connection.failedChecks > 0) details.push(`${connection.failedChecks} 个原生连接端点未通过检测`);
     const busy = state.nativeBrowserBusy ? " disabled" : "";
     return `
