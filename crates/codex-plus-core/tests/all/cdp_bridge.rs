@@ -865,7 +865,12 @@ fn image_overlay_extension_installs_from_data_uri() {
         .expect("image overlay entry point should be in the extension engine");
     assert!(overlay_script.contains("data-codex-plus-image-native"));
     assert!(overlay_script.contains("root.insertBefore(overlay, document.body"));
-    assert!(!overlay_script.contains("maskImage"));
+    // 会话底部原生渐变允许在 ::before 使用局部遮罩，整个壁纸层仍不能用遮罩。
+    assert!(overlay_script.contains("const fade = pseudo === \"::before\" && footerFadeColor"));
+    assert!(overlay_script.contains("native.maskImage === \"none\""));
+    assert_eq!(overlay_script.matches("maskImage").count(), 1);
+    assert!(overlay_script.contains("const fade = fadeColor ? `background-color:"));
+    assert_eq!(overlay_script.matches("mask-image:").count(), 1);
     assert!(!overlay_script.contains("ScrollTimeline"));
     assert!(!overlay_script.contains("cloneNode"));
     assert!(script.contains("URL.createObjectURL(new Blob([bytes], { type: data[1] }))"));
