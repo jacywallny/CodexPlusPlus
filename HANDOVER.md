@@ -7,7 +7,13 @@
 - 2026-12-01（Asia/Shanghai）以个人 v2.9.6.4 的 `3579c8f0` 为基线，核对官方 `b237064` 发布条目。开发工作树 `D:/github/CodexPlusPlus-windows-291`，分支 `fix/windows-upstream-291`。
 - 已移植或适配 #3314、#3318、#3319、#3355、#3220、#3365、#3362/#3366、#3353、#3292、#3299、#3330、#3338、#3356，以及 #3336 的当前候选退避、长 Retry-After、额度和鉴权终止、冷却检查。#3340 补自建组独立持久排序及同名重建的会话固定隔离。#3332/#3337 复用已有管理器供应商行的排序和读数，补 Claude 直连行及 Codex 内置页的订阅读数。用量查询边界和后台阻塞优化一并吸收。
 - 已有 #3345、#3325/#3350、#3342、#3357、#3359/#3364 和 #3333。#3324 官方左栏布局不存在于个人版网格。#3358、#3343/#3322、#3323 的自动引用触发路径也不存在。#3363 上游按原生终态 ID 的索引机制与个人版不同，个人版保留已验证的严格延迟计数归因，不纳入同会话路由猜测；不主张覆盖上游所有长延迟场景。macOS、Linux 与本机 x64 不使用的 ARM64 打包不纳入。
-- 云构建走个人仓库 Windows workflow。首轮核心库报一条旧图片测试要求自建 GLM 用裸 base64，已更正为分别验证自建端点和官方端点的压缩.jpg 编码。候选需以最终 Windows CI 和构建产物为准。
+- 补丁版 Claude Desktop 的 Windows Node 能力原先只查 PATH。对照 #3354 及 #3291，加入绝对路径 `CODEX_PLUS_NODE` 和 nvm-windows 已选版本等常见安装位置，继续以 WebSocket 和 fetch 的运行检查判定兼容。
+- 云构建走个人仓库 Windows workflow。旧 GLM 图片压缩测试现在分别验证自建端点的完整 JPEG data URL 和智谱官方端点的裸 base64。壁纸集成测试保留原有视口和媒体约束，并验证更新后的 Blob 生命周期及仅限原生底部渐变的局部遮罩。
+- Windows 壁纸专测 [候选 46598857319](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46598857319) 152 项通过、1 项失败，新增的会话输入框和底部遮挡断言通过。原版 `3579c8f0` [对照 46599395369](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46599395369) 在同版 Edge 上复现同一全帧 SVG 边缘断言：14 个像素、最大通道误差 7，出现的视口宽度不同。未放宽像素断言。
+- Windows 候选 [46601727846](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46601727846) 的核心库 2708 项通过，EXE 和 NSIS 安装包已编译且校验 SHA-256。隔离 WebView2 实测 Agent 显隐写盘，以及自建组重排保持成员权重和启停、拒绝过时排序。后一轮修正壁纸集成用例里剩余的旧 Blob 断言。
+- 个人 main 并行新增启动取消修复至 `24f846b4`，已保留在合并提交 `8bd0a626`。最终源代码为 `ea8537244796e410c35cded662621d57e452df59`。Windows x64 [GitHub Actions 46606636405](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46606636405) 验证、打包、交付三个作业均通过，无测试筛选。前端 2377 通过、2 跳过，另有 27 项 Native Fast 通过。Rust 核心单测 2709 项、核心集成 2111 项、数据测试 397 + 145 项通过。
+- 最终 EXE SHA-256 为 `2aa5168f8a456cef222fd2f124da70e2a00875f4a8942495a1782bfb8c4072dd`，NSIS 安装包 `CodexPlusPlus-2.9.6.4-windows-x64-setup.exe` 的 SHA-256 为 `57fe753b09dbd95e12e817b2611a1bcba5173e1517655bd0e54c840c44498400`。Actions 安装包产物 ID `15467735289`。临时验证目录 `C:/Users/jacywalln/AppData/Local/Temp/codexpp-291-artifact-46606636405-e12eb8777e9c488cabceb763af0621f8/staging`。
+- Windows 隔离启动实测 Agent 显隐写盘、自建组重排保留权重和停用状态、拒绝过期排序。PATH 无 Node 时，旧候选忽略 `CODEX_PLUS_NODE` 并返回 `nodeAvailable=false`。最终 EXE 的 `CODEX_PLUS_NODE` 和 `NVM_SYMLINK` 分别指向 Node 24 的两次实测均返回 `true`。本轮没有创建 Release 或标签，本机正式安装仍为个人 v2.9.6.4，EXE SHA-256 前缀 `e58e6b85`。
 
 ### PR #1247: guard port auto-offset for multi-user RDP
 
