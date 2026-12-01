@@ -176,10 +176,81 @@
     { name: "general-settings", prefix: "general-settings-", via: ["app-main-", "settings-lazy-routes-"] },
   ];
 
-  function plan(source, url, target) {
+  // Rspack uses numeric chunks and wraps imports in module factory calls.
+  const rspackCall = `\\(0,${id}\\.${id}\\)`;
+  const rspackFlag = `"4290031608"`;
+  const relax = (host) => `${handle}?.runtime?.relax?.(${host})===true`;
+  const rspackStructures = {
+    "app-initial": [{
+      kind: "availability",
+      pattern: [
+        `\\(\\{get:(?<get>${id})\\}\\)=>(?<gate>\\k<get>\\(${id}\\.${id},${rspackFlag}\\))&&`,
+        `(?<preference>${rspackCall}\\(\\k<get>,${rspackCall}\\(\\)\\.enabled\\))&&`,
+        `(?<service>null!=${id}\\.appServices\\.cumberbatch)`,
+      ].join(""),
+      edits: [
+        { group: "gate", text: (g) => gateText(g.gate, `"local"`, "availability") },
+        { group: "preference", text: (g) => `(${iife("__codexPlusPreference", `(${handle}?.observePreference?.(__codexPlusPreference),__codexPlusPreference)`, g.preference)})` },
+        { group: "service", text: (g) => `(${g.service}||${relax(`"local"`)})` },
+      ],
+    }],
+    "composer-content": [{
+      kind: "catch-up",
+      pattern: [
+        `(?<service>${id})=${id}\\.appServices\\.cumberbatch,[^]{0,320}?`,
+        `queryFn:null==(?<source>${id})\\|\\|(?<missing>null==\\k<service>)\\?${id}\\.${id}:async\\(\\{signal:(?<signal>${id})\\}\\)=>`,
+        `[^]{0,720}?let (?<target>${id})=\\{\\.\\.\\.\\k<source>,generationTrigger:"catch_up"\\},(?<callback>${id})=`,
+        `[^]{0,500}?(?<call>\\k<service>\\.requestUserMessagePrediction\\(\\k<target>,\\k<callback>\\))`,
+      ].join(""),
+      distinct: ["service", "source", "signal", "target", "callback"],
+      edits: [
+        { group: "missing", text: (g) => `(${g.missing}&&!(${relax(`${g.source}.hostId`)}))` },
+        { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},${g.signal},null)??${g.call})` },
+      ],
+    }],
+    "initialize-app-host-services": [{
+      kind: "live",
+      pattern: [
+        `async function\\((?<scope>${id}),(?<client>${id}),(?<event>${id}),(?<current>${id})\\)\\{`,
+        `let (?<service>${id})=${id}\\.appServices\\?\\.cumberbatch;`,
+        `if\\(!\\((?<missing>null==\\k<service>)\\|\\|null!=\\k<event>\\.automationKind\\|\\|${rspackCall}\\(\\k<event>\\.hostId\\)\\)`,
+        `&&\\k<current>\\(\\)&&(?<gate>(?<check>${rspackCall})\\(\\k<scope>,${rspackFlag}\\))\\)try\\{`,
+        `[^]{0,360}?getCachedConversationMetadata\\(\\k<event>\\.conversationId\\)[^]{0,40}?`,
+        `if\\(!\\k<current>\\(\\)\\|\\|!(?<recheck>\\k<check>\\(\\k<scope>,${rspackFlag}\\))\\|\\|`,
+        `[^]{0,550}?let (?<base>${id})=\\{hostId:\\k<event>\\.hostId,threadId:\\k<event>\\.conversationId,latestTurnId:\\k<event>\\.turnId\\},`,
+        `[^]{0,220}?(?<target>${id})=\\{\\.\\.\\.\\k<base>,generationTrigger:"live"\\},(?<callback>${id})=`,
+        `[^]{0,450}?(?<call>\\k<service>\\.requestUserMessagePrediction\\(\\k<target>,\\k<callback>\\))`,
+      ].join(""),
+      distinct: ["scope", "client", "event", "current", "service", "base", "target", "callback"],
+      edits: [
+        { group: "missing", text: (g) => `(${g.missing}&&!(${relax(`${g.event}.hostId`)}))` },
+        { group: "gate", text: (g) => gateText(g.gate, `${g.event}.hostId`, "live") },
+        { group: "recheck", text: (g) => gateText(g.recheck, `${g.event}.hostId`, "live") },
+        { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current})??${g.call})` },
+      ],
+    }],
+    "general-settings": [{
+      kind: "settings-row",
+      pattern: [
+        `(?<flag>${id})=(?<gate>${rspackCall}\\(${rspackFlag}\\)),(?<service>${id})=${id}\\.appServices\\.cumberbatch,`,
+        `[^]{0,460}?"cumberbatch-availability"[^]{0,420}?\\k<flag>\\?async ${id}=>\\{`,
+        `let\\{signal:${id}\\}=${id};(?<remoteStart>)if\\(null!=\\k<service>\\)return \\k<service>\\.isEnabledByRemoteConfig\\(\\);`,
+        `[^]{0,1800}?"settings\\.general\\.messagePredictions\\.label"`,
+        `[^]{0,1300}?onChange:(?<value>${id})=>\\{${rspackCall}\\(${id},${id},\\k<value>\\),${rspackCall}\\(\\{scope:${id},globallyEnabled:\\k<value>\\}\\)(?<notify>)\\}`,
+      ].join(""),
+      distinct: ["flag", "service", "value"],
+      edits: [
+        { group: "gate", text: (g) => gateText(g.gate, `"local"`, "settings") },
+        { group: "remoteStart", text: () => `if(${relax(`"local"`)})return true;` },
+        { group: "notify", text: (g) => `,${handle}?.observePreference?.(${g.value})` },
+      ],
+    }],
+  };
+
+  function plan(source, url, target, format) {
     const diagnostics = { url, target, reason: "ready", matched: 0, matches: {} };
     const failed = (reason) => ({ ok: false, replacements: [], diagnostics: { ...diagnostics, reason } });
-    const definitions = structures[target];
+    const definitions = (format === "rspack" ? rspackStructures : structures)[target];
     if (!definitions) return failed("unknown-target");
     if (typeof source !== "string" || !source || typeof url !== "string" || !url.trim()) return failed("invalid-input");
     const replacements = [];
@@ -206,8 +277,8 @@
     return { ok: true, replacements, diagnostics };
   }
 
-  function transform(source, url, target) {
-    const result = plan(source, url, target);
+  function transform(source, url, target, format) {
+    const result = plan(source, url, target, format);
     let patchedSource = source;
     if (result.ok) {
       for (const replacement of [...result.replacements].reverse()) {
@@ -215,6 +286,41 @@
       }
     }
     return { ...result, patchedSource };
+  }
+
+  async function prepareRspackAssets(urls, fetchText) {
+    const failed = (reason) => ({ ok: false, reason, modules: [] });
+    if (!Array.isArray(urls) || urls.length === 0 || urls.length > 24
+      || new Set(urls).size !== urls.length
+      || urls.some((url) => !/^app:\/\/-\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(url))) {
+      return failed("rspack-prediction-assets-unavailable");
+    }
+    const sources = await Promise.all(urls.map(async (url) => {
+      try { return { url, source: await fetchText(url) }; } catch { return { url, source: null }; }
+    }));
+    if (sources.some(({ source }) => typeof source !== "string")) return failed("rspack-prediction-asset-unreadable");
+    const byUrl = new Map();
+    for (const { name } of targets) {
+      const matches = sources.map(({ url, source }) => ({
+        url, source, plan: plan(source, url, name, "rspack"),
+      })).filter(({ plan }) => plan.diagnostics.matched > 0);
+      if (matches.length !== 1 || !matches[0].plan.ok) return failed(`rspack-prediction-${name}-unmatched`);
+      const [{ url, source, plan: match }] = matches;
+      const entry = byUrl.get(url) ?? { url, source, edits: [] };
+      entry.edits.push(...match.replacements);
+      byUrl.set(url, entry);
+    }
+    const modules = [];
+    for (const { url, source, edits } of byUrl.values()) {
+      edits.sort((a, b) => b.start - a.start);
+      let patchedSource = source;
+      for (const [index, edit] of edits.entries()) {
+        if (index > 0 && edit.end > edits[index - 1].start) return failed("rspack-prediction-overlapping-edits");
+        patchedSource = patchedSource.slice(0, edit.start) + edit.text + patchedSource.slice(edit.end);
+      }
+      modules.push({ url, patchedSource });
+    }
+    return { ok: true, modules };
   }
 
   const rewriter = {
@@ -565,7 +671,8 @@
   // 返回 undefined 表示交还原调用；返回 Promise 表示由本功能接管。
   function requestPrediction(service, target, callback, signal, isCurrent) {
     const status = runtime.status();
-    if (!status.enabled) return undefined;
+    // Replaced call sites may have no native service in a local API session.
+    if (!status.enabled) return service ? undefined : Promise.resolve(null);
     if (!target || typeof target !== "object") return undefined;
     const officialAllowed = state.officialGate === true && typeof service?.requestUserMessagePrediction === "function";
     // 远端 / SSH / 云端对话：原生门控通过时原样走官方，否则保持“无预测”的原状。
@@ -590,6 +697,7 @@
   const api = {
     plan,
     transform,
+    prepareRspackAssets,
     rewriter,
     runtime,
     gate,

@@ -9,6 +9,7 @@ use anyhow::{Context, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -33,6 +34,28 @@ const PREDICTIONS_PREFIXES: &[&str] = &[
     "initialize-app-host-services-",
     "general-settings-",
 ];
+
+fn rspack_prediction_assets(asar: &Path) -> anyhow::Result<Vec<String>> {
+    use crate::remote_control::versions::{open_asar_node, read_asar_entry};
+    let (mut file, data_start, node) = open_asar_node(asar, "webview/assets/async")?;
+    let entries = node["files"].as_object().context("missing async asset directory")?;
+    let mut candidates = Vec::new();
+    for (name, entry) in entries {
+        if !rspack_asset_name(name) || entry["unpacked"] == true {
+            continue;
+        }
+        let Some(size) = entry["size"].as_u64() else { continue };
+        if size > SOURCE_LIMIT as u64 {
+            continue;
+        }
+        let contents = read_asar_entry(&mut file, data_start, entry, SOURCE_LIMIT as u64)?;
+        let Ok(source) = std::str::from_utf8(&contents) else { continue };
+        if source.contains("4290031608") || source.contains("requestUserMessagePrediction") {
+            candidates.push(format!("app://-/assets/async/{name}"));
+        }
+    }
+    Ok(candidates)
+}
 
 #[derive(Default)]
 struct InterceptorState {
@@ -118,7 +141,19 @@ pub(super) async fn install(
             .and_then(Value::as_str)
             == Some("app:")
         {
-            initialize_module(&mut session, &mut state, &bootstrap, &generation).await
+            let prediction_assets = if module_settings.predictions.codex_app_native_predictions {
+                let app_path = settings.codex_app_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let app = crate::app_paths::resolve_codex_app_dir_with_saved(None, Some(&app_path))?;
+                    let asar = crate::remote_control::versions::app_asar_path(&app);
+                    rspack_prediction_assets(&asar).ok()
+                })
+                .await?
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            initialize_module_with_assets(&mut session, &mut state, &bootstrap, &generation, &prediction_assets).await
         } else {
             initialize(&mut session, &mut state, &bootstrap, &prefixes).await
         }
@@ -156,11 +191,22 @@ pub(super) async fn install(
 
 // 旧版模块继续走 import map。新版 Rspack 的 CSP 不允许 blob 模块，
 // 用 Fetch 在同源 URL 回填已验证的分块，不更改 CSP 或原始模块图。
+#[cfg(test)]
 async fn initialize_module(
     session: &mut Session,
     state: &mut InterceptorState,
     bootstrap: &str,
     generation: &BridgeGeneration,
+) -> anyhow::Result<()> {
+    initialize_module_with_assets(session, state, bootstrap, generation, &[]).await
+}
+
+async fn initialize_module_with_assets(
+    session: &mut Session,
+    state: &mut InterceptorState,
+    bootstrap: &str,
+    generation: &BridgeGeneration,
+    prediction_assets: &[String],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         bridge_generation_is_current(generation),
@@ -174,13 +220,21 @@ async fn initialize_module(
     );
     let current_bootstrap =
         bootstrap.replace("window.__codexPlusNativeFastAssetPatchReady=true;", "");
+    let prepare = if prediction_assets.is_empty() {
+        "window.__codexPlusNativeFastUnlock.prepareDocumentModules().then(r=>({ok:r.ok===true,modules:r.ok===true?r.modules:[],diagnostics:r.diagnostics??null}))".to_owned()
+    } else {
+        format!(
+            "window.__codexPlusNativeFastUnlock.prepareDocumentModules({}).then(r=>({{ok:r.ok===true,modules:r.ok===true?r.modules:[],diagnostics:r.diagnostics??null}}))",
+            json!({ "predictionAssets": prediction_assets })
+        )
+    };
     let mut navigation_retries = 0;
     let prepared = loop {
         let preparation = async {
             evaluate(session, &current_bootstrap).await?;
             evaluate_with_timeout(
                 session,
-                "window.__codexPlusNativeFastUnlock.prepareDocumentModules().then(r=>({ok:r.ok===true,modules:r.ok===true?r.modules:[],diagnostics:r.diagnostics??null}))",
+                &prepare,
                 Duration::from_secs(30),
             )
             .await
@@ -225,7 +279,7 @@ async fn initialize_module(
             .as_str()
             .context("native module URL is missing")?;
         anyhow::ensure!(
-            is_local_asset(url, ANY_MODULE),
+            is_local_asset(url, ANY_MODULE) || is_rspack_prediction_url(url),
             "native module must be a local asset"
         );
         let source = module["patchedSource"]
@@ -247,16 +301,24 @@ async fn initialize_module(
         .unwrap_or_else(|| json!({}));
     let rspack = value.pointer("/diagnostics/format").and_then(Value::as_str) == Some("rspack");
     let script = if rspack {
-        // Rspack wires all replacements through one registration chunk. Never arm a partial graph.
-        anyhow::ensure!(modules.len() == 1, "expected one Rspack registration chunk");
-        let entry = &modules[0];
-        let url = entry["url"].as_str().context("Rspack URL is missing")?;
-        anyhow::ensure!(is_rspack_registration_url(url), "invalid Rspack asset URL");
-        let source = entry["patchedSource"].as_str().context("Rspack source is missing")?;
-        state.prepared_responses.insert(
-            url.to_owned(),
-            base64::engine::general_purpose::STANDARD.encode(source),
-        );
+        let mut entry_url = None;
+        for module in modules {
+            let url = module["url"].as_str().context("Rspack URL is missing")?;
+            anyhow::ensure!(
+                is_rspack_registration_url(url) || is_rspack_prediction_url(url),
+                "invalid Rspack asset URL"
+            );
+            let source = module["patchedSource"].as_str().context("Rspack source is missing")?;
+            if source.contains(MODULE_COMPLETION_MARKER) {
+                anyhow::ensure!(entry_url.replace(url).is_none(), "multiple Rspack entries");
+            }
+            let previous = state.prepared_responses.insert(
+                url.to_owned(),
+                base64::engine::general_purpose::STANDARD.encode(source),
+            );
+            anyhow::ensure!(previous.is_none(), "duplicate Rspack response");
+        }
+        let url = entry_url.context("Rspack entry is missing")?;
         // 页面侧守护：回填没发生或补丁没执行时，超时发布 failed（与 import map 通道的 30 秒一致）。
         format!(
             "{bootstrap}\n;window.__codexPlusNativeFastUnlock.armResponseModule({});",
@@ -440,8 +502,15 @@ fn is_local_asset(url: &str, prefixes: &[&str]) -> bool {
 }
 
 fn is_rspack_registration_url(url: &str) -> bool {
-    url.strip_prefix("app://-/assets/")
-        .and_then(|path| path.strip_suffix(".js"))
+    url.strip_prefix("app://-/assets/").is_some_and(rspack_asset_name)
+}
+
+fn is_rspack_prediction_url(url: &str) -> bool {
+    url.strip_prefix("app://-/assets/async/").is_some_and(rspack_asset_name)
+}
+
+fn rspack_asset_name(name: &str) -> bool {
+    name.strip_suffix(".js")
         .and_then(|path| path.split_once('.'))
         .is_some_and(|(id, hash)| {
             !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())

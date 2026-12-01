@@ -26,6 +26,59 @@ const helper = fs.readFileSync(require.resolve("./native-predictions.js"), "utf8
 const channel = fs.readFileSync(require.resolve("./native-fast-unlock.js"), "utf8");
 const enabled = { enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true };
 
+// Minimal Rspack factories, with different local bindings from the packaged application.
+const rspackFixtures = [
+  `function(e,t,n){e=n.W(t,({get:a})=>a(n.flag,"4290031608")&&(0,n.read)(a,(0,n.key)().enabled)&&null!=n.appServices.cumberbatch)}`,
+  `function(e,t,n){let a=n.appServices.cumberbatch,b={queryFn:null==t||null==a?n.skip:async({signal:r})=>{let c={...t,generationTrigger:"catch_up"},d=n.callback();return n.resolve(a.requestUserMessagePrediction(c,d),r)}};return b}`,
+  `function(e,t,n){return async function(a,b,c,d){let s=n.appServices?.cumberbatch;if(!(null==s||null!=c.automationKind||(0,n.remote)(c.hostId))&&d()&&(0,n.flag)(a,"4290031608"))try{let m=await b.getCachedConversationMetadata(c.conversationId);if(!d()||!(0,n.flag)(a,"4290031608")||m.latestTurnId!==c.turnId)return;let p={hostId:c.hostId,threadId:c.conversationId,latestTurnId:c.turnId},q={...p,generationTrigger:"live"},r=n.callback();return s.requestUserMessagePrediction(q,r)}catch{}}}`,
+  `function(e,t,n){let a=(0,n.flag)("4290031608"),b=n.appServices.cumberbatch,c=["cumberbatch-availability"],d=a?async e=>{let{signal:f}=e;if(null!=b)return b.isEnabledByRemoteConfig();return false}:null;return {label:"settings.general.messagePredictions.label",onChange:v=>{(0,n.save)(e,t,v),(0,n.changed)({scope:e,globallyEnabled:v})}}}`,
+];
+
+async function runRspackTests() {
+  const { api, context, samples } = harness();
+  const urls = rspackFixtures.map((_, index) => `app://-/assets/async/${index + 1}.abcdef.js`);
+  const files = new Map(urls.map((url, index) => [url, rspackFixtures[index]]));
+  const fetchText = (url) => files.get(url);
+  const result = await api.prepareRspackAssets(urls, fetchText);
+  assert.equal(result.ok, true, result.reason);
+  const patched = result.modules.map(({ patchedSource }) => vm.runInContext(`(${patchedSource})`, context));
+  const dependencies = {
+    W: (_, read) => read({ get: () => false }),
+    read: () => true,
+    key: () => ({ enabled: true }),
+    flag: () => false,
+    remote: () => false,
+    appServices: {},
+    callback: () => {},
+    resolve: (promise) => promise,
+    save: () => {},
+    changed: () => {},
+  };
+  patched[0](null, null, dependencies);
+  assert.equal(api.state.preference, true);
+  assert.equal(api.state.marks.availability, true);
+  const source = target("turn-rspack");
+  const catchUpQuery = patched[1](null, source, dependencies).queryFn;
+  const signal = new AbortController();
+  const pending = catchUpQuery({ signal: signal.signal });
+  await flush();
+  assert.equal(samples().length, 1, "catch-up can sample without the native service");
+  const live = patched[2](null, null, dependencies);
+  const metadata = { async getCachedConversationMetadata() { return { latestTurnId: "turn-rspack" }; } };
+  const livePending = live(null, metadata, { hostId: "local", conversationId: "thread-1", turnId: "turn-rspack" }, () => true);
+  await flush();
+  assert.equal(samples().length, 1, "live and catch-up share a single sample");
+  patched[3](null, null, dependencies).onChange(false);
+  assert.equal(api.state.preference, false);
+  signal.abort();
+  api.runtime.update({});
+  await Promise.all([pending, livePending]);
+  assert.equal(await api.request(null, source), null);
+  assert.equal((await api.prepareRspackAssets(urls.slice(1), fetchText)).ok, false);
+  files.set(urls[0], rspackFixtures[0].repeat(2));
+  assert.equal((await api.prepareRspackAssets(urls, fetchText)).ok, false);
+}
+
 function harness({ provider = "custom-relay", respond = true } = {}) {
   const listeners = [];
   const sent = [];
@@ -524,6 +577,7 @@ async function runRealBundleCheck() {
 async function runNativePredictionsTests() {
   runRewriterTests();
   await runGateTests();
+  await runRspackTests();
   await runSamplingTests();
   await runPatchedCallSiteTests();
   await runChannelTests();
