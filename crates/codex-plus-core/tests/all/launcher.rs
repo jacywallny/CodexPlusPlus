@@ -8,11 +8,11 @@ use codex_plus_core::app_paths::{
     resolve_codex_app_dir_with_saved, user_data_candidates_from,
 };
 use codex_plus_core::launcher::{
-    CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchOptions, MacosCleanupPolicy,
-    MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
+    CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchInjectionCancelled, LaunchOptions,
+    MacosCleanupPolicy, MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
     build_codex_arguments_for_settings, build_codex_command, build_macos_cleanup_command,
-    build_macos_open_command, build_packaged_activation, launch_and_inject_with_hooks,
-    select_macos_debug_launch_action,
+    build_macos_open_command, build_packaged_activation, launch_and_inject_with_cancellable_injection,
+    launch_and_inject_with_hooks, select_macos_debug_launch_action,
 };
 #[cfg(windows)]
 use codex_plus_core::launcher::{WindowsProcessControlStrategy, windows_process_control_strategy};
@@ -22,7 +22,7 @@ use codex_plus_core::ports::{
 use codex_plus_core::settings::{
     BackendSettings, RelayMode, RelayModelRoute, RelayProfile, RelayProtocol,
 };
-use codex_plus_core::status::StatusStore;
+use codex_plus_core::status::{LaunchStatus, StatusStore};
 
 #[test]
 fn browser_identity_change_requires_two_distinct_observations() {
@@ -2828,6 +2828,73 @@ async fn native_browser_lifecycle_uses_one_settings_snapshot_and_stops_on_succes
 }
 
 #[tokio::test]
+async fn stop_cancels_stalled_injection_and_cleans_up_without_overwriting_restart_status() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir(&app_dir).unwrap();
+    let store = StatusStore::new(temp.path().join("status.json"));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let entered_injection = Arc::new(tokio::sync::Notify::new());
+    let mut hooks = FakeHooks::new(events.clone()).with_settings(BackendSettings {
+        codex_app_native_browser_require_identification: true,
+        enhancements_enabled: true,
+        provider_sync_enabled: false,
+        ..BackendSettings::default()
+    });
+    hooks.stalled_injection = Some(entered_injection.clone());
+    let (request_stop, stop) = tokio::sync::oneshot::channel();
+    let stopping = LaunchStatus {
+        status: "stopping".into(),
+        phase: Some("restart_stopping".into()),
+        started_at_ms: 42,
+        ..LaunchStatus::default()
+    };
+    let launch = launch_and_inject_with_cancellable_injection(
+        LaunchOptions {
+            app_dir: Some(app_dir.clone()),
+            status_store: store.clone(),
+            ..LaunchOptions::default()
+        },
+        &hooks,
+        async { stop.await.unwrap() },
+    );
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(launch, async {
+            entered_injection.notified().await;
+            store.save_latest(&stopping).unwrap();
+            request_stop.send(()).unwrap();
+        })
+    })
+    .await
+    .expect("停止不能等待挂载超时");
+    assert!(matches!(result, Err(error) if error.is::<LaunchInjectionCancelled>()));
+    assert_eq!(store.load_latest().unwrap(), Some(stopping));
+    {
+        let events = events.lock().unwrap();
+        let after_injection = events.split(|e| e == "inject:9229:57321").nth(1).unwrap();
+        assert_eq!(
+            after_injection,
+            ["native-browser:stop", "shutdown-helper:57321"]
+        );
+    }
+
+    hooks.stalled_injection = None;
+    let next = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            status_store: store.clone(),
+            ..LaunchOptions::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.load_latest().unwrap().unwrap().status, "running");
+    next.wait_for_codex_exit().await.unwrap();
+}
+
+#[tokio::test]
 async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     let _state = crate::common::IsolatedTestState::new();
     let temp = tempfile::tempdir().unwrap();
@@ -2863,6 +2930,7 @@ struct FakeHooks {
     launch_result: CodexLaunch,
     launch_error: Option<String>,
     inject_error: Option<String>,
+    stalled_injection: Option<Arc<tokio::sync::Notify>>,
     provider_sync_unsupported: bool,
     has_pending_remote_control_session_recoveries: bool,
     /// 还需要让 `start_helper` 报几次「端口被占用」，用来模拟旧 helper 尚未交还监听。
@@ -2891,6 +2959,7 @@ impl FakeHooks {
             },
             launch_error: None,
             inject_error: None,
+            stalled_injection: None,
             provider_sync_unsupported: false,
             has_pending_remote_control_session_recoveries: false,
             remaining_helper_bind_conflicts: Arc::new(Mutex::new(0)),
@@ -3123,6 +3192,10 @@ impl LaunchHooks for FakeHooks {
 
     async fn ensure_injection(&self, debug_port: u16, helper_port: u16, _app_dir: &Path) -> bool {
         self.event(format!("inject:{debug_port}:{helper_port}"));
+        if let Some(entered) = &self.stalled_injection {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         self.inject_error.is_none()
     }
 

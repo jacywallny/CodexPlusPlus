@@ -892,6 +892,22 @@ pub async fn launch_and_inject_with_hooks<H>(
 where
     H: IntoLaunchHooks,
 {
+    launch_and_inject_with_cancellable_injection(options, hooks, std::future::pending()).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Codex 停止请求已取消旧会话的增强挂载")]
+pub struct LaunchInjectionCancelled;
+
+/// 仅在等待增强挂载时响应停止；启动事务和清理流程仍要完整执行。
+pub async fn launch_and_inject_with_cancellable_injection<H>(
+    options: LaunchOptions,
+    hooks: H,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<LaunchHandle>
+where
+    H: IntoLaunchHooks,
+{
     let hooks = hooks.into_launch_hooks();
     let mut debug_port = hooks.select_debug_port(options.debug_port);
     let mut helper_port = hooks.select_helper_port(options.helper_port);
@@ -1112,9 +1128,22 @@ where
         let mut injection_degraded = false;
         if settings.enhancements_enabled {
             timeline.mark("ensure_injection", 85);
-            let injection_ready = hooks
-                .ensure_injection(debug_port, helper_port, &app_dir)
-                .await;
+            let injection_started = std::time::Instant::now();
+            let injection_ready = tokio::select! {
+                biased;
+                _ = stop => {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "launcher.ensure_injection_cancelled",
+                        serde_json::json!({
+                            "debug_port": debug_port,
+                            "helper_port": helper_port,
+                            "elapsed_ms": injection_started.elapsed().as_millis(),
+                        }),
+                    );
+                    return Err(LaunchInjectionCancelled.into());
+                }
+                ready = hooks.ensure_injection(debug_port, helper_port, &app_dir) => ready,
+            };
             timeline.mark("ensure_injection_done", 95);
             if injection_ready {
                 keep_launched_on_error = false;
@@ -1202,6 +1231,10 @@ where
                 if !keep_launched_on_error {
                     hooks.terminate_codex(launch).await;
                 }
+            }
+            // 停止状态由调用方管理，旧挂载取消不得将其或下一次启动写成失败。
+            if error.is::<LaunchInjectionCancelled>() {
+                return Err(error);
             }
             let message = error.to_string();
             let failure = launch_status("failed", &message, debug_port, helper_port, &app_dir);
