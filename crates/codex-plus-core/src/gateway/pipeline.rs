@@ -350,6 +350,7 @@ async fn open_candidates(
             let candidate = &prepared;
             let busy = recorder.begin(candidate);
             let started = Instant::now();
+            trace.attempt_started_at_ms.get_or_insert_with(crate::launcher::current_time_ms);
             last_stream_failure = None;
             let forward_native_stream = stream_attempt.is_some()
                 && (health_routing

@@ -2384,7 +2384,7 @@ export const EN_PLAIN: Record<string, string> = {
   "仅作用于经过本地协议代理的请求：自动重试 200 流内的过载/容量错误，以及下方选择的 HTTP 状态码。": "Applies only to requests through the local protocol proxy: retries overload/capacity errors inside 200 streams, plus the HTTP status codes selected below.",
   "最多自动重试次数": "Maximum automatic retries",
   "首次重试间隔（秒）": "Initial retry interval (seconds)",
-  "之后按 2 倍退避，单次最长 30 秒；有 Retry-After 时优先采用。": "Later waits double, up to 30 seconds each; Retry-After takes precedence when present.",
+  "之后按 2 倍退避，至少等待 Retry-After 指定的时间；超过 30 秒时不在本地重试。": "Later waits double and honor Retry-After. Waits over 30 seconds skip local retries.",
   "重试的 HTTP 状态码": "HTTP status codes to retry",
   "点击移除": "Click to remove",
   "输入状态码后回车": "Enter a status code and press Enter",
@@ -2410,6 +2410,7 @@ export const EN_PLAIN: Record<string, string> = {
   "未记录会话": "No conversation recorded",
   "会话 ID": "Conversation ID",
   "首字耗时": "Time to first token",
+  "转发前耗时": "Time before forwarding",
   "首字 {0}": "First token {0}",
   "查看代理请求的状态、模型、重试、token 用量与缓存命中":
     "Inspect proxy requests: status, model, retries, token usage, and cache hits",

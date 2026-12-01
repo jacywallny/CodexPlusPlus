@@ -422,6 +422,7 @@ mod tests {
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,
             started_at_ms: 0,
+            upstream_started_at_ms: None,
             duration_ms: 1200,
             method: "POST".to_string(),
             path: "/v1/messages".to_string(),

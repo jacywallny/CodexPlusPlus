@@ -75,6 +75,9 @@ pub struct RequestTrace {
     pub attempts: u32,
     /// 代理自动重试次数（不含成员间失败切换）。
     pub auto_retries: u32,
+    /// 首次进入上游发送路径的 Unix 毫秒时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at_ms: Option<u64>,
     /// 上游第一段输出到达的 unix 毫秒时间（用于计算首字耗时）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_output_at_ms: Option<u64>,
@@ -92,6 +95,8 @@ pub struct RequestLogEntry {
     pub id: String,
     pub timestamp_ms: u64,
     pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_started_at_ms: Option<u64>,
     pub duration_ms: u64,
     pub method: String,
     pub path: String,
@@ -268,6 +273,7 @@ pub(crate) fn update_running_route(id: &str, trace: &RequestTrace, stream: bool)
         entry.relay_name = trace.relay_name.clone();
         entry.upstream_model = trace.upstream_model.clone();
         entry.wire_api = trace.wire_api.clone();
+        entry.upstream_started_at_ms = entry.upstream_started_at_ms.or(trace.attempt_started_at_ms);
         entry.stream = stream;
     }
 }
@@ -744,6 +750,7 @@ mod tests {
             retry_reasons: vec!["upstream_stream_failed:server_is_overloaded".to_string()],
             attempt_details: Vec::new(),
             state: None,
+            upstream_started_at_ms: None,
             first_token_ms: Some(120),
             estimated_output_tokens: None,
             phase: None,

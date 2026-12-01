@@ -909,6 +909,7 @@ type RequestLogEntry = {
   agent?: string | null;
   timestampMs: number;
   startedAtMs: number;
+  upstreamStartedAtMs?: number | null;
   durationMs: number;
   method: string;
   path: string;
@@ -6952,7 +6953,7 @@ function SharedServiceSettings({
               <CxRow detail={t("0–20 次；次数用尽后把错误交给 Agent。")} title={t("最多自动重试次数")}>
                 {number(form.protocolProxyAutoRetryMaxAttempts, 0, 20, t("次"), (next) => onFormChange({ ...form, protocolProxyAutoRetryMaxAttempts: next }))}
               </CxRow>
-              <CxRow detail={t("之后按 2 倍退避，单次最长 30 秒；有 Retry-After 时优先采用。")} title={t("首次重试间隔")}>
+              <CxRow detail={t("之后按 2 倍退避，至少等待 Retry-After 指定的时间；超过 30 秒时不在本地重试。")} title={t("首次重试间隔")}>
                 {number(form.protocolProxyAutoRetryIntervalSeconds, 0, 30, t("秒"), (next) => onFormChange({ ...form, protocolProxyAutoRetryIntervalSeconds: next }))}
               </CxRow>
               <CxRow
@@ -7696,6 +7697,9 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
                         <div><dt>{t("上游协议")}</dt><dd>{entry.wireApi || "-"}</dd></div>
                         <div><dt>{t("上游模型")}</dt><dd>{upstream || "-"}</dd></div>
                         <div><dt>{t("首字耗时")}</dt><dd>{entry.firstTokenMs == null ? (entry.state === "running" ? t("进行中") : "-") : formatRequestLogDuration(entry.firstTokenMs)}</dd></div>
+                        {entry.upstreamStartedAtMs != null && (
+                          <div><dt>{t("转发前耗时")}</dt><dd>{formatRequestLogDuration(Math.max(0, entry.upstreamStartedAtMs - entry.startedAtMs))}</dd></div>
+                        )}
                         <div><dt>{t("尝试次数")}</dt><dd>{entry.attempts || "-"}</dd></div>
                         <div><dt>{t("自动重试")}</dt><dd>{entry.autoRetries}</dd></div>
                         <div><dt>{t("重试原因")}</dt><dd>{requestLogRetryReasons(entry) || "-"}</dd></div>

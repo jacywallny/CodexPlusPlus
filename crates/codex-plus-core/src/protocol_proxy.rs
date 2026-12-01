@@ -594,14 +594,16 @@ impl ProxyAutoRetry {
     }
 
     /// 返回本次应等待的时长；None 表示重试预算已用尽。
-    /// Retry-After 优先，但同样受单次上限与总预算约束。
+    /// Retry-After 是最早可重试的时间。上游要求的等待超过单次上限时停止本地重试。
     fn schedule(&mut self, retry_after: Option<Duration>) -> Option<Duration> {
         if self.remaining == 0 {
             return None;
         }
-        let delay = retry_after
-            .unwrap_or(self.next_delay)
-            .clamp(PROXY_AUTO_RETRY_MIN_DELAY, PROXY_AUTO_RETRY_MAX_DELAY);
+        let delay = self.next_delay.max(retry_after.unwrap_or_default());
+        if delay > PROXY_AUTO_RETRY_MAX_DELAY {
+            return None;
+        }
+        let delay = delay.max(PROXY_AUTO_RETRY_MIN_DELAY);
         if self.waited.saturating_add(delay) > PROXY_AUTO_RETRY_TOTAL_BUDGET {
             return None;
         }
@@ -1629,8 +1631,27 @@ pub fn responses_to_chat_completions(body: Value) -> anyhow::Result<Value> {
 }
 
 pub fn responses_to_chat_completions_with_options(
+    body: Value,
+    standard: bool,
+) -> anyhow::Result<Value> {
+    responses_to_chat_completions_with_image_format(body, standard, false)
+}
+
+pub fn responses_to_chat_completions_for_relay(
+    body: Value,
+    relay: &crate::settings::RelayProfile,
+) -> anyhow::Result<Value> {
+    responses_to_chat_completions_with_image_format(
+        body,
+        relay.standard_openai_protocol,
+        upstream_needs_bare_base64_images(&relay.base_url),
+    )
+}
+
+fn responses_to_chat_completions_with_image_format(
     mut body: Value,
     standard: bool,
+    bare_base64_images: bool,
 ) -> anyhow::Result<Value> {
     remove_unsupported_native_search(&mut body)?;
     validate_chat_attachments(&body)?;
@@ -1671,7 +1692,9 @@ pub fn responses_to_chat_completions_with_options(
     ensure_tool_call_reasoning_content(&mut messages);
     normalize_chat_messages(&mut messages);
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-    normalize_image_data_urls_for_model(&mut messages, model);
+    if bare_base64_images {
+        strip_image_data_url_prefixes(&mut messages);
+    }
     let messages = collapse_system_messages_to_head(messages);
     result["messages"] = json!(messages);
     if let Some(value) = body.get("max_output_tokens") {
@@ -4634,6 +4657,7 @@ async fn open_responses_proxy_request_once(
             crate::gateway::header_backup::guard_wire_request(wire_api, &mut upstream_body, &relay, model_override.as_deref())?;
         }
         request_trace.bind_upstream_model(&upstream_body);
+        request_trace.attempt_started_at_ms.get_or_insert_with(crate::launcher::current_time_ms);
         if let Some(model) = upstream_body.get("model").and_then(Value::as_str) {
             let _ = crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|scope| scope.bind_model(model));
         }
@@ -6782,7 +6806,7 @@ async fn upstream_request_parts(
         );
     }
     // 转换前仍有完整的 data URL。Chat 兼容模式可能去掉前缀，Anthropic 会拆成 MIME 和数据。
-    if official_base.is_none() {
+        if official_base.is_none() {
         compress_embedded_request_images(relay, &mut request_json).await;
     }
     // 拓展用 gateway.replaces 关掉 builtin:request-conversion：请求体保持 Responses 形状交给 upstream 段，
@@ -6792,10 +6816,7 @@ async fn upstream_request_parts(
     let mut body = match relay.protocol {
         _ if !request_conversion => request_json,
         RelayProtocol::Responses => request_json,
-        RelayProtocol::ChatCompletions => responses_to_chat_completions_with_options(
-            request_json,
-            relay.standard_openai_protocol,
-        )?,
+        RelayProtocol::ChatCompletions => responses_to_chat_completions_for_relay(request_json, relay)?,
         // Responses → Chat → Anthropic：第一跳复用上面同一份实现，第二跳在桥接模块里。
         RelayProtocol::AnthropicMessages => {
             crate::anthropic_bridge::responses_to_anthropic_messages(
@@ -7115,7 +7136,7 @@ fn build_responses_upstream_request(
     };
     let follow_redirects = crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|_| ()).is_err();
     let mut builder = upstream_request_builder(
-        crate::http_client::relay_client_for_request(&user_agent, relay, follow_redirects)?,
+        crate::http_client::relay_client_for_request(&user_agent, relay, endpoint, follow_redirects)?,
         endpoint,
         relay,
         is_stream,
@@ -11901,21 +11922,19 @@ fn response_output_text(value: &Value) -> String {
 
 const IMAGE_DATA_URL_PREFIX: &str = "data:image/";
 
-/// 这些上游只接受**纯 base64**，不认 `data:image/png;base64,` 前缀，收到就 400
-/// （issue #2031：GLM-5.3-Flash 的本地图片被拒）。只对这类供应商剥离前缀，
-/// 标准 data URL 上游（OpenAI 等）保持原样，免得把能用的改坏。
-/// 带命名空间的模型名（如 NVIDIA 的 `z-ai/glm-5.3-flash`、OpenRouter 的 `*/glm-*`）
-/// 是聚合平台的标准 OpenAI 兼容接口，`image_url.url` 必须保留 data URL（#2991）。
-fn upstream_needs_bare_base64(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("glm-") || model.starts_with("zhipu")
+/// 智谱官方 Chat 接口只接受裸 base64（#2031）。自建 GLM 和聚合上游保留 data URL（#3355）。
+fn upstream_needs_bare_base64_images(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            host == "bigmodel.cn" || host.ends_with(".bigmodel.cn")
+                || host == "z.ai" || host.ends_with(".z.ai")
+        })
 }
 
 /// 就地改写 messages 里 `image_url` 的 url：对需要纯 base64 的模型剥掉 data URL 前缀。
-fn normalize_image_data_urls_for_model(messages: &mut [Value], model: &str) {
-    if !upstream_needs_bare_base64(model) {
-        return;
-    }
+fn strip_image_data_url_prefixes(messages: &mut [Value]) {
     for message in messages.iter_mut() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
@@ -13387,16 +13406,14 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
-    fn schedule_prefers_retry_after_but_caps_single_wait() {
+    fn schedule_does_not_retry_before_retry_after_or_local_backoff() {
         let mut settings = crate::settings::BackendSettings::default();
         settings.protocol_proxy_auto_retry_max_attempts = 2;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        assert_eq!(
-            state.schedule(Some(Duration::from_secs(120))),
-            Some(PROXY_AUTO_RETRY_MAX_DELAY)
-        );
+        assert_eq!(state.schedule(Some(Duration::from_secs(120))), None);
+        assert_eq!(state.schedule(Some(Duration::from_secs(12))), Some(Duration::from_secs(12)));
         // Retry-After 不参与指数序列：下一次仍按设置的基数退避。
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(4)));
+        assert_eq!(state.schedule(Some(Duration::from_secs(1))), Some(Duration::from_secs(4)));
     }
 
     #[test]

@@ -35,6 +35,16 @@ enum ProxyChoice {
 }
 
 fn resolve_proxy_choice(proxy_override: Option<&str>, target_url: Option<&str>) -> ProxyChoice {
+    resolve_proxy_choice_with(proxy_override, || match target_url {
+        Some(url) => crate::proxy::detect_system_proxy_for_url(url),
+        None => crate::proxy::detect_system_proxy(),
+    })
+}
+
+fn resolve_proxy_choice_with(
+    proxy_override: Option<&str>,
+    system_proxy: impl FnOnce() -> Option<String>,
+) -> ProxyChoice {
     if proxy_override.is_some_and(crate::relay_proxy::is_direct_proxy) {
         return ProxyChoice::Direct;
     }
@@ -42,11 +52,7 @@ fn resolve_proxy_choice(proxy_override: Option<&str>, target_url: Option<&str>) 
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-        // 已知目标地址时按 URL 求值，Windows PAC / 自动检测代理才能生效（#1329）
-        .or_else(|| match target_url {
-            Some(url) => crate::proxy::detect_system_proxy_for_url(url),
-            None => crate::proxy::detect_system_proxy(),
-        })
+        .or_else(system_proxy)
         .or_else(|| std::env::var("HTTPS_PROXY").ok())
         .or_else(|| std::env::var("https_proxy").ok())
         .or_else(|| std::env::var("ALL_PROXY").ok())
@@ -326,20 +332,36 @@ pub fn proxied_client_for_relay(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
-    relay_client_for_request(user_agent, relay, true)
+    relay_client_for_request(user_agent, relay, &relay.base_url, true)
 }
 
 pub(crate) fn relay_client_for_request(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
+    target_url: &str,
     follow_redirects: bool,
 ) -> anyhow::Result<reqwest::Client> {
-    let proxy = crate::relay_proxy::proxy_for_relay(relay);
     cached_relay_client(
         user_agent,
-        resolve_proxy_choice(proxy.as_deref(), None),
+        resolve_relay_proxy_choice(relay, target_url),
         follow_redirects,
     )
+}
+
+fn resolve_relay_proxy_choice(
+    relay: &crate::settings::RelayProfile,
+    target_url: &str,
+) -> ProxyChoice {
+    let proxy = crate::relay_proxy::proxy_for_relay(relay);
+    resolve_proxy_choice_with(proxy.as_deref(), || {
+        let target_url = target_url.trim();
+        match target_url.split_once("://").map(|(scheme, _)| scheme) {
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => {
+                crate::proxy::detect_system_proxy_for_relay_url(target_url)
+            }
+            _ => crate::proxy::detect_system_proxy(),
+        }
+    })
 }
 
 /// 代理取法与 [`proxied_client_for_relay`] 完全一致，但不进缓存，并使用调用方给的重定向策略。
@@ -350,10 +372,9 @@ pub fn relay_client_with_redirect(
     relay: &crate::settings::RelayProfile,
     redirect: reqwest::redirect::Policy,
 ) -> anyhow::Result<reqwest::Client> {
-    let proxy = crate::relay_proxy::proxy_for_relay(relay);
     build_client_with_proxy_choice(
         user_agent,
-        &resolve_proxy_choice(proxy.as_deref(), None),
+        &resolve_relay_proxy_choice(relay, &relay.base_url),
         ClientOptions {
             redirect: Some(redirect),
             ..ClientOptions::default()
