@@ -663,19 +663,51 @@ fn restore_saved_locales(configs: &[PathBuf]) -> Result<Option<Option<String>>> 
     Ok(first)
 }
 
-fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
-    #[cfg(target_os = "windows")]
+#[cfg(windows)]
+fn windows_runtime_candidates(
+    name: &str,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let names: Vec<String> = if name == "python3" {
         vec!["python.exe".to_string(), "py.exe".to_string(), "python3.exe".to_string()]
     } else {
         vec![format!("{name}.exe"), name.to_string()]
     };
-    #[cfg(target_os = "windows")]
-    let candidates: Vec<PathBuf> = std::env::var_os("PATH")
+    let absolute = |name| var(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let mut candidates = Vec::new();
+    if name == "node" {
+        candidates.extend(absolute("CODEX_PLUS_NODE"));
+    }
+    candidates.extend(var("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>())
-        .collect();
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>()));
+    if name == "node" {
+        // 桌面进程启动后，安装程序或 nvm-windows 更新的 PATH 可能尚未生效。
+        let mut dirs = Vec::new();
+        dirs.extend(absolute("NVM_SYMLINK"));
+        for root in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            dirs.extend(absolute(root).map(|path| path.join("nodejs")));
+        }
+        if let Some(path) = absolute("LOCALAPPDATA") {
+            dirs.push(path.join("Volta/bin"));
+            dirs.push(path.join("Programs/nodejs"));
+        }
+        if let Some(path) = absolute("APPDATA") {
+            dirs.push(path.join("fnm/aliases/default"));
+        }
+        if let Some(path) = absolute("USERPROFILE") {
+            dirs.push(path.join("scoop/apps/nodejs/current"));
+            dirs.push(path.join("scoop/apps/nodejs-lts/current"));
+        }
+        candidates.extend(dirs.into_iter().map(|dir| dir.join("node.exe")));
+    }
+    candidates
+}
+
+fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    let candidates = windows_runtime_candidates(name, |name| std::env::var_os(name));
     #[cfg(not(target_os = "windows"))]
     let mut candidates = vec![home_dir().join(".local/bin").join(name)];
     #[cfg(not(target_os = "windows"))]
@@ -1351,6 +1383,42 @@ pub fn perform_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_node_candidates_honor_override_and_search_install_dirs_after_path() {
+        let root = tempfile::tempdir().unwrap();
+        let override_node = root.path().join("custom/node.exe");
+        let path_dir = root.path().join("path");
+        let installed_programs = root.path().join("Program Files");
+        let nvm_current = root.path().join("nvm-current");
+        let env = |name: &str| match name {
+            "CODEX_PLUS_NODE" => Some(override_node.clone().into_os_string()),
+            "PATH" => Some(std::env::join_paths([&path_dir]).unwrap()),
+            "NVM_SYMLINK" => Some(nvm_current.clone().into_os_string()),
+            "ProgramFiles" => Some(installed_programs.clone().into_os_string()),
+            "ProgramW6432" => Some("relative".into()),
+            _ => None,
+        };
+        assert_eq!(
+            windows_runtime_candidates("node", env),
+            [
+                override_node.clone(),
+                path_dir.join("node.exe"),
+                path_dir.join("node"),
+                nvm_current.join("node.exe"),
+                installed_programs.join("nodejs").join("node.exe"),
+            ],
+        );
+        assert_eq!(
+            windows_runtime_candidates("powershell", env),
+            [path_dir.join("powershell.exe"), path_dir.join("powershell")],
+        );
+        assert!(windows_runtime_candidates("node", |name| {
+            (name == "CODEX_PLUS_NODE").then(|| "relative/node.exe".into())
+        })
+        .is_empty());
+    }
 
     #[test]
     fn claude_plugin_dirs_preserve_existing_paths_and_do_not_duplicate_managed_plugin() {
