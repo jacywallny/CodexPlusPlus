@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
-pub use codex_plus_core::launcher::LaunchOptions;
+pub use codex_plus_core::launcher::{LaunchInjectionCancelled, LaunchOptions};
 use codex_plus_core::launcher::{
-    BridgeReinjector, DefaultLaunchHooks, LaunchHandle, LaunchHooks, launch_and_inject_with_hooks,
+    BridgeReinjector, DefaultLaunchHooks, LaunchHandle, LaunchHooks,
+    launch_and_inject_with_cancellable_injection,
 };
 use codex_plus_core::models::{DeleteResult, ExportResult, SessionRef};
 use codex_plus_core::routes::{BridgeContext, BridgeDataService, BridgeRuntimeService};
@@ -369,6 +370,7 @@ pub fn start(options: LaunchOptions) -> Result<()> {
     if let Err(error) = &result
         && !error.is::<StartupBusy>()
         && !error.is::<ReportedLaunchFailure>()
+        && !error.is::<LaunchInjectionCancelled>()
     {
         record_launch_failure(&status_options, requested_at_ms, error);
     }
@@ -669,9 +671,15 @@ async fn run_embedded_session(
             return;
         }
     };
-    // 启动包含 spawn_blocking 的数据库/系统浏览器事务；停止请求要等它们完成，
-    // 再销毁 monitor owner，不能直接取消 future 让已开始的系统改写失去恢复句柄。
-    let result = match launcher_session(options.clone(), &hooks, &mut ready, guard.is_some()).await
+    // 只让停止信号打断挂载等待。数据库、浏览器事务及清理仍由本线程等到完成。
+    let result = match launcher_session(
+        options.clone(),
+        &hooks,
+        &mut ready,
+        guard.is_some(),
+        &mut stop,
+    )
+    .await
     {
         Ok(Some(handle)) => {
             let (host_stop, result) = run_periodic_until_exit(
@@ -717,9 +725,14 @@ async fn run_embedded_session(
     }
     drop(guard);
     if let Err(error) = result {
-        record_launch_failure(&options, requested_at_ms, &error);
-        if let Some(ready) = ready.take() {
-            let _ = ready.send(Err(ReportedLaunchFailure(error).into()));
+        let error = if error.is::<LaunchInjectionCancelled>() {
+            error
+        } else {
+            record_launch_failure(&options, requested_at_ms, &error);
+            ReportedLaunchFailure(error).into()
+        };
+        if let Some(ready) = ready {
+            let _ = ready.send(Err(error));
         }
     }
 }
@@ -748,6 +761,7 @@ async fn launcher_session(
     hooks: &LauncherHooks,
     ready: &mut Option<StartupReply>,
     owns_guard: bool,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Option<LaunchHandle>> {
     if !owns_guard {
         anyhow::ensure!(
@@ -788,7 +802,10 @@ async fn launcher_session(
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    let handle = launch_and_inject_with_hooks(options, hooks).await?;
+    let handle = launch_and_inject_with_cancellable_injection(options, hooks, async {
+        let _ = stop.await;
+    })
+    .await?;
     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
         "launcher.startup_phase",
         json!({"phase": "launch_and_inject", "elapsed_ms": started.elapsed().as_millis()}),
@@ -2145,7 +2162,7 @@ mod tests {
             .unwrap()
             + start;
         let body = &source[start..end];
-        let launched = body.find("launcher_session(options.clone()").unwrap();
+        let launched = body.find("let result = match launcher_session(").unwrap();
         let checked = body.find("repair_session_index_automatically(").unwrap();
         assert!(launched < checked);
         assert_eq!(
@@ -2168,7 +2185,9 @@ mod tests {
             .unwrap()
             + launch_start;
         let launch_body = &source[launch_start..launch_end];
-        assert!(launch_body.contains("launch_and_inject_with_hooks(options, hooks).await?"));
+        assert!(
+            launch_body.contains("launch_and_inject_with_cancellable_injection(options, hooks,")
+        );
         assert!(launch_body.contains("Ok(Some(handle))"));
         assert!(!launch_body.contains("repair_session_index_automatically("));
     }

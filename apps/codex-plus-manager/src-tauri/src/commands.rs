@@ -4144,20 +4144,23 @@ pub fn resume_existing_codex_background(app: tauri::AppHandle, start_if_missing:
         };
         match codex_plus_launcher::resume_if_running(options.clone()) {
             Ok(true) => {}
-            Ok(false) if start_if_missing => {
-                if let Err(error) = codex_plus_launcher::start(options) {
+            Ok(false) if start_if_missing => match codex_plus_launcher::start(options) {
+                Err(error) if error.is::<codex_plus_launcher::LaunchInjectionCancelled>() => {}
+                Err(error) => {
                     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                         "manager.autostart_codex_failed",
                         json!({ "message": error.to_string() }),
                     );
-                } else {
+                }
+                Ok(()) => {
                     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                         "manager.autostart_codex_started",
                         json!({}),
                     );
                 }
-            }
+            },
             Ok(false) => {}
+            Err(error) if error.is::<codex_plus_launcher::LaunchInjectionCancelled>() => {}
             Err(error) => {
                 let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                     "manager.resume_existing_failed",
