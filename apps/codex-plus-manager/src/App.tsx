@@ -5609,9 +5609,9 @@ export function App() {
           ) : null}
           {(["gateway", "gatewayRouting", "gatewaySettings", "gatewayProviders"] as Route[]).includes(route) ? (
             <nav aria-label={t("本地服务")} className="tp-tabs cx-pills" role="tablist">
-              {(["gateway", "gatewayRouting", "gatewaySettings"] as Route[]).map((item) => (
+              {(["gateway", "gatewayProviders", "gatewayRouting", "gatewaySettings"] as const).map((item) => (
                 <button key={item} type="button" role="tab" className={route === item ? "active" : ""} aria-selected={route === item} onClick={() => void navigate(item)}>
-                  {item === "gateway" ? t("服务与接入") : item === "gatewayRouting" ? t("路由") : t("设置")}
+                  {item === "gateway" ? t("服务与接入") : item === "gatewayProviders" ? t("供应商池") : item === "gatewayRouting" ? t("路由") : t("设置")}
                 </button>
               ))}
             </nav>

@@ -151,6 +151,19 @@ test("界面上显示供应商名的地方都打码（含悬停提示、无障�
   assert.match(read("gateway-ui.tsx"), /notify\(title, maskAccountText\(result\.message\), "ok"\)/);
 });
 
+test("Agent 页对全局关闭的供应商提供真正的全局启用操作", () => {
+  const providers = read("GatewayProviders.tsx");
+  assert.match(providers, /const setGlobalEnabled = .*"set_gateway_provider_enabled", \{ id: entry.id, enabled: !enabled \}/);
+  assert.match(providers, /connectionAction \?\? \(agentScope && !enabled \? \(\s*<button[\s\S]*?onClick=\{setGlobalEnabled\}[\s\S]*?t\("全局启用"\)[\s\S]*?<\/button>\s*\) : \(\s*<Switch/);
+  assert.match(providers, /onToggle=\{agentScope \? .*"set_gateway_pool_member".*used: !included.* : setGlobalEnabled\}/);
+});
+
+test("本地服务的页签提供全局供应商池入口", () => {
+  const app = read("App.tsx");
+  assert.match(app, /aria-label=\{t\("本地服务"\)\}[\s\S]*?\["gateway", "gatewayProviders", "gatewayRouting", "gatewaySettings"\][\s\S]*?item === "gatewayProviders" \? t\("供应商池"\)/);
+  assert.match(read("GatewayPage.tsx"), /tab === "providers" \? <ProvidersView busy=/);
+});
+
 test("冷却 / 熔断没有剩余时间时不显示空的「 ·  后恢复」；剩余时间取有值的最小值", () => {
   const data = payload();
   data.health.keys = [{ relayId: "copilot-1", keyId: "k1", state: "cooling", remainingMs: null, lastFailure: "rate_limited" }];

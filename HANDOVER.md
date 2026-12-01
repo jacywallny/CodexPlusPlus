@@ -2,6 +2,12 @@
 
 ## Active Work
 
+### v2.9.9.1 网关供应商启用入口
+
+- 2026-12-01 23:18（Asia/Shanghai）。基于本机安装的个人版 v2.9.9.1（`5cab4b7f`）在 `D:/github/CodexPlusPlus-provider-switch-2991` 的 `fix/gateway-provider-switch-2991` 分支修复。Agent 页的绿色开关此前只写 Agent 排除名单，全局关闭的供应商继续无法调度。新版为全局关闭的行提供「全局启用」，复用已存在的网关启用命令，并在「本地服务」增加「供应商池」页签。
+- TypeScript 检查和前端全量测试完成，2368 项通过、16 项跳过、0 项失败。已在当前安装版确认「首页 → 常用 → 供应商池」可到全局开关，未切换任何供应商。
+- 待获授权后将修复分支推送到个人仓库，走 Windows Actions 打包并对产物做隔离实测。当前安装仍是 v2.9.9.1，尚无新安装包。
+
 ### Windows x64 个人版 v2.9.8 · 直连登录和额度
 
 - 2026-12-01 18:46:55（Asia/Shanghai）[v2.9.8 Windows x64](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.8) 公开发布并设为 Latest。发布运行 `46629593207` 复用已验证的云端 EXE，标签指向 `cb2282eb`。公开附件五份均匹配 GitHub SHA-256，便携包内 EXE 与原构建一致。正式安装包 SHA-256 为 `cc138fc19d2f52878fc3c42be41787ea235d529ebb38eac7ffc5206d4a482051`，`latest.json` 指向个人仓库的 2.9.8 安装包。用户将实测桌面发送。
