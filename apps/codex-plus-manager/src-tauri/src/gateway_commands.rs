@@ -596,9 +596,15 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
         let binding_enabled = gateway.binding(&ToolId::Codex).is_some_and(|binding| binding.enabled);
         let taken_over = codex_plus_core::gateway::drift::check(&context(), &ToolId::Codex).is_some();
         let wants_account = matches!(selection, codex_plus_core::settings::NativeAuthSelection::Account { .. });
+        let supports_native_login = if managed {
+            live_official
+        } else {
+            codex_plus_core::relay_config::active_direct_api_native_login(&home, &settings)
+                .unwrap_or(live_official)
+        };
         native_auth_restart_blocker(managed, binding_enabled, taken_over,
             wants_account && codex_plus_core::wsl_network::codex_runs_in_wsl(&home),
-            wants_account, live_official)
+            wants_account, supports_native_login)
     } else {
         None
     };

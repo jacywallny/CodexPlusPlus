@@ -821,13 +821,27 @@ pub fn apply_relay_files_to_home(
     config_contents: &str,
     auth_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    apply_relay_files(home, config_contents, auth_contents, false)
+}
+
+fn apply_relay_files(
+    home: &Path,
+    config_contents: &str,
+    auth_contents: &str,
+    direct_api: bool,
+) -> anyhow::Result<RelayApplyResult> {
     if config_contents.trim().is_empty() {
         anyhow::bail!("config.toml 内容不能为空");
     }
     std::fs::create_dir_all(home)?;
 
-    let backup_path =
-        write_codex_live_atomic(home, Some(config_contents), Some(auth_contents.as_bytes()))?;
+    let backup_path = write_codex_live_atomic_with_options(
+        home,
+        Some(config_contents),
+        Some(auth_contents.as_bytes()),
+        direct_api,
+        crate::settings::atomic_write,
+    )?;
 
     let status = relay_config_status_from_home(home);
     Ok(RelayApplyResult {
@@ -1253,7 +1267,13 @@ fn apply_relay_profile_to_home_inner(
             // 用户表现为「本来能用，某天开始报 unsupported Codex auth method: apikey」，
             // 且没有任何配置报错。
             let auth_contents = pure_api_auth_contents_with_live_login(home, profile)?;
-            apply_relay_files_to_home(home, &compatible_config, &auth_contents)
+            apply_relay_files(
+                home,
+                &compatible_config,
+                &auth_contents,
+                profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                    && is_external_api_endpoint(&relay_profile_base_url(profile)),
+            )
         } else if profile.relay_mode == crate::settings::RelayMode::Aggregate {
             // 聚合模式的实际请求发往本地代理，它需要 API 模式的凭据。
             // 不能走 Official 分支删 OPENAI_API_KEY，否则 auth.json 会被清成空文件/空对象，
@@ -1383,10 +1403,12 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
     let auth_contents = serde_json::to_string_pretty(&json!({
         "OPENAI_API_KEY": bearer_token
     }))?;
-    let backup_path = write_codex_live_atomic(
+    let backup_path = write_codex_live_atomic_with_options(
         home,
         Some(&updated),
         Some(auth_contents.as_bytes()),
+        is_external_api_endpoint(base_url),
+        crate::settings::atomic_write,
     )?;
     let status = relay_config_status_from_home(home);
     Ok(RelayApplyResult {
@@ -2888,6 +2910,16 @@ fn write_codex_live_atomic_with(
     home: &Path,
     config_text: Option<&str>,
     auth_bytes: Option<&[u8]>,
+    write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<String>> {
+    write_codex_live_atomic_with_options(home, config_text, auth_bytes, false, write)
+}
+
+fn write_codex_live_atomic_with_options(
+    home: &Path,
+    config_text: Option<&str>,
+    auth_bytes: Option<&[u8]>,
+    direct_api: bool,
     mut write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let _guard = crate::official_login::native_auth_write_guard(home)?;
@@ -2895,10 +2927,13 @@ fn write_codex_live_atomic_with(
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
     let old_auth = read_optional_bytes(&auth_path)?;
-    let apply_native_selection = crate::native_auth::is_default_home(home)
-        && SettingsStore::default().load()?.native_auth_selection.is_some();
+    let native_selection = if crate::native_auth::is_default_home(home) {
+        SettingsStore::default().load()?.native_auth_selection
+    } else {
+        None
+    };
     let auth_bytes = auth_bytes.or_else(|| {
-        apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
+        native_selection.as_ref().map(|_| old_auth.as_deref().unwrap_or(b"{}"))
     });
     let projected_auth = auth_bytes
         .map(|bytes| {
@@ -2917,6 +2952,12 @@ fn write_codex_live_atomic_with(
             let config_text = preserve_live_app_settings(home, config_text)?;
             let config_text = preserve_live_marketplace_configs(home, &config_text)?;
             let mut doc = parse_toml_document(&config_text)?;
+            if direct_api && let Some(selection) = &native_selection {
+                set_direct_native_login(
+                    &mut doc,
+                    matches!(selection, crate::settings::NativeAuthSelection::Account { .. }),
+                );
+            }
             let live = read_optional_text(&config_path)?;
             let had_managed = parse_toml_document(&live)
                 .is_ok_and(|live| live.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some());
@@ -3100,6 +3141,157 @@ fn active_provider_id(doc: &DocumentMut) -> Option<String> {
         .map(str::trim)
         .filter(|provider| !provider.is_empty())
         .map(ToString::to_string)
+}
+
+fn is_external_api_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.domain().is_some_and(|domain| {
+                let domain = domain.trim_end_matches('.');
+                !["openai.com", "chatgpt.com", "localhost"]
+                    .iter()
+                    .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")))
+            })
+    })
+}
+
+fn direct_api_provider_id(doc: &DocumentMut) -> Option<String> {
+    let profile_provider = match doc.get("profile") {
+        Some(item) => doc
+            .get("profiles")?
+            .as_table_like()?
+            .get(item.as_str()?)?
+            .as_table_like()?
+            .get("model_provider"),
+        None => None,
+    };
+    let id = profile_provider
+        .or_else(|| doc.get("model_provider"))?
+        .as_str()?;
+    if !is_custom_provider_id(id) {
+        return None;
+    }
+    let provider = doc.get("model_providers")?.as_table_like()?.get(id)?.as_table_like()?;
+    let base_url = provider.get("base_url")?.as_str()?;
+    // 显式的供应商 bearer 优先于 Codex 登录凭据。未知的认证配置保持原来的行为。
+    if provider.get("wire_api").and_then(Item::as_str) != Some("responses")
+        || provider.get("experimental_bearer_token").and_then(Item::as_str)
+            .is_none_or(|token| token.trim().is_empty())
+        || provider.contains_key("auth")
+        || provider.contains_key("env_key")
+        || !(is_external_api_endpoint(base_url)
+            || crate::protocol_proxy::is_managed_protocol_proxy_base_url(base_url))
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+fn set_direct_native_login(doc: &mut DocumentMut, signed_in: bool) {
+    if let Some(id) = direct_api_provider_id(doc)
+        && let Some(provider) = doc.get_mut("model_providers")
+            .and_then(Item::as_table_like_mut)
+            .and_then(|providers| providers.get_mut(&id))
+            .and_then(Item::as_table_like_mut)
+    {
+        provider.insert("requires_openai_auth", toml_edit::value(signed_in));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_native_login_keeps_provider_and_bearer_and_refuses_unrelated_configs() {
+    let config = r#"model_provider = "custom"
+[model_providers.custom]
+base_url = "https://provider.example/v1"
+wire_api = "responses"
+experimental_bearer_token = "provider-key"
+requires_openai_auth = false
+"#;
+    let mut settings = BackendSettings::default();
+    settings.relay_profiles_enabled = true;
+    settings.active_relay_id = "direct".to_string();
+    settings.relay_profiles = vec![RelayProfile {
+        id: "direct".to_string(),
+        relay_mode: RelayMode::PureApi,
+        config_contents: config.to_string(),
+        ..RelayProfile::default()
+    }];
+    let signed_in = direct_api_native_login_update(config, &settings, true).unwrap();
+    assert!(signed_in.contains("requires_openai_auth = true"));
+    assert!(signed_in.contains("model_provider = \"custom\""));
+    assert!(signed_in.contains("experimental_bearer_token = \"provider-key\""));
+    assert!(direct_api_native_login_update(&signed_in, &settings, true).is_none());
+    let signed_out = direct_api_native_login_update(&signed_in, &settings, false).unwrap();
+    assert!(signed_out.contains("requires_openai_auth = false"));
+    for changed in [
+        config.replace("provider.example", "api.openai.com"),
+        config.replace("provider.example", "another-provider.example"),
+        config.replace("experimental_bearer_token", "env_key"),
+        format!("profile = \"official\"\n{config}\n[profiles.official]\nmodel_provider = \"openai\""),
+    ] {
+        assert!(direct_api_native_login_update(&changed, &settings, true).is_none());
+    }
+}
+
+/// 只核对正在生效且与当前直连档案匹配的传输配置。返回值是 Codex 是否读取原生登录。
+fn matching_direct_api_provider<'a>(
+    doc: &'a DocumentMut,
+    settings: &BackendSettings,
+) -> Option<&'a dyn TableLike> {
+    if !settings.relay_profiles_enabled {
+        return None;
+    }
+    let profile = settings.active_relay_profile();
+    if profile.relay_mode != RelayMode::PureApi
+        || profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+    {
+        return None;
+    }
+    let upstream = relay_profile_base_url(&profile);
+    if !is_external_api_endpoint(&upstream) {
+        return None;
+    }
+    let id = direct_api_provider_id(doc)?;
+    let expected_id = active_provider_id(&parse_toml_document(&profile.config_contents).ok()?)
+        .unwrap_or_else(|| RELAY_PROVIDER.to_string());
+    if id != expected_id {
+        return None;
+    }
+    let provider = doc.get("model_providers")?.as_table_like()?.get(&id)?.as_table_like()?;
+    let endpoint = provider.get("base_url")?.as_str()?;
+    let port = crate::protocol_proxy::protocol_proxy_port();
+    let expected_endpoint = if profile.requires_local_request_processing() || profile.has_model_routes() {
+        crate::protocol_proxy::local_responses_proxy_base_url(port)
+    } else {
+        codex_base_url_for_protocol(&upstream, profile.protocol, port)
+    };
+    (normalize_relay_endpoint(endpoint) == normalize_relay_endpoint(&expected_endpoint))
+        .then_some(provider)
+}
+
+pub fn active_direct_api_native_login(home: &Path, settings: &BackendSettings) -> Option<bool> {
+    let live = std::fs::read_to_string(home.join("config.toml")).ok()?;
+    let doc = parse_toml_document(&live).ok()?;
+    let provider = matching_direct_api_provider(&doc, settings)?;
+    Some(provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true))
+}
+
+pub(crate) fn direct_api_native_login_update(
+    contents: &str,
+    settings: &BackendSettings,
+    signed_in: bool,
+) -> Option<String> {
+    let mut doc = parse_toml_document(contents).ok()?;
+    let provider = matching_direct_api_provider(&doc, settings)?;
+    let current = provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true);
+    if current == signed_in {
+        return None;
+    }
+    set_direct_native_login(&mut doc, signed_in);
+    let had_managed = doc.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some();
+    sync_managed_session_provider(&mut doc, had_managed);
+    Some(ensure_trailing_newline(doc.to_string()))
 }
 
 fn active_or_default_provider_id(doc: &DocumentMut) -> String {

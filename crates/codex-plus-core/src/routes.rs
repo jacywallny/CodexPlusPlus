@@ -1339,6 +1339,10 @@ fn settings_payload_value(
     );
     settings.dictation = crate::dictation::effective_settings(&settings);
     let native_fast = crate::native_fast::runtime_settings(&settings);
+    let direct_api_uses_native_login = crate::relay_config::active_direct_api_native_login(
+        &crate::relay_config::default_codex_home_dir(),
+        &settings,
+    ) == Some(true);
     // 页面心跳比较这两项，发拓展事件 relayProfile/switched、modelCatalog/changed（见 40-backend-settings.js）。
     let active_relay_profile_public = public_active_relay_profile(&settings);
     let catalog_fingerprint = model_catalog_fingerprint(&settings);
@@ -1402,6 +1406,7 @@ fn settings_payload_value(
         object.insert("modelCatalogFingerprint".to_string(), Value::String(catalog_fingerprint));
         object.insert("modelCatalogSourceIdentity".to_string(), Value::String(catalog_source_identity));
         object.insert("codexMultiInstance".to_string(), Value::Bool(is_multi_instance));
+        object.insert("directApiUsesNativeLogin".to_string(), Value::Bool(direct_api_uses_native_login));
         object.insert(
             "nativeFastLocalApiConfigured".to_string(),
             Value::Bool(native_fast.native_fast_local_api_configured),

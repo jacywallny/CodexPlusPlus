@@ -487,6 +487,15 @@ pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()
     let mut settings = settings_store.load()?;
     let auth_path = home.join("auth.json");
     let previous_auth = read_auth(&home)?;
+    let config_path = home.join("config.toml");
+    let previous_config = match std::fs::read_to_string(&config_path) {
+        Ok(contents) => Some(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let next_config = previous_config.as_deref().and_then(|contents| {
+        crate::relay_config::direct_api_native_login_update(contents, &settings, account_ref.is_some())
+    });
     let gateway = GatewayStore::default();
     preserve_auth(
         &gateway,
@@ -518,7 +527,24 @@ pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()
         if read_auth(&home)? != previous_auth {
             anyhow::bail!("原生登录已被其他进程更新，已停止切换，请重试");
         }
-        crate::settings::atomic_write(&auth_path, next_auth.as_bytes())
+        if next_config.is_some()
+            && std::fs::read_to_string(&config_path).ok().as_ref() != previous_config.as_ref()
+        {
+            anyhow::bail!("直连配置已被其他进程更新，已停止切换，请重试");
+        }
+        crate::settings::atomic_write(&auth_path, next_auth.as_bytes())?;
+        if let Some(config) = next_config
+            && let Err(error) = crate::settings::atomic_write(&config_path, config.as_bytes())
+        {
+            if read_auth(&home)?.as_deref() == Some(next_auth.as_str()) {
+                match previous_auth.as_deref() {
+                    Some(contents) => crate::settings::atomic_write(&auth_path, contents.as_bytes())?,
+                    None => std::fs::remove_file(&auth_path)?,
+                }
+            }
+            return Err(error).context("写入直连登录设置失败");
+        }
+        Ok(())
     })?;
     Ok(())
 }

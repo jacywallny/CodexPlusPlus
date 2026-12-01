@@ -37267,8 +37267,10 @@ ${key} = ${value}`]);
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway;
-    const mixed = aggregateMixed || gateway || (official && profile?.officialMixApiKey === true);
+    const direct = profile?.relayMode === "pureApi"
+      && codexPlusBackendSettings.directApiUsesNativeLogin === true;
+    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || direct;
+    const mixed = aggregateMixed || gateway || direct || (official && profile?.officialMixApiKey === true);
     const policy = {
       official,
       hideAlerts: mixed,
