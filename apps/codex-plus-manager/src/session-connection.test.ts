@@ -349,7 +349,7 @@ describe("managed aggregate session connection", () => {
         codexModelCatalog: { get runtimeContext() { return runtimeContext; } },
         modelResponseHostId: (params: any, hostId: string) => params?.hostId || hostId,
         codexAppServerPreparationTimeoutMs: 1500, codexBridgePreparationReadTimeoutMs: 8000,
-        sendCodexPlusDiagnostic() {}, codexPlusModelUnlockEnabled: () => false, codexPlusForceModelFastEnabled: () => false,
+        sendCodexPlusDiagnostic() {}, codexPlusModelUnlockEnabled: () => false,
         codexPluginMarketplacePatchEnabled: () => false, codexPlusSettings: () => ({}),
         setTimeout, clearTimeout,
         codexRemoteSessionTargetProvider: () => "openai",

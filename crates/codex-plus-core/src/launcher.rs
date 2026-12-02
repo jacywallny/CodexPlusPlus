@@ -1060,6 +1060,12 @@ where
                 }
             }
         }
+        if let Err(error) = crate::relay_config::refresh_active_fast_catalog(&home, &settings) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.fast_catalog_refresh_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
         if protocol_proxy_enabled {
             timeline.mark("protocol_proxy_config", 55);
             // 端口落在 Windows 排除区间（10013）时永久不可绑，先迁移并持久化，

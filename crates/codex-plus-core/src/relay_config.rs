@@ -4861,6 +4861,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     config_text: &str,
     allow_live_external_catalog: bool,
 ) -> anyhow::Result<String> {
+    let force_fast = force_fast_in_managed_catalog();
     let catalog_relative = format!(
         "model-catalogs/{}.json",
         sanitize_catalog_filename(&profile.id)
@@ -4874,8 +4875,9 @@ fn apply_model_catalog_to_config_with_live_policy(
         if let Some(parent) = catalog_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let catalog_json = prepare_managed_catalog_for_codex(&catalog_json, force_fast)?;
         validate_managed_model_catalog(&catalog_json)?;
-    crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
+        crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
         let mut doc = parse_toml_document(&config_text)?;
         // config.toml 没有 model 时补一个：优先取默认成员的模型（#2958）。
         // 目录按成员顺序输出，默认成员不一定排第一，直接取 first() 会落到别家的 cpx- 模型上。
@@ -5001,6 +5003,7 @@ fn apply_model_catalog_to_config_with_live_policy(
                         &entries,
                         fallback,
                         lite_supported || profile.trust_upstream_catalog_lite,
+                        force_fast,
                     )?
                 {
                     let mut doc = parse_toml_document(&config_text)?;
@@ -5041,6 +5044,7 @@ fn apply_model_catalog_to_config_with_live_policy(
                 &entries,
                 fallback,
                 lite_supported || profile.trust_upstream_catalog_lite,
+                force_fast,
             )?
         {
             doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
@@ -5096,6 +5100,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     ) && provider_multi_agent.is_none()
         && !upstream_rejects_tool_search(profile)
         && !existing_managed_catalog
+        && !(force_fast && !model_list.trim().is_empty())
     {
         let mut doc = parse_toml_document(&config_text)?;
         if root_key_string(&config_text, "model_catalog_json")
@@ -5126,7 +5131,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     } else {
         catalog_json
     };
-    let catalog_json = fill_required_catalog_fields_json(&catalog_json)?;
+    let catalog_json = prepare_managed_catalog_for_codex(&catalog_json, force_fast)?;
     validate_managed_model_catalog(&catalog_json)?;
     crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
     let mut doc = parse_toml_document(&config_text)?;
@@ -5528,10 +5533,96 @@ pub(crate) fn fill_required_catalog_fields(catalog: &mut Value) -> bool {
     changed
 }
 
-fn fill_required_catalog_fields_json(catalog_json: &str) -> anyhow::Result<String> {
+fn force_fast_in_managed_catalog() -> bool {
+    // 这里只读取生成 Codex 目录需要的开关，避免归一化设置时再进入目录生成。
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FastOptions {
+        enhancements_enabled: Option<bool>,
+        codex_app_native_fast_unlock: Option<bool>,
+    }
+    std::fs::read(crate::paths::default_settings_path())
+        .ok()
+        .and_then(|contents| serde_json::from_slice::<FastOptions>(&contents).ok())
+        .is_some_and(|options| {
+            options.enhancements_enabled != Some(false)
+                && options.codex_app_native_fast_unlock == Some(true)
+        })
+}
+
+fn set_managed_catalog_fast(catalog: &mut Value, enabled: bool) -> bool {
+    const SAVED_TIERS: &str = "codex_plus_original_fast_tiers";
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for model in models {
+        let Some(entry) = model.as_object_mut() else { continue };
+        let tier_fields = ["service_tiers", "additional_speed_tiers"];
+        if !enabled {
+            if let Some(Value::Object(mut original)) = entry.remove(SAVED_TIERS) {
+                for field in tier_fields {
+                    if let Some(value) = original.remove(field) {
+                        entry.insert(field.into(), value);
+                    } else {
+                        entry.remove(field);
+                    }
+                }
+                changed = true;
+            }
+        } else if !entry.contains_key(SAVED_TIERS) {
+            let original: serde_json::Map<String, Value> = tier_fields
+                .iter()
+                .filter_map(|&field| entry.get(field).map(|value| (field.into(), value.clone())))
+                .collect();
+            crate::model_suffix::apply_model_fast_support(model, Some(&json!("supported")));
+            if tier_fields.iter().any(|&field| model.get(field) != original.get(field)) {
+                model[SAVED_TIERS] = Value::Object(original);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+pub(crate) fn refresh_active_fast_catalog(home: &Path, settings: &BackendSettings) -> anyhow::Result<bool> {
+    let Some(doc) = std::fs::read_to_string(home.join("config.toml"))
+        .ok()
+        .and_then(|text| parse_toml_document(&text).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(pointer) = doc.get("model_catalog_json").and_then(Item::as_str) else {
+        return Ok(false);
+    };
+    let Ok(root) = home.join("model-catalogs").canonicalize() else {
+        return Ok(false);
+    };
+    let Ok(path) = home.join(pointer).canonicalize() else {
+        return Ok(false);
+    };
+    if !path.starts_with(&root) || path.extension().is_none_or(|ext| ext != "json") {
+        return Ok(false);
+    }
+    let Ok(bytes) = std::fs::read(&path) else { return Ok(false) };
+    let Ok(mut catalog) = serde_json::from_slice::<Value>(&bytes) else { return Ok(false) };
+    let enabled = settings.enhancements_enabled && settings.codex_app_native_fast_unlock;
+    if !set_managed_catalog_fast(&mut catalog, enabled) {
+        return Ok(false);
+    }
+    crate::settings::atomic_write(&path, &serde_json::to_vec_pretty(&catalog)?)?;
+    Ok(true)
+}
+
+fn prepare_managed_catalog_for_codex(catalog_json: &str, force_fast: bool) -> anyhow::Result<String> {
     let mut catalog: Value = serde_json::from_str(catalog_json)
         .map_err(|error| anyhow::anyhow!("catalog JSON 解析失败：{error}"))?;
-    if !fill_required_catalog_fields(&mut catalog) {
+    let mut changed = fill_required_catalog_fields(&mut catalog);
+    if force_fast {
+        // 在 Codex 客户端的目录副本中补选项，路由继续使用供应商和模型组的原始能力。
+        changed |= set_managed_catalog_fast(&mut catalog, true);
+    }
+    if !changed {
         return Ok(catalog_json.to_string());
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
@@ -5795,6 +5886,7 @@ fn copy_standard_responses_catalog(
     entries: &[crate::model_suffix::ModelCatalogEntry],
     fallback_window: Option<u64>,
     lite_supported: bool,
+    force_fast: bool,
 ) -> anyhow::Result<bool> {
     let source_path = {
         let path = Path::new(source);
@@ -5847,6 +5939,9 @@ fn copy_standard_responses_catalog(
         }
     }
     changed |= fill_required_catalog_fields(&mut catalog);
+    if force_fast {
+        changed |= set_managed_catalog_fast(&mut catalog, true);
+    }
     if !changed {
         return Ok(false);
     }
@@ -7719,6 +7814,41 @@ fn account_label_from_jwt(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_adds_and_removes_fast_in_the_active_managed_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("model-catalogs");
+        std::fs::create_dir(&dir).unwrap();
+        let config = home.path().join("config.toml");
+        std::fs::write(&config, "model_catalog_json = 'model-catalogs/relay.json'\n").unwrap();
+        let path = dir.join("relay.json");
+        let original = json!({ "models": [
+            {"slug":"gpt-6.2-sol", "service_tiers": [], "context_window": 272000},
+            {"slug":"third-party", "service_tiers":[{"id":"flex","name":"Flex"}]},
+            {"slug":"gpt-6.1-sol","service_tiers":[{"id":"priority","name":"Fast","description":"Native"}],
+             "additional_speed_tiers":["fast"]}
+        ] });
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let mut settings = BackendSettings {
+            enhancements_enabled: true,
+            codex_app_native_fast_unlock: true,
+            ..Default::default()
+        };
+        assert!(refresh_active_fast_catalog(home.path(), &settings).unwrap());
+        assert!(!refresh_active_fast_catalog(home.path(), &settings).unwrap());
+        let active: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(active["models"][0]["service_tiers"][0]["id"], "priority");
+        assert_eq!(active["models"][0]["additional_speed_tiers"], json!(["fast"]));
+        assert_eq!(active["models"][0]["context_window"], 272000);
+        assert_eq!(active["models"][1]["service_tiers"][0]["id"], "flex");
+        assert_eq!(active["models"][1]["service_tiers"][1]["id"], "priority");
+        assert_eq!(active["models"][2], original["models"][2]);
+        settings.codex_app_native_fast_unlock = false;
+        assert!(refresh_active_fast_catalog(home.path(), &settings).unwrap());
+        let restored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored, original);
+    }
 
     #[test]
     fn failed_config_write_recovers_only_the_auth_generation_written_by_this_transaction() {

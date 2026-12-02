@@ -4,7 +4,7 @@
 
 ### v2.9.9.6 所有本机模型显示 Fast
 
-- 2026-12-02（Asia/Shanghai），在个人仓库 v2.9.9.5 基线上复用「原生 Fast 强制解锁」开关，为本机原生模型菜单补齐 Fast 选项。对当前 NaNLab 订阅直测，6.1 Sol 和 6.2 Sol 的 `priority` 请求完成后均报告 `default`。网关继续用原始能力数据选路。
+- 2026-12-02（Asia/Shanghai），在个人仓库 v2.9.9.5 基线上复用「原生 Fast 强制解锁」开关。Codex++ 管理的模型目录在生成及启动时补齐 Fast，关闭后恢复原始档位。首版界面补丁赶不上启动查询，已改为目录写入。NaNLab 订阅直测 6.1 Sol 和 6.2 Sol 的 `priority` 请求完成后均报告 `default`。网关继续用原始能力数据选路。
 - 发布范围为个人仓库 Windows x64。候选代码位于 `D:/codex_cli/tmp/codexplus-all-fast-20261202`，分支 `fix/force-fast-all-models`。
 
 ### Codex 直连列表精简

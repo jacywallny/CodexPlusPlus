@@ -444,7 +444,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "50";
+  const codexAppServerModelRequestPatchVersion = "49";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -23856,36 +23856,6 @@ ${key} = ${value}`]);
     return !!codexPlusSettings().modelWhitelistUnlock && !globalThis.__codexPlusBuiltinInactive?.has("model-whitelist-unlock");
   }
 
-  function codexPlusForceModelFastEnabled() {
-    if (codexPlusBackendSettingsLoaded) {
-      return codexPlusBackendSettings.enhancementsEnabled === true
-        && codexPlusBackendSettings.codexAppNativeFastUnlock === true;
-    }
-    return window.__codexPlusNativeFastUnlock?.runtime?.status?.()?.enabled === true;
-  }
-
-  // 仅补 Codex 菜单描述，供应商能力仍由网关使用其原始目录判断。
-  function exposeFastInModelResult(result, hostId) {
-    if (hostId !== "local" || !codexPlusForceModelFastEnabled()) return false;
-    let changed = false;
-    for (const models of [result, result?.data, result?.models]) {
-      if (!modelArrayLooksPatchable(models)) continue;
-      models.forEach((model, index) => {
-        const tiers = Array.isArray(model.serviceTiers) ? model.serviceTiers : [];
-        if (tiers.some(tier => tier?.id === "priority" || tier?.id === "fast"
-          || ["fast", "priority"].includes(String(tier?.name ?? "").trim().toLowerCase()))) return;
-        models[index] = {
-          ...model,
-          serviceTiers: [...tiers, {
-            id: "priority", name: "Fast", description: "Requests priority processing. Availability depends on the provider.",
-          }],
-        };
-        changed = true;
-      });
-    }
-    return changed;
-  }
-
   function codexPlusModelNames() {
     if (codexPlusBackendSettingsLoaded && codexPlusBackendSettings?.codexMultiInstance === true
         && codexPlusBackendSettings?.relayProfilesEnabled === false) {
@@ -24722,7 +24692,7 @@ ${key} = ${value}`]);
         const request = detail?.request;
         if (detail?.type === "mcp-request" && request?.method === "model/list") {
           const originalParams = request.params;
-          if (codexPlusModelUnlockEnabled()) request.params = { ...(request.params || {}), includeHidden: true };
+          request.params = { ...(request.params || {}), includeHidden: true };
           if (request.id != null) {
             const requestId = String(request.id);
             window.__codexPlusModelCatalogRuntime.recordRequest(
@@ -24784,22 +24754,20 @@ ${key} = ${value}`]);
   }
 
   function patchMcpModelResponseData(data) {
-    if (!codexPlusModelUnlockEnabled() && !codexPlusForceModelFastEnabled()) return false;
+    if (!codexPlusModelUnlockEnabled()) return false;
     if (data?.type !== "mcp-response") return false;
     const message = data.message || data.response;
     const requestId = message?.id != null ? String(message.id) : "";
     if (!codexPlusModelListRequests.has(requestId)) return false;
     const record = codexPlusModelListRequests.get(requestId);
     codexPlusModelListRequests.delete(requestId);
-    if (record.ambiguous) return false;
+    if (record.ambiguous || !modelResponseIsComplete(message?.result,
+      record.cursorKnown ? { cursor: record.cursor } : null)) return false;
     const hostId = modelResponseHostId(data, message, message?.result, record.hostId);
     let changed = false;
-    if (codexPlusModelUnlockEnabled() && modelResponseIsComplete(message?.result,
-      record.cursorKnown ? { cursor: record.cursor } : null)) {
-      if (patchModelArray(message?.result?.data, true, hostId || "unknown")) changed = true;
-      if (patchModelArray(message?.result?.models, true, hostId || "unknown")) changed = true;
-    }
-    return exposeFastInModelResult(message?.result, hostId) || changed;
+    if (patchModelArray(message?.result?.data, true, hostId || "unknown")) changed = true;
+    if (patchModelArray(message?.result?.models, true, hostId || "unknown")) changed = true;
+    return changed;
   }
 
   function appServerModelRequestMethod(method, params) {
@@ -24819,14 +24787,12 @@ ${key} = ${value}`]);
 
   function patchAppServerModelResult(method, result, hostId, params) {
     if (!["list-models-for-host", "model/list"].includes(method)) return result;
+    if (!modelResponseIsComplete(result, params)) return result;
     hostId = modelResponseHostId(hostId, result) || "unknown";
     try {
-      if (codexPlusModelUnlockEnabled() && modelResponseIsComplete(result, params)) {
-        if (Array.isArray(result)) patchModelArray(result, true, hostId);
-        if (Array.isArray(result?.data)) patchModelArray(result.data, true, hostId);
-        if (Array.isArray(result?.models)) patchModelArray(result.models, true, hostId);
-      }
-      exposeFastInModelResult(result, hostId);
+      if (Array.isArray(result)) patchModelArray(result, true, hostId);
+      if (Array.isArray(result?.data)) patchModelArray(result.data, true, hostId);
+      if (Array.isArray(result?.models)) patchModelArray(result.models, true, hostId);
       sendCodexPlusDiagnostic("model_app_server_result_patched", {
         method,
         modelCount: Array.isArray(result?.data) ? result.data.length : Array.isArray(result?.models) ? result.models.length : Array.isArray(result) ? result.length : null,
@@ -25211,8 +25177,8 @@ ${key} = ${value}`]);
           && ["thread/start", "thread/resume", "turn/start"].includes(threadState.requestMethod)) {
         client.__codexPlusThreadModels.set(threadState.threadId, threadState.model);
       }
-      if (!["list-models-for-host", "model/list"].includes(requestMethod)) return result;
-      if (codexPlusModelUnlockEnabled() && !codexPlusModelNames().length) await loadCodexModelCatalog();
+      if (!codexPlusModelUnlockEnabled() || !["list-models-for-host", "model/list"].includes(requestMethod)) return result;
+      if (!codexPlusModelNames().length) await loadCodexModelCatalog();
       return patchAppServerModelResult(requestMethod, result, modelResponseHostId(params, client), nextParams);
     };
     if (typeof client.prewarmThreadStart === "function") {
@@ -25388,7 +25354,6 @@ ${key} = ${value}`]);
     function installCodexAppServerClientPrototypePatch() {
     if (window.__codexPlusAppServerClientPrototypePatchInstalled === codexAppServerModelRequestPatchVersion) return true;
     const wanted = codexPlusModelUnlockEnabled()
-      || codexPlusForceModelFastEnabled()
       || codexPluginMarketplacePatchEnabled()
       || (codexPlusBackendSettingsLoaded
         && (codexRemoteSessionProviderPatchEnabled() || codexPlusBackendSettings.providerSyncEnabled))
@@ -25472,8 +25437,8 @@ ${key} = ${value}`]);
           && ["thread/start", "thread/resume", "turn/start"].includes(threadState.requestMethod)) {
         client.__codexPlusThreadModels.set(threadState.threadId, threadState.model);
       }
-      if (!["list-models-for-host", "model/list"].includes(requestMethod)) return result;
-      if (codexPlusModelUnlockEnabled() && !codexPlusModelNames().length) await loadCodexModelCatalog();
+      if (!codexPlusModelUnlockEnabled() || !["list-models-for-host", "model/list"].includes(requestMethod)) return result;
+      if (!codexPlusModelNames().length) await loadCodexModelCatalog();
       return patchAppServerModelResult(requestMethod, result, modelResponseHostId(params, client), nextParams);
     };
     // 所有请求最终都经 createRequest(method, params, options) 组装：拓展的 codex/request 中间件挂在这里。
@@ -25618,7 +25583,6 @@ ${key} = ${value}`]);
       && codexPlusExtensionWantsRequestMiddleware();
     const providerSyncEnabled = codexPlusBackendSettingsLoaded && codexPlusBackendSettings.providerSyncEnabled;
     if (codexPlusModelUnlockEnabled()
-        || codexPlusForceModelFastEnabled()
         || codexPluginMarketplacePatchEnabled()
         || providerSyncEnabled
         || (codexPlusBackendSettingsLoaded && codexRemoteSessionProviderPatchEnabled())
@@ -25634,8 +25598,9 @@ ${key} = ${value}`]);
       void postJson("/extensions/request-capture", {}).catch(() => {});
     }
     void installDictationSupportPatch();
-    if (codexPlusModelUnlockEnabled()) installModelJsonResponsePatch();
-    if (codexPlusModelUnlockEnabled() || codexPlusForceModelFastEnabled()) patchAppServerModelMessages();
+    if (!codexPlusModelUnlockEnabled()) return;
+    installModelJsonResponsePatch();
+    patchAppServerModelMessages();
   }
 
   function runCodexModelWhitelistRefreshPass() {

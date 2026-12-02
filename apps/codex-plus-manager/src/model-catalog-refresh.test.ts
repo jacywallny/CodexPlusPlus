@@ -11,7 +11,7 @@ const functions = source.slice(source.indexOf("  function codexPlusModelUnlockEn
 const contextHelpers = source.slice(source.indexOf("  function codexPerModelContextEnabled("),
   source.indexOf("  function patchAppServerModelRequestClient("));
 
-function runtime(sharedWindow: any = {}, initialSettings?: any, modelWhitelistUnlock = true) {
+function runtime(sharedWindow: any = {}, initialSettings?: any) {
   let now = 10000;
   let settings = initialSettings || {
     relayProfilesEnabled: true, activeRelayId: "gateway", modelCatalogFingerprint: "catalog-1",
@@ -37,7 +37,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any, modelWhitelistUn
   const context = vm.createContext({
     window: sharedWindow, Response, Map, Set, WeakMap, Promise, Date: { now: () => now },
     codexPlusBackendSettings: settings, codexPlusBackendSettingsLoaded: true,
-    codexPlusSettings: () => ({ modelWhitelistUnlock }),
+    codexPlusSettings: () => ({ modelWhitelistUnlock: true }),
     codexRemoteSessionActiveProfile: () => settings.relayProfilesEnabled
       ? settings.relayProfiles.find((entry: any) => entry.id === settings.activeRelayId) : null,
     codexServiceTierModelFromValue: (value: any) => value,
@@ -88,45 +88,6 @@ async function load(r: ReturnType<typeof runtime>, models: string[], metadata = 
   r.pending.shift()!.resolve(catalog(models, metadata));
   await request;
 }
-
-it("exposes Fast for every local model without enabling the whitelist or advertising remote Fast", () => {
-  const settings = { enhancementsEnabled: true, codexAppNativeFastUnlock: true };
-  const r = runtime({}, settings, false);
-  const nativeTier = { id: "priority", name: "Fast", description: "Native" };
-  const otherTier = { id: "flex", name: "Flex" };
-  const makePage = () => ({ data: [
-    { model: "gpt-6.1-sol", serviceTiers: [nativeTier] },
-    { model: "gpt-6.2-sol", serviceTiers: [] },
-    { model: "third-party/model", serviceTiers: [otherTier] },
-  ], nextCursor: "next" });
-  const local = makePage();
-  r.api.patchAppResult("model/list", local, "local", { cursor: "page-2" });
-  r.api.patchAppResult("model/list", local, "local", { cursor: "page-2" });
-  assert.equal(local.nextCursor, "next");
-  assert.equal(local.data[0].serviceTiers[0], nativeTier);
-  assert.equal(local.data[1].serviceTiers.length, 1);
-  assert.equal(local.data[1].serviceTiers[0].id, "priority");
-  assert.equal(local.data[2].serviceTiers[0], otherTier);
-  assert.equal(local.data[2].serviceTiers[1].id, "priority");
-  for (const host of ["remote", ""]) {
-    const remote = makePage();
-    r.api.patchAppResult("model/list", remote, host, {});
-    assert.deepEqual(remote, makePage());
-  }
-
-  const request = { id: 73, method: "model/list", params: { cursor: "page-2", includeHidden: false } };
-  r.api.installMessages();
-  r.emit("codex-message-from-view", { detail: { type: "mcp-request", hostId: "local", request } });
-  assert.equal(request.params.includeHidden, false);
-  const result = makePage();
-  r.emit("message", { data: { type: "mcp-response", message: { id: 73, result } } });
-  assert.equal(result.data[1].serviceTiers[0].id, "priority");
-
-  const disabled = runtime({}, { ...settings, codexAppNativeFastUnlock: false }, false);
-  const unchanged = makePage();
-  disabled.api.patchAppResult("model/list", unchanged, "local", {});
-  assert.deepEqual(unchanged, makePage());
-});
 
 function queryClient(entries: Array<{ queryKey: any[]; state: { data: any } }>) {
   const pending: Array<{ key: any[]; resolve: () => void }> = [];
