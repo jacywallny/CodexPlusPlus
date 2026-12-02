@@ -56,10 +56,26 @@ pub fn default_versions() -> IpcVersions {
 /// 已安装 Codex 的 `app.asar` 路径。
 pub fn app_asar_path(app_dir: &Path) -> PathBuf {
     if app_dir.extension().is_some_and(|extension| extension == "app") {
-        app_dir.join("Contents").join("Resources").join("app.asar")
-    } else {
-        app_dir.join("resources").join("app.asar")
+        return app_dir.join("Contents").join("Resources").join("app.asar");
     }
+
+    // MSIX 自动探测可以返回包根。Electron 资源位于清单指定的桌面程序旁边。
+    let resources = Path::new("resources").join("app.asar");
+    if let Some((_, executable)) = crate::app_paths::packaged_manifest_application(app_dir)
+        && let Some(executable_dir) = executable.parent()
+    {
+        return executable_dir.join(resources);
+    }
+
+    let direct = app_dir.join(&resources);
+    if crate::app_paths::is_codex_store_package_dir(app_dir) && !direct.is_file() {
+        // 清单不可读时，兼容能够直接访问资源的标准 MSIX 布局。
+        let nested = app_dir.join("app").join(resources);
+        if nested.is_file() {
+            return nested;
+        }
+    }
+    direct
 }
 
 /// 从 `app.asar` 读版本表；失败时返回错误，由调用方决定是否退回默认表。

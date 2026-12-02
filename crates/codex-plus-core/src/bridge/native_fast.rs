@@ -144,12 +144,26 @@ pub(super) async fn install(
             let prediction_assets = if module_settings.predictions.codex_app_native_predictions {
                 let app_path = settings.codex_app_path.clone();
                 tokio::task::spawn_blocking(move || {
-                    let app = crate::app_paths::resolve_codex_app_dir_with_saved(None, Some(&app_path))?;
+                    let Some(app) = crate::app_paths::resolve_codex_app_dir_with_saved(None, Some(&app_path)) else {
+                        diagnostic("bridge.native_prediction_assets", json!({ "status": "app-not-found" }));
+                        return Vec::new();
+                    };
                     let asar = crate::remote_control::versions::app_asar_path(&app);
-                    rspack_prediction_assets(&asar).ok()
+                    match rspack_prediction_assets(&asar) {
+                        Ok(candidates) => {
+                            diagnostic("bridge.native_prediction_assets", json!({
+                                "status": "scanned",
+                                "candidates": candidates.len(),
+                            }));
+                            candidates
+                        }
+                        Err(_) => {
+                            diagnostic("bridge.native_prediction_assets", json!({ "status": "asar-scan-failed" }));
+                            Vec::new()
+                        }
+                    }
                 })
                 .await?
-                .unwrap_or_default()
             } else {
                 Vec::new()
             };

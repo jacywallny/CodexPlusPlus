@@ -7,7 +7,7 @@ use std::io::Write;
 use codex_plus_core::remote_control::follower::{build_offline_view, build_view, response_for, turns_of};
 use codex_plus_core::remote_control::ipc::encode_frame;
 use codex_plus_core::remote_control::server::{host_allowed, origin_allowed, parse_head, token_matches, websocket_accept};
-use codex_plus_core::remote_control::versions::{default_versions, extract_versions, read_asar_file};
+use codex_plus_core::remote_control::versions::{app_asar_path, default_versions, extract_versions, read_asar_file};
 use codex_plus_core::remote_control::{RemoteControlState, generate_token, load_state_from, page_url, save_state_to};
 use serde_json::{Value, json};
 
@@ -56,6 +56,72 @@ fn reads_file_out_of_asar_archive() {
     assert_eq!(read_asar_file(asar.path(), ".vite/build/early-bootstrap.js").unwrap(), b"console.log(1)");
     assert_eq!(read_asar_file(asar.path(), "package.json").unwrap(), b"{\"version\":\"26.1111\"}");
     assert!(read_asar_file(asar.path(), "missing.js").is_err());
+}
+
+#[test]
+fn app_asar_path_follows_the_msix_desktop_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    for (package_name, manifest_entry, executable_dir) in [
+        (
+            "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0",
+            "app/ChatGPT.exe",
+            "app",
+        ),
+        (
+            "OpenAI.CodexBeta_26.1201.7890.0_arm64__2p2nqsd0c76g0",
+            r"desktop\Codex (Preview)\ChatGPT (Beta).exe",
+            "desktop/Codex (Preview)",
+        ),
+        (
+            "OpenAI.ChatGPT-Desktop_26.1201.7890.0_x64__2p2nqsd0c76g0",
+            "ChatGPT.exe",
+            "",
+        ),
+    ] {
+        let package = temp.path().join("Windows apps").join(package_name);
+        let desktop = package.join(executable_dir);
+        let resources = desktop.join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(
+            package.join("AppxManifest.xml"),
+            format!(
+                r#"<Package><Applications><Application Id="App" Executable="{manifest_entry}" /></Applications></Package>"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(desktop.join(manifest_entry.rsplit(['/', '\\']).next().unwrap()), []).unwrap();
+        let archive = write_asar(&[("webview/assets/async/123.abc.js", b"prediction")]);
+        std::fs::copy(archive.path(), resources.join("app.asar")).unwrap();
+
+        let resolved_app = codex_plus_core::app_paths::normalize_codex_app_path(&package).unwrap();
+        assert_eq!(app_asar_path(&resolved_app), resources.join("app.asar"));
+        assert_eq!(
+            read_asar_file(&app_asar_path(&resolved_app), "webview/assets/async/123.abc.js")
+                .unwrap(),
+            b"prediction"
+        );
+        assert_eq!(app_asar_path(&desktop), resources.join("app.asar"));
+    }
+}
+
+#[test]
+fn app_asar_path_preserves_standard_layouts_without_a_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let standalone = temp.path().join("Portable Codex");
+    let portable_archive = standalone.join("resources").join("app.asar");
+    assert_eq!(app_asar_path(&standalone), portable_archive);
+    let mac = temp.path().join("Codex.app");
+    assert_eq!(
+        app_asar_path(&mac),
+        mac.join("Contents").join("Resources").join("app.asar")
+    );
+
+    let package = temp.path().join("OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0");
+    let resources = package.join("app").join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let archive = resources.join("app.asar");
+    std::fs::write(&archive, []).unwrap();
+    assert_eq!(app_asar_path(&package), archive);
 }
 
 #[test]
