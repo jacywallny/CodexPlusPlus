@@ -39,14 +39,14 @@ async function runNativeFastSettingsTests() {
   ]);
   assert.equal(JSON.stringify(context.window.__codexPlusSettings).includes("private backend fixture"), false);
 
-  // 原生输入预测：只接收自己的开关与本机 API 布尔投影，同样随心跳与保存刷新。
+  // 原生输入预测：开关、本机 API 状态和独立档案选择随心跳与保存刷新。
   assert.equal(predictions.relax("local"), false, "预测开关默认关闭");
   response.codexAppNativePredictions = true;
   response.nativePredictionsLocalApiConfigured = true;
   assert.equal(await context.loadBackendSettingsState(), true);
   assert.equal(predictions.relax("local"), true);
   assert.deepEqual(Object.keys(context.window.__codexPlusNativePredictionsState.settings).sort(), [
-    "codexAppNativePredictions", "enhancementsEnabled", "nativePredictionsLocalApiConfigured",
+    "codexAppNativePredictions", "enhancementsEnabled", "nativePredictionsIndependentRelayId", "nativePredictionsLocalApiConfigured",
   ]);
   response.nativePredictionsLocalApiConfigured = false;
   assert.equal(await context.loadBackendSettingsState(), true);

@@ -66,7 +66,7 @@ struct InterceptorState {
     failure_reason: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ModuleSettings {
     fast: crate::native_fast::RuntimeSettings,
     predictions: crate::native_predictions::RuntimeSettings,
@@ -133,7 +133,7 @@ pub(super) async fn install(
     let mut state = InterceptorState::default();
     let module_settings = ModuleSettings::load(&settings);
     let prefixes = module_settings.prefixes();
-    let bootstrap = bootstrap_script(module_settings);
+    let bootstrap = bootstrap_script(module_settings.clone());
     let initialized = async {
         let location = evaluate(&mut session, "location.protocol").await?;
         if location
@@ -946,6 +946,7 @@ mod tests {
                 enhancements_enabled: true,
                 codex_app_native_predictions: predictions,
                 native_predictions_local_api_configured: local_api,
+                native_predictions_independent_relay_id: String::new(),
             },
         }
     }
@@ -1475,6 +1476,7 @@ mod tests {
                 "codexAppNativePredictions": true,
                 "enhancementsEnabled": true,
                 "nativePredictionsLocalApiConfigured": true,
+                "nativePredictionsIndependentRelayId": "",
             })
         );
         assert!(bootstrap.contains("__codexPlusNativeFastPatchState='armed'"));

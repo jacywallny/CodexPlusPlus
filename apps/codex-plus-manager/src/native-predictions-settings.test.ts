@@ -28,21 +28,22 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
   assert.match(app, /codexAppNativePredictions: false,/);
 });
 
-test("backend loads and saves publish only the native predictions policy flags", async () => {
+test("backend loads and saves publish native prediction flags and the selected relay ID", async () => {
   const extract = (fragment: string, name: string) => {
     const body = fragment.match(new RegExp(`^  async function ${name}\\([^]*?^  \\}`, "m"))?.[0];
     assert.ok(body, name);
     return body;
   };
-  const publications: Array<Record<string, boolean>> = [];
+  const publications: Array<Record<string, boolean | string>> = [];
   let response: Record<string, unknown> = {
     enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true,
+    nativePredictionsIndependentRelayId: "test-relay",
     relayProfiles: [{ configContents: "private backend fixture" }],
   };
   const context = vm.createContext({
     window: {
       __CODEX_PLUS_TEST_SERVICE_TIER__: true,
-      __codexPlusNativePredictions: { runtime: { update: (value: Record<string, boolean>) => publications.push({ ...value }) } },
+      __codexPlusNativePredictions: { runtime: { update: (value: Record<string, boolean | string>) => publications.push({ ...value }) } },
     },
     codexPlusBackendSettings: { enhancementsEnabled: true },
     codexPlusBackendSettingsLoaded: false,
@@ -52,10 +53,10 @@ test("backend loads and saves publish only the native predictions policy flags",
   });
   vm.runInContext([extract(serviceTier, "loadBackendSettingsState"), extract(settingsPage, "setBackendSetting")].join("\n"), context);
   assert.equal(await context.loadBackendSettingsState(), true);
-  response = { ...response, codexAppNativePredictions: false };
+  response = { ...response, codexAppNativePredictions: false, nativePredictionsIndependentRelayId: "" };
   await context.setBackendSetting("codexAppNativePredictions", false);
   assert.deepEqual(publications, [
-    { enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true },
-    { enhancementsEnabled: true, codexAppNativePredictions: false, nativePredictionsLocalApiConfigured: true },
+    { enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true, nativePredictionsIndependentRelayId: "test-relay" },
+    { enhancementsEnabled: true, codexAppNativePredictions: false, nativePredictionsLocalApiConfigured: true, nativePredictionsIndependentRelayId: "" },
   ]);
 });

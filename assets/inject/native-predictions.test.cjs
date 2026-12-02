@@ -574,11 +574,72 @@ async function runRealBundleCheck() {
   return { rewriters: prepared.diagnostics.rewriters, modules: prepared.modules.map((item) => path.basename(item.url)), parsed: !!parser };
 }
 
+async function runIndependentPredictionsTests() {
+  const { api, window, sent, samples, respondSample, deliver } = harness({ respond: false });
+  const settings = { ...enabled, nativePredictionsLocalApiConfigured: false, nativePredictionsIndependentRelayId: "forecast-api" };
+  api.runtime.update(settings);
+  api.observePreference(true);
+  const calls = [];
+  let reply;
+  window.__codexSessionDeleteBridge = (route, payload) => {
+    if (route === "/diagnostics/log") return;
+    calls.push(JSON.parse(JSON.stringify({ route, payload })));
+    return new Promise((resolve) => { reply = resolve; });
+  };
+  const official = { requestUserMessagePrediction() { assert.fail("must not invoke official prediction"); } };
+  const completeRead = (turn, provider = "openai") => {
+    const read = sent.findLast((item) => item.request?.method === "thread/read");
+    assert.equal(read.request.params.includeTurns, true);
+    respondSample(read, { result: { thread: { id: "thread-1", modelProvider: provider, turns: [
+      { id: "older-turn", status: "completed", items: [{ type: "agentMessage", text: "older text" }] },
+      { id: turn, status: "completed", items: [
+        { type: "userMessage", content: [{ type: "text", text: "最新问题" }, { type: "localImage", path: "private.png" }] },
+        { type: "agentMessage", phase: "commentary", text: "internal progress" },
+        { type: "commandExecution", aggregatedOutput: "private output" },
+        { type: "agentMessage", phase: "final_answer", text: "最终回复" },
+      ] },
+    ] } } });
+  };
+  assert.equal(api.gate(false, "local", "availability"), true);
+  assert.equal(api.gate(false, "local", "live"), true);
+  assert.equal(api.gate(false, "remote", "live"), false);
+  assert.equal(await api.request(official, target("old-turn", "catch_up")), null);
+  assert.equal(sent.length, 0);
+  const pending = api.request(official, target());
+  const duplicate = api.request(official, target());
+  completeRead("turn-1");
+  await flush();
+  assert.deepEqual(calls, [{ route: "/composer-predictions/generate",
+    payload: { relayId: "forecast-api", user: "最新问题", assistant: "最终回复" } }]);
+  reply({ status: "ok", text: '{"suggestion":"继续验证"}', model: "small" });
+  const prediction = await pending;
+  assert.equal(prediction.text, "继续验证");
+  assert.equal(prediction.sourceTurnId, "turn-1");
+  assert.equal(await duplicate, prediction);
+  assert.equal(await api.request(official, target("turn-1", "catch_up")), prediction);
+  assert.equal(samples().length, 0);
+  const custom = api.request(official, target("custom-turn"));
+  completeRead("custom-turn", "custom");
+  assert.equal(await custom, null);
+  assert.equal(calls.length, 1);
+
+  const stale = api.request(official, target("stale-turn"));
+  completeRead("stale-turn");
+  await flush();
+  deliver({ type: "mcp-notification", method: "turn/started", params: { threadId: "thread-1" } });
+  assert.equal(await stale, null);
+  reply({ status: "ok", text: '{"suggestion":"stale"}' });
+  await flush();
+  assert.equal(await api.request(official, target("stale-turn", "catch_up")), null);
+  assert.equal(calls.length, 2);
+}
+
 async function runNativePredictionsTests() {
   runRewriterTests();
   await runGateTests();
   await runRspackTests();
   await runSamplingTests();
+  await runIndependentPredictionsTests();
   await runPatchedCallSiteTests();
   await runChannelTests();
   const real = await runRealBundleCheck();

@@ -1304,6 +1304,9 @@ pub struct BackendSettings {
     /// 原生输入预测（实验）：自定义 API 的本机对话使用 Codex 自带的灰字预测与 Tab 接受。默认关。
     #[serde(rename = "codexAppNativePredictions", default)]
     pub codex_app_native_predictions: bool,
+    /// 为本机官方对话单独生成灰字的已保存 API 档案。留空使用原有预测路径。
+    #[serde(rename = "composerPredictionRelayId", default)]
+    pub composer_prediction_relay_id: String,
     /// 第三方模型回答完自动折叠过程（#2659）：本地代理给没带阶段标记的助手消息补 `phase`。默认关。
     #[serde(rename = "codexAppThirdPartyReasoningCollapse", default)]
     pub codex_app_third_party_reasoning_collapse: bool,
@@ -1659,6 +1662,7 @@ impl Default for BackendSettings {
             codex_app_native_browser_require_identification: false,
             codex_app_native_fast_unlock: false,
             codex_app_native_predictions: false,
+            composer_prediction_relay_id: String::new(),
             codex_app_third_party_reasoning_collapse: false,
             codex_app_offline_auto_review: false,
             codex_app_statsig_overrides: false,
@@ -3045,6 +3049,9 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "protocolProxyAutoRetry");
     merge_bool_setting(target, source, "gatewayStreamHealthRoutingEnabled");
     merge_bool_setting(target, source, "gatewayTextContinuationEnabled");
+    if let Some(id) = source.get("composerPredictionRelayId").and_then(Value::as_str) {
+        target.insert("composerPredictionRelayId".to_owned(), Value::String(id.trim().to_owned()));
+    }
     if let Some(value) = source.get("gatewayHeaderBackup")
         && serde_json::from_value::<GatewayHeaderBackup>(value.clone()).is_ok()
     {

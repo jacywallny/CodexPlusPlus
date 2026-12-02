@@ -405,6 +405,10 @@ pub async fn handle_bridge_request(
     );
     let result = match path {
         "/settings/get" => settings_value(&ctx, ctx.settings.get_settings().await).await,
+        "/composer-predictions/generate" => match ctx.settings.get_settings().await {
+            Ok(settings) => crate::native_predictions::generate(&settings, &payload).await,
+            Err(error) => Err(error),
+        },
         "/gateway/connection-generation" => match ctx.settings.get_settings().await {
             Ok(settings) => {
                 let active = settings.relay_profiles_enabled
@@ -956,7 +960,7 @@ pub async fn handle_bridge_request(
     };
 
     let response = result.unwrap_or_else(|error| {
-        if matches!(path, "/dictation/transcribe" | "/dictation/cancel") {
+        if matches!(path, "/dictation/transcribe" | "/dictation/cancel" | "/composer-predictions/generate") {
             failed_from_error(&Value::Null, error)
         } else {
             failed_from_error(&payload, error)
@@ -1340,6 +1344,10 @@ fn settings_payload_value(
     settings.dictation = crate::dictation::effective_settings(&settings);
     let native_fast = crate::native_fast::runtime_settings(&settings);
     let native_predictions = crate::native_predictions::runtime_settings(&settings);
+    let prediction_relays = settings.relay_profiles.iter()
+        .filter(|profile| crate::native_predictions::can_predict_with(profile))
+        .map(|profile| json!({ "id": profile.id, "name": profile.name }))
+        .collect::<Vec<_>>();
     let direct_api_uses_native_login = crate::relay_config::active_direct_api_native_login(
         &crate::relay_config::default_codex_home_dir(),
         &settings,
@@ -1416,6 +1424,11 @@ fn settings_payload_value(
             "nativePredictionsLocalApiConfigured".to_string(),
             Value::Bool(native_predictions.native_predictions_local_api_configured),
         );
+        object.insert(
+            "nativePredictionsIndependentRelayId".to_owned(),
+            Value::String(native_predictions.native_predictions_independent_relay_id),
+        );
+        object.insert("nativePredictionRelays".to_owned(), Value::Array(prediction_relays));
     }
     Ok(value)
 }

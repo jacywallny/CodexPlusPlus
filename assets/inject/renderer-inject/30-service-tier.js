@@ -1642,11 +1642,12 @@
         codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
         nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
       });
-      // 原生输入预测只接收自己的开关和本机 API 布尔投影。
+      // 只投影开关和选中的档案 ID，预测凭据由后端解析。
       globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
       });
     } catch (_) {
       return false;

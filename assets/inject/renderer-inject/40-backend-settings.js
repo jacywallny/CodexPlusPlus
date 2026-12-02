@@ -137,6 +137,7 @@
 
   async function setBackendSetting(key, value) {
     const seq = ++codexPlusBackendSettingsSeq;
+    const previousValue = codexPlusBackendSettings[key];
     const previous = typeof codexPlusBackendSettingsSnapshot === "function" ? codexPlusBackendSettingsSnapshot() : null;
     codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
     codexPlusBackendSettingsLoaded = true;
@@ -144,6 +145,9 @@
     refreshCodexPlusBackendToggles();
     try {
       const settings = await postJson("/settings/set", { [key]: value });
+      if (key === "composerPredictionRelayId" && settings?.[key] !== value) {
+        throw new Error("保存灰字预测供应商失败");
+      }
       if (seq === codexPlusBackendSettingsSeq) {
         codexPlusBackendSettings = { ...codexPlusBackendSettings, ...settings };
         globalThis.window?.__codexPlusNativeFastUnlock?.runtime?.update?.({
@@ -155,10 +159,16 @@
           enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
           codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
           nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+          nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
         });
         if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, true);
         if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
       }
+    } catch (error) {
+      if (key === "composerPredictionRelayId" && seq === codexPlusBackendSettingsSeq) {
+        codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: previousValue };
+      }
+      throw error;
     } finally {
       refreshCodexPlusBackendToggles();
     }
@@ -177,6 +187,68 @@
       button.setAttribute("aria-checked", enabled);
     });
     syncCodexPlusSettingsCatalogDescriptions();
+    syncComposerPredictionRelayPicker();
+  }
+
+  function syncComposerPredictionRelayPicker() {
+    const predictionRelay = String(codexPlusBackendSettings.composerPredictionRelayId || "");
+    const predictionRelays = codexPlusBackendSettings.nativePredictionRelays || [];
+    const selected = predictionRelays.find((relay) => relay.id === predictionRelay);
+    document.querySelectorAll("[data-codex-prediction-relay]").forEach((button) => {
+      const label = selected?.name || (predictionRelay ? "档案已不可用" : "官方预测");
+      const value = button.querySelector("span");
+      if (value && value.textContent !== label) value.textContent = label;
+      button.disabled = codexPlusBackendSettings.enhancementsEnabled === false
+        || codexPlusBackendSettings.codexAppNativePredictions !== true;
+      if (button.disabled) closeComposerPredictionRelayPicker(button);
+    });
+  }
+
+  function closeComposerPredictionRelayPicker(button) {
+    button.parentElement?.querySelector("[data-codex-prediction-relay-choices]")?.remove();
+    button.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleComposerPredictionRelayPicker(button) {
+    if (button.getAttribute("aria-expanded") === "true") {
+      closeComposerPredictionRelayPicker(button);
+      return;
+    }
+    const selected = String(codexPlusBackendSettings.composerPredictionRelayId || "");
+    const relays = [{ id: "", name: "官方预测" }, ...(codexPlusBackendSettings.nativePredictionRelays || [])];
+    const menu = document.createElement("div");
+    markCodexPlusExtensionNode(menu, "native-predictions");
+    menu.dataset.codexPredictionRelayChoices = "true";
+    menu.className = "codex-plus-menu-popover codex-plus-extensions-sort-menu";
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "灰字供应商");
+    menu.innerHTML = relays.map(({ id, name }) => `<button type="button" class="codex-plus-menu-item"
+      data-codex-prediction-relay-choice="${escapeHtml(id)}" role="menuitemradio" aria-checked="${id === selected}">
+      <span class="codex-plus-menu-item-label">${escapeHtml(name)}</span>${id === selected ? codexPlusMenuIcons.check : ""}
+      </button>`).join("");
+    button.parentElement.appendChild(menu);
+    button.setAttribute("aria-expanded", "true");
+    (menu.querySelector('[aria-checked="true"]') || menu.firstElementChild)?.focus();
+    menu.addEventListener("keydown", (event) => {
+      const items = [...menu.querySelectorAll("button")];
+      const current = items.indexOf(document.activeElement);
+      if (event.key === "Escape") {
+        closeComposerPredictionRelayPicker(button);
+        button.focus();
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        items[(current + step + items.length) % items.length]?.focus();
+      } else {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    menu.addEventListener("focusout", (event) => {
+      if (!button.parentElement?.contains(event.relatedTarget) && event.relatedTarget) {
+        closeComposerPredictionRelayPicker(button);
+      }
+    });
   }
 
   /** 刷新设置页的开关与菜单。跟着设置走的功能由内置拓展订阅 settings/loaded、settings/changed 自己对齐，这里不点名。 */
@@ -2542,11 +2614,19 @@
                     <div class="codex-plus-row-description">保存目录 <span data-usage-storage-directory></span></div>
                   </div>
                 </div>` : "";
+    const predictionRelay = item.key === "codexAppNativePredictions" ? `
+                <div class="codex-plus-row" data-codex-plus-setting-row="composerPredictionRelayId" data-codex-plus-builtin-param="true">
+                  <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div>
+                  <div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
+                  <div class="codex-plus-extensions-sort">
+                    <button type="button" class="codex-plus-menu-trigger" aria-label="本机官方对话的灰字供应商" aria-haspopup="menu" aria-expanded="false" data-codex-prediction-relay><span>官方预测</span>${codexPlusMenuIcons.chevron}</button>
+                  </div>
+                </div>` : "";
     return `
                 <div class="codex-plus-row" data-codex-plus-setting-row="${escapeHtml(item.key)}"${builtin}${param}>
                   <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(item, rawDescription)}</div><div class="codex-plus-row-description"${descriptionData}>${description}</div>${item.key === "codexAppNativeFastUnlock" ? '<div class="codex-plus-row-description" data-codex-plus-native-fast-status="true" role="status" hidden></div>' : ""}</div>
                   ${control}
-                </div>${storage}`;
+                </div>${predictionRelay}${storage}`;
   }
 
   /**
@@ -2992,6 +3072,27 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
         return;
       }
       const backendToggle = target?.closest("[data-codex-backend-setting]");
+      const predictionChoice = target?.closest("[data-codex-prediction-relay-choice]");
+      if (predictionChoice) {
+        const button = predictionChoice.closest("[data-codex-prediction-relay-choices]")?.parentElement
+          ?.querySelector("[data-codex-prediction-relay]");
+        if (!button || button.disabled) return;
+        const id = predictionChoice.dataset.codexPredictionRelayChoice;
+        closeComposerPredictionRelayPicker(button);
+        button.focus();
+        if (id === (codexPlusBackendSettings.composerPredictionRelayId || "")) return;
+        if (id && !(codexPlusBackendSettings.nativePredictionRelays || []).some((relay) => relay.id === id)) return;
+        void setBackendSetting("composerPredictionRelayId", id)
+          .catch(() => showToast("保存灰字预测供应商失败"));
+        return;
+      }
+      const predictionRelay = target?.closest("[data-codex-prediction-relay]");
+      if (predictionRelay) {
+        if (!predictionRelay.disabled) toggleComposerPredictionRelayPicker(predictionRelay);
+        return;
+      }
+      overlay.querySelectorAll('[data-codex-prediction-relay][aria-expanded="true"]')
+        .forEach(closeComposerPredictionRelayPicker);
       if (backendToggle) {
         const key = backendToggle.getAttribute("data-codex-backend-setting");
         const next = !codexPlusBackendSettings[key];

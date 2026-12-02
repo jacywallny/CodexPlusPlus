@@ -1,7 +1,6 @@
 (() => {
-  // 原生输入预测（实验）：只在本机对话 + 自定义 API 供应商时，让 Codex 自带的灰字预测与 Tab 接受可用。
-  // 补丁只放宽原生预测路径上与该场景相关的门控，采样通过 app-server 的 thread/sample 完成；
-  // ChatGPT 登录、远端 / SSH / 云端对话全部回到原生实现。
+  // 原生输入预测（实验）：本机自定义 API 对话使用 thread/sample；
+  // 本机官方对话可选择独立 API。两者都沿用 Codex 的灰字与 Tab 采纳交互。
   const root = typeof window === "object" ? window : {};
   const id = "[A-Za-z_$][\\w$]*";
   const featureGate = "`4290031608`";
@@ -34,13 +33,23 @@
 
   const runtime = {
     update(settings) {
+      const previousRelayId = state.settings?.nativePredictionsIndependentRelayId || "";
       state.settings = settings && typeof settings === "object" ? {
         enhancementsEnabled: settings.enhancementsEnabled === true,
         codexAppNativePredictions: settings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: settings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsIndependentRelayId: typeof settings.nativePredictionsIndependentRelayId === "string"
+          ? settings.nativePredictionsIndependentRelayId : "",
       } : null;
       const status = runtime.status();
       if (!status.enabled) cancelAll("disabled");
+      if (previousRelayId !== status.independentRelayId) {
+        for (const [key, entry] of state.samples) {
+          if (!entry.independent) continue;
+          cancelEntry(entry, "relay-changed");
+          state.samples.delete(key);
+        }
+      }
       return status;
     },
     status() {
@@ -52,13 +61,15 @@
         enhancementsEnabled,
         optedIn,
         localApiConfigured: settings?.nativePredictionsLocalApiConfigured === true,
+        independentRelayId: settings?.nativePredictionsIndependentRelayId || "",
         unsupported: state.unsupported === true,
       };
     },
-    // 只有本机执行端 + 后端确认当前生效配置是自定义 API 时才放宽；远端主机一律不放宽。
+    // 只有后端确认本机自定义 API 或独立预测档案时才放宽门控。
     relax(hostId) {
       const status = runtime.status();
-      return hostId === "local" && status.enabled && status.localApiConfigured && !status.unsupported;
+      return hostId === "local" && status.enabled
+        && (!!status.independentRelayId || (status.localApiConfigured && !status.unsupported));
     },
   };
 
@@ -344,7 +355,15 @@
   }
 
   function observePreference(value) {
-    if (typeof value === "boolean") state.preference = value;
+    if (typeof value === "boolean") {
+      const wasEnabled = state.preference === true;
+      state.preference = value;
+      if (wasEnabled && !value) {
+        for (const entry of state.samples.values()) {
+          if (entry.independent) cancelEntry(entry, "preference");
+        }
+      }
+    }
     return value;
   }
 
@@ -509,6 +528,11 @@
     // 先结束本地请求（迟到回包从此被丢弃），再清理主进程里仍在排队的请求，
     // 最后用原始请求 ID 调用 thread/sample/cancel 停掉已经开始的采样。
     settle(entry, null);
+    if (entry.independent) {
+      // 后端请求有短超时；丢弃过时的结果，不发送 thread/sample/cancel。
+      diagnostic("independent_prediction_discarded", { reason });
+      return;
+    }
     send({ type: "mcp-request-abandon", hostId: "local", requestId: entry.requestId });
     const cancelId = nextId("thread/sample/cancel");
     let timer = null;
@@ -534,14 +558,13 @@
     }
   }
 
-  function startSample(target, details) {
-    ensureListener();
-    const requestId = nextId("thread/sample");
+  function sampleEntry(target, requestId, independent = false) {
     const entry = {
-      key: `${target.threadId}\u0000${target.latestTurnId}`,
+      key: sampleKey(target),
       threadId: target.threadId,
       turnId: target.latestTurnId,
       requestId,
+      independent,
       done: false,
       waiters: 0,
       timer: null,
@@ -549,6 +572,13 @@
       promise: null,
     };
     entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
+    return entry;
+  }
+
+  function startSample(target, details) {
+    ensureListener();
+    const requestId = nextId("thread/sample");
+    const entry = sampleEntry(target, requestId);
     const requestedAt = new Date().toISOString();
     const started = Date.now();
     state.pending.set(requestId, (message) => {
@@ -571,20 +601,8 @@
         return;
       }
       settle(entry, {
-        requestedAt,
-        hostKind: "local",
-        text: parsed.suggestion,
+        ...predictionResult(target, entry, parsed.suggestion, details?.model, requestedAt, started),
         responseId: typeof result.responseId === "string" && result.responseId ? result.responseId : requestId,
-        generationTrigger: target.generationTrigger,
-        sourceThreadId: target.threadId,
-        sourceTurnId: target.latestTurnId,
-        model: details?.model ?? null,
-        reasoningEffort: null,
-        serviceTier: null,
-        parentReasoningEffort: null,
-        configuredReasoningEffort: null,
-        promptVersion,
-        totalDurationMs: Date.now() - started,
         inputTokens: numberOrUndefined(result.inputTokens),
         cachedInputTokens: numberOrUndefined(result.cachedInputTokens),
       });
@@ -617,6 +635,74 @@
     return entry;
   }
 
+  function predictionResult(target, entry, suggestion, model, requestedAt, started) {
+    return {
+      requestedAt,
+      hostKind: "local",
+      text: suggestion,
+      responseId: entry.requestId,
+      generationTrigger: target.generationTrigger,
+      sourceThreadId: target.threadId,
+      sourceTurnId: target.latestTurnId,
+      model: model ?? null,
+      reasoningEffort: null,
+      serviceTier: null,
+      parentReasoningEffort: null,
+      configuredReasoningEffort: null,
+      promptVersion: entry.independent ? "codex-plus-independent-predictions-v1" : promptVersion,
+      totalDurationMs: Date.now() - started,
+    };
+  }
+
+  function completedTurnText(thread, target) {
+    const turn = thread?.turns?.at(-1);
+    if (thread?.id !== target.threadId || thread.modelProvider !== "openai"
+      || turn?.id !== target.latestTurnId || turn.status !== "completed" || !Array.isArray(turn.items)) return null;
+    const userIndex = turn.items.findLastIndex((item) => item?.type === "userMessage");
+    if (userIndex < 0) return null;
+    const content = turn.items[userIndex].content;
+    if (!Array.isArray(content)) return null;
+    const user = content.filter((item) => item?.type === "text" && typeof item.text === "string")
+      .map((item) => item.text).join("\n").trim().slice(0, 2000);
+    const messages = turn.items.slice(userIndex + 1).filter((item) => item?.type === "agentMessage");
+    const final = messages.findLast((item) => item.phase === "final_answer")
+      ?? (messages.every((item) => item.phase == null) ? messages.at(-1) : null);
+    const assistant = typeof final?.text === "string" ? final.text.trim().slice(-4000) : "";
+    return user && assistant ? { user, assistant } : null;
+  }
+
+  function startIndependentSample(target, relayId, isCurrent) {
+    const entry = sampleEntry(target, nextId("independent-prediction"), true);
+    const started = Date.now();
+    const requestedAt = new Date(started).toISOString();
+    void (async () => {
+      try {
+        const message = await request("thread/read", { threadId: target.threadId, includeTurns: true });
+        const context = completedTurnText(message?.result?.thread, target);
+        const status = runtime.status();
+        const bridge = root.__codexSessionDeleteBridge;
+        if (!context || entry.done || !status.enabled || status.independentRelayId !== relayId
+          || (isCurrent && !isCurrent()) || typeof bridge !== "function") return;
+        diagnostic("independent_prediction_started");
+        const result = await bridge("/composer-predictions/generate", { relayId, ...context });
+        if (entry.done || state.preference !== true || runtime.status().independentRelayId !== relayId
+          || (isCurrent && !isCurrent())) return;
+        const parsed = result?.status === "ok" ? parseSuggestion(result.text) : { ok: false };
+        if (parsed.ok) {
+          settle(entry, predictionResult(target, entry, parsed.suggestion, result.model, requestedAt, started));
+          diagnostic("independent_prediction_completed", { suggested: parsed.suggestion != null });
+        } else {
+          diagnostic("independent_prediction_failed");
+        }
+      } catch {
+        diagnostic("independent_prediction_failed");
+      } finally {
+        settle(entry, null);
+      }
+    })();
+    return entry;
+  }
+
   function attach(entry, signal) {
     entry.waiters += 1;
     if (!signal || typeof signal.addEventListener !== "function") return entry.promise;
@@ -637,8 +723,12 @@
     return entry.promise;
   }
 
-  function sample(target, signal, details) {
-    const key = `${target.threadId}\u0000${target.latestTurnId}`;
+  function sampleKey(target) {
+    return `${target.threadId}\u0000${target.latestTurnId}`;
+  }
+
+  function sample(target, signal, start) {
+    const key = sampleKey(target);
     let entry = state.samples.get(key);
     if (!entry) {
       // 同一对话只保留最新回合；旧回合仍在进行的采样直接取消。
@@ -647,7 +737,7 @@
         if (!other.done) cancelEntry(other, "superseded");
         state.samples.delete(otherKey);
       }
-      entry = startSample(target, details);
+      entry = start();
       state.samples.set(key, entry);
       while (state.samples.size > maxCachedSamples) {
         const [oldestKey, oldest] = state.samples.entries().next().value;
@@ -675,7 +765,20 @@
     if (!status.enabled) return service ? undefined : Promise.resolve(null);
     if (!target || typeof target !== "object") return undefined;
     const officialAllowed = state.officialGate === true && typeof service?.requestUserMessagePrediction === "function";
-    // 远端 / SSH / 云端对话：原生门控通过时原样走官方，否则保持“无预测”的原状。
+    const relayId = status.independentRelayId;
+    if (target.hostId === "local" && relayId) {
+      if (state.preference !== true || signal?.aborted || (isCurrent && !isCurrent())) return Promise.resolve(null);
+      if (typeof target.threadId !== "string" || !target.threadId
+        || typeof target.latestTurnId !== "string" || !target.latestTurnId) return Promise.resolve(null);
+      if (target.generationTrigger === "catch_up") {
+        // 切回历史对话只复用已发起的预测，避免读取旧回合时自动向供应商发送其文字。
+        const entry = state.samples.get(sampleKey(target));
+        return entry?.independent ? attach(entry, signal) : Promise.resolve(null);
+      }
+      if (target.generationTrigger !== "live") return Promise.resolve(null);
+      return sample(target, signal, () => startIndependentSample(target, relayId, isCurrent));
+    }
+    // 远端 / SSH / 云端对话保持原有行为。
     if (target.hostId !== "local" || !status.localApiConfigured || status.unsupported) {
       return officialAllowed ? undefined : Promise.resolve(null);
     }
@@ -690,7 +793,7 @@
       }
       if (typeof isCurrent === "function" && !isCurrent()) return null;
       if (typeof target.threadId !== "string" || typeof target.latestTurnId !== "string" || !target.latestTurnId) return null;
-      return sample(target, signal, details);
+      return sample(target, signal, () => startSample(target, details));
     })();
   }
 
