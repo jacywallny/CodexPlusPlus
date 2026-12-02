@@ -1302,7 +1302,8 @@ return (loaded) => { codexPlusBackendSettingsLoaded = loaded; renderCodexPlusMen
     const refresh = new Function("document", "codexPlusBackendSettings", "syncStepwisePanel", "runScanStep", "syncCodexPlusTypingEffects", "renderCodexPlusMenu", "scan", "syncCodexPlusSettingsCatalogDescriptions",
       `${renderer.slice(start, end)}\nreturn refreshCodexPlusBackendToggles;`,
     )(
-      { querySelectorAll: () => [button] }, settings, () => {}, () => {}, () => {},
+      { querySelectorAll: (selector: string) => selector.includes("[data-codex-backend-setting]") ? [button] : [] },
+      settings, () => {}, () => {}, () => {},
       () => { menuRefreshes += 1; }, () => {}, () => {},
     ) as () => void;
     refresh();
