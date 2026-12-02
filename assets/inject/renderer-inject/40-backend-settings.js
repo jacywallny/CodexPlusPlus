@@ -2616,8 +2616,7 @@
                 </div>` : "";
     const predictionRelay = item.key === "codexAppNativePredictions" ? `
                 <div class="codex-plus-row" data-codex-plus-setting-row="composerPredictionRelayId" data-codex-plus-builtin-param="true">
-                  <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div>
-                  <div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
+                  <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div><div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
                   <div class="codex-plus-extensions-sort">
                     <button type="button" class="codex-plus-menu-trigger" aria-label="本机官方对话的灰字供应商" aria-haspopup="menu" aria-expanded="false" data-codex-prediction-relay><span>官方预测</span>${codexPlusMenuIcons.chevron}</button>
                   </div>

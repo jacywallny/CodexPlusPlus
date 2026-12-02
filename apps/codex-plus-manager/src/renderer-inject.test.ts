@@ -751,6 +751,7 @@ async function settingsCatalogRuntime(
   const runtime = new Function(
     "postJson", "sendCodexPlusDiagnostic", "codexPlusIsWindowsPlatform", "codexPlusIsMacPlatform", "codexPlusBackendSettings",
     `${slice("  const codexPlusBackendSettingMap = {", "  const codexPlusBackendMappedSettings")}
+${slice("  const codexPlusMenuIcons = {", "  function renderCodexPlusExtensionsSort")}
 ${slice("  function escapeHtml(value) {", "\n  }\n")}
   }
   const capacityAutoRetryIntervalCeilingSeconds = 600;
@@ -3753,7 +3754,9 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const sections = parseSettingsSections(html);
     // #686：「上下文感知建议」直接读写 Codex 自己的设置，不在清单里，单独校验。
     const ambientKey = "codexAppAmbientSuggestions";
-    const rows = sections.flatMap((section) => section.rows.filter((row) => row.key && row.key !== ambientKey));
+    const relayKey = "composerPredictionRelayId";
+    const rows = sections.flatMap((section) => section.rows.filter((row) =>
+      row.key && row.key !== ambientKey && row.key !== relayKey));
     const expected = catalog.groups.flatMap((group) => groupOrder(catalog, group.id, visibleOn("macos")));
     assert.deepEqual(rows.map((row) => row.key), expected.map((item) => item.key));
     // 子选项缩进挂在所属内置拓展下面；内置拓展行带 id。
@@ -3773,6 +3776,11 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     }
     assert.match(html, /data-codex-plus-builtin="dream-skin">[\s\S]*?data-codex-plus-setting="dreamSkinEnabled"/);
     const ambientSection = sections.find((section) => section.rows.some((row) => row.key === ambientKey));
+    const inputRows = sections.find((section) => section.rows.some((row) => row.key === "codexAppNativePredictions"))!.rows;
+    const relayRow = inputRows[inputRows.findIndex((row) => row.key === "codexAppNativePredictions") + 1];
+    assert.equal(relayRow.key, relayKey);
+    assert.match(relayRow.control, /aria-haspopup="menu"[\s\S]*data-codex-prediction-relay/);
+    assert.match(relayRow.description, /该供应商[\s\S]*API 额度/);
     assert.equal(ambientSection?.title, catalog.groups.find((group) => group.id === "stepwise")!.title, "上下文感知建议应在 stepwise 组");
     const ambientRow = ambientSection!.rows.find((row) => row.key === ambientKey)!;
     assert.match(ambientRow.title, /Context-aware suggestions/);
