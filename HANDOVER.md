@@ -5,7 +5,8 @@
 ### v2.9.9.6 所有本机模型显示 Fast
 
 - 2026-12-02（Asia/Shanghai），在个人仓库 v2.9.9.5 基线上复用「原生 Fast 强制解锁」开关。Codex++ 管理的模型目录在生成及启动时补齐 Fast，关闭后恢复原始档位。首版界面补丁赶不上启动查询，已改为目录写入。NaNLab 订阅直测 6.1 Sol 和 6.2 Sol 的 `priority` 请求完成后均报告 `default`。网关继续用原始能力数据选路。
-- 发布范围为个人仓库 Windows x64。候选代码位于 `D:/codex_cli/tmp/codexplus-all-fast-20261202`，分支 `fix/force-fast-all-models`。
+- 个人仓库 [v2.9.9.6 Windows x64](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.6) 已公开发布并标记为 Latest。标签指向 `2b6c1441`，[Windows 全量验证 46866858738](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46866858738) 与 [发布 46870741073](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46870741073) 均成功。公开附件均通过 SHA-256 核验，便携包 EXE 与实测 EXE 一致。安装包 SHA-256 为 `77f367e2090b6699f6d4324d27e1b0bb567ec39c792e5ab7f63023fdc6734352`。
+- 使用已发布的 EXE 启动隔离桌面，确认 GPT‑6.2 Sol 显示原生闪电，三条测试模型目录均有 Fast。截图与结果在 `D:/codex_cli/tmp/codexplus-all-fast-20261202/target/fast-desktop-5Taveo`。此项实测仅验证客户端显示，正式运行实例未升级。
 
 ### Codex 直连列表精简
 
