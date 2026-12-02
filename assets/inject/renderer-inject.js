@@ -23857,8 +23857,11 @@ ${key} = ${value}`]);
   }
 
   function codexPlusForceModelFastEnabled() {
-    return codexPlusBackendSettingsLoaded && codexPlusBackendSettings.enhancementsEnabled === true
-      && codexPlusBackendSettings.codexAppNativeFastUnlock === true;
+    if (codexPlusBackendSettingsLoaded) {
+      return codexPlusBackendSettings.enhancementsEnabled === true
+        && codexPlusBackendSettings.codexAppNativeFastUnlock === true;
+    }
+    return window.__codexPlusNativeFastUnlock?.runtime?.status?.()?.enabled === true;
   }
 
   // 仅补 Codex 菜单描述，供应商能力仍由网关使用其原始目录判断。
@@ -24711,8 +24714,8 @@ ${key} = ${value}`]);
 
   function patchAppServerModelMessages() {
     if (window.__codexPlusModelCatalogRuntime !== codexModelCatalogRuntime) return;
-    if (window.__codexPlusModelMessagePatchInstalled === "5") return;
-    window.__codexPlusModelMessagePatchInstalled = "5";
+    if (window.__codexPlusModelMessagePatchInstalled === "4") return;
+    window.__codexPlusModelMessagePatchInstalled = "4";
     window.addEventListener("codex-message-from-view", (event) => {
       try {
         const detail = event?.detail;
@@ -25632,7 +25635,7 @@ ${key} = ${value}`]);
     }
     void installDictationSupportPatch();
     if (codexPlusModelUnlockEnabled()) installModelJsonResponsePatch();
-    patchAppServerModelMessages();
+    if (codexPlusModelUnlockEnabled() || codexPlusForceModelFastEnabled()) patchAppServerModelMessages();
   }
 
   function runCodexModelWhitelistRefreshPass() {

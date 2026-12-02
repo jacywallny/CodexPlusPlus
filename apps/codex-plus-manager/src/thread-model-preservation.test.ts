@@ -327,6 +327,7 @@ describe("nullable restoration through existing upstream wrappers", () => {
             codexManagedSessionConnection: () => null, refreshCodexThreadModelBeforeTurn: async () => null,
             sendCodexManagedSessionTurn: async () => null, noteCodexManagedSessionStart() {},
             codexThreadModelRequestState: () => ({}), codexPlusModelUnlockEnabled: () => false,
+            codexPlusForceModelFastEnabled: () => false,
             codexPluginMarketplacePatchEnabled: () => false, codexPlusSettings: () => ({}), setTimeout, clearTimeout,
           });
           vm.runInContext(override + instance + prototype, context);
@@ -388,7 +389,7 @@ describe("nullable restoration through existing upstream wrappers", () => {
       const context = vm.createContext({
         client, window: { __codexPlusAppServerClientClass: Client },
         codexPlusBackendSettingsLoaded: true, codexPlusBackendSettings: { providerSyncEnabled: true },
-        codexPlusSettings: () => ({}), codexPlusModelUnlockEnabled: () => false,
+        codexPlusSettings: () => ({}), codexPlusModelUnlockEnabled: () => false, codexPlusForceModelFastEnabled: () => false,
         codexPluginMarketplacePatchEnabled: () => false, codexRemoteSessionProviderPatchEnabled: () => false,
         registerNativeHostClient() {}, codexPlusPluginNativeInterceptClient: () => null,
         appServerModelRequestMethod: (method: string) => method,
@@ -456,7 +457,8 @@ describe("legacy provider sync cold installation", () => {
       } },
       clearTimeout: (id: number) => timers.delete(id),
       codexAppServerModelRequestPatchVersion: requestPatchVersion,
-      codexPlusModelUnlockEnabled: () => false, codexPluginMarketplacePatchEnabled: () => false,
+      codexPlusModelUnlockEnabled: () => false, codexPlusForceModelFastEnabled: () => false,
+      codexPluginMarketplacePatchEnabled: () => false,
       codexPerModelContextEnabled: () => false,
       codexPlusSettings: () => ({}), installCodexThreadGoalForwarding() {}, installDictationSupportPatch() {},
       installModelJsonResponsePatch: () => assert.fail("provider sync must not unlock models"),
