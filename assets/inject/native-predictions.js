@@ -7,6 +7,7 @@
   const handle = "window.__codexPlusNativePredictions";
   const promptVersion = "codex-plus-native-predictions-v1";
   const sampleDeadlineMs = 45_000;
+  const independentDeadlineMs = 18_000;
   const providerTtlMs = 5 * 60_000;
   const maxCachedSamples = 32;
   const maxSuggestionLength = 600;
@@ -654,10 +655,8 @@
     };
   }
 
-  function completedTurnText(thread, target) {
-    const turn = thread?.turns?.at(-1);
-    if (thread?.id !== target.threadId || thread.modelProvider !== "openai"
-      || turn?.id !== target.latestTurnId || turn.status !== "completed" || !Array.isArray(turn.items)) return null;
+  function completedTurnText(turn, target) {
+    if (turn?.id !== target.latestTurnId || turn.status !== "completed" || !Array.isArray(turn.items)) return null;
     const userIndex = turn.items.findLastIndex((item) => item?.type === "userMessage");
     if (userIndex < 0) return null;
     const content = turn.items[userIndex].content;
@@ -666,7 +665,7 @@
       .map((item) => item.text).join("\n").trim().slice(0, 2000);
     const messages = turn.items.slice(userIndex + 1).filter((item) => item?.type === "agentMessage");
     const final = messages.findLast((item) => item.phase === "final_answer")
-      ?? (messages.every((item) => item.phase == null) ? messages.at(-1) : null);
+      ?? (messages.length === 1 && messages[0].phase == null ? messages[0] : null);
     const assistant = typeof final?.text === "string" ? final.text.trim().slice(-4000) : "";
     return user && assistant ? { user, assistant } : null;
   }
@@ -675,10 +674,17 @@
     const entry = sampleEntry(target, nextId("independent-prediction"), true);
     const started = Date.now();
     const requestedAt = new Date(started).toISOString();
+    entry.timer = root.setTimeout?.(() => cancelEntry(entry, "deadline"), independentDeadlineMs) ?? null;
     void (async () => {
       try {
-        const message = await request("thread/read", { threadId: target.threadId, includeTurns: true });
-        const context = completedTurnText(message?.result?.thread, target);
+        const threadId = target.threadId;
+        const [metadata, turns] = await Promise.all([
+          request("thread/read", { threadId, includeTurns: false }, { timeoutMs: 4_000 }),
+          request("thread/turns/list", { threadId, limit: 1, itemsView: "full" }, { timeoutMs: 4_000 }),
+        ]);
+        const thread = metadata?.result?.thread;
+        if (thread?.id !== threadId || thread.modelProvider !== "openai") return;
+        const context = completedTurnText(turns?.result?.data?.[0], target);
         const status = runtime.status();
         const bridge = root.__codexSessionDeleteBridge;
         if (!context || entry.done || !status.enabled || status.independentRelayId !== relayId

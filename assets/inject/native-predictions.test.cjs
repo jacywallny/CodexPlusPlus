@@ -589,16 +589,18 @@ async function runIndependentPredictionsTests() {
   const official = { requestUserMessagePrediction() { assert.fail("must not invoke official prediction"); } };
   const completeRead = (turn, provider = "openai") => {
     const read = sent.findLast((item) => item.request?.method === "thread/read");
-    assert.equal(read.request.params.includeTurns, true);
-    respondSample(read, { result: { thread: { id: "thread-1", modelProvider: provider, turns: [
-      { id: "older-turn", status: "completed", items: [{ type: "agentMessage", text: "older text" }] },
+    const list = sent.findLast((item) => item.request?.method === "thread/turns/list");
+    assert.equal(read.request.params.includeTurns, false);
+    assert.deepEqual(list.request.params, { threadId: "thread-1", limit: 1, itemsView: "full" });
+    respondSample(read, { result: { thread: { id: "thread-1", modelProvider: provider } } });
+    respondSample(list, { result: { data: [
       { id: turn, status: "completed", items: [
         { type: "userMessage", content: [{ type: "text", text: "最新问题" }, { type: "localImage", path: "private.png" }] },
         { type: "agentMessage", phase: "commentary", text: "internal progress" },
         { type: "commandExecution", aggregatedOutput: "private output" },
         { type: "agentMessage", phase: "final_answer", text: "最终回复" },
       ] },
-    ] } } });
+    ] } });
   };
   assert.equal(api.gate(false, "local", "availability"), true);
   assert.equal(api.gate(false, "local", "live"), true);
