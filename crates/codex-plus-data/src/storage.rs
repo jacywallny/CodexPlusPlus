@@ -1374,6 +1374,7 @@ fn restore_backups(
         detect_restore_conflicts(&db, tables)?;
         detect_file_restore_conflicts(
             tables,
+            codex_home,
             backup_store,
             backup["token"].as_str().unwrap_or(""),
         )?;
@@ -1814,6 +1815,7 @@ fn restore_conflict_key_columns<'a>(table: &str, row: &'a Map<String, Value>) ->
 
 fn detect_file_restore_conflicts(
     tables: &Map<String, Value>,
+    codex_home: Option<&Path>,
     backup_store: &BackupStore,
     token: &str,
 ) -> anyhow::Result<()> {
@@ -1823,7 +1825,9 @@ fn detect_file_restore_conflicts(
     let allowed_paths = allowed_backup_file_paths(tables);
     for file in files {
         if let Some(path) = file.get("path").and_then(Value::as_str) {
-            if !allowed_paths.contains(path) {
+            if !allowed_paths.contains(path)
+                && !verified_continuation_restore(tables, codex_home, backup_store, token, file, Path::new(path))
+            {
                 anyhow::bail!("unexpected backup file path: {path}");
             }
             if Path::new(path).exists() {
@@ -1833,6 +1837,41 @@ fn detect_file_restore_conflicts(
         }
     }
     Ok(())
+}
+
+fn verified_continuation_restore(
+    tables: &Map<String, Value>,
+    codex_home: Option<&Path>,
+    backup_store: &BackupStore,
+    token: &str,
+    entry: &Value,
+    path: &Path,
+) -> bool {
+    let Some(home) = codex_home else { return false };
+    if !path.is_absolute() || !is_rollout_file_name(path) {
+        return false;
+    }
+    let Some(parent) = path.parent().and_then(|path| fs::canonicalize(path).ok()) else {
+        return false;
+    };
+    if !["sessions", "archived_sessions"].iter().any(|folder| {
+        fs::canonicalize(home.join(folder)).is_ok_and(|root| parent.starts_with(root))
+    }) {
+        return false;
+    }
+    // 历史段未登记在 SQLite。用备份内容的逻辑对话 ID 核对归属，禁止仅凭备份清单放宽路径限制。
+    let Some((Some(logical_id), _)) = backup_store
+        .open_file_backup_blob(token, entry)
+        .ok()
+        .and_then(|blob| read_rollout_meta_ids_from(blob, path))
+    else {
+        return false;
+    };
+    tables.get("threads").and_then(Value::as_array).is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row.get("id").and_then(Value::as_str).and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(logical_id)
+        })
+    })
 }
 
 fn allowed_backup_file_paths(tables: &Map<String, Value>) -> HashSet<String> {
@@ -2100,6 +2139,11 @@ fn rollout_uuid_from_path(path: &Path) -> Option<uuid::Uuid> {
     uuid::Uuid::parse_str(stem.get(stem.len().saturating_sub(36)..)?).ok()
 }
 
+fn is_rollout_file_name(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("rollout-"))
+        && rollout_uuid_from_path(path).is_some()
+}
+
 fn collect_rollout_files(
     dir: &Path,
     root: &Path,
@@ -2122,10 +2166,7 @@ fn collect_rollout_files(
         };
         if file_type.is_dir() {
             collect_rollout_files(&path, root, seen, out);
-        } else if file_type.is_file()
-            && entry.file_name().to_str().is_some_and(|name| name.starts_with("rollout-"))
-            && rollout_uuid_from_path(&path).is_some()
-        {
+        } else if file_type.is_file() && is_rollout_file_name(&path) {
             if let Ok(key) = fs::canonicalize(&path)
                 && key.starts_with(root)
                 && seen.insert(key)
@@ -2138,8 +2179,11 @@ fn collect_rollout_files(
 
 /// 只读 rollout（`.jsonl` 或 `.jsonl.zst`）首行 `session_meta`，提取 `(payload.id, payload.history_base.thread_id)`。
 fn read_rollout_meta_ids(path: &Path) -> Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)> {
+    read_rollout_meta_ids_from(File::open(path).ok()?, path)
+}
+
+fn read_rollout_meta_ids_from(file: File, path: &Path) -> Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)> {
     const MAX_META_LINE_BYTES: u64 = 1024 * 1024;
-    let file = File::open(path).ok()?;
     let is_zst = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2508,13 +2552,11 @@ mod history_base_delete_guard_tests {
         let mid_seg = "00000000-0000-4000-8000-000000000e03";
         let leaf_seg = "00000000-0000-4000-8000-000000000e04";
         let base_path = sessions.join(format!("rollout-2026-12-03T09-00-00-{base_seg}.jsonl"));
-        let mid_path = sessions.join(format!("rollout-2026-12-03T09-30-00-{mid_seg}.jsonl"));
+        let mid_path = sessions.join(format!("rollout-2026-12-03T09-30-00-{mid_seg}.jsonl.zst"));
         let leaf_path = sessions.join(format!("rollout-2026-12-03T10-00-00-{leaf_seg}.jsonl"));
         write_meta(&base_path, json!({"id": logical}));
-        write_meta(
-            &mid_path,
-            json!({"id": logical, "history_base": {"thread_id": logical}}),
-        );
+        let mid_meta = json!({"type": "session_meta", "payload": {"id": logical, "history_base": {"thread_id": logical}}});
+        fs::write(&mid_path, zstd::stream::encode_all(format!("{mid_meta}\n").as_bytes(), 1).unwrap()).unwrap();
         write_meta(
             &leaf_path,
             json!({"id": logical, "history_base": {"thread_id": mid_seg}}),
@@ -2526,11 +2568,8 @@ mod history_base_delete_guard_tests {
         .unwrap();
         drop(db);
 
-        let adapter = SQLiteStorageAdapter::new(
-            &db_path,
-            BackupStore::new(temp.path().join("backups")),
-        )
-        .with_codex_home(home);
+        let backups = BackupStore::new(temp.path().join("backups"));
+        let adapter = SQLiteStorageAdapter::new(&db_path, backups.clone()).with_codex_home(home);
 
         let paths = [&base_path, &mid_path, &leaf_path];
         let contents = paths.map(|path| fs::read(path).unwrap());
@@ -2548,7 +2587,23 @@ mod history_base_delete_guard_tests {
             .unwrap();
         assert_eq!(count, 0);
 
-        let restored = adapter.undo(result.undo_token.as_deref().unwrap());
+        let token = result.undo_token.as_deref().unwrap();
+        let manifest_path = backups.path_for(token);
+        let original_manifest = fs::read(&manifest_path).unwrap();
+        let mut forged: Value = serde_json::from_slice(&original_manifest).unwrap();
+        let base_entry = forged["tables"]["__files"].as_array_mut().unwrap().iter_mut().find(|entry| {
+            entry["path"].as_str() == base_path.to_str()
+        }).unwrap();
+        let outside = temp.path().join(base_path.file_name().unwrap());
+        base_entry["path"] = json!(outside);
+        fs::write(&manifest_path, forged.to_string()).unwrap();
+        let rejected = adapter.undo(token);
+        assert_eq!(rejected.status, DeleteStatus::Failed);
+        assert!(rejected.message.contains("unexpected backup file path"), "{}", rejected.message);
+        assert!(!outside.exists() && paths.iter().all(|path| !path.exists()));
+        fs::write(manifest_path, original_manifest).unwrap();
+
+        let restored = adapter.undo(token);
         assert_eq!(restored.status, DeleteStatus::Undone, "{}", restored.message);
         assert_eq!(paths.map(|path| fs::read(path).unwrap()), contents);
         let indexed_path: String = db
