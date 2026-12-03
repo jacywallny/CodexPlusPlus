@@ -3100,7 +3100,11 @@ pub fn copy_grok_profile(
     Ok(relay)
 }
 
-/// 可以从 Codex 复制过来的供应商：去掉聚合供应商和官方登录账号。
+fn codex_relay_points_to_gateway(relay: &RelayProfile) -> bool {
+    relay.id == CODEX_GATEWAY_RELAY_ID || relay.base_url.contains("/gw/")
+}
+
+/// 可以从 Codex 复制过来的供应商：去掉聚合供应商、官方登录账号和网关本身。
 ///
 /// 官方登录的 refresh token 每用一次就换新的，刷新结果只写回 Codex 自己那一条；
 /// 复制一份会让两边互相把对方的登录刷失效，所以网关里的订阅账号要单独登录。
@@ -3111,6 +3115,7 @@ pub fn codex_importable(settings: &BackendSettings) -> Vec<&RelayProfile> {
         .filter(|relay| {
             relay.relay_mode != RelayMode::Aggregate
                 && !crate::official_login::member_uses_official_login_transport(relay)
+                && !codex_relay_points_to_gateway(relay)
         })
         .collect()
 }
@@ -3385,7 +3390,7 @@ pub fn copy_codex_provider(
             relay.name
         );
     }
-    if relay.base_url.contains("/gw/") {
+    if codex_relay_points_to_gateway(relay) {
         bail!("「{}」指向网关本身，不能导入", relay.name);
     }
     Ok(relay.clone())

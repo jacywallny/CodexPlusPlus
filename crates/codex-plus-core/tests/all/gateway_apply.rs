@@ -1,7 +1,8 @@
 //! 网关模式开启 / 关闭对 Agent 配置文件的改写与恢复，以及网关自己的供应商池、路由组。
 
 use codex_plus_core::gateway::apply::{
-    ApplyContext, GroupInput, ProviderInput, codex_gateway_profile_on, codex_importable,
+    ApplyContext, CODEX_GATEWAY_RELAY_ID, GroupInput, ProviderInput, codex_gateway_profile_on,
+    codex_importable,
     copy_claude_provider, copy_codex_provider, create_provider, delete_group, delete_provider,
     disable_binding, enable_binding, note_claude_switched, note_codex_switched, provider_reasoning,
     reapply_if_port_changed, refresh_enabled, reorder_providers, reset_model_selections, save_group,
@@ -3180,7 +3181,7 @@ fn imports_copy_data_and_leave_the_direct_mode_untouched() {
     assert_eq!(relay.anthropic_auth_header, "authorization");
     assert_eq!(relay.model_list, "kimi-k2.5\nkimi-k2.5-mini");
 
-    // Codex 供应商：普通 API 供应商原样复制；官方登录账号和聚合供应商不能复制。
+    // 普通 API 供应商原样复制，聚合供应商和指向网关的档案排除在候选之外。
     let mut settings = BackendSettings::default();
     settings.relay_profiles = vec![
         RelayProfile {
@@ -3197,11 +3198,28 @@ fn imports_copy_data_and_leave_the_direct_mode_untouched() {
             relay_mode: RelayMode::Aggregate,
             ..RelayProfile::default()
         },
+        RelayProfile {
+            id: CODEX_GATEWAY_RELAY_ID.into(),
+            name: "Codex++ 网关".into(),
+            relay_mode: RelayMode::PureApi,
+            ..RelayProfile::default()
+        },
+        RelayProfile {
+            id: "gateway-alias".into(),
+            name: "网关别名".into(),
+            relay_mode: RelayMode::PureApi,
+            base_url: "http://127.0.0.1:57321/gw/codex/v1".into(),
+            ..RelayProfile::default()
+        },
     ];
     let before = settings.clone();
     let copied = copy_codex_provider(&settings, "api").unwrap();
     assert_eq!(copied.api_key, "sk-api");
     assert!(copy_codex_provider(&settings, "agg").is_err());
+    for id in [CODEX_GATEWAY_RELAY_ID, "gateway-alias"] {
+        let error = copy_codex_provider(&settings, id).unwrap_err();
+        assert!(error.to_string().contains("指向网关本身，不能导入"));
+    }
     assert_eq!(
         codex_importable(&settings)
             .iter()
