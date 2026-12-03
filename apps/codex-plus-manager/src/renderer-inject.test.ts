@@ -2,6 +2,35 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readFile, readdir } from "node:fs/promises";
 
+it("keeps short Markdown headings without treating short emphasis as a heading", async () => {
+  const source = await readFile(new URL("../../../assets/inject/floating-panel/outline/parser.js", import.meta.url), "utf8");
+  class HeadingFixture {
+    constructor(public tagName: string, public innerText: string) {}
+    closest() { return null; }
+    getAttribute() { return null; }
+    getBoundingClientRect() { return { width: 100, height: 20 }; }
+    querySelector() { return null; }
+    matches(selector: string) { return selector === "strong,b" && this.tagName === "STRONG"; }
+  }
+  const candidate = new Function("Element", `
+    const ROOT_ATTR = "data-outline-root";
+    const OUTLINE_TABLE_SELECTOR = "table";
+    const MIN_OUTLINE_TITLE_LEN = 2;
+    const MAX_OUTLINE_TITLE_LEN = 100;
+    const OUTLINE_PSEUDO_MIN_SCORE = 24;
+    const normalizeText = (value) => value.trim();
+    const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+    ${source}
+    return outlineHeadingCandidate;
+  `)(HeadingFixture) as (element: HeadingFixture, kind: string) => { text: string; level: number } | null;
+  for (const text of ["核心约束", "常见误区", "总计"]) {
+    const heading = candidate(new HeadingFixture("H2", text), "semantic");
+    assert.equal(heading?.text, text);
+    assert.equal(heading?.level, 2);
+    assert.equal(candidate(new HeadingFixture("STRONG", text), "pseudo"), null);
+  }
+});
+
 describe("session more menu lifecycle", () => {
   async function runtime() {
     const source = await readFile(

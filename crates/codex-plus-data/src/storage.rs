@@ -2493,11 +2493,12 @@ mod history_base_delete_guard_tests {
         drop(db);
 
         let adapter = SQLiteStorageAdapter::new(
-            db_path,
+            &db_path,
             BackupStore::new(temp.path().join("backups")),
         )
         .with_codex_home(home);
 
+        let leaf_contents = fs::read(&leaf_path).unwrap();
         let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
         assert_eq!(
             result.status,
@@ -2510,6 +2511,19 @@ mod history_base_delete_guard_tests {
             base_path.exists() && mid_path.exists(),
             "不在数据库 rollout_path 中的历史段不应被误删"
         );
+        let db = Connection::open(&db_path).unwrap();
+        let count: u64 = db
+            .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        let restored = adapter.undo(result.undo_token.as_deref().unwrap());
+        assert_eq!(restored.status, DeleteStatus::Undone, "{}", restored.message);
+        assert_eq!(fs::read(&leaf_path).unwrap(), leaf_contents);
+        let indexed_path: String = db
+            .query_row("SELECT rollout_path FROM threads WHERE id = ?1", [logical], |row| row.get(0))
+            .unwrap();
+        assert_eq!(Path::new(&indexed_path), leaf_path);
     }
 
     /// 对照：外部会话仍经中间续接段引用目标历史时，继续拒绝删除（issue #3419）。
