@@ -10620,7 +10620,8 @@ mod proxy_stream_tests {
         .await;
         assert_eq!(failure, None);
         let usage = usage.expect("流式 Anthropic 上游应返回用量");
-        assert_eq!(usage.input_tokens, 7);
+        // 普通输入 7，加上缓存读取 50（#3380）。
+        assert_eq!(usage.input_tokens, 57);
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 50);
     }
