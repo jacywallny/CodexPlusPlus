@@ -32,6 +32,19 @@ pub fn clear_usage_history() {
     codex_plus_data::usage_history::clear_history(&home);
 }
 
+pub fn sync_usage_history_capture() {
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let settings = codex_plus_core::paths::default_settings_path();
+    if home.is_dir()
+        && let Err(error) = codex_plus_data::usage_history::sync_provider_capture(&home, &settings)
+    {
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "usage.provider_capture.start_failed",
+            json!({"message": format!("{error:#}")}),
+        );
+    }
+}
+
 fn show_gui(payload: Value) -> Result<()> {
     let handler = NAVIGATION_HANDLER
         .get_or_init(|| Mutex::new(None))
@@ -422,9 +435,12 @@ pub fn shutdown() -> Result<()> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Codex++ 后台运行时锁已损坏"))?;
     let Some(current) = worker.begin_shutdown() else {
+        clear_usage_history();
         return Ok(());
     };
-    shutdown_worker(current)
+    let result = shutdown_worker(current);
+    clear_usage_history();
+    result
 }
 
 /// 读会话快照。纯内存读 + 一次状态文件读，无副作用、不会启动任何东西。
@@ -671,6 +687,7 @@ async fn run_embedded_session(
             return;
         }
     };
+    sync_usage_history_capture();
     // 只让停止信号打断挂载等待。数据库、浏览器事务及清理仍由本线程等到完成。
     let result = match launcher_session(
         options.clone(),

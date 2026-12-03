@@ -331,6 +331,26 @@ async function navigationRuntime() {
   };
 }
 
+it("列表和图标按供应商池顺序排列，并保留默认标记", async () => {
+  const source = await readShard();
+  const catalog = { gatewayProviderOrder: ["a", "b"] };
+  const state = { viewMode: "list" };
+  const group = new Function(
+    "codexModelCatalog", "codexPlusModelPickerGroupsState", "codexPlusModelPickerDefaultGroupId",
+    `${functionSource(source, "codexPlusModelPickerGroups")}
+     ${functionSource(source, "codexPlusModelPickerUniqueGroupIds")}
+     return (rows) => codexPlusModelPickerUniqueGroupIds(codexPlusModelPickerGroups(rows));`,
+  )(catalog, state, () => "b");
+  const rows = ["b", "extra", "a"].map((id) => ({ groupId: id, provider: id }));
+  const list = group(rows);
+  assert.deepEqual(list.map(({ id }: { id: string }) => id), ["a", "extra", "b"]);
+  assert.equal(list[2].isDefault, true);
+  state.viewMode = "icons";
+  assert.deepEqual(group(rows).map(({ id }: { id: string }) => id), ["a", "b", "extra"]);
+  catalog.gatewayProviderOrder.reverse();
+  assert.equal(group(rows)[0].id, "b");
+});
+
 it("从图标进入该供应商的原生模型列表，返回后恢复入口焦点", async () => {
   const runtime = await navigationRuntime();
   const { api, state, list, grid, toolbar, toolbarLabel, headers } = runtime;

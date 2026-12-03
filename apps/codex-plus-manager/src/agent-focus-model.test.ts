@@ -10,8 +10,16 @@ import {
   shouldAskAgentFocus,
   singleAgent,
   visibleAgents,
+  visibleManagementAgents,
 } from "./agent-focus-model.ts";
 
+test("管理页遵循显隐，Claude 会话合并两个入口，单 Agent 仍可访问", () => {
+  const agents = ["codex", "claude", "grok"];
+  assert.deepEqual(visibleManagementAgents("all", agents, ["claude"]), ["codex", "grok"]);
+  assert.deepEqual(visibleManagementAgents("all", agents, ["claude"], true), agents);
+  assert.deepEqual(visibleManagementAgents("all", agents, ["claude", "claude-desktop"], true), ["codex", "grok"]);
+  assert.deepEqual(visibleManagementAgents("codex", agents, ["codex"]), ["codex"]);
+});
 test("没问过、记录无效或旧版本都要问；答过当前版本就不再问", () => {
   assert.equal(shouldAskAgentFocus(null), true);
   assert.equal(shouldAskAgentFocus("garbage"), true);

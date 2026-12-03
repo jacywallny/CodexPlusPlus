@@ -12,7 +12,7 @@ import { AgentToggle, ManagementDrawer, Menu, MenuItem } from "./ManagementPages
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxRow, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AgentGlyph } from "./HubOverview";
 import { MCP_AGENTS, type McpAgentId } from "./agent-mcp-model";
-import { agentVisible } from "./agent-focus-model";
+import { visibleManagementAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
 import "./ManagementPages.css";
 import { parseSkillRepository } from "./skill-repository";
@@ -359,7 +359,7 @@ function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill,
     <AgentGlyph agent={agent} /><span>{name}</span>
   </button>;
 }
-export function SkillsPage({ notify }: { notify: Notify }) {
+export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAgents: readonly string[] }) {
   const [dataState, setDataState] = useState<{ version: number; value: SkillPayload | null }>(() => ({ version: 0, value: skillPageCache.value }));
   const data = dataState.value;
   useEffect(() => { skillPageCache.value = data; }, [data]);
@@ -392,7 +392,7 @@ export function SkillsPage({ notify }: { notify: Notify }) {
   const [refreshingCatalog, setRefreshingCatalog] = useState(() => !!skillPageCache.catalogPending);
   // 当前使用模式下隐藏的 Agent 不占列：只管理 Codex 时只有 Codex，只用增强功能时是 Codex、Claude Code。
   const focus = useAgentFocus();
-  const agentColumns: McpAgentId[] = MCP_AGENTS.filter((agent) => agentVisible(focus, agent));
+  const agentColumns = visibleManagementAgents(focus, MCP_AGENTS, hiddenAgents);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [storedGroups] = useState(() => readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY)));
   const [customGroupNames, setCustomGroupNames] = useState<string[]>(storedGroups.names);

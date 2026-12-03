@@ -139,7 +139,8 @@ import { CuratedPackagesSection, type BlockedInstall, type CuratedPackage } from
 import { ExtensionPublishDialog } from "./ExtensionPublishDialog";
 import { MyPublishedPanel } from "./MyPublishedPanel";
 import { AgentProviders } from "./AgentProviders";
-import { AgentIcon, SectionLabel, Switch } from "./gateway-ui";
+import { AgentIcon, makeRun, SectionLabel, Switch } from "./gateway-ui";
+import { ProviderAdder } from "./GatewayProviders";
 import { MAIN_WINDOW_READY_EVENT, parseTrayRequest, TRAY_REQUEST_EVENT, TRAY_RESULT_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import { ExtensionConfigForm, type ExtensionConfigField } from "./extension-config-form";
@@ -153,7 +154,7 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { paletteShortcut } from "./command-palette-model";
 import { SessionsView, sessionDeleteSucceeded } from "./GatewaySessions";
 import { agentName, groupDisplayName, formatQueueWait, formatRequestCost, formatTokens, maskAccountName, queueWaitMs, QUEUE_REASON_PREFIX, foreignCompactionDropped, FOREIGN_COMPACTION_DROPPED_REASON, compactionNote, parseCompactionNote, type CompactionNote, usageRangeStart, relayFilterFromFocus, relayFilterArgs, type RelayFilter, importCandidates, draftFromBinding, bindingFromDraft, validateDraft, type GatewayPayload, type ImportCandidate, type GatewayResult, type UsageCost, type UsageRange } from "./gateway-model";
-import { SessionAgentTabs, type SessionTab } from "./SessionAgentTabs";
+import { SESSION_AGENTS, SessionAgentTabs, type SessionTab } from "./SessionAgentTabs";
 import { UsageTabs, onOpenRequestLog, type RequestLogFocus } from "./UsageTabs";
 import { noticeDuration, noticeTone } from "./notice-model";
 import { agentTabGroups, agentTarget, pageVisibleForTool } from "./page-groups";
@@ -164,7 +165,7 @@ import { OnboardingSetup } from "./OnboardingSetup";
 import { hasCodexEnhancements, SETUP_STORAGE_KEY, serializeSetupState, shouldShowSetup } from "./onboarding-setup-model";
 import { AgentFocusDialog } from "./AgentFocusDialog";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
-import { agentVisible, commitAgentFocusSelection, normalizeHiddenSidebarAgents, providersHidden, sidebarAgentIds, singleAgent, type AgentFocus, type FocusMode } from "./agent-focus-model";
+import { agentVisible, commitAgentFocusSelection, normalizeHiddenSidebarAgents, providersHidden, sidebarAgentIds, singleAgent, visibleManagementAgents, type AgentFocus, type FocusMode } from "./agent-focus-model";
 import { backupAgentFocus, needAgentFocusPrompt, resolveAgentFocusPrompt, restoreAgentFocusFromSettings, saveAgentFocus, useAgentFocus } from "./agent-focus-store";
 import { AgentDashboard, type DashboardAgent, type DashboardStat, type DashboardStatus } from "./AgentDashboard";
 import { TOUR_STORAGE_KEY, TOUR_VERSION } from "./onboarding-model";
@@ -5177,11 +5178,17 @@ export function App() {
   const activeToolName = toolEntries.find((entry) => entry.id === activeTool)?.name ?? t("当前 Agent");
   // 没勾选的 Agent 不进侧栏和命令面板；只影响显示，它的配置和网关接入照旧。
   const modeTools = toolEntries.filter((entry) => agentVisible(agentFocus, entry.id === "claude-desktop" ? "claude" : entry.id));
-  const hiddenSidebarAgents = normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents);
+  const hiddenSidebarAgents = useMemo(() => normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents), [settingsForm.hiddenSidebarAgents]);
   const visibleTools = modeTools.filter((entry) => !hiddenSidebarAgents.includes(entry.id));
   const shownTools = visibleTools.some((entry) => entry.switchable) ? visibleTools : modeTools;
   const soloAgent = singleAgent(agentFocus);
-  const shownSessionTab: SessionTab = soloAgent === "codex" ? "codex" : sessionTab;
+  const sessionAgents = useMemo(() => visibleManagementAgents(agentFocus, SESSION_AGENTS, hiddenSidebarAgents, true), [agentFocus, hiddenSidebarAgents]);
+  const shownSessionTab: SessionTab = sessionTab === "all"
+    ? (sessionAgents.length > 1 ? "all" : sessionAgents[0] ?? "codex")
+    : (sessionAgents.includes(sessionTab) ? sessionTab : sessionAgents[0] ?? "codex");
+  useEffect(() => {
+    if (route === "sessions" && sessionTab !== "all" && sessionTab !== shownSessionTab) setSessionTab(shownSessionTab);
+  }, [route, sessionTab, shownSessionTab]);
   // 侧栏聚焦的 Agent 被隐藏了：换到第一个还显示的 Agent，免得停在一个看不见的 Agent 的页面上。
   const fallbackTool = shownTools.find((entry) => entry.switchable)?.id;
   const activeToolVisible = shownTools.some((entry) => entry.id === activeTool);
@@ -5471,11 +5478,11 @@ export function App() {
           ) : null}
           {route === "claudePatch" ? <ClaudeLocalizationScreen mode="patch" /> : null}
           {/* 只管理 Codex 时没有 Agent 页签，直接是 Codex 的完整会话管理。 */}
-          {route === "sessions" && !soloAgent ? <SessionAgentTabs onChange={setSessionTab} value={sessionTab} /> : null}
+          {route === "sessions" && sessionAgents.length > 1 ? <SessionAgentTabs agents={sessionAgents} onChange={setSessionTab} value={shownSessionTab} /> : null}
           {route === "sessions" && shownSessionTab !== "codex" ? (
             <div className="mg-page gateway-page">
               <div className="mg-content gw-content">
-                <SessionsView agent={shownSessionTab} notify={actions.showMessage} />
+                <SessionsView agent={shownSessionTab} agents={sessionAgents} notify={actions.showMessage} />
               </div>
             </div>
           ) : null}
@@ -5508,6 +5515,7 @@ export function App() {
           ) : null}
           {route === "context" ? (
             <McpPage
+              hiddenAgents={hiddenSidebarAgents}
               entries={[...contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "mcp"), ...contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "plugin")]}
               onSave={async (kind, id, body) => {
                 const next = await actions.upsertContextEntry(settingsForm, kind, id, body);
@@ -5531,7 +5539,7 @@ export function App() {
               notify={actions.showMessage}
             />
           ) : null}
-          {route === "skills" ? <SkillsPage notify={actions.showMessage} /> : null}
+          {route === "skills" ? <SkillsPage hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} /> : null}
           {route === "weixin" ? (
             <WeixinConnectScreen
               form={settingsForm}
@@ -8067,6 +8075,8 @@ function RelayScreen({
   const [detailProfileId, setDetailProfileId] = useState<string | null>(null);
   const [newProfileDraft, setNewProfileDraft] = useState<RelayProfile | null>(null);
   const [providerCatalogOpen, setProviderCatalogOpen] = useState(false);
+  const [gatewayProviderAdderOpen, setGatewayProviderAdderOpen] = useState(false);
+  const [gatewayProviderBusy, setGatewayProviderBusy] = useState<string | null>(null);
   // 目录页的搜索词放在这里：从模板进入编辑页再返回时，目录页会重新挂载，搜索不能丢。
   const [providerCatalogQuery, setProviderCatalogQuery] = useState("");
   const [newAggregateMode, setNewAggregateMode] = useState<AggregateMode | null>(null);
@@ -8242,20 +8252,32 @@ function RelayScreen({
 
   if (providerCatalogOpen) {
     return (
-      <ProviderCatalogScreen
-        form={normalized}
-        query={providerCatalogQuery}
-        onQueryChange={setProviderCatalogQuery}
-        onBack={() => {
-          setProviderCatalogOpen(false);
-          setProviderCatalogQuery("");
-        }}
-        // 不关目录页：编辑页优先渲染，从编辑页返回时回到这里而不是供应商列表。
-        onSelect={(profile) => {
-          setNewProfileDraft(profile);
-          setNewAggregateMode(null);
-        }}
-      />
+      <>
+        <ProviderCatalogScreen
+          form={normalized}
+          query={providerCatalogQuery}
+          onQueryChange={setProviderCatalogQuery}
+          onBack={() => {
+            setProviderCatalogOpen(false);
+            setProviderCatalogQuery("");
+          }}
+          onOpenGatewayAdder={gatewayPayload ? () => setGatewayProviderAdderOpen(true) : undefined}
+          // 不关目录页：编辑页优先渲染，从编辑页返回时回到这里而不是供应商列表。
+          onSelect={(profile) => {
+            setNewProfileDraft(profile);
+            setNewAggregateMode(null);
+          }}
+        />
+        {gatewayProviderAdderOpen ? (
+          <ProviderAdder
+            busy={gatewayProviderBusy}
+            notify={actions.showMessage}
+            onClose={() => setGatewayProviderAdderOpen(false)}
+            payload={gatewayPayload}
+            run={makeRun(setGatewayProviderBusy, publishGatewayPayload, actions.showMessage)}
+          />
+        ) : null}
+      </>
     );
   }
 
@@ -8724,12 +8746,14 @@ function ProviderCatalogScreen({
   onQueryChange: setQuery,
   onBack,
   onSelect,
+  onOpenGatewayAdder,
 }: {
   form: BackendSettings;
   query: string;
   onQueryChange: (value: string) => void;
   onBack: () => void;
   onSelect: (profile: RelayProfile) => void;
+  onOpenGatewayAdder?: () => void;
 }) {
   const categories: Array<{ id: ProviderPreset["category"]; label: string }> = [
     { id: "official", label: t("账号登录") },
@@ -8768,8 +8792,16 @@ function ProviderCatalogScreen({
         <button className="provider-add-custom" onClick={() => selectPreset()} type="button">
           <span className="provider-add-icon"><Sparkles className="h-4 w-4" /></span>
           <span className="provider-add-text">
-            <strong>{t("自定义配置")}</strong>
+            <strong>{t("自定义直连配置")}</strong>
             <small>{t("手动填写请求地址和 API Key，适合中转站和自建服务")}</small>
+          </span>
+          <ChevronRight className="provider-add-chevron h-4 w-4" />
+        </button>
+        <button className="provider-add-custom" disabled={!onOpenGatewayAdder} onClick={onOpenGatewayAdder} type="button">
+          <span className="provider-add-icon"><Waypoints className="h-4 w-4" /></span>
+          <span className="provider-add-text">
+            <strong>{t("添加到聚合供应商池")}</strong>
+            <small>{t("只在网关中添加供应商，并选择哪些 Agent 可以使用")}</small>
           </span>
           <ChevronRight className="provider-add-chevron h-4 w-4" />
         </button>

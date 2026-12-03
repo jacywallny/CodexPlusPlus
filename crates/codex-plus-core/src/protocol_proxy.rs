@@ -1459,7 +1459,9 @@ fn strip_compaction_trigger(mut body: Value) -> Value {
 
 /// 把压缩摘要请求改写成上游能理解的普通生成请求：
 /// - input 末尾注入 user 摘要指令；
-/// - tools/parallel_tool_calls 清空，避免摘要阶段触发工具调用。
+/// - tools/parallel_tool_calls 清空，避免摘要阶段触发工具调用；
+/// - 移除 tool_choice：无工具时传 `tool_choice: "none"` 无语义，且会被按字段筛选上游的聚合中转当成能力约束而 404（#3395）。
+///   若后续 `ensure_web_search_tool_for_history` 补回 `web_search` 声明，它内部会自行设回 `"none"`。
 fn rewrite_request_for_compaction(mut body: Value) -> Value {
     if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
         items.push(json!({
@@ -1469,7 +1471,9 @@ fn rewrite_request_for_compaction(mut body: Value) -> Value {
         }));
     }
     body["tools"] = json!([]);
-    body["tool_choice"] = json!("none");
+    if let Some(object) = body.as_object_mut() {
+        object.remove("tool_choice");
+    }
     body["parallel_tool_calls"] = json!(false);
     body
 }
@@ -3429,6 +3433,21 @@ fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
     text.contains(COMPACTION_TRIGGER_TYPE) && unrecognized
 }
 
+#[cfg(test)]
+mod compaction_input_rejected_tests {
+    use super::compaction_input_rejected;
+
+    /// #3371：Kimi Code 官方 Responses 拒收 compaction_trigger 时的错误正文。
+    const KIMI_COMPACTION_TRIGGER_REJECTION: &[u8] = br#"{"error":{"code":"invalid_request_error","message":"invalid_request_error: invalid_request_error: input.8: item type \"compaction_trigger\" is not supported","type":"invalid_request_error"}}"#;
+
+    #[test]
+    fn kimi_official_compaction_trigger_rejection_is_recognized() {
+        assert!(compaction_input_rejected(400, KIMI_COMPACTION_TRIGGER_REJECTION));
+        assert!(compaction_input_rejected(422, KIMI_COMPACTION_TRIGGER_REJECTION));
+        assert!(!compaction_input_rejected(401, KIMI_COMPACTION_TRIGGER_REJECTION));
+    }
+}
+
 fn sse_block_type(block: &str) -> Option<String> {
     let mut event_name = None;
     let mut data_parts = Vec::new();
@@ -4502,9 +4521,11 @@ async fn open_responses_proxy_request_once(
         let preserve_native_request = relay.protocol == RelayProtocol::Responses
             && (request_has_compaction_trigger(&request_json)
                 || is_responses_compact_proxy_path(request_path));
+        // v2 压缩把 compaction_trigger 放在 input 里。即使客户端打到旧的
+        // /responses/compact 端点，也要先带 trigger 探测，被明确拒收后再走摘要降级。
+        // 不能因为路径是 compact 就当成旧版原生压缩直接透传 400。
         let probe_native_compaction = request_has_compaction_trigger(&request_json)
-            && relay.protocol == RelayProtocol::Responses
-            && !is_responses_compact_proxy_path(request_path);
+            && relay.protocol == RelayProtocol::Responses;
         let mut logical_body = request_json.clone();
         if relay.local_compaction_prompt_at_end_enabled()
             && let Some(model) = model_override.as_deref().map(str::trim).filter(|model| !model.is_empty())
@@ -4597,7 +4618,8 @@ async fn open_responses_proxy_request_once(
                 }
             };
         let legacy_native_compaction = relay.protocol == RelayProtocol::Responses
-            && is_responses_compact_proxy_path(request_path);
+            && is_responses_compact_proxy_path(request_path)
+            && !request_has_compaction_trigger(&request_json);
         let is_compaction_request = compaction || probe_native_compaction || legacy_native_compaction;
         // xAI 的 Responses 接口不认 Codex 的 custom / namespace / 客户端 tool_search 等，
         // 带上就整包拒绝：发出前整理请求，响应再按记录还原（见 xai_responses）。
@@ -11102,6 +11124,10 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, context: &CodexToolContext
                 "function": { "name": upstream_name }
             }))
         }
+        // 隐式默认不发给 Chat 上游：存在 tools 时不写 tool_choice 即为 auto；
+        // 原样转发会被按字段筛选上游的聚合中转当成显式 tool_choice 能力要求而 404（#3395）。
+        Value::Null => None,
+        Value::String(value) if value.eq_ignore_ascii_case("auto") => None,
         other => Some(other.clone()),
     }
 }
@@ -12887,6 +12913,43 @@ mod response_compatibility_tests {
             responses_to_chat_completions_with_options(request, true).unwrap()["reasoning_effort"],
             "high"
         );
+    }
+
+    #[test]
+    fn responses_to_chat_omits_implicit_auto_tool_choice_but_keeps_explicit_ones() {
+        let base = |choice: Value| {
+            json!({
+                "model": "deepseek-v4.1-flash",
+                "input": "hi",
+                "tools": [{
+                    "type": "function",
+                    "name": "get_time",
+                    "parameters": { "type": "object", "properties": {} }
+                }],
+                "tool_choice": choice
+            })
+        };
+        let auto = responses_to_chat_completions(base(json!("auto"))).unwrap();
+        assert!(auto.get("tool_choice").is_none(), "隐式 auto 不应发给 Chat 上游：{auto}");
+        let null_choice = responses_to_chat_completions(base(Value::Null)).unwrap();
+        assert!(null_choice.get("tool_choice").is_none(), "null 不应发给 Chat 上游：{null_choice}");
+
+        assert_eq!(responses_to_chat_completions(base(json!("none"))).unwrap()["tool_choice"], "none");
+        assert_eq!(responses_to_chat_completions(base(json!("required"))).unwrap()["tool_choice"], "required");
+        assert_eq!(
+            responses_to_chat_completions(base(json!({ "type": "function", "name": "get_time" })))
+                .unwrap()["tool_choice"],
+            json!({ "type": "function", "function": { "name": "get_time" } })
+        );
+
+        let compacted = rewrite_request_for_compaction(json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [{ "type": "message", "role": "user", "content": "hi" }],
+            "tools": [{ "type": "function", "name": "get_time" }],
+            "tool_choice": "auto"
+        }));
+        assert_eq!(compacted["tools"], json!([]));
+        assert!(compacted.get("tool_choice").is_none(), "空 tools 的压缩请求不应再带 tool_choice：{compacted}");
     }
 
     #[test]

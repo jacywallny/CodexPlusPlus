@@ -46,6 +46,12 @@ pub fn clear_history(codex_home: &Path) {
     }
 }
 
+/// 跟随用量记录开关管理证据采集，与用量页面的生命周期无关。
+pub fn sync_provider_capture(codex_home: &Path, settings_path: &Path) -> anyhow::Result<()> {
+    let home = fs::canonicalize(codex_home)?;
+    structured::sync_provider_capture(&home, settings_path)
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tokens {

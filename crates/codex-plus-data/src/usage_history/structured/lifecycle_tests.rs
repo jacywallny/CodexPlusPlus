@@ -56,9 +56,23 @@ fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
     assert!(evict_idle(&home, &cache));
     drop(cache);
     assert!(weak.upgrade().is_none());
+    assert!(collectors().lock().unwrap().contains_key(&home));
     let _ = query_with_settings(&home, &options, &json!({}), settings);
     clear(&home);
     assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(!collectors().lock().unwrap().contains_key(&home));
+}
+
+#[test]
+fn capture_starts_and_stops_without_a_usage_query() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, _) = fixture();
+    sync_provider_capture(&home, &settings).unwrap();
+    assert!(collectors().lock().unwrap().contains_key(&home));
+    assert!(!homes().lock().unwrap().contains_key(&home));
+    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
+    sync_provider_capture(&home, &settings).unwrap();
+    assert!(!collectors().lock().unwrap().contains_key(&home));
 }
 
 #[test]

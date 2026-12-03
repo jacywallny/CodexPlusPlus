@@ -88,6 +88,22 @@ export function normalizeHiddenSidebarAgents(input?: readonly string[]): string[
   return hidden.length === sidebarAgentIds.length ? hidden.filter((id) => id !== "codex") : hidden;
 }
 
+export function visibleManagementAgents<T extends string>(
+  focus: AgentFocus,
+  agents: readonly T[],
+  hidden: readonly string[],
+  combineClaudeSessions = false,
+): T[] {
+  const available = agents.filter((agent) => agentVisible(focus, agent));
+  const visible = available.filter((agent) => {
+    if (combineClaudeSessions && agent === "claude") {
+      return !hidden.includes("claude") || !hidden.includes("claude-desktop");
+    }
+    return !hidden.includes(agent);
+  });
+  return visible.length ? visible : available;
+}
+
 /** 按使用模式过滤带 `agent` 字段的列表；全部功能时原样返回。 */
 export function visibleAgents<T extends { agent: string }>(focus: AgentFocus, items: T[]): T[] {
   return focus === "codex" || focus === "enhance" ? items.filter((item) => agentVisible(focus, item.agent)) : items;

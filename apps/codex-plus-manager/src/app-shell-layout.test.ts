@@ -208,8 +208,8 @@ test("请求日志、会话、MCP、Skills 拎成「全局管理」，管理所�
   assert.doesNotMatch(text, /"gatewaySessions"/);
   const entry = functionSource("App");
   // 只管理 Codex 时没有 Agent 页签，固定显示 Codex 的完整会话管理。
-  assert.match(entry, /const shownSessionTab: SessionTab = soloAgent === "codex" \? "codex" : sessionTab;/);
-  assert.match(entry, /route === "sessions" && !soloAgent \? <SessionAgentTabs/);
+  assert.match(entry, /visibleManagementAgents\(agentFocus, SESSION_AGENTS, hiddenSidebarAgents, true\)/);
+  assert.match(entry, /route === "sessions" && sessionAgents\.length > 1 \? <SessionAgentTabs/);
   assert.match(entry, /route === "sessions" && shownSessionTab !== "codex" \? \(/);
   assert.match(entry, /<SessionsView agent=\{shownSessionTab\}/);
   assert.match(entry, /route === "sessions" && shownSessionTab === "codex" \? \(\s*<ProjectSessionPage/);
@@ -261,13 +261,18 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   // 直连用户可以关掉「加入供应商池」的提醒；网关接管时总是提示。
   assert.match(relay, /poolLink\.pending\.length && \(takenOverByGateway \|\| !nudgeDismissed\)/);
   assert.match(relay, /window\.localStorage\.setItem\(DIRECT_POOL_NUDGE_KEY, "1"\)/);
+  assert.match(relay, /<ProviderAdder\s+busy=\{gatewayProviderBusy\}/);
+  const catalog = functionSource("ProviderCatalogScreen");
+  assert.match(catalog, /onClick=\{onOpenGatewayAdder\}/);
+  assert.match(catalog, /自定义直连配置/);
+  assert.match(catalog, /添加到聚合供应商池/);
 });
 
 test("Skills 与 MCP 同一种行：每个 Skill 一行，右侧每个 Agent 一枚开关胶囊，不再有页面自己的配色和按钮尺寸", () => {
   const extra = readSource("./ManagementExtra.tsx");
   const css = readSource("./ManagementPages.css");
   assert.match(extra, /<CxRow className="cx-skill-row"/);
-  assert.match(extra, /const agentColumns: McpAgentId\[\] = MCP_AGENTS\.filter\(\(agent\) => agentVisible\(focus, agent\)\);/);
+  assert.match(extra, /const agentColumns = visibleManagementAgents\(focus, MCP_AGENTS, hiddenAgents\);/);
   // 行里每个可见 Agent 一枚开关；分组标题同一列是这一组的批量开关。
   assert.match(extra, /agentColumns\.map\(\(agent\) => \{[\s\S]*?return <AgentToggle /);
   assert.match(extra, /agentColumns\.map\(\(agent\) => <GroupAgentSelect /);

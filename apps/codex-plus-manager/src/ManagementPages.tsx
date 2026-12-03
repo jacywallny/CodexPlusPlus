@@ -12,7 +12,7 @@ import { matchesManagementQuery, sessionGroups, skillRepoKey, type ManagedSessio
 import { TopbarActions } from "./TopbarActions";
 import { AgentGlyph } from "./HubOverview";
 import { MCP_AGENTS, editedEnabledState, mcpCount, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
-import { agentVisible } from "./agent-focus-model";
+import { visibleManagementAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
 import "./ManagementPages.css";
 
@@ -131,10 +131,11 @@ async function copyValue(text: string, notify: Notify) {
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify }: {
+export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents }: {
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
   onImport: (json: string) => Promise<boolean>; notify: Notify;
+  hiddenAgents: readonly string[];
 }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<"mcp" | "plugin">("mcp");
@@ -146,22 +147,33 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   // 只管理 Codex 时只有 Codex 一列（只用增强功能时是 Codex、Claude Code 两列），隐藏的 Agent 不读配置，
   // 编辑、删除都不会碰它们的文件。
   const focus = useAgentFocus();
-  const shownAgents = MCP_AGENTS.filter((agent) => agentVisible(focus, agent));
+  const shownAgents = visibleManagementAgents(focus, MCP_AGENTS, hiddenAgents);
+  const showClaude = shownAgents.includes("claude");
+  const showGrok = shownAgents.includes("grok");
+  const loadRevision = useRef(0);
   const loadAgents = async () => {
+    const revision = ++loadRevision.current;
     const next: Partial<Record<"claude" | "grok", AgentMcpConfig>> = {};
-    for (const agent of (["claude", "grok"] as const).filter((item) => agentVisible(focus, item))) {
+    for (const agent of (["claude", "grok"] as const).filter((item) => item === "claude" ? showClaude : showGrok)) {
       try {
         const result = await invoke<Result & { config?: AgentMcpConfig }>("load_agent_mcp", { agent });
+        if (revision !== loadRevision.current) return;
         if (succeeded(result) && result.config) next[agent] = result.config;
         else await notify("MCP", result.message, "failed");
-      } catch (e) { await notify("MCP", String(e), "failed"); }
+      } catch (e) {
+        if (revision !== loadRevision.current) return;
+        await notify("MCP", String(e), "failed");
+      }
     }
-    setAgentConfigs(next);
+    if (revision === loadRevision.current) setAgentConfigs(next);
   };
-  useEffect(() => { void loadAgents(); }, [focus]);
+  useEffect(() => { void loadAgents(); return () => { ++loadRevision.current; }; }, [showClaude, showGrok]);
   const codexEntries = entries.filter((entry) => entry.kind === kind);
   const rows = kind === "mcp"
-    ? mergeMcpRows(codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled })), { claude: agentConfigs.claude?.entries, grok: agentConfigs.grok?.entries })
+    ? mergeMcpRows(
+      shownAgents.includes("codex") ? codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled })) : [],
+      { claude: showClaude ? agentConfigs.claude?.entries : undefined, grok: showGrok ? agentConfigs.grok?.entries : undefined },
+    )
     : mergeMcpRows(codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled })), {});
   const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
   const agents: McpAgentId[] = kind === "mcp" ? shownAgents : ["codex"];

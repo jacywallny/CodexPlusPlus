@@ -3,15 +3,16 @@
  * 删除前确认；Codex 会话走它自己的删除（带备份），Claude Code / Grok 的会话移进废纸篓，可以找回。
  * Claude Desktop 的会话由后端按 Desktop 的会话记录合并（标题、归档状态以 Desktop 为准），删除要求 Desktop 已退出。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Loader2, RefreshCw, Trash2 } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { t, tf } from "./i18n";
 import { agentName, filterSessions, relativeTime, shortPath, type AgentSessionView, type SessionAgent } from "./gateway-model";
 import { AGENT_ICONS, AgentIcon, type Notify } from "./gateway-ui";
-import { visibleAgents } from "./agent-focus-model";
+import { agentVisible } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
+import { SESSION_AGENTS } from "./SessionAgentTabs";
 import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxToolbar } from "./cx-layout";
 import { normalizeProjectPath } from "./management-model";
 import { TopbarActions } from "./TopbarActions";
@@ -36,39 +37,45 @@ async function loadCodexSessions(): Promise<LocalSession[]> {
   return all;
 }
 
-async function loadAll(): Promise<{ sessions: AgentSessionView[]; errors: string[] }> {
+async function loadAll(agents: readonly SessionAgent[]): Promise<{ sessions: AgentSessionView[]; errors: string[] }> {
   const errors: string[] = [];
-  const codex = loadCodexSessions()
-    .then((sessions) => sessions.map((session): AgentSessionView => ({ agent: "codex", id: session.id, title: session.title, cwd: session.cwd, updatedAtMs: session.updatedAtMs })))
-    .catch((error) => {
+  const sessions = await Promise.all(agents.map(async (agent): Promise<AgentSessionView[]> => {
+    try {
+      if (agent === "codex") {
+        return (await loadCodexSessions()).map((session) => ({ ...session, agent }));
+      }
+      return (await invoke<{ sessions?: AgentSessionView[] }>("list_agent_sessions", { agent })).sessions ?? [];
+    } catch (error) {
       errors.push(String(error));
-      return [] as AgentSessionView[];
-    });
-  const other = (agent: "claude" | "grok") =>
-    invoke<{ sessions?: AgentSessionView[] }>("list_agent_sessions", { agent })
-      .then((result) => result.sessions ?? [])
-      .catch((error) => {
-        errors.push(String(error));
-        return [] as AgentSessionView[];
-      });
-  const [codexSessions, claudeSessions, grokSessions] = await Promise.all([codex, other("claude"), other("grok")]);
-  return { sessions: [...codexSessions, ...claudeSessions, ...grokSessions], errors };
+      return [];
+    }
+  }));
+  return { sessions: sessions.flat(), errors };
 }
 
 /** 传入 `agent` 时由外层页签决定显示哪个 Agent 的会话，不再显示本组件自己的筛选条。 */
-export function SessionsView({ notify, agent: fixedAgent }: { notify: Notify; agent?: SessionAgent | "all" }) {
+export function SessionsView({ notify, agent: fixedAgent, agents }: {
+  notify: Notify;
+  agent?: SessionAgent | "all";
+  agents?: readonly SessionAgent[];
+}) {
   const [sessions, setSessions] = useState<AgentSessionView[] | null>(memo.sessions);
   const [ownAgent, setAgentState] = useState<SessionAgent | "all">(memo.agent);
-  const agent = fixedAgent ?? ownAgent;
+  const focus = useAgentFocus();
+  const available = useMemo(() => agents ?? SESSION_AGENTS.filter((id) => agentVisible(focus, id)), [agents, focus]);
+  const agent = fixedAgent ?? (ownAgent === "all" || available.includes(ownAgent) ? ownAgent : "all");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const loadRevision = useRef(0);
   const setAgent = (next: SessionAgent | "all") => {
     memo.agent = next;
     setAgentState(next);
   };
   const refresh = async () => {
+    const revision = ++loadRevision.current;
     setLoading(true);
-    const result = await loadAll();
+    const result = await loadAll(available);
+    if (revision !== loadRevision.current) return;
     memo.sessions = result.sessions;
     setSessions(result.sessions);
     setLoading(false);
@@ -76,17 +83,16 @@ export function SessionsView({ notify, agent: fixedAgent }: { notify: Notify; ag
   };
   useEffect(() => {
     void refresh();
-    // 进入时读一次，之后手动刷新。
+    return () => { ++loadRevision.current; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [available]);
 
-  // 当前使用模式下隐藏的 Agent（如只用增强功能时的 Grok）的会话不进「全部」。
-  const focus = useAgentFocus();
-  const visible = useMemo(() => filterSessions(visibleAgents(focus, sessions ?? []), agent, query), [focus, sessions, agent, query]);
+  const scopedSessions = useMemo(() => (sessions ?? []).filter((session) => available.includes(session.agent)), [available, sessions]);
+  const visible = useMemo(() => filterSessions(scopedSessions, agent, query), [scopedSessions, agent, query]);
   const counts = useMemo(() => {
-    const all = sessions ?? [];
+    const all = scopedSessions;
     return { all: all.length, codex: all.filter((s) => s.agent === "codex").length, claude: all.filter((s) => s.agent === "claude").length, grok: all.filter((s) => s.agent === "grok").length };
-  }, [sessions]);
+  }, [scopedSessions]);
   const now = Date.now();
 
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -163,7 +169,7 @@ export function SessionsView({ notify, agent: fixedAgent }: { notify: Notify; ag
       <CxToolbar onQuery={setQuery} placeholder={t("搜索标题或目录")} query={query} />
       {fixedAgent ? null : (
         <CxFilters
-          items={filters.map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <img alt="" className="gw-tab-icon" src={AGENT_ICONS[item.id === "codex" ? "codexApp" : item.id]} /> : undefined }))}
+          items={filters.filter((item) => item.id === "all" || available.includes(item.id)).map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <img alt="" className="gw-tab-icon" src={AGENT_ICONS[item.id === "codex" ? "codexApp" : item.id]} /> : undefined }))}
           label={t("按 Agent 查看会话")}
           onChange={setAgent}
           value={agent}

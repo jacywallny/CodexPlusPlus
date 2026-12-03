@@ -30,7 +30,6 @@ const MAX_LINE: usize = 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REQUEST_LOG_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_REQUEST_LOG_LINE: usize = 16 * 1024;
 const MAX_REQUEST_EVIDENCE: usize = 8192;
 const MAX_ROWS_CAPTURED_PROXY: usize = 20_000;
 const REQUEST_MATCH_WINDOW_MS: i64 = 30_000;
@@ -515,57 +514,34 @@ impl RequestEvidenceCache {
             return;
         }
         self.reads += 1;
-        // 总量和单行均有界；serde 跳过未声明字段，不分配 error/正文字符串。
+        // 文件本身已受大小上限约束；保留完整单行和证据条数。
         let mut reader = BufReader::new(file.take(metadata.len()));
         let mut line = Vec::new();
-        let mut oversized = false;
         let result = (|| -> io::Result<()> {
             loop {
-                let buffer = reader.fill_buf()?;
-                if buffer.is_empty() {
+                line.clear();
+                let length = reader.read_until(b'\n', &mut line)?;
+                self.bytes_read += length as u64;
+                if !line.ends_with(b"\n") {
                     break;
                 }
-                let newline = buffer.iter().position(|b| *b == b'\n');
-                let length = newline.map_or(buffer.len(), |i| i + 1);
-                if !oversized {
-                    if line.len() + length > MAX_REQUEST_LOG_LINE {
-                        line.clear();
-                        oversized = true;
-                    } else {
-                        line.extend_from_slice(&buffer[..length]);
-                    }
+                #[derive(Deserialize)]
+                struct Identity {
+                    id: String,
                 }
-                reader.consume(length);
-                self.bytes_read += length as u64;
-                if newline.is_some() {
-                    if !oversized {
-                        #[derive(Deserialize)]
-                        struct Identity {
-                            id: String,
-                        }
-                        let record = serde_json::from_slice::<RequestEvidence>(&line)
+                let record = serde_json::from_slice::<RequestEvidence>(&line)
+                    .ok()
+                    .or_else(|| {
+                        // 字段类型损坏但身份仍明确时，撤销该 ID 的旧补证。
+                        serde_json::from_slice::<Identity>(&line)
                             .ok()
-                            .or_else(|| {
-                                // 字段类型损坏但身份仍明确时，撤销该 ID 的旧补证，不能当作轮转缺失。
-                                serde_json::from_slice::<Identity>(&line)
-                                    .ok()
-                                    .map(|identity| RequestEvidence {
-                                        id: identity.id,
-                                        ..Default::default()
-                                    })
-                            });
-                        if let Some(record) = record {
-                            if self.records.len() == MAX_REQUEST_EVIDENCE {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "request evidence limit",
-                                ));
-                            }
-                            self.records.push(record);
-                        }
-                    }
-                    line.clear();
-                    oversized = false;
+                            .map(|identity| RequestEvidence {
+                                id: identity.id,
+                                ..Default::default()
+                            })
+                    });
+                if let Some(record) = record {
+                    self.records.push(record);
                 }
             }
             Ok(())
@@ -1434,7 +1410,6 @@ struct Cache {
     active: bool,
     refreshed: Option<Instant>,
     touched: Instant,
-    _collector: Option<provider_capture::ProviderCollector>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1445,13 +1420,56 @@ fn homes() -> &'static HistoryCaches {
     HOMES.get_or_init(Default::default)
 }
 
+type ProviderCollectors = Mutex<HashMap<PathBuf, (PathBuf, provider_capture::ProviderCollector)>>;
+
+fn collectors() -> &'static ProviderCollectors {
+    static COLLECTORS: OnceLock<ProviderCollectors> = OnceLock::new();
+    COLLECTORS.get_or_init(Default::default)
+}
+
+fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
+    let mut collectors = collectors().lock().unwrap_or_else(|error| error.into_inner());
+    if collectors.get(home).is_some_and(|(path, _)| path == settings) {
+        return Ok(());
+    }
+    // 设置路径切换前先等待原写者退出。
+    collectors.remove(home);
+    let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.to_owned());
+    let collector = provider_capture::start_provider_collector(
+        home.to_owned(),
+        sqlite_home,
+        settings.to_owned(),
+    )?;
+    collectors.insert(home.to_owned(), (settings.to_owned(), collector));
+    Ok(())
+}
+
+pub(super) fn sync_provider_capture(home: &Path, settings: &Path) -> anyhow::Result<()> {
+    let mut homes = homes().lock().map_err(|_| anyhow::anyhow!("usage cache lock poisoned"))?;
+    if history_enabled(settings) {
+        ensure_provider_capture(home, settings)?;
+    } else {
+        stop_provider_capture(home);
+        if let Some(cache) = homes.remove(home) {
+            stop_cache(cache);
+        }
+    }
+    Ok(())
+}
+
+fn stop_provider_capture(home: &Path) {
+    collectors().lock().unwrap_or_else(|error| error.into_inner()).remove(home);
+}
+
 fn stop_cache(cache: Arc<Mutex<Cache>>) {
-    let (collector, worker) = {
+    let worker = {
         let mut state = cache.lock().unwrap_or_else(|error| error.into_inner());
-        (state._collector.take(), state.worker.take())
+        state.worker.take()
     };
     // 不持有索引锁等待退出；其他强引用不能延迟后台任务的收尾。
-    drop(collector);
     if let Some(worker) = worker {
         let _ = worker.join();
     }
@@ -1461,6 +1479,7 @@ pub(super) fn clear(home: &Path) {
     let Ok(mut homes) = homes().lock() else {
         return;
     };
+    stop_provider_capture(home);
     if let Some(cache) = homes.remove(home) {
         stop_cache(cache);
     }
@@ -1596,7 +1615,6 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             active: false,
             refreshed: None,
             touched: Instant::now(),
-            _collector: None,
             worker: None,
         }));
         let weak = Arc::downgrade(&cache);
@@ -1621,19 +1639,8 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         return query_with_settings(home, options, request, settings);
     }
     state.touched = Instant::now();
-    if state._collector.is_none() {
-        let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.to_owned());
-        // 启动失败不影响只读查询；下一次请求会重试，而非永久静默停采。
-        state._collector = provider_capture::start_provider_collector(
-            home.to_owned(),
-            sqlite_home,
-            state.settings_path.clone(),
-        )
-        .ok();
-    }
+    // 启动失败不影响只读查询；下一次请求仍可重试。
+    let _ = ensure_provider_capture(home, &settings);
     if !state.active
         && state
             .refreshed

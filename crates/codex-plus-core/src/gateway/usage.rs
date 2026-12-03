@@ -14,6 +14,8 @@ use crate::gateway::store::{GatewaySettings, ProviderPrice};
 use crate::request_log::RequestLogEntry;
 
 const USAGE_FILE: &str = "gateway-usage.json";
+const UNDATED_USAGE_DAY: &str = "1970-01-01";
+const MAX_CHART_DAYS: i64 = 3700;
 
 /// 一组请求的累计数字。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,23 +164,30 @@ impl UsageStore {
         gateway: &GatewaySettings,
     ) -> anyhow::Result<UsageSummary> {
         let file = self.load()?;
-        let first = match days {
-            Some(days) => shift_day(today, -(i64::from(days.max(1)) - 1)),
-            None => file
-                .days
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| today.to_string()),
+        let calendar = rusqlite::Connection::open_in_memory()?;
+        let mut shift = calendar.prepare("SELECT date(?1, ?2 || ' days')")?;
+        let mut chart_day = |day: &str, offset: i64| -> rusqlite::Result<Option<String>> {
+            shift.query_row(rusqlite::params![day, offset], |row| row.get(0))
         };
+        let first = days
+            .map(|days| chart_day(today, -i64::from(days.saturating_sub(1))))
+            .transpose()?
+            .flatten();
         let mut summary = UsageSummary::default();
-        let mut day = first.clone();
-        // 逐天补齐，没有请求的日子也画一根空柱子。
-        let mut guard = 0;
-        while day.as_str() <= today && guard < 3700 {
-            let rows = file.days.get(&day).cloned().unwrap_or_default();
+        let mut dated_counts = BTreeMap::new();
+        for (day, rows) in &file.days {
+            if rows.is_empty() {
+                continue;
+            }
+            let dated = !matches!(day.as_str(), UNDATED_USAGE_DAY | "1969-12-31")
+                && chart_day(day, 0)?.as_deref() == Some(day.as_str());
+            if (dated && (day.as_str() > today || first.as_ref().is_some_and(|start| day < start)))
+                || (!dated && days.is_some())
+            {
+                continue;
+            }
             let mut counts = UsageCounts::default();
-            for row in &rows {
+            for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
                 let price = gateway
@@ -209,12 +218,28 @@ impl UsageStore {
                     add_cost(&mut summary.costs, price, &row.counts);
                 }
             }
+            if dated {
+                dated_counts.insert(day.as_str(), counts);
+            }
+        }
+        let last = if days.is_some() {
+            today
+        } else {
+            dated_counts.last_key_value().map_or(today, |(&day, _)| day)
+        };
+        let limit = chart_day(last, -(MAX_CHART_DAYS - 1))?.unwrap_or_else(|| last.to_owned());
+        let first = first
+            .as_deref()
+            .or_else(|| dated_counts.first_key_value().map(|(&day, _)| day))
+            .unwrap_or(last);
+        let mut day = first.max(limit.as_str()).to_owned();
+        while day.as_str() <= last {
             summary.days.push(UsageDay {
+                counts: dated_counts.get(day.as_str()).copied().unwrap_or_default(),
                 date: day.clone(),
-                counts,
             });
-            day = shift_day(&day, 1);
-            guard += 1;
+            let Some(next) = chart_day(&day, 1)? else { break };
+            day = next;
         }
         for groups in [
             &mut summary.by_agent,
@@ -348,7 +373,7 @@ pub fn local_day(timestamp_ms: u64) -> String {
                 |row| row.get::<_, String>(0),
             )
         })
-        .unwrap_or_else(|_| "1970-01-01".to_string())
+        .unwrap_or_else(|_| UNDATED_USAGE_DAY.to_string())
 }
 
 /// 日期加减天数。
@@ -401,6 +426,9 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
     } else {
         entry.started_at_ms
     };
+    if timestamp == 0 {
+        return store.record(UNDATED_USAGE_DAY, row);
+    }
     store.record(&local_day(timestamp), row)
 }
 
@@ -410,6 +438,25 @@ mod tests {
     use crate::gateway::store::GatewayProvider;
     use crate::request_log::RequestUsage;
     use crate::settings::RelayProfile;
+
+    #[test]
+    fn all_time_totals_include_undated_records_and_recent_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(dir.path().join(USAGE_FILE));
+        for (day, calls) in [("1970-01-01", 1), ("2026-11-30", 4), ("2026-12-02", 8)] {
+            let mut row = UsageRow::default();
+            row.counts.calls = calls;
+            store.record(day, row).unwrap();
+        }
+        let gateway = GatewaySettings::default();
+        let all = store.summary("2026-12-03", None, &gateway).unwrap();
+        assert_eq!(all.totals.calls, 13);
+        assert_eq!(all.days.len(), 3);
+        assert_eq!(all.days.last().unwrap().date, "2026-12-02");
+        let recent = store.summary("2026-12-03", Some(7), &gateway).unwrap();
+        assert_eq!(recent.totals.calls, 12);
+        assert_eq!(recent.days.last().unwrap().date, "2026-12-03");
+    }
 
     fn entry(
         agent: Option<&str>,
