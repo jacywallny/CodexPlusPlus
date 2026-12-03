@@ -17,6 +17,15 @@ type InstallResult = {
   restartRequired?: boolean;
 };
 
+type NativeInstalledPlugin = {
+  id: string;
+  nativeMarketplace: string;
+  enabled: boolean;
+  displayName: string;
+  description: string;
+  version: string;
+};
+
 const PAGE_SIZE = 50;
 
 function formatBytes(bytes: number): string {
@@ -33,6 +42,8 @@ export function PluginMarketScreen() {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<MarketFilter>("all");
+  const [nativePlugins, setNativePlugins] = useState<NativeInstalledPlugin[] | null>(null);
+  const [nativeError, setNativeError] = useState("");
   const [page, setPage] = useState(0);
   const [installing, setInstalling] = useState<MarketPlugin | null>(null);
   const [uninstalling, setUninstalling] = useState<MarketPlugin | null>(null);
@@ -90,6 +101,18 @@ export function PluginMarketScreen() {
   useEffect(() => { setPage(0); }, [query, filter]);
 
   useEffect(() => {
+    if (filter !== "installed") return;
+    let active = true;
+    setNativeError("");
+    setNativePlugins(null);
+    invoke<NativeInstalledPlugin[]>("list_native_installed_plugins").then(
+      (plugins) => { if (active) setNativePlugins(plugins); },
+      (cause) => { if (active) setNativeError(String(cause)); },
+    );
+    return () => { active = false; };
+  }, [filter]);
+
+  useEffect(() => {
     if (detailPlugin && detailDialog.current && !detailDialog.current.open) detailDialog.current.showModal();
   }, [detailPlugin]);
 
@@ -103,6 +126,10 @@ export function PluginMarketScreen() {
   const market = catalogs[source];
   const plugins = market?.plugins ?? [];
   const filtered = useMemo(() => filterMarketPlugins(plugins, query, filter), [plugins, query, filter]);
+  const nativeQuery = query.trim().toLowerCase();
+  const nativeMatches = (nativePlugins ?? []).filter((plugin) =>
+    [plugin.id, plugin.displayName, plugin.description, plugin.version].some((value) => value.toLowerCase().includes(nativeQuery)),
+  );
   const { totalPages, currentPage, visible } = pluginMarketPage(filtered, page, PAGE_SIZE);
 
   const selectSource = (nextSource: MarketSource) => {
@@ -209,7 +236,12 @@ export function PluginMarketScreen() {
           </button>
         </CxToolbar>
         <CxFilters
-          items={filterItems.map((item) => ({ ...item, count: market ? filterMarketPlugins(plugins, query, item.id).length : undefined }))}
+          items={filterItems.map((item) => ({
+            ...item,
+            count: market || (item.id === "installed" && nativePlugins !== null)
+              ? filterMarketPlugins(plugins, query, item.id).length + (item.id === "installed" ? nativeMatches.length : 0)
+              : undefined,
+          }))}
           label={t("筛选插件")}
           onChange={setFilter}
           trailing={(
@@ -245,7 +277,33 @@ export function PluginMarketScreen() {
         </div>
       ) : null}
 
-      {!market && loading ? (
+      {filter === "installed" && nativeError ? (
+        <CxBanner title={t("无法读取 Codex 原生插件。")} detail={nativeError} tone="warn" />
+      ) : null}
+      {filter === "installed" && nativeMatches.length ? (
+        <section aria-label={t("Codex 原生安装")} className="plugin-market-grid">
+          {nativeMatches.map((plugin) => (
+            <article className="plugin-market-card" data-installed key={plugin.id}>
+              <div className="plugin-market-card-main">
+                <span className="plugin-market-card-heading">
+                  <PackageOpen aria-hidden="true" className="plugin-market-package" />
+                  <strong title={plugin.id}>{plugin.displayName}</strong>
+                  <CxBadge>{t(plugin.enabled ? "Codex 原生安装" : "已停用")}</CxBadge>
+                </span>
+                {plugin.description ? <span className="plugin-market-description">{plugin.description}</span> : null}
+              </div>
+              <div className="plugin-market-card-foot">
+                <span className="plugin-market-metadata">
+                  <span>{plugin.nativeMarketplace}</span>
+                  <span>{plugin.version}</span>
+                </span>
+              </div>
+            </article>
+          ))}
+        </section>
+      ) : null}
+
+      {(!market && loading) || (filter === "installed" && nativePlugins === null && !nativeError && !visible.length) ? (
         <CxCard><CxEmpty title={<span className="plugin-market-loading"><LoaderCircle aria-hidden="true" className="plugin-market-spinner" />{t("正在读取插件清单…")}</span>} /></CxCard>
       ) : visible.length ? (
         <div aria-busy={loading} className="plugin-market-grid">
@@ -294,7 +352,7 @@ export function PluginMarketScreen() {
             );
           })}
         </div>
-      ) : !error ? (
+      ) : !error && (filter !== "installed" || !nativeMatches.length) ? (
         <CxCard>
           <CxEmpty title={market ? t("没有匹配的插件。") : t("尚未加载插件清单。")}>
             {market && (query || filter !== "all") ? (
