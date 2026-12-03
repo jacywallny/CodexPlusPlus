@@ -5,7 +5,12 @@ import { readFile, readdir } from "node:fs/promises";
 it("keeps short Markdown headings without treating short emphasis as a heading", async () => {
   const source = await readFile(new URL("../../../assets/inject/floating-panel/outline/parser.js", import.meta.url), "utf8");
   class HeadingFixture {
-    constructor(public tagName: string, public innerText: string) {}
+    tagName: string;
+    innerText: string;
+    constructor(tagName: string, innerText: string) {
+      this.tagName = tagName;
+      this.innerText = innerText;
+    }
     closest() { return null; }
     getAttribute() { return null; }
     getBoundingClientRect() { return { width: 100, height: 20 }; }
