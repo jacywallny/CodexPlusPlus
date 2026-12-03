@@ -81,13 +81,15 @@ pub fn delete_local_from_paths(
     let mut backup_paths = Vec::new();
     let mut failures = Vec::new();
     let mut only_not_found = true;
-    for db_path in db_paths {
+    let db_paths: Vec<_> = db_paths.into_iter().collect();
+    for db_path in &db_paths {
         let adapter = match codex_home {
             Some(home) => {
-                SQLiteStorageAdapter::new(db_path, backup_store.clone()).with_codex_home(home)
+                SQLiteStorageAdapter::new(db_path.clone(), backup_store.clone()).with_codex_home(home)
             }
-            None => SQLiteStorageAdapter::new(db_path, backup_store.clone()),
-        };
+            None => SQLiteStorageAdapter::new(db_path.clone(), backup_store.clone()),
+        }
+        .with_allowed_db_paths(db_paths.iter().cloned());
         let (candidate_result, disposition) = adapter.delete_local_classified(session);
         only_not_found &= disposition == DeleteDisposition::NotFound;
         if let Some(token) = candidate_result.undo_token.as_ref() {
@@ -824,7 +826,7 @@ impl SQLiteStorageAdapter {
             "assigned_thread_id = ?1",
             &[&thread_id],
         )?;
-        let (file_sources, unreadable_rollouts) =
+        let (mut file_sources, unreadable_rollouts) =
             rollout_file_sources(tables.get("threads").and_then(Value::as_array));
         if !unreadable_rollouts.is_empty() {
             anyhow::bail!(
@@ -836,12 +838,21 @@ impl SQLiteStorageAdapter {
             db,
             self.codex_home.as_deref(),
             &thread_id,
-            &file_sources,
+            &mut file_sources,
         )? {
             return Ok(failed(
                 &thread_id,
                 format!("forked history still references it (referenced by {dependent})"),
             ));
+        }
+        for other_path in self.allowed_db_paths.iter().filter(|path| *path != &self.db_path && path.is_file()) {
+            let other = Connection::open_with_flags(other_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            if let Some(dependent) = find_history_base_dependent(&other, None, &thread_id, &mut file_sources)? {
+                return Ok(failed(
+                    &thread_id,
+                    format!("forked history still references it (referenced by {dependent})"),
+                ));
+            }
         }
         self.add_thread_sidebar_backups(&mut tables, &thread_id)?;
         let (token, file_backups) = self.backup_store.write_backup_with_files(
@@ -1953,16 +1964,17 @@ fn find_history_base_dependent(
     db: &Connection,
     codex_home: Option<&Path>,
     thread_id: &str,
-    file_sources: &[BackupFileSource],
+    file_sources: &mut Vec<BackupFileSource>,
 ) -> anyhow::Result<Option<String>> {
     use std::collections::HashMap;
 
     let mut targets: HashSet<uuid::Uuid> = HashSet::new();
-    if let Ok(uuid) = uuid::Uuid::parse_str(thread_id.trim()) {
+    let logical_id = uuid::Uuid::parse_str(thread_id.trim()).ok();
+    if let Some(uuid) = logical_id {
         targets.insert(uuid);
     }
     let mut target_paths: HashSet<PathBuf> = HashSet::new();
-    for source in file_sources {
+    for source in file_sources.iter() {
         target_paths.insert(canonical_or_raw(&source.path));
         if let Some(id) = rollout_uuid_from_path(&source.path) {
             targets.insert(id);
@@ -1996,6 +2008,9 @@ fn find_history_base_dependent(
                 let candidate = PathBuf::from(&view);
                 if candidate.is_file() {
                     let key = canonical_or_raw(&candidate);
+                    if target_paths.contains(&key) {
+                        return Ok(Some(other_id));
+                    }
                     if seen_paths.insert(key) {
                         candidates.push((Some(other_id.clone()), candidate));
                     }
@@ -2006,7 +2021,10 @@ fn find_history_base_dependent(
     }
     if let Some(home) = codex_home {
         for folder in ["sessions", "archived_sessions"] {
-            collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
+            let dir = home.join(folder);
+            if let Ok(root) = fs::canonicalize(&dir) {
+                collect_rollout_files(&dir, &root, &mut seen_paths, &mut candidates);
+            }
         }
     }
 
@@ -2017,14 +2035,22 @@ fn find_history_base_dependent(
         let Some((meta_id, history_base)) = read_rollout_meta_ids(path) else {
             continue;
         };
+        let self_uuid = rollout_uuid_from_path(path).or(meta_id);
+        // 未登记的旧段如果仍在 Codex 扫描目录里，重扫会重新列出已删除的逻辑会话。
+        // 仅收集明确属于目标逻辑 ID 的文件，其他数据库行继续作为外部引用处理。
+        if logical_id.is_some() && meta_id == logical_id && db_id.is_none() {
+            if let Some(id) = self_uuid {
+                targets.insert(id);
+            }
+            file_sources.push(BackupFileSource {
+                original_path: path.to_string_lossy().into_owned(),
+                path: path.clone(),
+            });
+            continue;
+        }
         let Some(base_uuid) = history_base else {
             continue;
         };
-        let self_uuid = rollout_uuid_from_path(path).or(meta_id);
-        // issue #3419：meta_id 是逻辑对话 ID。候选文件的 meta_id 属于目标对话时，
-        // 它是同一对话自身的历史续接段（而非外部分支），不能作为删除拒绝方；
-        // 但仍要记录 parent_of，使经它续接的外部会话继续被识别和保护。
-        let is_internal_continuation = meta_id.is_some_and(|id| targets.contains(&id));
         let label = db_id
             .clone()
             .or_else(|| self_uuid.map(|id| id.to_string()))
@@ -2038,10 +2064,6 @@ fn find_history_base_dependent(
             if !targets.contains(&self_uuid) {
                 parent_of.insert(self_uuid, base_uuid);
             }
-        }
-        // 同一对话的内部续接段不算外部引用方，不应阻止删除（issue #3419）。
-        if is_internal_continuation {
-            continue;
         }
         direct_edges.push((label, base_uuid));
     }
@@ -2080,9 +2102,16 @@ fn rollout_uuid_from_path(path: &Path) -> Option<uuid::Uuid> {
 
 fn collect_rollout_files(
     dir: &Path,
+    root: &Path,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<(Option<String>, PathBuf)>,
 ) {
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return;
+    };
+    if !canonical.starts_with(root) || !seen.insert(canonical) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -2092,10 +2121,15 @@ fn collect_rollout_files(
             continue;
         };
         if file_type.is_dir() {
-            collect_rollout_files(&path, seen, out);
-        } else if file_type.is_file() && rollout_uuid_from_path(&path).is_some() {
-            let key = canonical_or_raw(&path);
-            if seen.insert(key) {
+            collect_rollout_files(&path, root, seen, out);
+        } else if file_type.is_file()
+            && entry.file_name().to_str().is_some_and(|name| name.starts_with("rollout-"))
+            && rollout_uuid_from_path(&path).is_some()
+        {
+            if let Ok(key) = fs::canonicalize(&path)
+                && key.starts_with(root)
+                && seen.insert(key)
+            {
                 out.push((None, path));
             }
         }
@@ -2498,7 +2532,8 @@ mod history_base_delete_guard_tests {
         )
         .with_codex_home(home);
 
-        let leaf_contents = fs::read(&leaf_path).unwrap();
+        let paths = [&base_path, &mid_path, &leaf_path];
+        let contents = paths.map(|path| fs::read(path).unwrap());
         let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
         assert_eq!(
             result.status,
@@ -2506,11 +2541,7 @@ mod history_base_delete_guard_tests {
             "内部续接段不应阻止删除：{}",
             result.message
         );
-        assert!(!leaf_path.exists(), "当前 rollout 文件应被删除");
-        assert!(
-            base_path.exists() && mid_path.exists(),
-            "不在数据库 rollout_path 中的历史段不应被误删"
-        );
+        assert!(paths.iter().all(|path| !path.exists()), "删除须处理所有已确认属于该会话的历史段");
         let db = Connection::open(&db_path).unwrap();
         let count: u64 = db
             .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))
@@ -2519,7 +2550,7 @@ mod history_base_delete_guard_tests {
 
         let restored = adapter.undo(result.undo_token.as_deref().unwrap());
         assert_eq!(restored.status, DeleteStatus::Undone, "{}", restored.message);
-        assert_eq!(fs::read(&leaf_path).unwrap(), leaf_contents);
+        assert_eq!(paths.map(|path| fs::read(path).unwrap()), contents);
         let indexed_path: String = db
             .query_row("SELECT rollout_path FROM threads WHERE id = ?1", [logical], |row| row.get(0))
             .unwrap();
@@ -2583,6 +2614,42 @@ mod history_base_delete_guard_tests {
             result.message
         );
         assert!(leaf_path.exists(), "被拒绝时不应删除 rollout 文件");
+        assert!(mid_path.exists(), "被分叉引用的续接段仍须保留");
+    }
+
+    #[test]
+    fn permanent_delete_protects_a_continuation_referenced_from_another_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        let other_path = temp.path().join("other.sqlite");
+        let logical = "00000000-0000-4000-8000-000000000f01";
+        let mid_seg = "00000000-0000-4000-8000-000000000f02";
+        let external = "00000000-0000-4000-8000-000000000f03";
+        let current = sessions.join(format!("rollout-2026-12-03T10-00-00-{logical}.jsonl"));
+        let mid = sessions.join(format!("rollout-2026-12-03T09-00-00-{mid_seg}.jsonl"));
+        let fork = temp.path().join(format!("rollout-2026-12-03T11-00-00-{external}.jsonl"));
+        write_meta(&current, json!({"id": logical, "history_base": {"thread_id": mid_seg}}));
+        write_meta(&mid, json!({"id": logical}));
+        write_meta(&fork, json!({"id": external, "history_base": {"thread_id": mid_seg}}));
+        for (db, id, file) in [(&db_path, logical, &current), (&other_path, external, &fork)] {
+            create_threads_db(db).execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                [id, file.to_str().unwrap()],
+            ).unwrap();
+        }
+        let result = delete_local_from_paths(
+            [db_path, other_path],
+            BackupStore::new(temp.path().join("backups")),
+            &SessionRef::new(logical, "conversation").unwrap(),
+            Some(&home),
+        );
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(result.message.contains(external), "{}", result.message);
+        assert!(result.undo_token.is_none());
+        assert!(current.exists() && mid.exists() && fork.exists());
     }
 
     #[test]
