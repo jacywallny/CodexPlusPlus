@@ -35,8 +35,15 @@ const PREDICTIONS_PREFIXES: &[&str] = &[
     "general-settings-",
 ];
 
-fn rspack_prediction_assets(asar: &Path) -> anyhow::Result<Vec<String>> {
+fn rspack_prediction_assets(app_asar: &Path) -> anyhow::Result<Vec<String>> {
     use crate::remote_control::versions::{open_asar_node, read_asar_entry};
+    // 新版 Windows 包将网页资源独立放在 webview.asar，主进程仍在 app.asar。
+    let webview_asar = app_asar.with_file_name("webview.asar");
+    let asar = if webview_asar.is_file() {
+        &webview_asar
+    } else {
+        app_asar
+    };
     let (mut file, data_start, node) = open_asar_node(asar, "webview/assets/async")?;
     let entries = node["files"].as_object().context("missing async asset directory")?;
     let mut candidates = Vec::new();
@@ -875,6 +882,45 @@ mod tests {
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn discovers_rspack_prediction_assets_in_both_archive_layouts() -> anyhow::Result<()> {
+        let resources = tempfile::tempdir()?;
+        let app_asar = resources.path().join("app.asar");
+        let webview_asar = resources.path().join("webview.asar");
+
+        let write_archive = |path: &Path, name: &str| -> anyhow::Result<()> {
+            let source = b"requestUserMessagePrediction";
+            let mut node = json!({"size": source.len(), "offset": "0"});
+            for component in [name, "async", "assets", "webview"] {
+                node = json!({"files": {(component): node}});
+            }
+            let header = node.to_string();
+            let json_size = u32::try_from(header.len())?;
+            let header_size = 8 + json_size.next_multiple_of(4);
+            let mut asar = Vec::new();
+            for value in [4, header_size, header_size - 4, json_size] {
+                asar.extend(value.to_le_bytes());
+            }
+            asar.extend(header.as_bytes());
+            asar.resize((8 + header_size) as usize, 0);
+            asar.extend(source);
+            std::fs::write(path, asar)?;
+            Ok(())
+        };
+
+        write_archive(&app_asar, "123.abc.js")?;
+        assert_eq!(
+            rspack_prediction_assets(&app_asar)?,
+            ["app://-/assets/async/123.abc.js"]
+        );
+        write_archive(&webview_asar, "456.def.js")?;
+        assert_eq!(
+            rspack_prediction_assets(&app_asar)?,
+            ["app://-/assets/async/456.def.js"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn module_diagnostics_preserve_gate_counts_on_success_and_failure() {
