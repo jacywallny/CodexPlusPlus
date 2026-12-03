@@ -7,6 +7,12 @@
 - 2026-12-02（Asia/Shanghai）以个人版 v2.9.9.6 的 `50aaf63b` 为基线，在 `feat/independent-composer-predictions` 增加独立灰字供应商。用户保留 Pro 主对话，预测从已保存的纯 API 或混合 API 档案中手动选择，使用该档案的默认模型和后端认证，默认仍走原有预测路径。
 - 新路径仅处理本机官方对话刚完成的回合。独立请求取这一轮的用户文字和最终回复，限制输入大小，切到历史聊天只读取本次进程已有的预测结果。沿用 Codex 的灰字和 Tab 草稿交互。
 - 用户已授权推送个人公开仓库的独立测试分支并运行 Windows Actions。测试包括页面设置写回、重复事件去重、远端排除、过时预测丢弃和模拟 API 请求。正式安装、真实第三方 API 和原生输入框验收状态需在候选构建后核实。
+- 2026-12-02 23:40（Asia/Shanghai）候选提交 `4de6aa99`，Windows 验证与打包 [46915888390](https://github.com/jacywallny/CodexPlusPlus/actions/runs/46915888390) 运行中。前端全量 2368 通过、16 跳过，TypeScript 和预测专项通过。已在本机安装版资产中定位并解析 4 个补丁分块。用同版 app-server 和回环 SSE 生成合成回合后，`thread/turns/list` 的一轮分页确实返回用户文字与 `final_answer`。
+- 隔离 Windows 基线确认原安装 v2.9.9.6 不提供独立预测路由。验收脚本在 `D:/codex_cli/.tmp/composer-prediction-windows-smoke.mjs`，仅使用独立状态目录和调试端口。用户选择在模拟通过后用合成文字额外试发一次 NaNLab，凭据只在进程内读取。
+- `4de6aa99` 的 Windows 候选安装包来自运行 `46915888390`，已验证提交 SHA 与归档内校验和。安装包 SHA-256 为 `a4f7a913fb8bda3289c5920722e984d613bca327ef609b1c22ff3ad0c14aa523`，候选 EXE 为 `79e9c4bbb57aa24c1b11907c82d6f0db90448b68441828e577e773db280813b0`。临时产物目录 `C:/Users/jacywalln/AppData/Local/Temp/codex-prediction-build-46915888390`。
+- 编译产物的隔离桌面桥接实测命中原生预测补丁，模拟 Responses 上游收到且仅收到一次请求，清空供应商后请求被拒绝，官方主档案和 Codex 配置一致。随后只向 NaNLab 试发一次合成回合，`gpt-6.1-sol` 返回有效建议。真实账号凭据未拷入隔离目录。正式实例仍为官方档案，本任务未变更其设置和安装。
+- Windows 运行 `46915888390` 已完成，验证、打包、交付均成功。Rust core 单测 2715 通过、16 忽略，集成测试 2113 通过、28 忽略，data 测试 397 + 145 通过。测试分支无新 release 或 tag。
+- 2026-12-03（Asia/Shanghai）同一候选完成原生输入框验收。隔离官方档案使用回环主对话 WebSocket 和独立预测 Responses 模拟接口，一轮合成对话生成一条独立预测。确认原生灰字可见，按 Tab 后仍是输入框草稿，原主对话请求计数在按键前后均为 2，预测请求计数为 1。NaNLab 实测和灰字界面验收各自使用合成数据，未在用户的现行 Pro 会话中启用。
 
 ### v2.9.9.6 所有本机模型显示 Fast
 
