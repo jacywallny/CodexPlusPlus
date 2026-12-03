@@ -257,7 +257,9 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   const relay = functionSource("RelayScreen");
   assert.match(relay, /const takenOverByGateway = normalized\.activeRelayId === CODEX_GATEWAY_RELAY_ID;/);
   assert.match(relay, /<RelayProfileList form=\{normalized\} visibleProfiles=\{directProfiles\}/);
-  assert.match(relay, /<AgentProviders agent="codex"/);
+  assert.doesNotMatch(relay, /<AgentProviders\b/);
+  assert.match(hint, /viaGateway \? <button[^>]+onClick=\{onOpenGateway\}[^>]*>\{t\("打开供应商池"\)\}<\/button>/);
+  assert.match(readSource("./App.tsx"), /onOpenGateway=\{\(\) => void navigate\("gatewayProviders"\)\}/);
   // 直连用户可以关掉「加入供应商池」的提醒；网关接管时总是提示。
   assert.match(relay, /poolLink\.pending\.length && \(takenOverByGateway \|\| !nudgeDismissed\)/);
   assert.match(relay, /window\.localStorage\.setItem\(DIRECT_POOL_NUDGE_KEY, "1"\)/);
@@ -443,8 +445,9 @@ test("直连供应商和网关供应商池打通：每行标出是否已在池�
   // 提示收在「直连供应商」标题右侧一行，不再单独一张卡。
   assert.match(screen, /<span className="cx-pool-hint"/);
   assert.doesNotMatch(screen, /\{poolBanner\}/);
-  // 接管期间直连供应商整块隐藏，只留「被网关接管」一行说明，没有使用 / 编辑 / 删除。
-  assert.ok(screen.includes('<AgentProviders agent="codex"'));
+  // 接管期间仅列出可迁移的直连配置，网关供应商在本地服务中管理。
+  assert.match(screen, /normalized\.relayProfilesEnabled && \(!takenOverByGateway \|\| poolHint \|\| unpooledDirectProfiles\.length > 0\)/);
+  assert.match(screen, /\{takenOverByGateway \? \(\s*unpooledDirectProfiles\.map/);
   assert.ok(screen.includes("row.profile && !row.poolEntry"));
   assert.ok(screen.includes("<PoolLinkControl link={poolLink} profileId={profile.id}"));
   assert.match(functionSource("SortableRelayProfileCard"), /\{gatewayManaged \|\| !poolLink \? null : <PoolLinkControl link=\{poolLink\} profileId=\{profile\.id\} \/>\}/);

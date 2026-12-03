@@ -7961,9 +7961,10 @@ function LegacyRelayGatewayHint({
         tooltip={status}
       >
         {orphan ? <button className="cx-primary" onClick={onDisconnect} type="button">{t("切回直连")}</button> : modeSwitch}
+        {viaGateway ? <button className="cx-secondary" onClick={onOpenGateway} type="button">{t("打开供应商池")}</button> : null}
         <Menu>
           {viaGateway ? <MenuItem onClick={onManageAgents}>{t("管理接入")}</MenuItem> : <MenuItem onClick={onManageAgents}>{t("在「Agent 接入」里选默认模型")}</MenuItem>}
-          <MenuItem onClick={onOpenGateway}>{t("打开供应商池")}</MenuItem>
+          {!viaGateway ? <MenuItem onClick={onOpenGateway}>{t("打开供应商池")}</MenuItem> : null}
           {viaGateway ? <MenuItem danger onClick={onDisconnect}>{t("断开并还原")}</MenuItem> : null}
         </Menu>
       </CxRow>
@@ -8282,7 +8283,9 @@ function RelayScreen({
   }
 
   const directProfiles = normalized.relayProfiles.filter((profile) => profile.id !== CODEX_GATEWAY_RELAY_ID);
-  const providerRows = takenOverByGateway ? buildCodexUnifiedProviders(directProfiles, gatewayPayload?.pool ?? []) : [];
+  const unpooledDirectProfiles = takenOverByGateway
+    ? buildCodexUnifiedProviders(directProfiles, gatewayPayload?.pool ?? []).flatMap((row) => row.profile && !row.poolEntry ? [row.profile] : [])
+    : [];
   const poolHint = normalized.relayProfilesEnabled && poolLink.pending.length && (takenOverByGateway || !nudgeDismissed) ? (
     <span className="cx-pool-hint" title={t("加入后 Codex、Claude Code 等所有接入网关的 Agent 都能用，支持多 Key 轮换和故障转移；直连配置照旧保留。")}>
       <Waypoints aria-hidden="true" />
@@ -8428,20 +8431,19 @@ function RelayScreen({
           <button className="cx-primary" onClick={() => void saveRelaySettings({ ...normalized, relayProfilesEnabled: true })} type="button">{t("打开配置切换")}</button>
         </CxBanner>
       ) : null}
-      {normalized.relayProfilesEnabled ? (
-        <CxSection title={t("供应商")} aside={poolHint}>
+      {normalized.relayProfilesEnabled && (!takenOverByGateway || poolHint || unpooledDirectProfiles.length > 0) ? (
+        <CxSection title={takenOverByGateway ? t("直连供应商") : t("供应商")} aside={poolHint}>
           {takenOverByGateway ? (
-            <AgentProviders agent="codex" notify={actions.showMessage} />
+            unpooledDirectProfiles.map((profile) => (
+              <CxRow key={profile.id} title={profile.name} detail={t("直连供应商")}>
+                <PoolLinkControl link={poolLink} profileId={profile.id} />
+              </CxRow>
+            ))
           ) : (
             <RelayProfileList form={normalized} visibleProfiles={directProfiles}
               onEdit={(id) => void editRelayProfile(id)} onFormChange={saveRelaySettings} onReorder={reorderRelaySettings}
               onSwitchProfile={switchRelayProfileFromList} disabled={actions.relaySwitching} poolLink={poolLink} actions={actions} />
           )}
-          {takenOverByGateway ? providerRows.flatMap((row) => row.profile && !row.poolEntry ? [row.profile] : []).map((profile) => (
-            <CxRow key={profile.id} title={profile.name} detail={t("直连供应商")}>
-              <PoolLinkControl link={poolLink} profileId={profile.id} />
-            </CxRow>
-          )) : null}
           {!takenOverByGateway ? (
             <div className="cx-section-actions">
               <button className="cx-secondary" type="button" onClick={() => createNewAggregateProfile("model")}>{t("新建模型聚合")}</button>
