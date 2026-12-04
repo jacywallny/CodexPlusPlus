@@ -3955,7 +3955,11 @@ pub fn delete_provider_key(
         finish_key_edit(relay)
     })?;
     forget_key_state(id, key_id);
-    store.load()
+    let gateway = store.load()?;
+    if let Some(provider) = gateway.provider(id).filter(|provider| provider.enabled) {
+        key_pool::retry_one_auth_disabled_key(&provider.relay);
+    }
+    Ok(gateway)
 }
 
 /// 清掉 Key 池里与这个 Key 相关的状态。只剩一个 Key 时 Key 池按 `primary` 记，一并清掉，

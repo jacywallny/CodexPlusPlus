@@ -548,6 +548,8 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     let mut accounts = Vec::new();
     let mut actual_account_ref = None;
     let mut actual_label = if has_native_login { "ChatGPT".to_string() } else { String::new() };
+    let selected_ref = codex_plus_core::native_auth::selection_account_ref(&settings);
+    let mut scopes = std::collections::HashMap::<String, (usize, u8)>::new();
     for provider in &gateway.providers {
         if codex_plus_core::official_login::official_login_from_auth_contents(
             &provider.relay.auth_contents,
@@ -560,22 +562,39 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
             &provider.relay.auth_contents,
         );
         let name = provider.relay.name.clone();
-        if !live.trim().is_empty()
-            && codex_plus_core::native_auth::same_account(&live, &provider.relay.auth_contents)
-            && (actual_account_ref.is_none()
-                || codex_plus_core::native_auth::selection_account_ref(&settings)
-                    == Some(provider.relay.id.as_str()))
-        {
-            actual_account_ref = Some(provider.relay.id.clone());
-            actual_label = name.clone();
+        let is_selected = selected_ref == Some(provider.relay.id.as_str());
+        let priority = if is_selected { 3 } else if provider.source != "native:external" { 2 } else { 1 };
+        let mut slot = accounts.len();
+        if let Some(scope) = codex_plus_core::native_auth::account_scope(&provider.relay.auth_contents) {
+            let (index, previous) = scopes.entry(scope).or_insert((slot, priority));
+            if priority < *previous {
+                continue;
+            }
+            slot = *index;
+            *previous = priority;
         }
-        accounts.push(NativeAuthAccount {
+        let item = NativeAuthAccount {
             id: provider.relay.id.clone(),
             name,
             email: String::new(),
             workspace_id: account_id,
             source: provider.source.clone(),
-        });
+        };
+        let replaced_actual = accounts.get(slot).is_some_and(|entry: &NativeAuthAccount|
+            Some(&entry.id) == actual_account_ref.as_ref());
+        if slot == accounts.len() {
+            accounts.push(item);
+        } else {
+            accounts[slot] = item;
+        }
+        let account = &accounts[slot];
+        if has_native_login
+            && codex_plus_core::native_auth::same_account(&live, &provider.relay.auth_contents)
+            && (actual_account_ref.is_none() || is_selected || replaced_actual)
+        {
+            actual_account_ref = Some(account.id.clone());
+            actual_label = account.name.clone();
+        }
     }
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {

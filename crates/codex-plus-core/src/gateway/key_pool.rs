@@ -695,6 +695,24 @@ pub fn forget_key(relay_id: &str, key_id: &str) {
     usage_lock().remove(&(relay_id.to_string(), key_id.to_string()));
 }
 
+/// 删除 Key 后，如果剩余 Key 都曾因鉴权失败停用，只允许首个 Key 重新校验。
+pub(super) fn retry_one_auth_disabled_key(relay: &RelayProfile) {
+    let candidates = expand_keys(relay);
+    let Some(first) = candidates.first() else { return };
+    let mut state = lock();
+    let health_key = |candidate: &KeyCandidate| {
+        (candidate.key.relay_id.clone(), candidate.key.key_id.clone())
+    };
+    if candidates.iter().all(|candidate| {
+        state.keys.get(&health_key(candidate)).is_some_and(|health| {
+            health.disabled_fingerprint == Some(candidate.key.fingerprint)
+        })
+    }) && let Some(health) = state.keys.get_mut(&health_key(first))
+    {
+        health.disabled_fingerprint = None;
+    }
+}
+
 /// UI 展示用的健康快照，不含 Key 原文。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

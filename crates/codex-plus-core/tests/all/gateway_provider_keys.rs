@@ -240,6 +240,22 @@ fn deleting_or_replacing_a_key_clears_its_pool_state() {
 }
 
 #[test]
+fn deleting_the_only_healthy_key_allows_one_remaining_key_to_retry() {
+    let (_temp, store, id) = setup("Keys Delete Auth Disabled", &[KEY_A, KEY_B, KEY_C]);
+    let before = relay(&store, &id);
+    let now = Instant::now();
+    for candidate in key_pool::expand_keys(&before).iter().skip(1) {
+        key_pool::record_failure(&candidate.key, "m1", &FailureClass::AuthInvalid, now);
+    }
+    delete_provider_key(&store, &id, "key-1").unwrap();
+    let after = relay(&store, &id);
+    let (available, _) = key_pool::order_keys(&after, KeyRotationMode::Sticky, None, now);
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].key.key_id, "key-2");
+    key_pool::reset(&id);
+}
+
+#[test]
 fn editing_a_provider_without_new_keys_keeps_key_ids() {
     let (_temp, store, id) = setup("Keys Keep 2782", &[KEY_A, KEY_B, KEY_C]);
     delete_provider_key(&store, &id, "key-1").unwrap();
