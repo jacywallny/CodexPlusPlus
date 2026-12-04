@@ -190,9 +190,7 @@ impl UsageStore {
             for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
-                let price = gateway
-                    .provider(&row.provider_id)
-                    .and_then(|provider| provider.price_for(&row.model));
+                let price = gateway.usage_price(&row.provider_id, &row.model);
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -292,9 +290,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     if usage.input_tokens == 0 && usage.output_tokens == 0 {
         return None;
     }
-    let price = gateway
-        .provider(&entry.relay_id)?
-        .price_for(entry.usage_model())?;
+    let price = gateway.usage_price(&entry.relay_id, entry.usage_model())?;
     let counts = UsageCounts {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -610,6 +606,15 @@ mod tests {
 
         let all = store.summary(&day, None, &gateway).unwrap();
         assert_eq!(all.days.len(), 1);
+        let gateway_store = super::super::store::GatewayStore::at(temp.path().join("gateway.json"));
+        gateway_store.save(&gateway).unwrap();
+        super::super::apply::delete_provider(&gateway_store, "ds").unwrap();
+        let gateway = gateway_store.load().unwrap();
+        assert!(gateway.provider("ds").is_none());
+        let after_removal = store.summary(&day, None, &gateway).unwrap();
+        assert_eq!(after_removal.totals.input_tokens, all.totals.input_tokens);
+        assert_eq!(after_removal.costs, all.costs);
+        assert_eq!(entry_cost(&entry(Some("claude"), "ds", 1_000_000, 0, 0), &gateway), Some(cost));
         store.clear().unwrap();
         assert_eq!(store.summary(&day, None, &gateway).unwrap().totals.calls, 0);
     }

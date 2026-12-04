@@ -227,16 +227,7 @@ pub struct SyncedReasoning {
 impl GatewayProvider {
     /// 某个上游模型的价格：先按模型找（忽略大小写和 `[1M]` 这类窗口后缀），找不到用默认价。
     pub fn price_for(&self, model: &str) -> Option<&ProviderPrice> {
-        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
-        let slug = slug.trim();
-        self.model_prices
-            .iter()
-            .find(|(name, _)| {
-                let (name, _) = crate::model_suffix::parse_model_suffix(name.trim());
-                name.trim().eq_ignore_ascii_case(slug)
-            })
-            .map(|(_, price)| price)
-            .or(self.price.as_ref())
+        price_for_model(&self.model_prices, self.price.as_ref(), model)
     }
 
     /// 这家每个 Key 的主动限速上限；0 当作不限。
@@ -677,6 +668,32 @@ pub struct KeyPolicy {
     pub extra: Map<String, Value>,
 }
 
+/// 已移除供应商的历史费用估算只需要价格。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedProviderPrices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    price: Option<ProviderPrice>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_prices: BTreeMap<String, ProviderPrice>,
+}
+
+fn price_for_model<'a>(
+    model_prices: &'a BTreeMap<String, ProviderPrice>,
+    default_price: Option<&'a ProviderPrice>,
+    model: &str,
+) -> Option<&'a ProviderPrice> {
+    let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+    model_prices
+        .iter()
+        .find(|(name, _)| {
+            let (name, _) = crate::model_suffix::parse_model_suffix(name.trim());
+            name.trim().eq_ignore_ascii_case(slug.trim())
+        })
+        .map(|(_, price)| price)
+        .or(default_price)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySettings {
@@ -700,6 +717,8 @@ pub struct GatewaySettings {
     /// 网关的供应商池（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "forgottenPrices")]
+    pub archived_provider_prices: BTreeMap<String, ArchivedProviderPrices>,
     /// 网关的路由组。
     #[serde(default)]
     pub groups: Vec<GatewayGroup>,
@@ -777,6 +796,7 @@ impl Default for GatewaySettings {
             restore_on_exit: false,
             restored_at_exit: false,
             providers: Vec::new(),
+            archived_provider_prices: BTreeMap::new(),
             groups: Vec::new(),
             tray_panel: true,
             lightweight_on_close: false,
@@ -803,6 +823,14 @@ impl GatewaySettings {
         self.providers
             .iter()
             .find(|provider| provider.relay.id == id)
+    }
+
+    pub(crate) fn usage_price(&self, provider_id: &str, model: &str) -> Option<&ProviderPrice> {
+        if let Some(provider) = self.provider(provider_id) {
+            return provider.price_for(model);
+        }
+        let archived = self.archived_provider_prices.get(provider_id)?;
+        price_for_model(&archived.model_prices, archived.price.as_ref(), model)
     }
 
     /// 某个 Agent 的生图模型设置（空串是自动）。
@@ -1074,6 +1102,21 @@ impl GatewayStore {
         let before = read_store(&self.path)?;
         let mut settings = before.clone();
         let value = edit(&mut settings)?;
+        if settings.providers != before.providers {
+            for provider in before.providers.iter().filter(|provider| {
+                provider.price.is_some() || !provider.model_prices.is_empty()
+            }) {
+                if settings.provider(&provider.relay.id).is_none() {
+                    settings.archived_provider_prices.insert(
+                        provider.relay.id.clone(),
+                        ArchivedProviderPrices {
+                            price: provider.price.clone(),
+                            model_prices: provider.model_prices.clone(),
+                        },
+                    );
+                }
+            }
+        }
         if settings.groups != before.groups {
             settings.group_sticky_revisions.retain(|id, _| {
                 settings.groups.iter().any(|group| group.id == *id)
