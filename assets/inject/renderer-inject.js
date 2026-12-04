@@ -444,7 +444,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "49";
+  const codexAppServerModelRequestPatchVersion = "51";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -25057,22 +25057,8 @@ ${key} = ${value}`]);
   }
 
   function codexThreadContextSignature(config) {
-    // 路由别名交给原生 turn/start；只有实际窗口配置变化才需要卸载线程。
-    return JSON.stringify([config.model_context_window, config.model_auto_compact_token_limit]);
-  }
-
-  function codexThreadContextMatches(cached, context) {
-    if (cached === context.signature) return true;
-    try {
-      // 热重注入保留了旧版内存缓存：[modelAlias, config]。
-      const previous = JSON.parse(cached);
-      return Array.isArray(previous) && previous.length === 2
-        && typeof previous[0] === "string" && previous[1]
-        && typeof previous[1] === "object" && !Array.isArray(previous[1])
-        && codexThreadContextSignature(previous[1]) === context.signature;
-    } catch {
-      return false;
-    }
+    // 旧版可在原生线程尚未卸载时记下签名，热重注入后重新确认。
+    return JSON.stringify(["native", config.model_context_window, config.model_auto_compact_token_limit]);
   }
 
   // 强制刷新失败（如桥接迟回超时，#3137）时，只有成功快照与当前供应商、目录指纹完全一致才退回它；
@@ -25145,7 +25131,8 @@ ${key} = ${value}`]);
     const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
-    if (codexThreadContextMatches(contexts.get(threadId), context)) return null;
+    const needsRefresh = contexts.get(threadId) !== context.signature;
+    if (!needsRefresh && !options?.sessionContext) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -25161,6 +25148,18 @@ ${key} = ${value}`]);
         contexts.set(threadId, context.signature);
         return null;
       }
+      if (options?.sessionContext || context.override !== null) {
+        // 磁盘目录可能比原生进程的启动目录更新。未加载的模型会回退到默认窗口。
+        let cursor = null;
+        do {
+          const page = await originalSendRequest("model/list", { cursor, includeHidden: true }, recoveryOptions);
+          const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
+          if (nativeModels.some((item) => item.model === context.model)) break;
+          cursor = page.nextCursor;
+          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
+        } while (cursor);
+      }
+      if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
         if (options?.sessionContext) return null;
         throw new Error("请先等待当前回复结束，再应用上下文配置");
@@ -25171,6 +25170,9 @@ ${key} = ${value}`]);
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
+        if (options?.sessionContext || context.override !== null) {
+          throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
+        }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
@@ -25184,7 +25186,22 @@ ${key} = ${value}`]);
       resumeParams.config = { ...resumeParams.config, ...context.config };
       resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
       resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+      contexts.delete(threadId);
       await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+      // 退订只释放当前连接。等待原生线程卸载，配置覆盖才会在恢复时生效。
+      const unloadDeadline = Date.now() + 70000;
+      let cursor = null;
+      for (;;) {
+        const loaded = await originalSendRequest("thread/loaded/list", { cursor }, recoveryOptions);
+        if (!loaded.data.includes(threadId) && !loaded.nextCursor) break;
+        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+        if (!loaded.data.includes(threadId)) {
+          cursor = loaded.nextCursor;
+          continue;
+        }
+        cursor = null;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
       contexts.set(threadId, context.signature);
@@ -33772,7 +33789,7 @@ ${key} = ${value}`]);
    *   - `agent/request`：params `{ agent, turn, step, signal }`，返回 `{ provider, model, reasoningEffort }`。
    * 同一条用户消息只跑一次这两条链（按 clientUserMessageId 缓存），结果套用到它的所有候选帧上。
    */
-  const codexPlusRpcInterceptorVersion = 19;
+  const codexPlusRpcInterceptorVersion = 20;
   const codexPlusRpcMiddlewareTimeoutMs = (typeof codexPlusRpcMiddlewareTimeoutMsOverride === "number"
     && codexPlusRpcMiddlewareTimeoutMsOverride > 0)
     ? codexPlusRpcMiddlewareTimeoutMsOverride : 5000;
@@ -33812,11 +33829,8 @@ ${key} = ${value}`]);
   function codexPlusRpcContextSendRequest(client, signal) {
     return async (method, params, options) => {
       signal?.throwIfAborted();
-      if (method === "thread/unsubscribe") {
-        await client.unsubscribeInactiveConversation(params.threadId);
-        signal?.throwIfAborted();
-        // 原生方法会记录并吞掉失败；幂等请求让调用方收到错误。
-      }
+      // Keep the desktop cache attached during native unload, so the composer does not resume
+      // the thread with its old config while we wait for thread/loaded/list.
       const result = method === "thread/resume" && params.config
         ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
       signal?.throwIfAborted();
@@ -34209,12 +34223,12 @@ ${key} = ${value}`]);
     if (!codexPlusRpcIsPlainObject(value)) return null;
     const hasStart = codexPlusRpcIsPlainObject(value.start?.request) && Array.isArray(value.start.request.input);
     const hasSteer = codexPlusRpcIsPlainObject(value.steer) && Array.isArray(value.steer.input);
-    const refreshContext = hasStart && value.executionHostId === "local" && codexPlusRpcContextEnabled();
     if (!hasStart && !hasSteer) return null;
-    const localResume = value.executionHostId === "local"
-      && codexPlusRpcIsPlainObject(value.resume)
-      && typeof value.conversationId === "string" && value.conversationId === value.resume.conversationId
+    const localTurn = value.executionHostId === "local" && typeof value.conversationId === "string"
       && (value.start?.request?.threadId === undefined || value.start.request.threadId === value.conversationId);
+    const refreshContext = hasStart && localTurn && codexPlusRpcContextEnabled();
+    const localResume = localTurn && codexPlusRpcIsPlainObject(value.resume)
+      && value.conversationId === value.resume.conversationId;
     const prepareGateway = hasStart && localResume
       && typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled();
     const prepareProvider = localResume && typeof prepareCodexThreadProviderResume === "function"
@@ -34281,7 +34295,7 @@ ${key} = ${value}`]);
         }
         if (!refreshContext) return nextFrame;
         await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client, signal),
-          "turn/start", decoded.start.request);
+          "turn/start", { ...decoded.start.request, threadId: decoded.conversationId });
         signal?.throwIfAborted();
         return nextFrame;
       };
@@ -34357,6 +34371,11 @@ ${key} = ${value}`]);
         signal?.throwIfAborted();
         return conversationId;
       };
+    }
+    if (refreshContext && !prepareProvider) {
+      // Required context preparation uses the per-turn gate, not the fail-open extension timeout.
+      plan.resumeIndex = "conversationId";
+      plan.before = (conversationId) => conversationId;
     }
     return plan;
   }

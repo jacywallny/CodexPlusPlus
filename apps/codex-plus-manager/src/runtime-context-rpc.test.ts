@@ -19,6 +19,7 @@ function runtime() {
     gatewayEnabled: false,
     gatewayFailure: "",
     clientFailure: "",
+    resumeWait: Promise.resolve(),
     chain: async (value: any) => value,
     hangRequests: new Set<string>(),
   };
@@ -56,11 +57,9 @@ function runtime() {
       });
       return {};
     },
-    async unsubscribeInactiveConversation(threadId: string) {
-      calls.push({ method: "unsubscribeInactiveConversation", threadId });
-    },
     async resumeThread(params: any) {
       calls.push({ method: "resumeThread", params });
+      await state.resumeWait;
     },
   };
   const create = new Function("window", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
@@ -215,12 +214,12 @@ describe("runtime context through host RPC", () => {
     env.port.postMessage(frame);
     await env.settle();
     assert.deepEqual(env.calls.map((call) => call.method),
-      ["refresh", "thread/read", "thread/resume", "unsubscribeInactiveConversation", "thread/unsubscribe", "resumeThread"]);
+      ["refresh", "thread/read", "thread/resume", "thread/unsubscribe", "resumeThread"]);
     assert.deepEqual(env.calls[0].host, { hostId: "local" });
-    assert.equal(env.calls[3].threadId, "thread");
-    assert.equal(env.calls[5].params.config.model_context_window, 262144);
-    assert.equal(env.sent.at(-1)![0], "resolve");
-    assert.equal(env.sent.at(-1)![2].resume.conversationId, "thread");
+    assert.equal(env.calls[3].params.threadId, "thread");
+    assert.equal(env.calls[4].params.config.model_context_window, 262144);
+    assert.deepEqual(env.sent[0], ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }]);
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
   });
 
   it("waits for an existing push queue, then lets preflight RPC progress", async () => {
@@ -241,17 +240,21 @@ describe("runtime context through host RPC", () => {
     release();
     await env.settle();
     assert.equal(env.sent[0], first);
-    assert.equal(env.sent[1], later);
-    assert.equal(env.sent.at(-1)![0], "resolve");
+    assert.equal(env.sent[2], later);
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
     assert.equal(env.calls.at(-1).method, "resumeThread");
   });
 
   it("rejects a failed refresh without sending the original turn", async () => {
     const env = runtime();
     env.state.refreshFailure = "window refresh failed";
-    env.port.postMessage(turnFrame());
+    const frame = turnFrame();
+    env.port.postMessage(frame);
     await env.settle();
-    assert.deepEqual(env.sent, [["reject", 7, ["error", "Error", "window refresh failed"]]]);
+    assert.deepEqual(env.sent, [
+      ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }],
+      ["reject", -0.25, ["error", "Error", "window refresh failed"]],
+    ]);
     assert.deepEqual(env.toasts, ["window refresh failed"]);
   });
 
@@ -381,9 +384,9 @@ describe("runtime context through host RPC", () => {
   it("upgrades an older interceptor without wrapping it", () => {
     const env = runtime();
     const original = env.window.__codexPlusRpcFrameInterceptor.original;
-    env.window.__codexPlusRpcFrameInterceptor.version = 18;
+    env.window.__codexPlusRpcFrameInterceptor.version = 19;
     env.api.install();
-    assert.equal(env.window.__codexPlusRpcFrameInterceptor.version, 19);
+    assert.equal(env.window.__codexPlusRpcFrameInterceptor.version, 20);
     assert.equal(env.window.__codexPlusRpcFrameInterceptor.original, original);
   });
 
@@ -412,8 +415,9 @@ describe("runtime context through host RPC", () => {
     assert.equal(env.calls.at(-1).method, "resumeThread");
   });
 
-  it("forwards a hung context frame unchanged after the middleware timeout (issue #3098)", async () => {
+  it("forwards a hung gateway-only frame after the middleware timeout (issue #3098)", async () => {
     const env = runtime();
+    env.state.enabled = false;
     env.state.gatewayEnabled = true;
     env.state.hangRequests.add("gateway/check");
     const frame = turnFrame();
@@ -421,5 +425,25 @@ describe("runtime context through host RPC", () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     assert.equal(env.sent.at(-1), frame, "超时后原帧必须原样发出，不能让端口队列卡死");
     assert.ok(env.failures.some((failure) => failure.includes("超时")));
+  });
+
+  it("keeps a required context turn behind its gate across the extension timeout", async () => {
+    const env = runtime();
+    let resume!: () => void;
+    env.state.resumeWait = new Promise((resolve) => { resume = resolve; });
+    const frame = turnFrame();
+    delete frame[2].start.request.threadId;
+    env.port.postMessage(frame);
+    await new Promise((resolve) => setTimeout(resolve, 85));
+    try {
+      assert.equal(env.calls[0].params.threadId, "thread");
+      assert.equal(env.calls.at(-1).method, "resumeThread");
+      assert.deepEqual(env.sent[0], ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }]);
+      assert.equal(env.sent.some((item) => item[0] === "resolve" && item[1] === -0.25), false);
+    } finally {
+      resume();
+    }
+    await env.settle();
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
   });
 });
