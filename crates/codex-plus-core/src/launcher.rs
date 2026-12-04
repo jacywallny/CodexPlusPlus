@@ -1487,7 +1487,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         &self,
         app_dir: &Path,
         debug_port: u16,
-        _settings: &BackendSettings,
+        settings: &BackendSettings,
         extra_args: &[String],
         instance: &LaunchInstance,
     ) -> anyhow::Result<CodexLaunch> {
@@ -1495,6 +1495,9 @@ impl LaunchHooks for DefaultLaunchHooks {
         let launch_extra_args = crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args));
         let isolated_multi_instance =
             std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1");
+        let local_app_server_home = (cfg!(windows) && settings.codex_api_only_local_app_server)
+            .then(|| instance.codex_home.clone().unwrap_or_else(codex_plus_default_codex_home))
+            .filter(|home| has_file_based_api_only_auth(home));
         // 打包版（MSIX/Store）上的多开必须另走一条路。
         //
         // 主实例走 AUMID 激活，它是 Windows 上唯一能给进程包身份的方式；但 AUMID 激活
@@ -1514,6 +1517,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                 instance.state_dir.as_deref(),
                 instance.codex_home.as_deref(),
                 instance.sqlite_home.as_deref(),
+                local_app_server_home.is_some(),
             )
             .await
             {
@@ -1601,6 +1605,20 @@ impl LaunchHooks for DefaultLaunchHooks {
                             )
                         );
                     }
+                    if let Some(home) = local_app_server_home.as_deref() {
+                        launch_packaged_main_in_package_context(
+                            app_dir,
+                            app_user_model_id,
+                            debug_port,
+                            &launch_extra_args,
+                            Some(home),
+                        )
+                        .await?;
+                        *self.packaged_executable.lock().await = Some(executable);
+                        *self.packaged_activation_process.lock().await = None;
+                        *self.packaged_launch_identity.lock().await = None;
+                        return Ok(activation);
+                    }
                 }
                 // 激活前留一条记录：日志停在这里就说明卡在激活调用本身（#2795）。
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1657,6 +1675,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                                     app_user_model_id,
                                     debug_port,
                                     &launch_extra_args,
+                                    None,
                                 )
                                 .await?;
                                 *self.packaged_executable.lock().await = Some(executable);
@@ -1795,6 +1814,11 @@ impl LaunchHooks for DefaultLaunchHooks {
         // 而 Windows 上 `directories` 走 SHGetKnownFolderPath、不读 HOME。
         if let Some(state_dir) = instance.state_dir.as_deref() {
             child_command.env(crate::paths::STATE_DIR_ENV, state_dir);
+        }
+        if let Some(home) = local_app_server_home.as_deref() {
+            child_command
+                .env(crate::packaged_launch::LOCAL_APP_SERVER_ENV, "1")
+                .env("CODEX_HOME", home);
         }
         // 发往本地网关 / 协议代理的请求不能被系统代理拦走（issue #3131）。
         child_command.envs(crate::proxy::codex_launch_no_proxy_env());
@@ -6699,6 +6723,7 @@ async fn launch_packaged_multi_instance(
     state_dir: Option<&Path>,
     codex_home: Option<&Path>,
     sqlite_home: Option<&Path>,
+    local_app_server: bool,
 ) -> anyhow::Result<Option<CodexLaunch>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     // 只有「目录确实对应一个已注册的 MSIX 包」时才认为需要包上下文：
@@ -6732,6 +6757,7 @@ async fn launch_packaged_multi_instance(
         &user_data_dir,
         debug_port,
         &known_ports,
+        local_app_server,
     )?;
     let actual_port = wrapper.debug_port;
     let wrapper_path = wrapper.path;
@@ -6765,6 +6791,7 @@ async fn launch_packaged_multi_instance(
                 &executable,
                 &build_codex_arguments(actual_port, extra_args),
                 state_dir,
+                local_app_server.then_some(resolved_codex_home.as_path()),
             ) {
                 Ok(pid) => {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -7131,6 +7158,7 @@ async fn launch_packaged_main_in_package_context(
     app_user_model_id: &str,
     debug_port: u16,
     extra_args: &[String],
+    local_app_server_home: Option<&Path>,
 ) -> anyhow::Result<()> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
@@ -7138,6 +7166,7 @@ async fn launch_packaged_main_in_package_context(
         &crate::paths::default_app_state_dir(),
         &executable,
         &arguments,
+        local_app_server_home,
     )?;
     // 只记变量名，不记值。
     let scrubbed_env =
@@ -7178,7 +7207,7 @@ async fn launch_packaged_main_in_package_context(
                 }),
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
-            anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
+            anyhow::bail!("Codex 包上下文启动失败：{error:#}");
         }
     };
     // 宿主已经等过端口时只补一段短等待，总时长与原先的 30 秒上限保持一致。
@@ -7226,7 +7255,7 @@ async fn launch_packaged_main_in_package_context(
     );
     if !ready {
         anyhow::bail!(
-            "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后 {} 秒内调试端口 {debug_port} 仍未就绪\
+            "Codex 包上下文启动后 {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
             PACKAGED_CONTEXT_READY_TIMEOUT.as_secs(),
             match activation.port_ready_in_host {
@@ -7255,6 +7284,31 @@ fn multi_instance_user_data_dir_from_args(args: &[String]) -> Option<String> {
 
 fn codex_plus_default_codex_home() -> PathBuf {
     crate::codex_home::default_codex_home_dir()
+}
+
+fn has_file_based_api_only_auth(home: &Path) -> bool {
+    let Ok(auth) = std::fs::read(home.join("auth.json")) else {
+        return false;
+    };
+    let Ok(auth) = serde_json::from_slice::<serde_json::Value>(&auth) else {
+        return false;
+    };
+    let api_key = auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str);
+    let api_mode = auth.get("auth_mode").is_none_or(|mode| {
+        mode.is_null() || mode.as_str().is_some_and(|mode| mode.eq_ignore_ascii_case("apikey"))
+    });
+    if !api_mode || api_key.is_none_or(|key| key.trim().is_empty())
+        || auth.get("tokens").is_some_and(|tokens| !tokens.is_null())
+    {
+        return false;
+    }
+    // With keyring or auto storage, the file alone cannot establish that ChatGPT is signed out.
+    match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(config) => config.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
+            doc.get("cli_auth_credentials_store").is_none_or(|store| store.as_str() == Some("file"))
+        }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 async fn retry_injection(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
@@ -8368,6 +8422,31 @@ fn activate_packaged_app_blocking(app_user_model_id: &str, arguments: &str) -> a
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_app_server_requires_api_key_without_chatgpt_auth() {
+        let temp = tempfile::tempdir().unwrap();
+        let auth = temp.path().join("auth.json");
+        assert!(!super::has_file_based_api_only_auth(temp.path()));
+        for fixture in [
+            r#"{"OPENAI_API_KEY":"fixture-key"}"#,
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fixture-key","tokens":null}"#,
+        ] {
+            std::fs::write(&auth, fixture).unwrap();
+            assert!(super::has_file_based_api_only_auth(temp.path()));
+        }
+        for fixture in [
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"fixture-key"}"#,
+            r#"{"OPENAI_API_KEY":"fixture-key","tokens":{"access_token":"fixture-token"}}"#,
+            r#"{"OPENAI_API_KEY":" "}"#,
+        ] {
+            std::fs::write(&auth, fixture).unwrap();
+            assert!(!super::has_file_based_api_only_auth(temp.path()));
+        }
+        std::fs::write(auth, r#"{"OPENAI_API_KEY":"fixture-key"}"#).unwrap();
+        std::fs::write(temp.path().join("config.toml"), "cli_auth_credentials_store = 'keyring'").unwrap();
+        assert!(!super::has_file_based_api_only_auth(temp.path()));
+    }
+
     #[tokio::test]
     async fn stopping_bridge_watchdog_waits_for_its_cleanup_and_is_idempotent() {
         let hooks = super::DefaultLaunchHooks::default();

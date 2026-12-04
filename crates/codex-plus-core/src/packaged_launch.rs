@@ -118,6 +118,19 @@ fn push_env_scrub_lines(script: &mut String) {
     }
 }
 
+pub(crate) const LOCAL_APP_SERVER_ENV: &str = "CODEX_APP_SERVER_FORCE_CLI";
+
+fn enable_local_app_server(script: &mut String, codex_home: &Path) -> anyhow::Result<()> {
+    // Set after setlocal and before start so only the launched app inherits these values.
+    let home = batch_path_literal(codex_home)?;
+    let offset = "@echo off\r\nsetlocal\r\n".len();
+    script.insert_str(
+        offset,
+        &format!("set \"CODEX_HOME={home}\"\r\nset \"{LOCAL_APP_SERVER_ENV}=1\"\r\n"),
+    );
+    Ok(())
+}
+
 /// wrapper 里给 Codex 设 `NO_PROXY`（issue #3131）：包上下文里的 Codex 读的是 MSIX 包视图的
 /// WinINET 代理，那里残留的失效代理会把发往本地网关的请求也拦走。值见
 /// [`crate::proxy::codex_launch_no_proxy`]（保留用户原有排除项，补上回环地址）。
@@ -403,6 +416,7 @@ pub fn prepare_wrapper_script(
         user_data_dir,
         debug_port,
         known_ports,
+        false,
     )?
     .path)
 }
@@ -422,6 +436,7 @@ pub fn prepare_wrapper_script_with_port(
     user_data_dir: &Path,
     debug_port: u16,
     known_ports: &[u16],
+    local_app_server: bool,
 ) -> anyhow::Result<PreparedWrapper> {
     // 新实例不能复用一个已经监听的 CDP；那可能属于另一实例。
     let debug_port = select_debug_port_with(
@@ -432,7 +447,7 @@ pub fn prepare_wrapper_script_with_port(
         || crate::ports::find_available_loopback_port(),
     )
     .context("找不到可用的回环调试端口")?;
-    let script = build_wrapper_script_for_port(
+    let mut script = build_wrapper_script_for_port(
         state_dir,
         executable,
         codex_home,
@@ -440,6 +455,9 @@ pub fn prepare_wrapper_script_with_port(
         user_data_dir,
         debug_port,
     )?;
+    if local_app_server {
+        enable_local_app_server(&mut script, codex_home)?;
+    }
     Ok(PreparedWrapper {
         path: write_wrapper_script(state_dir, &script)?,
         debug_port,
@@ -782,8 +800,12 @@ pub fn prepare_main_instance_wrapper(
     state_dir: &Path,
     executable: &Path,
     args: &[String],
+    local_app_server_home: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
-    let script = build_main_instance_wrapper_script(executable, args)?;
+    let mut script = build_main_instance_wrapper_script(executable, args)?;
+    if let Some(home) = local_app_server_home {
+        enable_local_app_server(&mut script, home)?;
+    }
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("创建状态目录失败：{}", state_dir.display()))?;
     let path = state_dir.join(MAIN_WRAPPER_FILE_NAME);
@@ -1304,8 +1326,13 @@ pub fn fallback_direct_launch(
     executable: &Path,
     args: &[String],
     state_dir: &Path,
+    local_app_server_home: Option<&Path>,
 ) -> anyhow::Result<u32> {
-    let child = direct_launch_command(executable, args, state_dir)
+    let mut command = direct_launch_command(executable, args, state_dir);
+    if let Some(home) = local_app_server_home {
+        command.env(LOCAL_APP_SERVER_ENV, "1").env("CODEX_HOME", home);
+    }
+    let child = command
         .spawn()
         .with_context(|| format!("按路径启动 Codex 失败：{}", executable.display()))?;
     // 句柄直接丢弃：子进程继续跑（std 的 Child drop 不会杀进程），调用方按 PID 跟踪。
@@ -1451,6 +1478,7 @@ mod tests {
             &temp.path().join("user data"),
             preferred,
             &[],
+            false,
         )
         .unwrap();
         assert_ne!(wrapper.debug_port, preferred);
@@ -2235,7 +2263,7 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
 
-        let pid = fallback_direct_launch(executable, &[], temp.path()).unwrap();
+        let pid = fallback_direct_launch(executable, &[], temp.path(), None).unwrap();
 
         assert!(pid > 0);
     }
@@ -2280,6 +2308,7 @@ mod tests {
             temp.path(),
             Path::new(r"C:\app\ChatGPT.exe"),
             &["--remote-debugging-port=9229".to_string()],
+            None,
         )
         .unwrap();
         assert_eq!(path, temp.path().join(MAIN_WRAPPER_FILE_NAME));
@@ -2289,6 +2318,23 @@ mod tests {
                 .unwrap()
                 .contains("--remote-debugging-port=9229")
         );
+    }
+
+    #[test]
+    fn main_wrapper_passes_local_app_server_to_child_when_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Path::new(r"C:\isolated home\50%");
+        let path = prepare_main_instance_wrapper(
+            temp.path(),
+            Path::new(r"C:\app\ChatGPT.exe"),
+            &[],
+            Some(home),
+        )
+        .unwrap();
+        let script = std::fs::read_to_string(path).unwrap();
+        assert!(script.starts_with(
+            "@echo off\r\nsetlocal\r\nset \"CODEX_HOME=C:\\isolated home\\50%%\"\r\nset \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"
+        ));
     }
 
     #[test]

@@ -1138,6 +1138,9 @@ pub struct BackendSettings {
     pub codex_app_auto_takeover_when_active: String,
     #[serde(rename = "codexExtraArgs", default)]
     pub codex_extra_args: Vec<String>,
+    /// 纯 API 且未登录 ChatGPT 时，让 Windows 桌面端使用本地 CLI 服务。
+    #[serde(rename = "codexApiOnlyLocalAppServer", default)]
+    pub codex_api_only_local_app_server: bool,
     #[serde(rename = "providerSyncEnabled", default)]
     pub provider_sync_enabled: bool,
     /// 「启动前修复会话索引」：扫描 rollout 补 `thread_items` 投影，纯增量、不改 provider。
@@ -1607,6 +1610,7 @@ impl Default for BackendSettings {
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
             codex_extra_args: Vec::new(),
+            codex_api_only_local_app_server: false,
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
             thread_model_follow_switch_enabled: false,
@@ -2987,6 +2991,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(value.to_string()),
         );
     }
+    merge_bool_setting(target, source, "codexApiOnlyLocalAppServer");
     if let Some(value) = source.get("codexExtraArgs").and_then(Value::as_array) {
         let args = value
             .iter()

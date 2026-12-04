@@ -560,6 +560,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   claudeAppExtensions?: boolean;
   claudeDesktopLocal?: ClaudeLocalConfig;
   codexExtraArgs: string[];
+  codexApiOnlyLocalAppServer: boolean;
   dictation: DictationSettings;
   providerSyncEnabled: boolean;
   /** 「启动前修复会话索引」与 providerSyncEnabled 分开（#2846）：只补投影、不改会话归属。 */
@@ -1697,6 +1698,7 @@ const defaultSettings: BackendSettings = {
   codexAppAutoTakeoverWhenActive: "defer",
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
+  codexApiOnlyLocalAppServer: false,
   dictation: defaultDictationSettings(),
   providerSyncEnabled: false,
   sessionIndexRepairEnabled: true,
@@ -11416,6 +11418,18 @@ function AgentSettingsScreen({
   return (
     <>
       <TopbarActions><SettingsAutoSave className="cx-set-autosave" dirty={dirty} form={form} actions={actions} /></TopbarActions>
+      {isWindowsPlatform && (
+        <CxRow
+          title={t("纯 API 使用本地会话服务")}
+          detail={t("只对未登录 ChatGPT 的 API Key 启动生效。若打开设置时卡住，可开启后从 Codex++ 重启 Codex。")}
+        >
+          <Switch
+            label={t("纯 API 使用本地会话服务")}
+            on={form.codexApiOnlyLocalAppServer}
+            onToggle={() => onFormChange({ ...form, codexApiOnlyLocalAppServer: !form.codexApiOnlyLocalAppServer })}
+          />
+        </CxRow>
+      )}
       {/* 放在「高级」卡片里，默认收起；填了参数时标题旁显示条数，不用展开也知道有没有设。 */}
       <details className="cx-set-disclosure cx-set-disclosure-first" open={count > 0 || undefined}>
         <summary>
