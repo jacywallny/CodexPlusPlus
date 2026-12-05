@@ -108,7 +108,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2046
+      "lines": 2047
     },
     {
       "name": "61-plugin-market-ui.js",
@@ -148,7 +148,7 @@
     {
       "name": "85-history-turn-recovery.js",
       "description": "会话索引检查完成后的单次限量原生补载",
-      "lines": 366
+      "lines": 369
     },
     {
       "name": "85-turn-rewind-controller.js",
@@ -163,7 +163,7 @@
     {
       "name": "85-side-chat-save.js",
       "description": "本地旁支保存：主历史读取引用、原生缓存采集与普通会话恢复",
-      "lines": 345
+      "lines": 346
     },
     {
       "name": "85-weixin-desktop-sync.js",
@@ -183,7 +183,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1508
+      "lines": 1560
     },
     {
       "name": "91-extension-rpc.js",

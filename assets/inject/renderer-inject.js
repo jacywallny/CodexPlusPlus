@@ -21858,7 +21858,8 @@ ${key} = ${value}`]);
       for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const state = hook.memoizedState;
+          const scope = Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current;
           if (!scope || typeof scope.get !== "function" || !values.includes(scope.scope)) continue;
           for (const getter of getters) {
             try {
@@ -29372,7 +29373,10 @@ ${key} = ${value}`]);
       for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         const scopes = [fiber.memoizedProps?.value];
-        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) scopes.push(hook.memoizedState?.current);
+        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+          const state = hook.memoizedState;
+          scopes.push(Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current);
+        }
         for (const scope of scopes) {
           if (scope?.scope !== signal.scope || typeof scope.get !== "function"
               || !(scope.node?.familyBindings instanceof Map)
@@ -30276,7 +30280,8 @@ ${key} = ${value}`]);
         if (fiber.tag === 22 && fiber.memoizedState !== null) continue;
         if (fiber.child) stack.push(fiber.child);
         for (let hook = fiber.memoizedState, count = 0; hook && count++ < 2000; hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const state = hook.memoizedState;
+          const scope = Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current;
           if (typeof scope?.get !== "function" || !scope.scope) continue;
           for (const Registry of registries) {
             try {
@@ -32469,20 +32474,48 @@ ${key} = ${value}`]);
   };
   let codexPlusManagerAtom = null;
 
-  function codexPlusFindAppScope() {
+  function codexPlusCollectAppScopes(fiber, scopes) {
+    for (let hook = fiber.memoizedState, index = 0; hook && index < 96; hook = hook.next, index += 1) {
+      const state = hook.memoizedState;
+      // Codex 26.1201 把 Maitai scope 从 useRef 改成 useMemo 的 [value, deps]。
+      const scope = Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current;
+      if (scope?.node && typeof scope.get === "function") scopes.add(scope);
+    }
+  }
+
+  function codexPlusFindAppScopes(scopes, seen, roots) {
     const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
       let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-        let hook = fiber.memoizedState;
-        for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
-          if (scope && typeof scope.get === "function" && scope.node) return scope;
-        }
+      for (let depth = 0; fiber && depth < 128 && !seen.has(fiber); depth += 1, fiber = fiber.return) {
+        seen.add(fiber);
+        codexPlusCollectAppScopes(fiber, scopes);
+        if (!fiber.return) roots.add(fiber.stateNode?.current || fiber);
       }
     }
-    return null;
+  }
+
+  function codexPlusFindRootAppScopes(scopes, seen, roots) {
+    const activeRoot = window.__codexRoot?._internalRoot?.current;
+    if (activeRoot) roots.add(activeRoot);
+    for (const node of [document.getElementById("root"), document.body, document.documentElement]) {
+      if (!node) continue;
+      const key = Object.getOwnPropertyNames(node).find((name) => /^__react(Container|Fiber)\$/.test(name));
+      const fiber = key && node[key];
+      if (fiber) roots.add(fiber.stateNode?.current || fiber);
+    }
+    const stack = Array.from(roots);
+    const visited = new Set();
+    while (stack.length && visited.size < 4096) {
+      const fiber = stack.pop();
+      if (visited.has(fiber)) continue;
+      visited.add(fiber);
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.tag === 22 && fiber.memoizedState !== null) continue;
+      if (fiber.child) stack.push(fiber.child);
+      if (!seen.has(fiber)) codexPlusCollectAppScopes(fiber, scopes);
+    }
   }
 
   // issue #3044：新版 Codex（rolldown + ESM 分块）把管理器原子从 app-initial-* 搬到
@@ -32498,7 +32531,7 @@ ${key} = ${value}`]);
     return hint < 0 ? codexPlusAppServerModuleHints.length : hint;
   }
 
-  async function codexPlusFindManagerByCapability(scope, managerFrom) {
+  async function codexPlusFindManagerByCapability(managerFrom) {
     const urls = codexAppAssetCandidateUrls()
       .filter((url) => !url.includes("__codexPlusNativeFastCompiled"))
       .sort((left, right) => codexPlusAppServerModuleRank(left) - codexPlusAppServerModuleRank(right));
@@ -32522,20 +32555,40 @@ ${key} = ${value}`]);
   }
 
   async function codexPlusAppServerClient(hostId = "local") {
-    const scope = codexPlusFindAppScope();
-    if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
+    const scopes = new Set();
+    const seen = new Set();
+    const roots = new Set();
+    codexPlusFindAppScopes(scopes, seen, roots);
+    const foundAncestorScope = scopes.size > 0;
+    if (!foundAncestorScope) codexPlusFindRootAppScopes(scopes, seen, roots);
+    if (!scopes.size) throw new Error("Codex 界面还没准备好，稍后再试");
     const managerFrom = (atom) => {
-      try {
-        const manager = scope.get(atom);
-        return manager && typeof manager.forHost === "function" ? manager : null;
-      } catch {
-        return null;
+      for (const scope of scopes) {
+        if (atom.scope != null && scope.scope != null && atom.scope !== scope.scope) continue;
+        try {
+          const manager = scope.get(atom);
+          if (typeof manager?.forHost === "function") return manager;
+        } catch {
+          // 页面可能同时包含多个 Maitai scope，继续尝试能解析管理器的候选。
+        }
       }
+      return null;
     };
+    let manager = await codexPlusResolveAppServerManager(managerFrom);
+    if (!manager && foundAncestorScope) {
+      const previousCount = scopes.size;
+      codexPlusFindRootAppScopes(scopes, seen, roots);
+      if (scopes.size > previousCount) manager = await codexPlusResolveAppServerManager(managerFrom);
+    }
+    if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    return manager.forHost(hostId);
+  }
+
+  async function codexPlusResolveAppServerManager(managerFrom) {
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
       // 优先按能力识别：遍历 ESM 块导出，认 scope.get 出来带 forHost 的值。
-      const found = await codexPlusFindManagerByCapability(scope, managerFrom);
+      const found = await codexPlusFindManagerByCapability(managerFrom);
       if (found.manager) {
         manager = found.manager;
         codexPlusManagerAtom = found.atom;
@@ -32551,7 +32604,12 @@ ${key} = ${value}`]);
       const entries = Array.from(document.scripts || []).map((script) => script.src)
         .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
       for (const url of entries) {
-        const runtime = (await import(url)).__webpack_require__;
+        let runtime;
+        try {
+          runtime = (await import(url)).__webpack_require__;
+        } catch {
+          continue;
+        }
         if (!runtime?.c || !runtime?.m) continue;
         for (const [key, factory] of Object.entries(runtime.m)) {
           if (typeof factory !== "function" || !runtime.c[key]) continue;
@@ -32582,8 +32640,7 @@ ${key} = ${value}`]);
         }
       }
     }
-    if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
-    return manager.forHost(hostId);
+    return manager;
   }
 
   function installCodexThreadContextObserver() {

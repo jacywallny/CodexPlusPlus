@@ -99,7 +99,8 @@
         if (fiber.tag === 22 && fiber.memoizedState !== null) continue;
         if (fiber.child) stack.push(fiber.child);
         for (let hook = fiber.memoizedState, count = 0; hook && count++ < 2000; hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const state = hook.memoizedState;
+          const scope = Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current;
           if (typeof scope?.get !== "function" || !scope.scope) continue;
           for (const Registry of registries) {
             try {

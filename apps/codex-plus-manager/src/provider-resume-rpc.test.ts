@@ -659,22 +659,78 @@ describe("provider preparation", () => {
     }
   });
 
-  it("discovers the numeric-chunk manager from cached exports without executing module factories", async () => {
+  function loadAppServerClient(
+    document: object, importModule: (url: string) => Promise<unknown>, assetUrls: string[] = [],
+  ) {
     const source = fragment("91-extension-runtime.js");
-    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+    const body = source.slice(source.indexOf("  let codexPlusManagerAtom"),
       source.indexOf("  /** 把 append")).replaceAll("await import(url)", "await importModule(url)");
+    return new Function("window", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      `${body}\nreturn codexPlusAppServerClient;`)(
+      {}, document, importModule,
+      () => ({}), () => assetUrls, () => {});
+  }
+
+  it("discovers the numeric-chunk manager from cached exports without executing module factories", async () => {
     const atom = {};
     const manager = { forHost: (hostId: string) => ({ hostId }) };
-    const discover = new Function("codexPlusFindAppScope", "document", "importModule",
-      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
-      `let codexPlusManagerAtom = null; ${body}\nreturn codexPlusAppServerClient;`)(
-      () => ({ get: (candidate: unknown) => candidate === atom ? manager : null }),
-      { scripts: [{ src: "https://fixture/assets/123.abc123.js" }] },
+    const scope = { node: {}, get: (candidate: unknown) => candidate === atom ? manager : null };
+    const discover = loadAppServerClient({
+      querySelectorAll: () => [{ __reactFiber$fixture: { memoizedState: { memoizedState: { current: scope } } } }],
+      scripts: [{ src: "https://fixture/assets/123.abc123.js" }],
+      getElementById: () => null,
+    },
       async () => ({ __webpack_require__: { m: { fixture: function () {
         throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
-      } }, c: { fixture: { exports: { atom } } } } }),
-      () => { assert.fail("numeric chunks must resolve before the legacy fallback"); },
-      () => [], () => {});
+      } }, c: { fixture: { exports: { atom } } } } }));
+    assert.deepEqual(await discover("local"), { hostId: "local" });
+  });
+
+  it("finds a memoized scope after unrelated hooks and validates the cached atom after remount", async () => {
+    const scopeToken = {};
+    const atom = { scope: scopeToken };
+    const wrongScope = { node: {}, scope: {}, get: () => assert.fail("wrong scope token") };
+    const decoy = { node: {}, scope: scopeToken, get: () => ({ unrelated: true }) };
+    let mount = 1;
+    let imports = 0;
+    const document = {
+      querySelectorAll: () => {
+        const atMount = mount;
+        const active = {
+          node: {}, scope: scopeToken,
+          get: (candidate: unknown) => candidate === atom ? { forHost: () => atMount } : null,
+        };
+        return [{ __reactFiber$fixture: {
+          memoizedState: {
+            memoizedState: [wrongScope, []],
+            next: { memoizedState: [decoy, []], next: { memoizedState: [active, [{}, scopeToken]] } },
+          },
+        } }];
+      },
+      getElementById: () => null,
+    };
+    const discover = loadAppServerClient(document, async () => {
+      imports += 1;
+      return { atom };
+    }, ["https://fixture/assets/app-shared-fixture.js"]);
+    assert.equal(await discover("local"), 1);
+    mount = 2;
+    assert.equal(await discover("local"), 2);
+    assert.equal(imports, 1);
+  });
+
+  it("tries the mounted root when the nearby scope cannot resolve the manager", async () => {
+    const atom = {};
+    const nearby = { memoizedState: { memoizedState: [{ node: {}, get: () => null }, []] } };
+    const active = { node: {}, get: () => ({ forHost: (hostId: string) => ({ hostId }) }) };
+    const offscreen = { tag: 22, memoizedState: {} };
+    const sibling = { memoizedState: { memoizedState: [active, [{}, {}]] } };
+    const root = { child: { ...offscreen, child: nearby, sibling } };
+    const discover = loadAppServerClient({
+      querySelectorAll: () => [{ __reactFiber$fixture: nearby }],
+      getElementById: () => ({ __reactContainer$fixture: { stateNode: { current: root } } }),
+    }, async () => ({ atom }), ["https://fixture/assets/app-shared-fixture.js"]);
     assert.deepEqual(await discover("local"), { hostId: "local" });
   });
 });
