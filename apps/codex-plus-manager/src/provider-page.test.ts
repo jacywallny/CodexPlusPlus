@@ -109,7 +109,8 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       gwEditable: codexPlusGatewayEditable, gwConnect: codexPlusGatewayConnect, gwOpenDisconnect: codexPlusGatewayOpenDisconnect,
       gwApplyDisconnect: codexPlusGatewayApplyDisconnect, gwInput: codexPlusGatewayHandleInput, gwStartNew: codexPlusGatewayStartNew,
       modelEditor: codexPlusProviderModelEditor, windowLabel: codexPlusProviderWindowLabel,
-      detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged };`,
+      detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
+      unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction };`,
   )(
     loadEditing(),
     async (path: string, payload: any) => {
@@ -399,6 +400,41 @@ describe("供应商页的网关页签（44 分片）", () => {
     await page.gwApplyDisconnect();
     const commit = page.calls.find((call: { path: string; payload: any }) => call.path === "/providers/commit")!;
     assert.equal(commit.payload.activate, "b");
+  });
+
+  it("从直连关联行和共享行重置对应网关条目的 Key 状态", async () => {
+    const linked = poolEntry("gw-linked", { source: "codex:a", linkedCodexRelay: "a" });
+    const shared = poolEntry("gw-shared");
+    const healthy = poolEntry("gw-ok");
+    const pool = [linked, shared, healthy];
+    const issues = {
+      keys: [{ relayId: linked.id, keyId: "k1", state: "cooling", remainingMs: 120_000, lastFailure: "quota_exhausted" }],
+      providers: [{ relayId: shared.id, breakerOpen: true }],
+    };
+    const page = loadPage({
+      postJson: (_path, payload) => {
+        if (payload?.command !== "reset_gateway_key_health") return listResult();
+        const id = payload.args.relayId;
+        issues.keys = issues.keys.filter((key) => key.relayId !== id);
+        issues.providers = issues.providers.filter((provider) => provider.relayId !== id);
+        return { ...gatewayResult(pool), health: { ...issues } };
+      },
+    });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    page.gwApply({ ...gatewayResult(pool), health: { ...issues } });
+    assert.match(page.unifiedList("aggregate"), /data-row="relay:a"[^>]*"reset-health","重置 Key 状态"/);
+    assert.match(page.unifiedList("aggregate"), /data-row="pool:gw-shared"[^>]*"reset-health","重置 Key 状态"/);
+    assert.doesNotMatch(page.unifiedList("aggregate"), /data-row="pool:gw-ok"[^>]*reset-health/);
+
+    await page.rowAction("relay:a", "reset-health");
+    assert.doesNotMatch(page.unifiedList("aggregate"), /data-row="relay:a"[^>]*reset-health/);
+    assert.match(page.unifiedList("aggregate"), /data-row="pool:gw-shared"[^>]*reset-health/);
+    await page.rowAction("pool:gw-shared", "reset-health");
+    assert.doesNotMatch(page.unifiedList("aggregate"), /reset-health/);
+    const ids = page.calls.filter((call: { path: string; payload: any }) =>
+      call.path === "/providers/gateway" && call.payload.command === "reset_gateway_key_health")
+      .map((call: { payload: any }) => call.payload.args.relayId);
+    assert.deepEqual(ids, [linked.id, shared.id]);
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {

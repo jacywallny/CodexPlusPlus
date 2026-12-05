@@ -1075,11 +1075,17 @@
         ? '<span class="codex-plus-provider-badge codex-plus-provider-in-use" data-tone="active">使用中</span>'
         : `<button type="button" class="codex-plus-action-button" data-codex-provider-use="${escapeHtml(profile.id)}" ${busy ? "disabled" : ""}>使用</button>`;
     }
-    // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；最后是删除。
+    const health = codexPlusGatewayPageState.payload?.health;
+    const needsReset = entry && (
+      (health?.keys ?? []).some((key) => key.relayId === entry.id && key.state !== "ok")
+      || (health?.providers ?? []).some((provider) => provider.relayId === entry.id && provider.breakerOpen)
+    );
+    const resetAction = needsReset ? [["reset-health", "重置 Key 状态"]] : [];
+    // 直连关联行与共享供应商行都可以恢复对应网关条目的 Key 状态。
     const menu = profile
-      ? [["edit", "编辑"], ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
+      ? [["edit", "编辑"], ...resetAction, ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
       : entry
-        ? [["edit", "编辑"], ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
+        ? [["edit", "编辑"], ...resetAction, ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
         : [];
     return `<div class="codex-plus-provider-item" role="listitem" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
         <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
@@ -1105,6 +1111,15 @@
     if (action === "edit" || action === "test") {
       await codexPlusProviderOpenDetail(key);
       if (action === "test" && state.view === "detail") await (kind === "relay" ? codexPlusProviderProbe("test") : codexPlusGatewayProbe("test"));
+      return;
+    }
+    if (action === "reset-health") {
+      const entry = codexPlusProviderUnifiedItems().items.find((item) => item.key === key)?.poolEntry;
+      if (!entry) return;
+      await codexPlusGatewayMutate("reset_gateway_key_health", { relayId: entry.id }, {
+        busy: `reset:${entry.id}`,
+        success: `已重置「${entry.name}」的 Key 状态。`,
+      });
       return;
     }
     if (kind === "relay") {
