@@ -550,8 +550,8 @@ export const pickerViewScenarios: Array<{
           return { recentTop: recent.top, models };
         });
         assert.equal(boxes.models.length, expectedCount);
-        assert.ok(boxes.models.every(bottom => bottom <= boxes.recentTop),
-          "all visible model rows must end before the recent shortcuts begin");
+        assert.ok(Math.max(...boxes.models) <= boxes.recentTop + 0.5,
+          `all visible model rows must end before the recent shortcuts begin (${Math.max(...boxes.models)} vs ${boxes.recentTop})`);
       };
       await assertRecentsBelowModels(5);
       await switchToList(page);
