@@ -418,14 +418,14 @@
     const members = new Set(groups.flatMap((group) => group.entries.map((entry) => entry.row)));
     const plan = [...list.children].filter((node) => !members.has(node)
       && node.getAttribute("data-codex-plus-ext") !== codexPlusModelPickerGroupsExtMark);
-    // 「最近使用」排在原生前缀（标题/默认入口）之后、第一组标题之前。
-    const recents = list.querySelector(`:scope > .${codexPlusModelPickerRecentsClass}`);
-    if (recents) plan.push(recents);
     for (const group of groups) {
       const header = list.querySelector(`[${codexPlusModelPickerGroupIdAttr}="${cssEscapeValue(group.id)}"]`);
       if (header) plan.push(header);
       group.entries.forEach((entry) => plan.push(entry.row));
     }
+    // 快捷入口统一放在模型之后，避免把分组或组内模型拆开。
+    const recents = list.querySelector(`:scope > .${codexPlusModelPickerRecentsClass}`);
+    if (recents) plan.push(recents);
     return plan;
   }
 
@@ -1512,8 +1512,7 @@
 
   /**
    * 同步「最近使用」区块。始终是 list 的直接子节点：
-   *   - 列表模式由 CSS order 摆到「原生前缀之后、第一组标题之前」（见 OrderPlan）；
-   *   - 图标模式插在供应商网格之前（网格隐藏时自然贴在该组模型上方）。
+   * 列表模式用 CSS order 排在所有分组之后；图标模式直接放到当前列表末尾。
    * 存的记录按当前行重新解析——组 id 变了也不碍事，点击时用当前行的归属。
    */
   function codexPlusModelPickerSyncRecents(list, rows, groups) {
@@ -1543,7 +1542,7 @@
       return;
     }
     const signature = `${state.viewMode}|${matched.map((entry) => entry.label).join("|")}`;
-    if (block && state.recentsSignature === signature && block.parentElement === list) return;
+    if (block && state.recentsSignature === signature && block === list.lastElementChild) return;
     state.recentsSignature = signature;
     block?.remove();
     const next = codexPlusModelPickerElement("div", codexPlusModelPickerRecentsClass);
@@ -1551,13 +1550,7 @@
     label.textContent = codexPlusModelPickerText().recents;
     next.appendChild(label);
     for (const entry of matched) next.appendChild(codexPlusModelPickerRecentRow(list, entry));
-    const grid = list.querySelector(":scope > .codex-plus-model-provider-grid");
-    let anchor = grid;
-    if (!anchor) {
-      anchor = rows[0]?.row || null;
-      while (anchor && anchor.parentElement !== list) anchor = anchor.parentElement;
-    }
-    list.insertBefore(next, anchor || null);
+    list.appendChild(next);
     // 列表模式靠 CSS order 排序：插入后重跑一次排序，让新区块拿到自己的槽位。
     if (state.viewMode === "list" && list.getAttribute("data-codex-plus-model-ordering") === "true") {
       codexPlusModelPickerApplyOrder(list, groups);

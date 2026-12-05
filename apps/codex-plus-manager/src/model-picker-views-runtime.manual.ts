@@ -535,6 +535,34 @@ export const pickerViewScenarios: Array<{
     },
   },
   {
+    name: "recent shortcuts stay below all visible models in both views",
+    async run({ page }) {
+      await page.locator('[data-codex-plus-model-group-id="provider-fusheng"]').click();
+      await page.locator('[data-fixture-model="fusheng/gpt-6.1-terra"]').click();
+      const recents = page.locator(".codex-plus-model-recents");
+      await recents.waitFor({ state: "visible" });
+      const assertRecentsBelowModels = async (expectedCount: number) => {
+        const boxes = await page.evaluate(() => {
+          const recent = document.querySelector(".codex-plus-model-recents")!.getBoundingClientRect();
+          const models = [...document.querySelectorAll("[data-fixture-model]")]
+            .filter(row => row.getClientRects().length)
+            .map(row => row.getBoundingClientRect().bottom);
+          return { recentTop: recent.top, models };
+        });
+        assert.equal(boxes.models.length, expectedCount);
+        assert.ok(boxes.models.every(bottom => bottom <= boxes.recentTop),
+          "all visible model rows must end before the recent shortcuts begin");
+      };
+      await assertRecentsBelowModels(5);
+      await switchToList(page);
+      await page.getByRole("button", { name: VIEW_LABELS.expand, exact: true }).click();
+      await assertRecentsBelowModels(10);
+      await recents.locator("button").first().click();
+      assert.equal(await page.evaluate(() => (window as any).fixtureState.nativeClicks.at(-1)), "fusheng/gpt-6.1-terra");
+      await assertNativeRowsUntouched(page);
+    },
+  },
+  {
     name: "list current group indicator follows selection and stays visible when collapsed",
     async run({ page }) {
       await switchToList(page);
