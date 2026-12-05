@@ -7393,7 +7393,7 @@ fn merge_model_into_model_list(model: &str, model_list: &str) -> String {
         models.push(model.to_string());
     }
     for item in model_list.split(['\r', '\n', ',']).map(str::trim) {
-        if !item.is_empty() && !models.iter().any(|existing| existing == item) {
+        if !item.is_empty() && !models.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
             models.push(item.to_string());
         }
     }
@@ -8736,6 +8736,24 @@ command = \"pwsh -File end.ps1\"
             ..RelayProfile::default()
         };
         assert!(relay_profile_model(&empty).trim().is_empty());
+    }
+
+    #[test]
+    fn merge_model_into_model_list_dedups_case_insensitively() {
+        assert_eq!(
+            merge_model_into_model_list(
+                "GPT-5.1-Codex",
+                "gpt-5.1-codex\ndeepseek-v4-flash\nDeepSeek-V4-Flash",
+            ),
+            "GPT-5.1-Codex\ndeepseek-v4-flash",
+        );
+        assert_eq!(
+            merge_model_into_model_list(
+                "gpt-5.6-sol",
+                "deepseek-v4-flash\nopenai/gpt-4o\nother/gpt-4o",
+            ),
+            "gpt-5.6-sol\ndeepseek-v4-flash\nopenai/gpt-4o\nother/gpt-4o",
+        );
     }
 
     /// issue #1097 问题 2：live config 的 `model =` 可能被污染成整段转义后的
