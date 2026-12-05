@@ -9,6 +9,27 @@ export type LaunchStatusResolution = "pending" | "success" | "failed" | "stale";
 const SUCCESS_STATUSES = new Set(["running", "running_degraded"]);
 const FAILURE_STATUSES = new Set(["failed", "crashed", "stopped"]);
 
+// Windows cold launches can spend tens of seconds on history sync before Codex starts.
+const LAUNCH_STATUS_TIMEOUT_MS = 120_000;
+const LAUNCH_STATUS_INTERVAL_MS = 500;
+
+export async function pollLaunchCompletion<T extends LaunchStatusSnapshot>(
+  requestStartedAtMs: number,
+  readStatus: () => Promise<T | null>,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now: () => number = () => performance.now(),
+): Promise<T | null> {
+  const deadline = now() + LAUNCH_STATUS_TIMEOUT_MS;
+  while (now() < deadline) {
+    const status = await readStatus();
+    const resolution = resolveLaunchStatus(status, requestStartedAtMs);
+    if (resolution === "success" || resolution === "failed") return status;
+    const remainingMs = deadline - now();
+    if (remainingMs > 0) await wait(Math.min(LAUNCH_STATUS_INTERVAL_MS, remainingMs));
+  }
+  return null;
+}
+
 export function launchCompletionNotice(status: LaunchStatusSnapshot | null, requestStartedAtMs: number) {
   const resolution = resolveLaunchStatus(status, requestStartedAtMs);
   if (resolution === "pending" || resolution === "stale") {

@@ -1,7 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveLaunchStatus, launchCompletionNotice } from "./launch-status.ts";
+import { resolveLaunchStatus, launchCompletionNotice, pollLaunchCompletion } from "./launch-status.ts";
+
+test("restart polling ignores the previous run and waits for a slow Windows launch", async () => {
+  let elapsedMs = 0;
+  const ready = { status: "running", message: "ready", started_at_ms: 100 };
+  const result = await pollLaunchCompletion(
+    100,
+    async () => elapsedMs >= 56_000 ? ready : elapsedMs === 0
+      ? { status: "running", message: "previous", started_at_ms: 99 }
+      : { status: "starting", message: "syncing history", started_at_ms: 100 },
+    async (ms) => { elapsedMs += ms; },
+    () => elapsedMs,
+  );
+  assert.equal(result, ready);
+  assert.equal(elapsedMs, 56_000);
+});
+
+test("restart polling gives up when the current launch never reaches a result", async () => {
+  let elapsedMs = 0;
+  const result = await pollLaunchCompletion(
+    100,
+    async () => ({ status: "starting", message: "starting", started_at_ms: 100 }),
+    async (ms) => { elapsedMs += ms; },
+    () => elapsedMs,
+  );
+  assert.equal(result, null);
+  assert.equal(elapsedMs, 120_000);
+});
 
 test("completion notice never reports pending or stale launch as successful", () => {
   for (const snapshot of [null, { status: "starting", message: "starting", started_at_ms: 100 },

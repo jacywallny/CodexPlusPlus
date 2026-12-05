@@ -749,6 +749,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "startup_options": return ok({ showUpdate: false }) as T;
     case "consume_pending_manager_navigation": return null as T;
     case "load_overview": return overview as T;
+    case "load_latest_launch_status": return overview.latest_launch as T;
     // 置顶赞助位默认空；?showAds 放两条，?showAds=N 放 N 条（看首页横幅几个时怎么排）。
     case "load_ads": {
       const param = new URLSearchParams(location.search).get("showAds");

@@ -404,6 +404,7 @@ pub fn run() {
             commands::startup_options,
             commands::consume_pending_manager_navigation,
             commands::load_overview,
+            commands::load_latest_launch_status,
             manager_theme::load_manager_theme,
             manager_theme::save_manager_theme,
             commands::codex_app_running,

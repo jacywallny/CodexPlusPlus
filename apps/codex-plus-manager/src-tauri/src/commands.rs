@@ -1091,6 +1091,14 @@ pub async fn codex_app_running() -> Option<bool> {
 }
 
 #[tauri::command]
+pub async fn load_latest_launch_status() -> Result<Option<LaunchStatus>, String> {
+    tauri::async_runtime::spawn_blocking(|| StatusStore::default().load_latest())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn load_overview() -> CommandResult<OverviewPayload> {
     let payload = tauri::async_runtime::spawn_blocking(load_overview_payload).await;
     let Ok((codex_app_path, entrypoints, latest_launch, runtime_health)) = payload else {
