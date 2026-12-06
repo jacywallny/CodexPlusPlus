@@ -1195,7 +1195,9 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let timestamp = Local::now().to_rfc3339();
             let mut oversized = token_row(3, &timestamp);
-            oversized["payload"]["padding"] = json!(vec![Value::Null; 200_000]);
+            // Large unrelated fields are skipped. Put the pressure on the count object we parse.
+            oversized["payload"]["info"]["total_token_usage"]["padding"] =
+                json!(vec![Value::Null; 240_000]);
             let blocked_line = format!("{oversized}\n");
             assert!(blocked_line.len() < super::super::MAX_LINE);
             let text = format!(
