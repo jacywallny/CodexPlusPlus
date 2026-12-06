@@ -7164,7 +7164,7 @@ async fn launch_packaged_main_in_package_context(
     let arguments = build_codex_arguments(debug_port, extra_args);
     let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper(
         &crate::paths::default_app_state_dir(),
-        &executable,
+        app_user_model_id,
         &arguments,
         local_app_server_home,
     )?;

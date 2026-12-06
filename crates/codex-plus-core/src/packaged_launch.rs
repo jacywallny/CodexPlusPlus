@@ -467,6 +467,8 @@ pub fn prepare_wrapper_script_with_port(
 /// 主实例包上下文 wrapper 的文件名（与多开的 [`WRAPPER_FILE_NAME`] 分开，互不覆盖）。
 pub const MAIN_WRAPPER_FILE_NAME: &str = "packaged-launch-main.cmd";
 
+const MAIN_WRAPPER_RESOLVER: &str = include_str!("packaged-main-resolve.cmd");
+
 /// 生成主实例的包上下文 wrapper 脚本（纯函数，可在 macOS 上单测）。
 ///
 /// 用于 AUMID 激活失败后的兜底（issue #2700：Codex 26.1021 起，带调试参数的 AUMID
@@ -478,15 +480,18 @@ pub const MAIN_WRAPPER_FILE_NAME: &str = "packaged-launch-main.cmd";
 /// - 只清掉 [`SCRUBBED_CODEX_ENV_VARS`]（issue #2764），并给 `NO_PROXY` 补上回环地址
 ///   （issue #3131，读当前进程环境与 WinINET 设置），其余环境原样保留。
 pub fn build_main_instance_wrapper_script(
-    executable: &Path,
+    app_user_model_id: &str,
     args: &[String],
 ) -> anyhow::Result<String> {
-    let executable_literal = batch_path_literal(executable)?;
-    let executable_dir = executable
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(batch_path_literal)
-        .transpose()?;
+    let (package_family, app_id) = split_app_user_model_id(app_user_model_id)?;
+    for component in [&package_family, &app_id] {
+        if !component
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            bail!("AUMID 含有无法写入启动脚本的字符");
+        }
+    }
     let arguments = args
         .iter()
         .map(|arg| batch_argument_literal(arg))
@@ -504,11 +509,16 @@ pub fn build_main_instance_wrapper_script(
     ));
     push_env_scrub_lines(&mut script);
     push_no_proxy_line(&mut script, &crate::proxy::codex_launch_no_proxy());
-    if let Some(dir) = executable_dir {
-        // 与多开 wrapper 一致：尽力切到 exe 所在目录，失败时 cmd 继续执行下一行。
-        script.push_str(&format!("cd /d \"{dir}\"\r\n"));
+    // 每次执行时查询该 AUMID 对应的已注册包，避免商店更新后留下失效的绝对路径。
+    for line in MAIN_WRAPPER_RESOLVER.lines() {
+        script.push_str(
+            &line
+                .replace("@PACKAGE_FAMILY@", &package_family)
+                .replace("@APP_ID@", &app_id),
+        );
+        script.push_str("\r\n");
     }
-    let mut start_line = format!("start \"\" /b \"{executable_literal}\"");
+    let mut start_line = String::from("start \"\" /b \"%CODEX_PACKAGE_EXE%\"");
     for argument in &arguments {
         start_line.push(' ');
         start_line.push_str(argument);
@@ -798,11 +808,11 @@ pub fn processes_still_to_force_stop(
 /// [`build_main_instance_wrapper_script`] + 写入 `<state_dir>/packaged-launch-main.cmd`。
 pub fn prepare_main_instance_wrapper(
     state_dir: &Path,
-    executable: &Path,
+    app_user_model_id: &str,
     args: &[String],
     local_app_server_home: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
-    let mut script = build_main_instance_wrapper_script(executable, args)?;
+    let mut script = build_main_instance_wrapper_script(app_user_model_id, args)?;
     if let Some(home) = local_app_server_home {
         enable_local_app_server(&mut script, home)?;
     }
@@ -1970,11 +1980,9 @@ mod tests {
         let args = packaged_launch_extra_args(&[], true);
         let mut launch_args = vec!["--remote-debugging-port=9229".to_string()];
         launch_args.extend(args);
-        let script =
-            build_main_instance_wrapper_script(Path::new(r"C:\app\ChatGPT.exe"), &launch_args)
-                .unwrap();
+        let script = build_main_instance_wrapper_script(AUMID, &launch_args).unwrap();
         assert!(script.contains(
-            "start \"\" /b \"C:\\app\\ChatGPT.exe\" --remote-debugging-port=9229 --do-not-de-elevate\r\n"
+            "start \"\" /b \"%CODEX_PACKAGE_EXE%\" --remote-debugging-port=9229 --do-not-de-elevate\r\n"
         ));
     }
 
@@ -1996,7 +2004,7 @@ mod tests {
     #[test]
     fn both_wrappers_clear_the_scrubbed_env_vars_before_starting_codex() {
         let main = build_main_instance_wrapper_script(
-            Path::new(r"C:\app\ChatGPT.exe"),
+            AUMID,
             &["--remote-debugging-port=9229".to_string()],
         )
         .unwrap();
@@ -2024,7 +2032,7 @@ mod tests {
     fn both_wrappers_bypass_proxies_for_loopback_before_starting_codex() {
         // issue #3131：包视图里的失效系统代理不能拦走发往本地网关的请求。
         let main = build_main_instance_wrapper_script(
-            Path::new(r"C:\app\ChatGPT.exe"),
+            AUMID,
             &["--remote-debugging-port=9229".to_string()],
         )
         .unwrap();
@@ -2271,7 +2279,7 @@ mod tests {
     #[test]
     fn main_instance_wrapper_starts_exe_with_debug_args_and_no_instance_env() {
         let script = build_main_instance_wrapper_script(
-            Path::new(r"C:\Program Files\WindowsApps\OpenAI.Codex_1_x64__p\app\ChatGPT.exe"),
+            AUMID,
             &[
                 "--remote-debugging-port=9229".to_string(),
                 "--remote-allow-origins=http://127.0.0.1:9229".to_string(),
@@ -2284,8 +2292,15 @@ mod tests {
         assert!(!script.contains("CODEX_PLUS_MULTI_INSTANCE"));
         assert!(!script.contains("CODEX_HOME"));
         assert!(!script.contains(STATE_DIR_ENV));
+        assert!(script.contains("Get-AppxPackage -PackageTypeFilter Main"));
+        assert!(script.contains("PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0'"));
+        assert!(script.contains("Where-Object Id -eq 'App'"));
+        assert!(script.contains("Get-AppxPackageManifest -Package $package.PackageFullName"));
+        assert!(!script.contains("WindowsApps"));
+        assert!(!script.contains("ChatGPT.exe"));
+        assert!(script.find("exit /b 1").unwrap() < script.find("start \"\" /b").unwrap());
         assert!(script.contains(
-            "start \"\" /b \"C:\\Program Files\\WindowsApps\\OpenAI.Codex_1_x64__p\\app\\ChatGPT.exe\" \
+            "start \"\" /b \"%CODEX_PACKAGE_EXE%\" \
              --remote-debugging-port=9229 --remote-allow-origins=http://127.0.0.1:9229 \
              \"--user-data-dir=C:\\Users\\a b\\100%%\\x&y\"\r\n"
         ));
@@ -2294,7 +2309,7 @@ mod tests {
     #[test]
     fn main_instance_wrapper_rejects_quotes_in_arguments() {
         let error = build_main_instance_wrapper_script(
-            Path::new(r"C:\app\ChatGPT.exe"),
+            AUMID,
             &["--flag=\"x\" & calc".to_string()],
         )
         .unwrap_err();
@@ -2302,11 +2317,16 @@ mod tests {
     }
 
     #[test]
+    fn main_instance_wrapper_rejects_shell_characters_in_aumid() {
+        assert!(build_main_instance_wrapper_script("Vendor.App_p!x'%PATH%", &[]).is_err());
+    }
+
+    #[test]
     fn prepare_main_instance_wrapper_writes_separate_file() {
         let temp = tempfile::tempdir().unwrap();
         let path = prepare_main_instance_wrapper(
             temp.path(),
-            Path::new(r"C:\app\ChatGPT.exe"),
+            AUMID,
             &["--remote-debugging-port=9229".to_string()],
             None,
         )
@@ -2326,7 +2346,7 @@ mod tests {
         let home = Path::new(r"C:\isolated home\50%");
         let path = prepare_main_instance_wrapper(
             temp.path(),
-            Path::new(r"C:\app\ChatGPT.exe"),
+            AUMID,
             &[],
             Some(home),
         )
@@ -2715,7 +2735,7 @@ mod tests {
     #[test]
     fn main_instance_wrapper_traces_start_and_errorlevel_next_to_itself() {
         let script = build_main_instance_wrapper_script(
-            Path::new(r"C:\app\ChatGPT.exe"),
+            AUMID,
             &["--remote-debugging-port=9229".to_string()],
         )
         .unwrap();
