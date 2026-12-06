@@ -1213,7 +1213,7 @@ fn record_timestamp(record: &Record) -> Option<i64> {
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.timestamp_millis())
 }
-fn rollout_id(path: &Path) -> Option<String> {
+pub(crate) fn rollout_id(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let id = stem.get(stem.len().checked_sub(36)?..)?;
     crate::whale_usage::normalize_session_id(id)

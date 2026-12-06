@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 mod index_budget;
+mod token_meter;
 mod live_receipts;
 mod native_endpoints;
 mod oversized;
@@ -26,7 +27,7 @@ const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
 const MAX_FILES: usize = 4096;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
-const MAX_LINE: usize = 1024 * 1024;
+const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REQUEST_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -2065,6 +2066,12 @@ impl Index {
         let mut paths = Vec::new();
         discover(home, &mut paths, &mut snapshot.errors);
         let existing: HashSet<_> = paths.iter().cloned().collect();
+        let mut incomplete_native_sessions = HashSet::new();
+        if snapshot.errors != 0 {
+            for (path, state) in self.files.iter().filter(|(path, _)| !existing.contains(*path)) {
+                state.mark_incomplete_scope(path, &mut incomplete_native_sessions);
+            }
+        }
         self.files.retain(|path, _| existing.contains(path));
         let mut budget = index_budget::Budget::new(self.files.values());
         let mut seen = HashMap::new();
@@ -2076,7 +2083,11 @@ impl Index {
             state.bytes_read = 0;
             let previous_usage = index_budget::Usage::of(state);
             budget.replace(previous_usage, index_budget::Usage::default());
-            match state.read_with_budget(&path, cutoff, &mut budget) {
+            let read = state.read_with_budget(&path, cutoff, &mut budget);
+            if !matches!(&read, Ok(true)) || state.issues != 0 {
+                state.mark_incomplete_scope(&path, &mut incomplete_native_sessions);
+            }
+            match read {
                 Err(_) => {
                     snapshot.errors += 1;
                     // 下次从有效文件头重试，不能让失败的解压流留下错误累计基线。
@@ -2519,7 +2530,13 @@ impl Index {
             self.provider_endpoint_since,
             &snapshot.aliases,
             &self.provider_cache,
-            scan_complete && snapshot.count_cache_available,
+            if !snapshot.count_cache_available {
+                native_endpoints::ScanCoverage::Unavailable
+            } else if scan_complete {
+                native_endpoints::ScanCoverage::Complete
+            } else {
+                native_endpoints::ScanCoverage::Partial(&incomplete_native_sessions)
+            },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
         self.supplier_evidence.supplement(&settings, &mut snapshot);
@@ -2626,6 +2643,26 @@ impl Index {
 }
 
 impl FileState {
+    fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
+        let rollout_path = if path.extension().is_some_and(|ext| ext == "zst") {
+            path.file_stem().map(Path::new).unwrap_or(path)
+        } else {
+            path
+        };
+        sessions.extend(crate::whale_history::rollout_id(rollout_path));
+        sessions.extend(
+            std::iter::once(&self.session)
+                .chain(self.scope_parent_candidates.keys())
+                .chain(self.history_boundary.parent.iter())
+                .chain(self.inherited_contexts.iter().map(|context| &context.session))
+                .chain(self.inherited_contexts.iter().filter_map(|context| {
+                    context.prefix.as_ref().map(|(parent, _)| parent)
+                }))
+                .filter(|session| !session.is_empty())
+                .cloned(),
+        );
+    }
+
     fn inherited_context(&mut self, ordinal: u64) -> &mut InheritedUsageContext {
         if self.inherited_contexts.is_empty() {
             self.inherited_contexts.push(InheritedUsageContext {
@@ -2795,10 +2832,13 @@ impl FileState {
                 }
                 let bytes = input.fill_buf()?;
                 if bytes.is_empty() {
-                    if compressed && !self.pending.is_empty() {
-                        if !self.accept_pending_line(cutoff, budget, &mut meter) {
+                    if compressed {
+                        if !self.pending.is_empty()
+                            && !self.accept_pending_line(cutoff, budget, &mut meter)
+                        {
                             return Ok(false);
                         }
+                        self.skipping = false;
                     }
                     waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
                     return Ok(self.pending.is_empty() && !self.skipping);
@@ -2813,7 +2853,6 @@ impl FileState {
                 }
                 let part = &bytes[..length];
                 let complete = part.last() == Some(&b'\n');
-                let pending_capacity = self.pending.capacity();
                 if !self.skipping {
                     if self.pending.len() + part.len() <= MAX_LINE {
                         if !self.pending.try_extend(part) {
@@ -2830,8 +2869,6 @@ impl FileState {
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
                 budget.charge_read(length);
-                self.retained_charge =
-                    self.retained_charge.saturating_sub(pending_capacity) + self.pending.capacity();
                 if complete && self.skipping {
                     self.skipping = false;
                 }
@@ -2891,10 +2928,6 @@ impl FileState {
             let line = std::mem::take(&mut self.pending);
             self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
             self.accept(&line, cutoff);
-            if line.capacity() < 256 * 1024 {
-                self.pending = line;
-                self.pending.clear();
-            }
         }
         self.skipping = false;
         meter.refresh(self, index_budget::CURSOR_BYTES);
@@ -2927,6 +2960,7 @@ impl FileState {
             return;
         }
         // 忽略消息/推理正文，而不是把多 MB 的文本分配成 Value。
+        let mut token_count = false;
         if envelope.kind == "response_item" {
             #[derive(Deserialize)]
             struct Item<'a> {
@@ -2973,6 +3007,7 @@ impl FileState {
             {
                 return;
             }
+            token_count = event.kind == "token_count";
         }
         let parsed = if matches!(envelope.kind, "session_meta" | "turn_context") {
             context_fields(envelope.payload.get()).and_then(|fields| {
@@ -2985,6 +3020,8 @@ impl FileState {
                     .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
                     .map(Value::Object)
             })
+        } else if token_count {
+            token_meter::payload(envelope.payload.get())
         } else {
             serde_json::from_str::<Value>(envelope.payload.get())
         };
@@ -3046,13 +3083,6 @@ impl FileState {
                 return;
             }
             if let Some(id) = id {
-                if !self.session.is_empty() && self.session != id {
-                    self.identity_conflict = true;
-                    self.invalid_counts = true;
-                    self.issues += 1;
-                    return;
-                }
-                self.session = id;
                 let parent = (role == "subagent")
                     .then(|| {
                         payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
@@ -3062,9 +3092,16 @@ impl FileState {
                     .flatten()
                     .and_then(super::normalize_session_id);
                 self.scope_parent_candidates
-                    .entry(self.session.clone())
+                    .entry(id.clone())
                     .or_default()
                     .insert(parent);
+                if !self.session.is_empty() && self.session != id {
+                    self.identity_conflict = true;
+                    self.invalid_counts = true;
+                    self.issues += 1;
+                    return;
+                }
+                self.session = id;
                 self.role = role.into();
             }
             self.history_boundary = super::UsageHistoryBoundary::from_meta(&payload, &self.session);

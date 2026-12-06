@@ -3,6 +3,12 @@ use super::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeSet;
 
+pub(super) enum ScanCoverage<'a> {
+    Complete,
+    Partial(&'a HashSet<String>),
+    Unavailable,
+}
+
 const WINDOW_MS: i64 = 600_000;
 const MAX_ROWS: usize = 20_000;
 const MAX_SESSION_ROWS: usize = 2_000;
@@ -721,14 +727,19 @@ impl Cache {
         binding_since: i64,
         session_aliases: &BTreeMap<String, String>,
         captured: &provider_cache::ProviderCache,
-        scan_complete: bool,
+        scan: ScanCoverage<'_>,
     ) -> Value {
         let aliases = RequestSessionAliases::new(session_aliases);
-        let blocked_sessions: HashSet<_> = events
+        let mut blocked_sessions: HashSet<_> = events
             .iter()
             .filter(|event| event.count_incomplete || !event.delta.cached_known)
             .filter_map(|event| aliases.resolve(&event.session))
             .collect();
+        if let ScanCoverage::Partial(incomplete) = &scan {
+            blocked_sessions.extend(incomplete.iter().filter_map(|session| aliases.resolve(session)));
+        }
+        let scan_complete = matches!(&scan, ScanCoverage::Complete);
+        let scan_available = !matches!(&scan, ScanCoverage::Unavailable);
         let keys: Vec<_> = events
             .iter()
             .map(|event| event_key(event, &aliases))
@@ -750,7 +761,8 @@ impl Cache {
             let Some((key, at)) = key else {
                 continue;
             };
-            if !scan_complete
+            if !scan_available
+                || (!scan_complete && !self.verified.contains_key(&event.id))
                 || event.count_uncertain
                 || event.context_conflicts.any()
                 || blocked_sessions.contains(&key.session)
@@ -941,7 +953,7 @@ impl Cache {
             self.cursor = self.cursor.wrapping_add(targets.len().min(256));
         }
         // 部分读取不能建立唯一性；旧的独立证据仍可保留。
-        if unavailable {
+        if unavailable || !scan_complete {
             // 成功读到的反证必须保留；其他来源失败仅禁止建立新的唯一性证明。
             for (_, complete) in coverage.values_mut() {
                 *complete = false;
@@ -971,7 +983,7 @@ impl Cache {
             &records,
             binding_since,
             &coverage,
-            scan_complete,
+            scan_available,
             &blocked_sessions,
         );
         for (event, key) in events.iter().zip(&keys) {

@@ -44,8 +44,13 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     fs::write(&path, format!("{head}\n{}", "x".repeat(MAX_LINE + 64))).unwrap();
     let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
     let mut state = FileState::default();
-    let mut budget = index_budget::Budget::new(std::iter::empty());
-    assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+    for _ in 0..(MAX_LINE / (4 * 1024 * 1024) + 2) {
+        let mut budget = index_budget::Budget::new(std::iter::empty());
+        assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+        if state.reader.is_none() {
+            break;
+        }
+    }
     assert!(state.skipping);
     assert!(state.reader.is_none());
     assert_eq!(state.pending.capacity(), 0);
@@ -2668,7 +2673,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             assert_eq!(snapshot.events.len(), 1, "{kind}");
             assert_eq!(snapshot.events[0].delta, event.delta, "{kind}");
             assert_eq!(snapshot.events[0].id, event.id, "{kind}");
-            if kind == "complete" {
+            if matches!(kind, "complete" | "unrelated" | "unidentified" | "pending") {
                 assert_eq!(
                     snapshot.events[0].provider, "supplier-a",
                     "restart={restart}"
