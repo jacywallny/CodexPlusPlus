@@ -2924,6 +2924,7 @@ ${key} = ${value}`]);
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       imageCompress: entry.imageCompress === true,
       disableToolSearch: entry.disableToolSearch === true,
+      multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       customHeaders: providerHeaderRows(entry.customHeaders)
     };
   }
@@ -2943,6 +2944,9 @@ ${key} = ${value}`]);
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       imageCompress: draft.imageCompress === true,
       disableToolSearch: draft.disableToolSearch === true,
+      ...draft.multiAgent === void 0 ? {} : {
+        multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : ""
+      },
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }

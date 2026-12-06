@@ -73,6 +73,7 @@ pub struct GatewayPoolEntry {
     pub image_compress: bool,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
+    pub multi_agent: String,
     /// 上次检查时上游有、列表里没有的模型（界面提示新模型）。
     pub upstream_new: Vec<String>,
     /// 上次检查时列表里有、上游已经没有的模型。
@@ -277,6 +278,7 @@ fn pool_entry(
         strip_responses_image_detail: relay.strip_responses_image_detail,
         image_compress: relay.image_compress,
         disable_tool_search: relay.disable_tool_search,
+        multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
         upstream_gone: upstream.1,
         quota: codex_plus_core::gateway::quota::quota_for_relay(relay),
@@ -2152,6 +2154,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Re
         strip_responses_image_detail: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     };
     apply::create_provider(

@@ -110,6 +110,7 @@ export type GatewayPoolEntry = {
   imageCompress?: boolean;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
+  multiAgent?: string;
   /** 登录得到的账号：chatgpt / copilot / grok；普通供应商为空。 */
   account?: string;
   subscriptionPolicy?: SubscriptionPolicyInput | null;
@@ -1438,6 +1439,7 @@ export type ProviderDraft = {
   imageCompress?: boolean;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
+  multiAgent?: string;
   /** 自定义请求头（#3075）：测试、拉模型、实际请求都带上；不带表示不改。 */
   customHeaders?: ProviderHeaderRow[];
 };
@@ -1476,6 +1478,7 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     imageCompress: entry.imageCompress === true,
     disableToolSearch: entry.disableToolSearch === true,
+    multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
   };
 }
@@ -1497,6 +1500,9 @@ export function providerInput(draft: ProviderDraft) {
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     imageCompress: draft.imageCompress === true,
     disableToolSearch: draft.disableToolSearch === true,
+    ...(draft.multiAgent === undefined ? {} : {
+      multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+    }),
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }

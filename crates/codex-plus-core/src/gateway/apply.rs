@@ -542,7 +542,9 @@ fn codex_model_metadata(
 ) -> String {
     let relays = route::binding_pool_relays(gateway, binding);
     let mut member_catalogs: Vec<Option<Vec<Value>>> = vec![None; relays.len()];
-    let mut metadata = Map::new();
+    let mut visible_provider_models: BTreeMap<(usize, String), String> = BTreeMap::new();
+    let default_model = binding_default_model(gateway, binding);
+    let mut metadata: Map<String, Value> = Map::new();
     for (model, _) in crate::tools::grok::parse_grok_model_list(model_list) {
         if let Some(id) = model
             .get(..GROUP_MODEL_PREFIX.len())
@@ -563,6 +565,7 @@ fn codex_model_metadata(
             let group_rejects_search = members
                 .iter()
                 .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay));
+            let provider_count = distinct_multi_agent_providers(&members);
             let mut member_fields = Vec::new();
             for (relay, upstream) in members {
                 let Some(index) = relays.iter().position(|candidate| candidate.id == relay.id)
@@ -603,6 +606,7 @@ fn codex_model_metadata(
             }
             // 组里轮到不收图的那家就会失败：图片能力取各成员的交集。
             narrow_image_capability(&mut fields, &member_fields);
+            narrow_multi_agent_version(&mut fields, &member_fields, provider_count);
             // 设了图像输入模型（#3150）：带图片的请求只发给它，组就能收图，原图细节按图像输入模型的算。
             if !group.image_input_model.trim().is_empty() {
                 let image_fields: Vec<Map<String, Value>> =
@@ -671,6 +675,11 @@ fn codex_model_metadata(
             let member_fields: Vec<Map<String, Value>> =
                 member_entries.iter().map(catalog_ui_fields).collect();
             narrow_image_capability(&mut fields, &member_fields);
+            narrow_multi_agent_version(
+                &mut fields,
+                &member_fields,
+                distinct_multi_agent_providers(&members),
+            );
             let all_support_fast = !members.is_empty()
                 && members.iter().all(|(relay, _)| {
                     relays
@@ -727,8 +736,9 @@ fn codex_model_metadata(
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
                 // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集。
                 let mut fast_entry = None;
+                let auto_members = route::codex_model_members(gateway, binding, &model);
                 let member_fields: Vec<Map<String, Value>> =
-                    route::codex_model_members(gateway, binding, &model)
+                    auto_members
                         .iter()
                         .filter_map(|(member, member_upstream)| {
                             let index = relays.iter().position(|relay| relay.id == member.id)?;
@@ -751,6 +761,11 @@ fn codex_model_metadata(
                         .map(|entry| catalog_ui_fields(&entry))
                         .collect();
                 narrow_image_capability(&mut fields, &member_fields);
+                narrow_multi_agent_version(
+                    &mut fields,
+                    &member_fields,
+                    distinct_multi_agent_providers(&auto_members).max(providers),
+                );
                 if route::auto_fast_model(&model) && binding.selection_for(&model).is_none() {
                     // 显式 Fast 请求只向声明支持 priority 的成员发该档位。
                     // 目录可从这个成员借用 Fast 档位，其它字段仍按原来的规则生成。
@@ -770,6 +785,7 @@ fn codex_model_metadata(
             } else {
                 fields.insert("display_name".into(), json!(display));
                 fields.insert("codex_plus_group_id".into(), Value::Null);
+                narrow_multi_agent_version(&mut fields, &[], providers);
             }
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
@@ -825,9 +841,25 @@ fn codex_model_metadata(
         if crate::relay_config::upstream_rejects_tool_search(relay) {
             fields.insert("supports_search_tool".into(), json!(false));
         }
+        let identity = route::strip_self_prefix(&relay.id, &upstream);
+        if route::strip_self_prefix(&relay.id, &model).eq_ignore_ascii_case(identity) {
+            let key = (index, identity.to_ascii_lowercase());
+            if let Some(previous) = visible_provider_models.get_mut(&key) {
+                if model.eq_ignore_ascii_case(&default_model) {
+                    if let Some(previous_fields) = metadata.get_mut(previous) {
+                        previous_fields["visibility"] = json!("hide");
+                    }
+                    *previous = model.clone();
+                } else {
+                    fields.insert("visibility".into(), json!("hide"));
+                }
+            } else {
+                visible_provider_models.insert(key, model.clone());
+            }
+        }
         metadata.insert(model, Value::Object(fields));
     }
-    if let Some(fields) = metadata.get_mut(&binding_default_model(gateway, binding)) {
+    if let Some(fields) = metadata.get_mut(&default_model) {
         fields["codex_plus_agent_default"] = json!(true);
     }
     if metadata.is_empty() {
@@ -933,6 +965,29 @@ fn member_catalog_entry(
 }
 
 /// 目录条目里选择器要用的字段；整条（含基础指令等大字段）不进设置文件。
+fn distinct_multi_agent_providers(members: &[(RelayProfile, String)]) -> usize {
+    members.iter().map(|(relay, _)| &relay.id).collect::<std::collections::HashSet<_>>().len()
+}
+
+fn narrow_multi_agent_version(
+    fields: &mut Map<String, Value>,
+    members: &[Map<String, Value>],
+    providers: usize,
+) {
+    let version = |member: &Map<String, Value>| {
+        match member.get("multi_agent_version").and_then(Value::as_str) {
+            Some("disabled") => Some("disabled"),
+            Some("v1") => Some("v1"),
+            _ => None,
+        }
+    };
+    if !members.is_empty() && members.iter().all(|member| version(member) == Some("disabled")) {
+        fields.insert("multi_agent_version".into(), json!("disabled"));
+    } else if providers > 1 || members.iter().any(|member| version(member).is_some()) {
+        fields.insert("multi_agent_version".into(), json!("v1"));
+    }
+}
+
 fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
     let mut fields = Map::new();
     for key in [
@@ -947,6 +1002,7 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         // 纯文本模型也宣称收图，供应商里声明了收图的模型反而丢掉声明。
         "input_modalities",
         "supports_image_detail_original",
+        "multi_agent_version",
     ] {
         if let Some(value) = entry.get(key).filter(|value| !value.is_null()) {
             fields.insert(key.to_string(), value.clone());
@@ -3032,6 +3088,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         strip_responses_image_detail: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     }, Vec::new())?;
     if bearer {
@@ -3091,6 +3148,7 @@ pub fn copy_grok_profile(
         strip_responses_image_detail: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     }, Vec::new())?;
     if !windows.is_empty() {
@@ -3432,6 +3490,9 @@ pub struct ProviderInput {
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
+    /// None preserves the current preference on edit. An empty value selects Auto.
+    #[serde(default)]
+    pub multi_agent: Option<String>,
     /// 自定义请求头（#3075）；不传表示不改（编辑时保留原来的）。敏感头没改时回传 `keep`。
     #[serde(default)]
     pub custom_headers: Option<Vec<crate::gateway::provider_headers::ProviderHeaderInput>>,
@@ -3453,6 +3514,14 @@ fn clean_proxy(proxy: &str) -> anyhow::Result<String> {
         bail!("代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）");
     }
     Ok(proxy.to_string())
+}
+
+fn clean_multi_agent(value: &str) -> String {
+    match value.trim() {
+        "v1" => "v1".into(),
+        "v2" => "v2".into(),
+        _ => String::new(),
+    }
 }
 
 fn clean_keys(keys: &[String]) -> Vec<String> {
@@ -3493,6 +3562,7 @@ fn build_relay(
     relay.strip_responses_image_detail = input.strip_responses_image_detail.unwrap_or(false);
     relay.image_compress = input.image_compress.unwrap_or(false);
     relay.disable_tool_search = input.disable_tool_search.unwrap_or(false);
+    relay.multi_agent = input.multi_agent.as_deref().map(clean_multi_agent).unwrap_or_default();
     // 存盘前的规范化会再按 relay_headers 校验一次。
     relay.custom_headers = custom_headers;
     if keys.len() > 1 {
@@ -3682,6 +3752,9 @@ fn update_provider_in(
         if let Some(value) = input.disable_tool_search {
             provider.relay.disable_tool_search = value;
         }
+        if let Some(value) = input.multi_agent.as_deref() {
+            provider.relay.multi_agent = clean_multi_agent(value);
+        }
         if input.price.is_some() {
             provider.price = clean_price(input.price.clone());
         }
@@ -3749,6 +3822,9 @@ fn update_provider_in(
     // 没传「不发 tool_search」时沿用原来的选择。
     if input.disable_tool_search.is_none() {
         relay.disable_tool_search = provider.relay.disable_tool_search;
+    }
+    if input.multi_agent.is_none() {
+        relay.multi_agent = provider.relay.multi_agent.clone();
     }
     // 地址换到别的站点时丢掉 new-api 访问令牌，免得把它发给新站点（#2793）。
     if newapi_access_origin(&relay) != newapi_access_origin(&provider.relay) {
@@ -4902,6 +4978,7 @@ mod tests {
                 strip_responses_image_detail: None,
                 image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
                 custom_headers: None,
             },
             "",
@@ -4951,6 +5028,7 @@ mod tests {
                 strip_responses_image_detail: None,
                 image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
                 custom_headers: None,
             },
             "",

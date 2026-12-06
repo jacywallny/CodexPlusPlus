@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { AppSelect } from "./AppSelect";
 import { t, tf } from "./i18n";
 import {
   maskAccountName,
@@ -344,6 +345,19 @@ export function ProviderFormDialog({
           {/* 自定义请求头（#3075）：和直连模式「高级兼容选项」里的同一套编辑行与规则；订阅账号的请求头由 Codex++ 自己定，不开放。 */}
           {!subscriptionEditing ? (
             <section className="pf-section">
+              <div className="pf-field">
+                <span>{t("Multi Agent 协议")}</span>
+                <AppSelect
+                  onChange={(value) => update({ multiAgent: value === "auto" ? "" : value })}
+                  options={[
+                    { value: "auto", label: t("自动（推荐）") },
+                    { value: "v1", label: t("v1（经典，转 Chat 中转适用）") },
+                    { value: "v2", label: t("v2（新版，需上游支持加密载荷）") },
+                  ]}
+                  size="sm"
+                  value={draft.multiAgent || "auto"}
+                />
+              </div>
               <h4>{t("自定义请求头")}{headerCount ? <em>{headerCount}</em> : null}</h4>
               <div className="relay-custom-headers">
                 <RelayHeaderRows onChange={(customHeaders) => update({ customHeaders })} rows={draft.customHeaders ?? []} />

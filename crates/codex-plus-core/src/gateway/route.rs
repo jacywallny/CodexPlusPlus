@@ -7,7 +7,7 @@
 //!
 //! 模型组还会记住每个会话上次是哪个成员回答的（见 [`GroupSticky`]），下次先试它，保住上游的提示词缓存。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -456,7 +456,11 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
     let unlisted = unlisted_members(gateway);
     for relay in &relays {
         let mut block = Vec::new();
+        let mut identities = HashSet::new();
         for model in chat_models(relay) {
+            if !identities.insert(strip_self_prefix(&relay.id, &model).to_ascii_lowercase()) {
+                continue;
+            }
             if is_disabled_group_model(gateway, &model) {
                 let pinned = format!("{}/{model}", relay.id);
                 if !unlisted.contains(&pinned.to_ascii_lowercase()) && fresh(&pinned) {
@@ -529,6 +533,17 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
     );
     blocks.retain(|block| !block.is_empty());
     blocks
+}
+
+pub(crate) fn strip_self_prefix<'a>(relay_id: &str, model: &'a str) -> &'a str {
+    match model.split_once('/') {
+        Some((prefix, rest))
+            if prefix.trim().eq_ignore_ascii_case(relay_id.trim()) && !rest.trim().is_empty() =>
+        {
+            rest.trim()
+        }
+        _ => model,
+    }
 }
 
 /// Agent 模型列表里一项的上下文窗口：它会发给的各家里写了窗口的取最小值（模型组、多家自动切换
@@ -3989,6 +4004,40 @@ mod tests {
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let relays = binding_pool_relays(&gateway, binding);
         assert_eq!(codex_model_route(&gateway, binding, &relays, selected), None);
+    }
+
+    #[test]
+    fn codex_catalog_hides_duplicate_forms_without_breaking_historical_selection() {
+        use crate::gateway::store::DefaultModelSelection;
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(provider("MyRelay", "model-a\nmodel-b\nmyrelay/model-a"));
+        let mut binding = AgentBinding {
+            enabled: true,
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let pool = codex_pool_models(&gateway, &binding);
+        assert_eq!(
+            pool.iter().filter(|model| strip_self_prefix("MyRelay", model) == "model-a").count(),
+            1
+        );
+
+        binding.model_selections.push(DefaultModelSelection {
+            provider_id: "MyRelay".into(),
+            upstream_model: "model-b".into(),
+            provider_source: String::new(),
+            provider_removed: false,
+        });
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+        let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(metadata["MyRelay/model-b"]["visibility"], "hide");
+        assert!(catalog.model_list.lines().any(|row| row == "MyRelay/model-b"));
+        let relays = binding_pool_relays(&gateway, &binding);
+        assert_eq!(
+            codex_model_route(&gateway, &binding, &relays, "MyRelay/model-b"),
+            Some((0, "model-b".into(), 1))
+        );
     }
 
     #[test]
