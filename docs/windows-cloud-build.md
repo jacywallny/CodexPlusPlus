@@ -196,6 +196,16 @@ GitHub 在 Artifacts 列表显示的 digest 是产物压缩包的摘要，与这
 
 本 fork 的发布流程支持仅发布 Windows，并直接复用同仓库成功的 `PR build artifacts` 运行，免于再次编译 Rust 和前端。完整测试运行编号、版本、提交及 EXE 的 SHA-256 必须全部匹配；使用过 Rust 测试筛选的产物会被拒绝。正式 NSIS 安装包会用已校验的 EXE 重新打包，确保安装登记版本使用正式版本号。
 
+在通过构建和隔离验证的工作树里，先核对已约定的远端基线 `$expectedMain` 和已验证构建的完整提交 `$verifiedCommit`，再运行：
+
+```powershell
+node scripts/windows-release-push.mjs $expectedMain $verifiedCommit --dry-run
+```
+
+脚本验证 fork 推送地址和本地快进关系，读取远端 `main` 并核对基线，再运行 Git 推送 dry-run。远端读取或 dry-run 遇到连接中断或超时，整次预检最多回退一次，使用仅对本次 Git 进程生效的 `http://127.0.0.1:7897`。代理成功后后续 Git 命令沿用该路线。权限错误、远端基线变化等问题会直接中止。
+
+得到正式推送授权后，用相同的两个 SHA 改传 `--apply`。脚本重新预检、快进推送并读回远端 SHA，断线时只查询结果。确认远端 `main` 已指向已验证的提交后，再用对应版本和构建编号触发下方的 Windows 发布命令。
+
 ```powershell
 gh workflow run release-assets.yml --repo jacywallny/CodexPlusPlus --ref main -f tag=v2.3.1 -f platform=windows -f publish=true -f windows_build_run_id=42233898399
 ```
