@@ -34,7 +34,8 @@ pub(crate) enum HeaderWaitError {
     #[error("响应头等待预算已用尽（{scope}），停止发送下一次上游请求")]
     BudgetExhausted { scope: &'static str, sent: bool },
     #[error(
-        "供应商「{provider}」在 {elapsed_ms} ms 内未返回 HTTP 响应头（{scope}），上游执行结果未知，已停止自动重发"
+        "供应商「{provider}」在 {elapsed}内未返回 HTTP 响应头（{scope}），上游执行结果未知，已停止自动重发",
+        elapsed = format_header_wait_ms(.elapsed_ms)
     )]
     Timeout {
         provider: String,
@@ -47,6 +48,21 @@ pub(crate) enum HeaderWaitError {
     Disconnected { provider: String },
     #[error("供应商「{provider}」返回 HTTP {status} 重定向，请使用供应商最终的 API 地址")]
     Redirect { provider: String, status: u16 },
+}
+
+fn format_header_wait_ms(elapsed_ms: &u64) -> String {
+    let seconds = elapsed_ms / 1_000;
+    match seconds {
+        0 => format!("{elapsed_ms} ms"),
+        1..=59 => match elapsed_ms / 100 % 10 {
+            0 => format!("{seconds} 秒"),
+            tenths => format!("{seconds}.{tenths} 秒"),
+        },
+        _ => match (seconds / 60, seconds % 60) {
+            (minutes, 0) => format!("{minutes} 分钟"),
+            (minutes, seconds) => format!("{minutes} 分 {seconds} 秒"),
+        },
+    }
 }
 
 impl HeaderWaitError {
@@ -323,8 +339,34 @@ pub(crate) struct HttpSend {
 
 #[cfg(test)]
 mod transport_tests {
-    use super::transport_error_detail;
+    use super::{HeaderWaitError, transport_error_detail};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn header_timeout_message_uses_readable_elapsed_time() {
+        for (elapsed_ms, expected) in [
+            (999, "999 ms"),
+            (1_000, "1 秒"),
+            (1_450, "1.4 秒"),
+            (59_999, "59.9 秒"),
+            (60_000, "1 分钟"),
+            (61_000, "1 分 1 秒"),
+            (321_057, "5 分 21 秒"),
+        ] {
+            let error = HeaderWaitError::Timeout {
+                provider: "测试供应商".to_owned(),
+                elapsed_ms,
+                scope: "供应商预算",
+                eligible_for_backup: false,
+                upstream_model: String::new(),
+            };
+            assert_eq!(error.code(), "gateway_upstream_header_timeout");
+            assert_eq!(
+                error.to_string(),
+                format!("供应商「测试供应商」在 {expected}内未返回 HTTP 响应头（供应商预算），上游执行结果未知，已停止自动重发"),
+            );
+        }
+    }
 
     #[tokio::test]
     async fn transport_error_detail_preserves_pre_header_close_without_request_secrets() {

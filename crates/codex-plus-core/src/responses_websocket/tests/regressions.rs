@@ -581,7 +581,7 @@ async fn gateway_http_header_backup_is_single_and_safe() {
             assert_eq!(body["error"]["code"], "gateway_upstream_header_timeout", "{case}");
             let message = body["error"]["message"].as_str().unwrap();
             assert!(message.starts_with("供应商「WS test」在 "), "{case}: {message}");
-            assert!(message.ends_with("ms 内未返回 HTTP 响应头（供应商预算），上游执行结果未知，已停止自动重发"), "{case}: {message}");
+            assert!(message.ends_with("内未返回 HTTP 响应头（供应商预算），上游执行结果未知，已停止自动重发"), "{case}: {message}");
         }
         finish(task).await;
         finish(primary_task).await;
