@@ -588,13 +588,37 @@ fn resolve_builtin_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
     if slug.is_empty() {
         return None;
     }
-    if let Some(mut metadata) = resolve_compatibility_metadata(&slug) {
+    if let Some(metadata) = resolve_builtin_metadata_exact(&slug) {
+        return Some(metadata);
+    }
+    let (vendor, model) = slug.split_once('/')?;
+    let model = model.trim();
+    if model.is_empty()
+        || !KNOWN_VENDOR_SLUG_PREFIXES
+            .iter()
+            .any(|prefix| prefix.eq_ignore_ascii_case(vendor.trim()))
+    {
+        return None;
+    }
+    let mut metadata = resolve_builtin_metadata_exact(model)?;
+    metadata.slug = slug;
+    Some(metadata)
+}
+
+const KNOWN_VENDOR_SLUG_PREFIXES: &[&str] = &[
+    "z-ai", "zhipu", "bigmodel", "moonshotai", "moonshot", "x-ai", "google", "anthropic",
+    "openai", "meta-llama", "mistralai", "qwen", "alibaba", "volcengine", "minimax", "deepseek",
+    "nvidia", "stepfun-ai", "stepfun", "baichuan", "microsoft", "cohere", "perplexity",
+];
+
+fn resolve_builtin_metadata_exact(slug: &str) -> Option<ResolvedBuiltinMetadata> {
+    if let Some(mut metadata) = resolve_compatibility_metadata(slug) {
         // Compatibility metadata is an overlay. Keep the same runtime/bundled
         // base that the catalog builder uses, then apply its product/vendor
         // fields on top. This keeps UI lookup and generated catalogs identical.
-        let mut base = runtime_models_cache_entry(&slug)
-            .or_else(|| bundled_template_entry(&slug))
-            .unwrap_or_else(|| fallback_template_entry(&slug));
+        let mut base = runtime_models_cache_entry(slug)
+            .or_else(|| bundled_template_entry(slug))
+            .unwrap_or_else(|| fallback_template_entry(slug));
         if let (Some(target), Some(source)) = (base.as_object_mut(), metadata.entry.as_object()) {
             for (key, value) in source {
                 target.insert(key.clone(), value.clone());
@@ -603,15 +627,15 @@ fn resolve_builtin_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
         metadata.entry = base;
         return Some(metadata);
     }
-    if let Some(entry) = runtime_models_cache_entry(&slug) {
+    if let Some(entry) = runtime_models_cache_entry(slug) {
         return Some(ResolvedBuiltinMetadata {
-            slug,
+            slug: slug.to_string(),
             source: "官方内置",
             entry,
         });
     }
-    bundled_template_entry(&slug).map(|entry| ResolvedBuiltinMetadata {
-        slug,
+    bundled_template_entry(slug).map(|entry| ResolvedBuiltinMetadata {
+        slug: slug.to_string(),
         source: "官方内置",
         entry,
     })

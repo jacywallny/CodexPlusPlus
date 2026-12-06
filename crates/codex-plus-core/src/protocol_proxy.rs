@@ -7033,7 +7033,25 @@ async fn upstream_request_parts(
     if !model.is_empty() {
         use crate::vision::ImageHandling;
         match crate::vision::image_handling_mode(&model, &relay.model_vlm) {
-            ImageHandling::SendAsIs => { /* 不做任何处理 */ }
+            ImageHandling::SendAsIs => {
+                // 供应商开了大图压缩时，超过阈值的 base64 图片缩放转 JPEG，
+                // 避免撑爆上游请求体上限（413）。失败/不支持时原样放行。
+                if relay.compresses_large_images() {
+                    let mut replaced = 0;
+                    for key in &["messages", "input"] {
+                        if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
+                            replaced +=
+                                crate::image_compress::compress_image_data_urls(arr).await;
+                        }
+                    }
+                    if replaced > 0 {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "protocol_proxy.image_compressed",
+                            json!({ "relayId": relay.id, "model": model, "count": replaced }),
+                        );
+                    }
+                }
+            }
             ImageHandling::Strip => {
                 for key in &["messages", "input"] {
                     if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
@@ -12346,13 +12364,17 @@ fn apply_chat_reasoning_options(result: &mut Value, body: &Value, model: &str, s
 
     match style {
         ChatReasoningStyle::Thinking => {
-            result["thinking"] = json!({
-                "type": if reasoning_enabled {
-                    kimi_thinking_enabled_type(model)
-                } else {
-                    "disabled"
-                }
-            });
+            // 上游不允许关闭思考时，`thinking.type = "disabled"` 会被直接 400
+            // （见 #3470）。这类模型索性整段不发，保持上游默认的恒开行为。
+            if reasoning_enabled || !thinking_cannot_be_disabled(model) {
+                result["thinking"] = json!({
+                    "type": if reasoning_enabled {
+                        kimi_thinking_enabled_type(model)
+                    } else {
+                        "disabled"
+                    }
+                });
+            }
         }
         ChatReasoningStyle::EnableThinking => {
             result["enable_thinking"] = json!(reasoning_enabled);
@@ -12493,6 +12515,16 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
 fn is_kimi_coding_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     model.starts_with("k3") || model.contains("kimi-k3") || model.contains("for-coding")
+}
+
+/// 官方明确不接受关闭思考的模型：GLM-5.3 系列（含 flash/flashx）与 GLM-5.4
+/// 只接受 low/high/max，传 `thinking.type = "disabled"` 会报错；kimi-k2.7-code
+/// 同样只支持 enabled（"Only \"enabled\" is supported"）。
+fn thinking_cannot_be_disabled(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("glm-5.3")
+        || model.contains("glm-5.4")
+        || model.contains("kimi-k2.7-code")
 }
 
 fn kimi_thinking_enabled_type(model: &str) -> &'static str {
@@ -12913,6 +12945,52 @@ mod response_compatibility_tests {
             responses_to_chat_completions_with_options(request, true).unwrap()["reasoning_effort"],
             "high"
         );
+    }
+
+    #[test]
+    fn thinking_disabled_is_omitted_for_models_that_cannot_stop_thinking() {
+        // #3470：GLM-5.3 系与 GLM-5.4 只收 low/high/max，kimi-k2.7-code 只收
+        // enabled；给它们发 thinking.type=disabled 会被上游 400。
+        for model in [
+            "z-ai/glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "z-ai/glm-5.4",
+            "moonshotai/kimi-k2.7-code",
+            "kimi-k2.7-code-highspeed",
+        ] {
+            let mut out = json!({"model": model});
+            apply_chat_reasoning_options(
+                &mut out,
+                &json!({"reasoning": {"effort": "none"}}),
+                model,
+                false,
+                false,
+            );
+            assert!(out.get("thinking").is_none(), "{model} 不该收到 disabled：{out}");
+        }
+
+        // 可以关闭思考的 Thinking 方言（GLM-5.2）保持原行为。
+        let mut out = json!({"model": "glm-5.2"});
+        apply_chat_reasoning_options(
+            &mut out,
+            &json!({"reasoning": {"effort": "none"}}),
+            "glm-5.2",
+            false,
+            false,
+        );
+        assert_eq!(out["thinking"]["type"], "disabled", "{out}");
+
+        // 开启思考时仍然写 enabled，不能因为上面的判断把开关整个吞掉。
+        let mut out = json!({"model": "glm-5.3"});
+        apply_chat_reasoning_options(
+            &mut out,
+            &json!({"reasoning": {"effort": "high"}}),
+            "glm-5.3",
+            false,
+            false,
+        );
+        assert_eq!(out["thinking"]["type"], "enabled", "{out}");
     }
 
     #[test]

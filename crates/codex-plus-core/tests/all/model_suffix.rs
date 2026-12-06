@@ -13,6 +13,34 @@ fn runtime_cache_env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
+fn built_in_metadata_falls_back_for_known_vendor_prefixes() {
+    let _guard = runtime_cache_env_lock();
+    let bare = builtin_model_metadata("glm-5.3").unwrap();
+    let qualified = builtin_model_metadata("Z-AI/glm-5.3").unwrap();
+    assert_eq!(qualified.source, bare.source);
+    assert_eq!(qualified.entry["context_window"], bare.entry["context_window"]);
+    assert_eq!(
+        qualified.entry["supported_reasoning_levels"],
+        bare.entry["supported_reasoning_levels"]
+    );
+    assert!(builtin_model_metadata("unknown-vendor/glm-5.3").is_none());
+
+    let entries = collect_catalog_entries(
+        "z-ai/glm-5.3",
+        &HashMap::new(),
+        &HashMap::new(),
+        "",
+    );
+    let output: serde_json::Value =
+        serde_json::from_str(&build_model_catalog_json(&entries, None)).unwrap();
+    assert_eq!(output["models"][0]["slug"], "z-ai/glm-5.3");
+    assert_eq!(
+        output["models"][0]["supported_reasoning_levels"],
+        bare.entry["supported_reasoning_levels"]
+    );
+}
+
+#[test]
 fn priority_only_unknown_metadata_never_fabricates_native_descriptor_defaults() {
     let mode = serde_json::json!({"codex_plus_fast_support":"supported"});
     let ui = model_ui_metadata_with_override("custom-2443-priority-only", Some(&mode)).unwrap();
@@ -800,7 +828,8 @@ fn builtin_model_metadata_index_covers_all_embedded_entries() {
         .map(|level| level["effort"].as_str().unwrap())
         .collect();
     assert_eq!(kimi_efforts, vec!["low", "high", "max"]);
-    assert_eq!(kimi["default_reasoning_level"], "high");
+    // 官方：low/high/max，默认 max。
+    assert_eq!(kimi["default_reasoning_level"], "max");
 }
 
 #[test]
