@@ -4030,7 +4030,7 @@ mod tests {
             provider_removed: false,
         });
         let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
-        let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
         assert_eq!(metadata["MyRelay/model-b"]["visibility"], "hide");
         assert!(catalog.model_list.lines().any(|row| row == "MyRelay/model-b"));
         let relays = binding_pool_relays(&gateway, &binding);
