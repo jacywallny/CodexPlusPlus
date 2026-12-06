@@ -5366,10 +5366,12 @@ fn codex_gateway_preserves_multi_agent_v1_narrows_groups_and_gates_feature_flag(
                     codex_plus_core::gateway::store::GroupMember {
                         model: format!("{relay_b_id}/gpt-b-only"),
                         weight: 1,
+                        disabled: false,
                     },
                     codex_plus_core::gateway::store::GroupMember {
                         model: format!("{relay_c_id}/gpt-c-only"),
                         weight: 1,
+                        disabled: false,
                     },
                 ],
                 ..Default::default()
