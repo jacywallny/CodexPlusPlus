@@ -100,7 +100,9 @@ Grok ─────────POST /gw/grok/v1/responses───┤  helper�
 - `gatewayStreamBodyIdleTimeoutSecs` 限制等待下一段 SSE 响应体的时间。心跳会保持传输活跃。可按需启用，默认关闭。
 - 「路由」页「自动建组」旁的「自动组熔断」默认关闭，对应 `gatewayStreamHealthRoutingEnabled`。开启后，Codex 原生 HTTP Responses 自动组按供应商和模型做健康调度。连续两次健康类失败后冷却 30 秒，随后允许一条符合路由条件的新请求探测，收到 `response.completed` 才恢复。客户端取消、普通业务错误和路由总预算耗尽为中性结果。显式供应商、自建组和依赖原上游响应 ID 或条目引用的请求沿用原有路由。
 
-响应头超时或发送后在响应头返回前断线时，上游执行结果未知。网关停止重发和切换，并用 Codex 识别为终止的 HTTP 400 返回 `gateway_error` 及专用错误码。上游重定向也终止请求，供应商地址需配置为 API 的最终地址。明确的限流或服务不可用响应等仍按原有规则处理。
+Codex HTTP 流式对话的连接尚未建立时，网关尝试可用候选。最后一个候选仍无法连接时返回 HTTP 503，让 Codex 原生重连。断线时如果上游可能已经收到请求，默认返回终止错误，避免重复提交。可在「网关设置 → 流式响应」开启「允许响应头前断连后重发」（`gatewayReplayBeforeHeaders`），由 Codex 在原有重试预算内重连并再次提交。重发可能产生额外用量。
+
+响应头超时仍沿用响应头总预算和备用模型规则。上游重定向也会终止请求，供应商地址需配置为 API 的最终地址。明确的限流或服务不可用响应仍按原有规则处理。
 
 原生 Responses HTTP 流在完成前意外断开时，网关保留已交付的完整事件，并返回带明确信息的失败事件，阻止 Codex 自动重发。恢复工作前可先检查已经收到的输出和工具执行状态。供应商须提供可读取的原响应和事件游标，才能支持原流的断点续读。
 在 `codex-plus.log` 中可用 `requestId` 关联每次 `gateway.http_upstream_attempt`、候选失败记录和 `request-log.jsonl`，区分网关排队（`queueWaitMs`）、等待上游响应头、等待首个输出和流中断。排队耗尽总预算时记录 `gateway.http_header_budget_exhausted`，会注明等待阶段。

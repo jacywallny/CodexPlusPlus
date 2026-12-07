@@ -304,6 +304,7 @@ export type GatewayPayload = {
   streamHealthRoutingEnabled?: boolean;
   textContinuationEnabled?: boolean;
   headerBackup?: { enabled: boolean; providerId: string; model: string };
+  replayBeforeHeaders?: boolean;
   streamHeaderTimeoutSecs?: number | null;
   streamHeaderBudgetSecs?: number | null;
   providerStreamHeaderTimeoutSecs?: Record<string, number>;

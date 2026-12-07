@@ -486,6 +486,7 @@ pub fn run() {
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_stream_health_routing,
             gateway_commands::save_gateway_text_continuation,
+            gateway_commands::save_gateway_replay_before_headers,
             gateway_commands::save_gateway_header_timeout,
             gateway_commands::save_gateway_header_backup,
             gateway_commands::save_gateway_favorites,

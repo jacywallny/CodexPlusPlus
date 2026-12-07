@@ -3244,6 +3244,7 @@ async fn handle_protocol_proxy_connection_inner(
                 let local_limited = error.downcast_ref::<crate::gateway::pipeline::LocalRateLimited>();
                 let retired_model = error.downcast_ref::<crate::gateway::server::RetiredCodexModel>();
                 let header_wait = error.downcast_ref::<crate::gateway::http_wait::HeaderWaitError>();
+                let reconnect = error.downcast_ref::<crate::gateway::http_wait::CodexReconnect>();
                 if matches!(opener, ProxyOpener::Gateway(_))
                     && let Some(entry) = crate::request_log::running_request(&live_request_id)
                 {
@@ -3255,7 +3256,9 @@ async fn handle_protocol_proxy_connection_inner(
                     );
                     return Ok(());
                 }
-                let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
+                let status = if reconnect.is_some() {
+                    "503 Service Unavailable"
+                } else if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
                     || retired_model.is_some() || header_wait.is_some()
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
                     "400 Bad Request"
@@ -3275,6 +3278,9 @@ async fn handle_protocol_proxy_connection_inner(
                         .or_else(|| vlm_failure.map(|error| error.response_body()))
                         .or_else(|| retired_model.map(|error| serde_json::json!({
                             "error": { "message": error.to_string(), "type": "invalid_request_error", "code": "model_not_found" }
+                        })))
+                        .or_else(|| reconnect.map(|error| serde_json::json!({
+                            "error": { "message": error.to_string(), "type": "gateway_error", "code": error.code() }
                         })))
                         .or_else(|| header_wait.map(|error| serde_json::json!({
                             "error": { "message": error.to_string(), "type": "gateway_error", "code": error.code() }

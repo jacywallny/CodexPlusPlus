@@ -234,6 +234,7 @@ async fn gateway_http_stream_header_budgets_and_replay() {
     for (case, model, provider_secs, total_secs, first, second, expected_code) in [
         ("provider", "gpt-6.2-sol", 1, 4, slow_header, None, header_timeout),
         ("disconnect", "gpt-6.2-sol", 2, 4, HttpFixtureResponse { close_before_headers: true, ..success }, None, Some("gateway_upstream_outcome_unknown")),
+        ("replay", "gpt-6.2-sol", 2, 4, HttpFixtureResponse { close_before_headers: true, ..success }, None, Some("gateway_upstream_replay_allowed")),
         ("first-output", "gpt-6.2-astra", 1, 1, slow_output, None, None),
         ("override", "gpt-6.2-sol", 3, 4, slow_header, None, None),
         ("failover", "gpt-6.2-astra", 2, 4, unavailable, Some(success), None),
@@ -277,6 +278,7 @@ async fn gateway_http_stream_header_budgets_and_replay() {
         std::fs::write(
             fixture.temp.path().join("settings.json"),
             json!({
+                "gatewayReplayBeforeHeaders": case == "replay" || case == "stream",
                 "gatewayStreamHeaderBudgetSecs": total_secs,
                 "gatewayProviderStreamHeaderTimeoutSecs": { (primary_id.as_str()): provider_secs }
             })
@@ -305,7 +307,7 @@ async fn gateway_http_stream_header_budgets_and_replay() {
             .await
             .unwrap();
         if let Some(code) = expected_code {
-            assert_eq!(response.status(), 400, "case {case}");
+            assert_eq!(response.status(), if case == "replay" { 503 } else { 400 }, "case {case}");
             let body: Value = response.json().await.unwrap();
             assert_eq!(body["error"]["type"], "gateway_error");
             assert_eq!(body["error"]["code"], code);
@@ -359,12 +361,12 @@ async fn gateway_http_stream_header_budgets_and_replay() {
             assert_eq!(failures[0]["willFailover"], true);
         }
         let last = attempts.last().unwrap();
-        assert_eq!(last.get("transportError").is_some(), case == "disconnect");
+        assert_eq!(last.get("transportError").is_some(), matches!(case, "disconnect" | "replay"));
         if let Some(code) = expected_code {
             if case == "redirect" {
                 assert_eq!(last["result"], "redirect_refused");
                 assert_eq!(last["statusCode"], 307);
-            } else if case == "disconnect" {
+            } else if matches!(case, "disconnect" | "replay") {
                 assert_eq!(last["result"], "disconnected_before_headers");
                 assert_eq!(last["retry"], false);
                 assert!(!last["transportError"]["causes"].as_array().unwrap().is_empty());
@@ -373,9 +375,9 @@ async fn gateway_http_stream_header_budgets_and_replay() {
                 assert_eq!(last["result"], "header_timeout");
             }
             let failure = failures.last().unwrap();
-            assert_eq!(failure["class"], code);
+            assert_eq!(failure["class"], if case == "replay" { "gateway_upstream_outcome_unknown" } else { code });
             assert_eq!(failure["willFailover"], false);
-            assert_eq!(request["statusCode"], 400);
+            assert_eq!(request["statusCode"], if case == "replay" { 503 } else { 400 });
             assert!(request["firstTokenMs"].is_null());
             assert_eq!(request["attempts"], attempts.len());
             if case == "total" {

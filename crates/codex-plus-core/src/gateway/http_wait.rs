@@ -11,6 +11,25 @@ use crate::settings::{BackendSettings, RelayProfile};
 const DEFAULT_ROUTE_SECS: u64 = 240;
 pub(super) const ROUTE_BUDGET_SCOPE: &str = "请求总预算";
 
+/// The Codex HTTP client can retry either a failed connection or an explicitly
+/// permitted replay. Keep both distinct from a terminal HeaderWaitError.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CodexReconnect {
+    #[error("尚未连接到上游，等待 Codex 重连")]
+    NotConnected,
+    #[error("上游在返回响应头前断开，将由 Codex 重连并重新发送请求")]
+    ReplayAllowed,
+}
+
+impl CodexReconnect {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NotConnected => "gateway_upstream_not_connected",
+            Self::ReplayAllowed => "gateway_upstream_replay_allowed",
+        }
+    }
+}
+
 pub(super) fn route_deadline(settings: &BackendSettings) -> Instant {
     Instant::now() + route_timeout(settings)
 }

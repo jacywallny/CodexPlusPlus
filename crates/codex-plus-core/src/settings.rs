@@ -1173,6 +1173,8 @@ pub struct BackendSettings {
     pub gateway_text_continuation_enabled: bool,
     #[serde(rename = "gatewayHeaderBackup", default)]
     pub gateway_header_backup: GatewayHeaderBackup,
+    #[serde(rename = "gatewayReplayBeforeHeaders", default)]
+    pub gateway_replay_before_headers: bool,
     #[serde(rename = "gatewayStreamFirstOutputTimeoutSecs", default, skip_serializing_if = "Option::is_none")]
     pub gateway_stream_first_output_timeout_secs: Option<u64>,
     #[serde(rename = "gatewayStreamBodyIdleTimeoutSecs", default, skip_serializing_if = "Option::is_none")]
@@ -1621,6 +1623,7 @@ impl Default for BackendSettings {
             gateway_stream_health_routing_enabled: false,
             gateway_text_continuation_enabled: false,
             gateway_header_backup: GatewayHeaderBackup::default(),
+            gateway_replay_before_headers: false,
             gateway_stream_first_output_timeout_secs: None,
             gateway_stream_body_idle_timeout_secs: None,
             native_auth_selection: None,
@@ -3054,6 +3057,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "protocolProxyAutoRetry");
     merge_bool_setting(target, source, "gatewayStreamHealthRoutingEnabled");
     merge_bool_setting(target, source, "gatewayTextContinuationEnabled");
+    merge_bool_setting(target, source, "gatewayReplayBeforeHeaders");
     if let Some(id) = source.get("composerPredictionRelayId").and_then(Value::as_str) {
         target.insert("composerPredictionRelayId".to_owned(), Value::String(id.trim().to_owned()));
     }

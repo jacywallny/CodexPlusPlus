@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::gateway::activity::{InFlight, RouteRecorder};
 use crate::gateway::anthropic_inbound;
-use crate::gateway::http_wait::{self, HTTP_ATTEMPT, HeaderWaitError, HttpAttempt};
+use crate::gateway::http_wait::{self, CodexReconnect, HTTP_ATTEMPT, HeaderWaitError, HttpAttempt};
 use crate::gateway::key_pool::{self, FailureClass, KeyLimitState, KeySlot};
 use crate::gateway::route::{GatewayCandidate, RoutePlan};
 use crate::gateway::stream_health::{self, End as StreamEnd};
@@ -154,6 +154,7 @@ async fn open_candidates(
         && super::compaction_model::compaction_kind(&request.responses_body, request.upstream_path)
             .is_none())
     .then(|| http_wait::route_deadline(settings));
+    let codex_reconnect = request.allow_header_backup && header_deadline.is_some();
     let conversation_seed = conversation_seed(&request);
     let health_routing = settings.gateway_stream_health_routing_enabled
         && plan.group_id.as_deref().is_some_and(|id| id.starts_with(super::route::AUTO_GROUP_PREFIX))
@@ -275,7 +276,7 @@ async fn open_candidates(
                 deferred.push(candidate);
                 continue;
             };
-            let slot = AttemptSlot {
+            let mut slot = AttemptSlot {
                 slot: Some(slot),
                 refund: crate::responses_websocket::active(),
             };
@@ -534,6 +535,15 @@ async fn open_candidates(
                     let wait_error = error.downcast_ref::<HeaderWaitError>();
                     let connect_error = error.downcast_ref::<reqwest::Error>()
                         .is_some_and(reqwest::Error::is_connect);
+                    let reconnect = if codex_reconnect && connect_error {
+                        Some(CodexReconnect::NotConnected)
+                    } else if codex_reconnect && settings.gateway_replay_before_headers
+                        && matches!(wait_error, Some(HeaderWaitError::Disconnected { .. }))
+                    {
+                        Some(CodexReconnect::ReplayAllowed)
+                    } else {
+                        None
+                    };
                     let end = match wait_error {
                         Some(HeaderWaitError::Timeout { scope, .. })
                             if *scope == http_wait::ROUTE_BUDGET_SCOPE => Some(StreamEnd::RouteHeaderTimeout),
@@ -542,13 +552,19 @@ async fn open_candidates(
                         None if connect_error => Some(StreamEnd::ConnectError),
                         _ => None,
                     };
-                    let reason = wait_error.map_or("server_error", HeaderWaitError::code);
+                    let reason = reconnect.as_ref().map(CodexReconnect::code)
+                        .or_else(|| wait_error.map(HeaderWaitError::code))
+                        .unwrap_or("server_error");
                     recorder.step(candidate, "transport", Some(reason), None);
-                    if let (Some(attempt), Some(end)) = (stream_attempt.take(), end) {
+                    // Recovery is owned by the Codex client for these two errors.
+                    // Do not open the circuit and block its next request.
+                    if reconnect.is_none()
+                        && let (Some(attempt), Some(end)) = (stream_attempt.take(), end)
+                    {
                         attempt.finish_before_body(end, None);
                     }
                     if !matches!(wait_error, Some(HeaderWaitError::BudgetExhausted { .. } | HeaderWaitError::Redirect { .. })) {
-                        if !(scoped_health && (wait_error.is_some() || connect_error)) {
+                        if reconnect.is_none() && !(scoped_health && (wait_error.is_some() || connect_error)) {
                             record_key_failure(&candidate.key, &candidate.upstream_model, &FailureClass::ServerError);
                         }
                         if !scoped_health || end != Some(StreamEnd::RouteHeaderTimeout) {
@@ -563,7 +579,15 @@ async fn open_candidates(
                         Some(&error),
                         has_more && wait_error.is_none(),
                     );
+                    if matches!(&reconnect, Some(CodexReconnect::NotConnected)) {
+                        // None of the connect attempts established an upstream connection.
+                        // Let the next request reuse the RPM slot instead of waiting for it.
+                        slot.refund = true;
+                    }
                     if wait_error.is_some() {
+                        if let Some(reconnect) = reconnect {
+                            return Err(error.context(reconnect));
+                        }
                         if matches!(wait_error, Some(HeaderWaitError::BudgetExhausted { sent: false, .. })) {
                             slot.cancel();
                             return Err(error);
@@ -579,7 +603,10 @@ async fn open_candidates(
                         }
                         return Err(error);
                     }
-                    Some(error)
+                    Some(match reconnect {
+                        Some(reconnect) => error.context(reconnect),
+                        None => error,
+                    })
                 }
             };
             // 失败的响应体已经读完：并发名额马上还回去。

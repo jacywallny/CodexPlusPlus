@@ -1243,6 +1243,7 @@ function GatewayStreamSettings({ payload, busy, run }: { payload: GatewayPayload
   const budgetDefault = Math.max(240, defaultSeconds);
   const providerSeconds = provider ? payload.providerStreamHeaderTimeoutSecs?.[provider.id] ?? null : null;
   const continuationEnabled = payload.textContinuationEnabled === true;
+  const replayBeforeHeaders = payload.replayBeforeHeaders === true;
   return (
     <CxSection title={t("流式响应")}>
       <CxCard>
@@ -1270,6 +1271,17 @@ function GatewayStreamSettings({ payload, busy, run }: { payload: GatewayPayload
           </div>
         </CxRow>}
         <GatewayHeaderBackupSettings payload={payload} busy={busy} run={run} />
+        <CxRow
+          title={t("允许响应头前断连后重发")}
+          detail={t("Codex HTTP 对话在收到响应头前断连时，允许原生重连并重发。上游可能已接收原请求，重发可能产生额外用量。")}
+        >
+          <Switch
+            label={t("允许响应头前断连后重发")}
+            on={replayBeforeHeaders}
+            pending={busy !== null}
+            onToggle={() => void run("replay-before-headers", "save_gateway_replay_before_headers", { enabled: !replayBeforeHeaders }, t("保存断连重发设置"), true)}
+          />
+        </CxRow>
         <CxRow
           title={t("纯文本断流后自动续写")}
           detail={t("Codex HTTP 纯文本出字后断流时，向同一供应商和模型发起一次续写请求，会产生额外用量。")}
