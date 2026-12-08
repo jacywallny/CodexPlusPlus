@@ -588,7 +588,23 @@ fn resolve_builtin_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
     if slug.is_empty() {
         return None;
     }
-    if let Some(metadata) = resolve_builtin_metadata_exact(&slug) {
+    if let Some(metadata) = resolve_builtin_metadata_candidate(&slug) {
+        return Some(metadata);
+    }
+    // 只有各层都找不到完整名称时，才借用基础型号的资料。
+    let mut snapshot = slug.as_str();
+    for _ in 0..2 {
+        snapshot = strip_builtin_model_snapshot_suffix(snapshot)?;
+        if let Some(mut metadata) = resolve_builtin_metadata_candidate(snapshot) {
+            metadata.slug = slug;
+            return Some(metadata);
+        }
+    }
+    None
+}
+
+fn resolve_builtin_metadata_candidate(slug: &str) -> Option<ResolvedBuiltinMetadata> {
+    if let Some(metadata) = resolve_builtin_metadata_exact(slug) {
         return Some(metadata);
     }
     let (vendor, model) = slug.split_once('/')?;
@@ -601,8 +617,27 @@ fn resolve_builtin_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
         return None;
     }
     let mut metadata = resolve_builtin_metadata_exact(model)?;
-    metadata.slug = slug;
+    metadata.slug = slug.to_string();
     Some(metadata)
+}
+
+fn strip_builtin_model_snapshot_suffix(slug: &str) -> Option<&str> {
+    let (base, suffix) = slug.rsplit_once('-')?;
+    if base.is_empty() {
+        return None;
+    }
+    if suffix.eq_ignore_ascii_case("preview") {
+        return Some(base);
+    }
+    if !matches!(suffix.len(), 4 | 8) || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (year, month_day) = suffix.split_at(suffix.len() - 4);
+    if !year.is_empty() && !("2020"..="2099").contains(&year) {
+        return None;
+    }
+    let (month, day) = month_day.split_at(2);
+    (("01"..="12").contains(&month) && ("01"..="31").contains(&day)).then_some(base)
 }
 
 const KNOWN_VENDOR_SLUG_PREFIXES: &[&str] = &[

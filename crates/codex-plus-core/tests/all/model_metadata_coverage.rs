@@ -11,6 +11,24 @@ fn runtime_cache_env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
+fn dated_or_preview_model_names_can_use_exact_base_metadata() {
+    let _lock = runtime_cache_env_lock();
+    let base = builtin_model_metadata("MiniMax-M3.1-Flash").expect("bundled MiniMax model");
+    for slug in [
+        "MiniMax-M3.1-Flash-preview",
+        "minimax/MiniMax-M3.1-Flash-1208",
+        "MiniMax-M3.1-Flash-20261208-preview",
+    ] {
+        let snapshot = builtin_model_metadata(slug).unwrap_or_else(|| panic!("missing {slug}"));
+        assert_eq!(snapshot.source, base.source, "{slug}");
+        assert_eq!(snapshot.entry, base.entry, "{slug}");
+    }
+    for suffix in ["2026", "20261301", "4096", "预12", "preview-preview-preview"] {
+        assert!(builtin_model_metadata(&format!("MiniMax-M3.1-Flash-{suffix}")).is_none());
+    }
+}
+
+#[test]
 fn vendor_assets_cover_their_current_models() {
     let _lock = runtime_cache_env_lock();
 

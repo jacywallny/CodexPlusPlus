@@ -523,6 +523,7 @@ pub async fn probe_reasoning_levels(
         upstream_model: model.clone(),
         window: None,
         limits: KeyLimits::default(),
+        auto_priority: None,
     };
     for (index, level) in levels.iter().enumerate() {
         // 整轮总预算：单档超时之外再封一个顶，避免 8 档串行拖到几分钟。
@@ -609,6 +610,7 @@ async fn attempt_level(
         // 验证要看上游第一次的真实答复，不做「请求避震」重试。
         auto_retry: false,
         is_stream: true,
+        allow_header_backup: false,
         upstream_path: "/responses",
         client: None,
         queue_timeout: Duration::ZERO,
