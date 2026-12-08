@@ -945,7 +945,7 @@ async fn handle_claude_messages(
         biased;
         _ = crate::request_log::wait_for_cancellation(cancellation.as_mut()) => None,
         result = forward_dialect_request(
-            stream, path, gateway, &agent, remote_addr_text, dialect, request, client_model,
+            stream, method, path, gateway, &agent, remote_addr_text, dialect, request, client_model,
             wants_stream, session, user_agent, beta, settings, &mut request_log,
         ) => Some(result),
     };
@@ -965,6 +965,7 @@ async fn handle_claude_messages(
 #[allow(clippy::too_many_arguments)]
 async fn forward_dialect_request(
     stream: &mut tokio::net::TcpStream,
+    method: &str,
     path: &str,
     gateway: &GatewaySettings,
     agent: &ToolId,
