@@ -504,6 +504,8 @@ pub fn run() {
             gateway_commands::delete_gateway_provider_key,
             gateway_commands::test_gateway_provider,
             gateway_commands::cancel_gateway_provider_test,
+            gateway_commands::probe_gateway_model_reasoning_levels,
+            gateway_commands::cancel_gateway_model_reasoning_probe,
             gateway_commands::delete_gateway_provider,
             gateway_commands::check_gateway_provider_models,
             gateway_commands::preview_gateway_provider_models_sync,

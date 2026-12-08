@@ -3859,6 +3859,29 @@ export const EN_PLAIN: Record<string, string> = {
   "完全退出 Codex++（含托盘）后重新打开生效；走网关的 Agent 会在启动时改到新端口，没跟上的在「智能体」页重新接入一次。": "Takes effect after fully quitting Codex++ (including the tray) and reopening it. Agents on the gateway switch to the new port at startup; reconnect any that don't on the Agents page.",
   "待重启": "Restart pending",
   "Agent 配置里写的是这个端口。保存时会检测端口是否被占用；旧端口会被记住，旧配置里的地址仍认作 Codex++ 的地址。": "Agent configs point at this port. Saving checks whether the port is in use; old ports are remembered so addresses in old configs are still recognized as Codex++'s.",
+  "验证档位": "Verify levels",
+  "收起验证": "Hide verification",
+  "先勾选至少一个档位再验证。": "Select at least one level to verify.",
+  "先保存这家供应商，再验证档位。": "Save this provider before verifying levels.",
+  "当前设为「不发送思考参数」：验证不会带上档位，结果只说明这一点。": "Reasoning parameters are set to \"don't send\": verification will not carry levels, so the result only reflects that.",
+  "验证读的是已保存的供应商配置；这里的改动请先保存。": "Verification uses the saved provider configuration; save your changes here first.",
+  "验证中…": "Verifying…",
+  "重新验证": "Verify again",
+  "开始验证": "Start verification",
+  "取消验证": "Cancel verification",
+  "按结果收敛档位": "Trim to verified levels",
+  "按结果收敛": "Trim to verified",
+  "结果": "Result",
+  "说明": "Detail",
+  "生效": "Effective",
+  "接受，未观察到思考": "Accepted, no reasoning observed",
+  "拒收": "Rejected",
+  "请求没有发出去": "The request was never sent",
+  "上游没有报思考 token": "The upstream reported no reasoning tokens",
+  "观察到思考": "Reasoning observed",
+  "没有观察到思考": "No reasoning observed",
+  "各档位的思考信号一致，上游可能忽略了档位差异；建议对照官方文档确认。": "All levels show the same reasoning signal; the upstream may be ignoring the level. Check it against the official docs.",
+  "本轮观察到各档位的思考信号不同。": "Different reasoning signals were observed across the levels in this run.",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -4543,6 +4566,15 @@ export const EN_TEMPLATE: Record<string, string> = {
   "端口要在 {0}–{1} 之间。": "Port must be between {0} and {1}.",
   "已改为 {0}，当前仍在 {1} 上监听：需要重启 Codex++ 并重新接入 Agent 后生效。": "Changed to {0} but still listening on {1}: restart Codex++ and reconnect Agents for it to take effect.",
   "和其它程序端口冲突时换一个（默认 {0}）。保存后需要重启 Codex++ 并重新接入 Agent 后生效。": "Change it if another program uses the same port (default {0}). Takes effect after restarting Codex++ and reconnecting Agents.",
+  "将向上游依次发送 {0} 条最小测试请求（每个档位一条），可能产生少量 Token 消耗；不计入路由、限速与统计。": "Sends {0} minimal test requests to the upstream, one per level; this may consume a few tokens. Not counted toward routing, rate limits or stats.",
+  "共 {0}": "Total {0}",
+  "已中止剩余档位：{0}": "Remaining levels stopped: {0}",
+  "按已保存的供应商配置验证，实际协议：{0}。": "Verified against the saved provider configuration; actual protocol: {0}.",
+  "只保留验证通过的档位：{0}？被拒的 {1} 档会从该模型的覆盖里移除，可用「恢复内置」还原。": "Keep only the verified levels: {0}? The rejected level(s) {1} will be removed from this model's override; use \"Restore built-in\" to undo.",
+  "按验证结果把档位收敛为：{0}？可用「恢复内置」还原。": "Trim levels to: {0}? You can undo with \"Restore built-in\".",
+  "上游返回 HTTP {0}": "The upstream returned HTTP {0}",
+  "思考 {0} tokens": "{0} reasoning tokens",
+  "观察到思考（{0} 字符）": "Reasoning observed ({0} chars)",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated
@@ -4731,6 +4763,11 @@ export const EN_BACKEND: Record<string, string> = {
   // 从上游同步上下文窗口 / 思考等级（#2807）
   "这类供应商的模型接口不提供上下文窗口和思考等级，请手动填写": "This provider's model endpoint does not report context windows or reasoning levels; fill them in manually",
   "模型资料不是有效的 JSON，请先在「思考等级」里修正": "The model metadata is not valid JSON; fix it under Reasoning levels first",
+  "验证完成。": "Verification complete.",
+  "验证已取消。": "Verification cancelled.",
+  "没有进行中的验证。": "No verification is running.",
+  "没有可验证的档位。": "No levels to verify.",
+  "上游返回了成功状态，但没有任何内容": "The upstream returned success but no content",
 };
 
 // Pattern-based backend translations: [regex, replacement template].
@@ -4861,4 +4898,13 @@ export const EN_BACKEND_PATTERNS: Array<[RegExp, string]> = [
   [/^删除 Key 失败：(.+)$/, "Failed to delete key: $1"],
   // 供应商池：测试供应商
   [/^测试失败：(.+)$/, "Test failed: $1"],
+  [/^验证失败：(.+)$/, "Verification failed: $1"],
+  [/^准备认证失败：(.+)$/, "Preparing credentials failed: $1"],
+  [/^准备认证超过 (\d+) 秒，已放弃$/, "Preparing credentials took longer than $1s; gave up"],
+  [/^整轮超过 (\d+) 秒，已中止剩余档位$/, "The whole run exceeded $1s; remaining levels were stopped"],
+  [/^(\d+) 秒内没有完成，已放弃这一档$/, "Level did not finish within $1s; skipped"],
+  [/^上游返回 HTTP (\d+)，没有错误内容$/, "Upstream returned HTTP $1 with no error details"],
+  [/^回复读到一半断开：(.+)$/, "The reply stream broke mid-way: $1"],
+  [/^上游的回复无法解析：(.+)$/, "The upstream reply could not be parsed: $1"],
+  [/^供应商不存在：(.+)$/, "Provider not found: $1"],
 ];

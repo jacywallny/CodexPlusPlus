@@ -19,6 +19,7 @@ import {
   type ReasoningParameterMode,
 } from "./model-reasoning";
 import { Avatar } from "./gateway-ui";
+import { ModelReasoningVerify } from "./ModelReasoningVerify";
 import { useEscapeLayer } from "./use-escape-layer";
 import "./ProviderFormDialog.css";
 
@@ -48,6 +49,7 @@ export function ProviderReasoningDialog({
 }) {
   const [metadata, setMetadata] = useState(entry.modelMetadata ?? "");
   const [builtin, setBuiltin] = useState<Record<string, BuiltinReasoning>>({});
+  const [verifyModel, setVerifyModel] = useState<string | null>(null);
   useEscapeLayer(true, onCancel);
 
   // 内置档位（没改过时显示的值）由后端按模型资料算。
@@ -129,6 +131,15 @@ export function ProviderReasoningDialog({
             </button>
           ))}
         </div>
+        <ModelReasoningVerify
+          levels={state.levels}
+          mode={mode}
+          model={model}
+          providerId={entry.id}
+          open={verifyModel === model}
+          onToggle={() => setVerifyModel((current) => current === model ? null : model)}
+          onApply={(next) => setLevels(next, shownDefault && next.includes(shownDefault) ? shownDefault : null)}
+        />
       </div>
     );
   };

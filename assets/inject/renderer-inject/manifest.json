@@ -123,7 +123,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 1977
+      "lines": 1978
     },
     {
       "name": "71-model-picker-groups.js",
@@ -188,7 +188,7 @@
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 917
+      "lines": 954
     },
     {
       "name": "92-extension-host.js",
@@ -268,12 +268,12 @@
     {
       "name": "98-avatar-overlay-layout.js",
       "description": "Codex 原生活动悬浮层右侧布局与波形镜像",
-      "lines": 50
+      "lines": 64
     },
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 46
+      "lines": 55
     },
     {
       "name": "99-tail.js",

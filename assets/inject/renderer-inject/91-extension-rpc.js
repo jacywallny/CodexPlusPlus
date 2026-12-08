@@ -21,7 +21,7 @@
    *   - `agent/request`：params `{ agent, turn, step, signal }`，返回 `{ provider, model, reasoningEffort }`。
    * 同一条用户消息只跑一次这两条链（按 clientUserMessageId 缓存），结果套用到它的所有候选帧上。
    */
-  const codexPlusRpcInterceptorVersion = 20;
+  const codexPlusRpcInterceptorVersion = 21;
   const codexPlusRpcMiddlewareTimeoutMs = (typeof codexPlusRpcMiddlewareTimeoutMsOverride === "number"
     && codexPlusRpcMiddlewareTimeoutMsOverride > 0)
     ? codexPlusRpcMiddlewareTimeoutMsOverride : 5000;
@@ -378,6 +378,25 @@
     return plan;
   }
 
+  async function codexPlusRpcPrepareColdConversation(params, client, signal) {
+    const preflight = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+    const send = codexPlusRpcContextSendRequest(client, preflight);
+    const resume = { threadId: params.conversationId, excludeTurns: true,
+      ...(typeof params.model === "string" && params.model ? { model: params.model } : {}) };
+    try {
+      const prepared = await prepareCodexThreadContextStart("thread/resume", resume, "local", send);
+      if (prepared === resume) return;
+      preflight.throwIfAborted();
+      const result = await send("thread/resume", prepared);
+      noteCodexThreadRuntimeContext("thread/resume", prepared, result, "local");
+    } catch (error) {
+      signal.throwIfAborted();
+      sendCodexPlusDiagnostic("thread_model_context_cold_resume_failed", {
+        message: String(error?.message || error),
+      });
+    }
+  }
+
   function codexPlusRpcPlanResume(frame, hostId, plan) {
     const expr = frame[1];
     const method = expr[2][0];
@@ -401,6 +420,13 @@
         .some((host) => typeof host === "string" && host !== "local")) return plan;
     // 在中间件改写前识别内部恢复；它已持有会话准备锁，不能再次排队等待自己。
     const original = expr[3][index];
+    const coldConversation = method === "resumeConversation" && original.intent === "open"
+      && typeof original.conversationId === "string" && !!original.conversationId
+      && (original.threadAccess == null || original.threadAccess === "owned")
+      && !original.sideConversation && original.config == null && original.path == null
+      && original.permissions == null && original.useAppServerPermissionDefault === true
+      && typeof prepareCodexThreadContextStart === "function"
+      && typeof noteCodexThreadRuntimeContext === "function";
     const preparation = typeof codexThreadProviderPreparations !== "undefined"
       ? codexThreadProviderPreparations.get(original.threadId || original.conversationId) : null;
     const resuming = preparation?.resuming;
@@ -412,23 +438,34 @@
       ?? original.config?.model_provider) === "codex_plus_managed";
     const inspectManaged = typeof codexRemoteSessionActiveProfile === "function" && !!codexRemoteSessionActiveProfile();
     if (!codexPlusBackendSettings.providerSyncEnabled && !preparation?.tail
-        && !managed && !previousManaged && !inspectManaged) return plan;
+        && !managed && !previousManaged && !inspectManaged && !coldConversation) return plan;
     plan ||= async () => null;
     plan.resumeIndex = index;
     plan.before = async (wireParams, dataOnly, _candidate, signal) => {
       signal?.throwIfAborted();
       const params = codexPlusRpcDecode(wireParams);
-      if (!codexPlusBackendSettings.providerSyncEnabled && !managed && !previousManaged && !inspectManaged) {
-        await preparation.tail;
+      const prepareProvider = codexPlusBackendSettings.providerSyncEnabled || managed || previousManaged || inspectManaged;
+      if (!prepareProvider) {
+        await preparation?.tail;
         signal?.throwIfAborted();
+        if (!coldConversation) return wireParams;
+      }
+      let client;
+      try {
+        client = await codexPlusAppServerClient(hostId);
+      } catch (error) {
+        if (prepareProvider) throw error;
         return wireParams;
       }
-      const client = await codexPlusAppServerClient(hostId);
       signal?.throwIfAborted();
-      const prepared = await prepareCodexThreadProviderResume(params, hostId,
+      const prepared = prepareProvider ? await prepareCodexThreadProviderResume(params, hostId,
         (method, params, options) => client.sendRequest(method, params, options), client, null, signal,
-        false, previousManaged || inspectManaged);
+        false, previousManaged || inspectManaged) : null;
       signal?.throwIfAborted();
+      if (coldConversation) {
+        await codexPlusRpcSerializeTurn(params.conversationId,
+          () => codexPlusRpcPrepareColdConversation(params, client, signal));
+      }
       if (prepared && dataOnly && method === "resumeConversation") {
         const cached = await client.getConversation(params.conversationId);
         signal?.throwIfAborted();

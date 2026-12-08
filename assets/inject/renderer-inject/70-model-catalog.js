@@ -1274,6 +1274,7 @@
       const options = codexManagedSessionRecoveryOptions();
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, options);
       if (read?.thread?.status?.type !== "notLoaded"
+          || read.thread.ephemeral === true
           || (params.path && params.path !== read.thread.path)) return params;
       window.__codexPlusThreadContexts?.delete(threadId);
       const { model } = codexThreadModelRequestState(method, params, read);

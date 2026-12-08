@@ -16,8 +16,9 @@ const patchVersion = readFileSync(new URL("00-prelude.js", renderer), "utf8")
 const rpc = readFileSync(new URL("91-extension-rpc.js", renderer), "utf8");
 
 function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" | "notLoaded" | "active",
-  providerSyncEnabled = true) {
+  providerSyncEnabled = true, coldContext = false) {
   const calls: { method: string; params: any; provider?: string | null }[] = [];
+  const coldContexts: unknown[] = [];
   const preparations: any[] = [];
   const notices: string[] = [];
   const diagnostics: string[] = [];
@@ -80,12 +81,14 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
       throw new Error(`Unexpected request: ${method}`);
     },
     async getConversation() { return state.pendingCache ?? state.cached; },
+    async resumeThread(params: unknown) { return nativeSend("thread/resume", params); },
     async unsubscribeInactiveConversation() {
       state.status = "notLoaded";
       state.connectedProvider = null;
       state.cached.resumeState = "needs_resume";
     },
   };
+  const nativeSend = client.sendRequest.bind(client);
   const context = vm.createContext({
     client, window: { __codexSessionDeleteBridge: () => {} },
     codexAppServerModelRequestPatchVersion: patchVersion,
@@ -118,17 +121,58 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
     "warnCodexActiveOldProvider", "codexAppServerPreparationTimeoutMs", "sendCodexPlusDiagnostic",
     "codexPlusExtensionListeners", "codexPlusExtensionInterceptors", "codexPlusRunWaterfall",
     "codexPlusMarkExtensionFailure", "showToast", "codexGatewayRecoveryEnabled", "prepareCodexGatewayReconnect",
-    "codexGatewayPreparations", `${rpc}\nreturn { resolve: codexPlusRpcPlanResolve, resume: codexPlusRpcPlanResume };`)(
+    "codexGatewayPreparations", "prepareCodexThreadContextStart", "noteCodexThreadRuntimeContext",
+    `${rpc}\nreturn { resolve: codexPlusRpcPlanResolve, resume: codexPlusRpcPlanResume };`)(
     {}, settings, context.prepareCodexThreadProviderResume, vm.runInContext("codexThreadProviderPreparations", context),
     async () => state.pendingClient ?? client, context.codexManagedSessionConnection,
     context.codexRemoteSessionActiveProfile, context.codexRemoteSessionTargetProvider,
     context.warnCodexActiveOldProvider, 30, context.sendCodexPlusDiagnostic, new Map(), new Map(),
     (_name: string, value: any) => value, () => {}, () => {}, context.codexGatewayRecoveryEnabled,
-    context.prepareCodexGatewayReconnect, vm.runInContext("codexGatewayPreparations", context));
-  return { calls, client, preparations, plan: plans.resolve, resumePlan: plans.resume, settings, state, notices, diagnostics,
+    context.prepareCodexGatewayReconnect, vm.runInContext("codexGatewayPreparations", context),
+    coldContext ? async (_method: string, params: any, hostId: string, send: any) => {
+      assert.equal(hostId, "local");
+      const { thread } = await send("thread/read", { threadId: params.threadId, includeTurns: false });
+      return thread.status.type === "notLoaded" && !thread.ephemeral
+        ? { ...params, config: { model_context_window: 400000 } } : params;
+    } : undefined,
+    (...args: unknown[]) => coldContexts.push(args),
+  );
+  return { calls, coldContexts, client, preparations, plan: plans.resolve, resumePlan: plans.resume, settings, state, notices, diagnostics,
     providerStates: vm.runInContext("codexThreadProviderPreparations", context),
     gatewayStates: vm.runInContext("codexGatewayPreparations", context), baseline: context.initializeCodexGatewayBaseline };
 }
+
+describe("cold conversation openings through the desktop RPC", () => {
+  const params = { conversationId: "thread", intent: "open", model: null, useAppServerPermissionDefault: true };
+  const frameFor = (args: object) => ["push", ["pipeline", -19, ["resumeConversation"], [args]]];
+
+  it("applies context before the native open, with provider synchronization disabled", async () => {
+    const env = runtime("pureApi", "custom", "notLoaded", false, true);
+    env.settings.relayProfilesEnabled = false;
+    const frame = frameFor(params);
+    const plan = env.resumePlan(frame, "local", null);
+    assert.ok(plan?.before);
+    assert.equal(await plan.before(params, true, frame, new AbortController().signal), params);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "thread/resume"]);
+    assert.deepEqual(env.calls.at(-1)?.params, {
+      threadId: "thread", excludeTurns: true, config: { model_context_window: 400000 },
+    });
+    assert.equal(env.coldContexts.length, 1);
+    assert.equal(env.preparations.length, 0);
+  });
+
+  it("leaves loaded, remote and shared conversations on their existing paths", async () => {
+    const env = runtime("pureApi", "custom", "idle", false, true);
+    env.settings.relayProfilesEnabled = false;
+    const frame = frameFor(params);
+    assert.equal(env.resumePlan(frame, "remote", null), null);
+    assert.equal(env.resumePlan(frameFor({ ...params, threadAccess: "shared" }), "local", null), null);
+    assert.equal(env.resumePlan(frameFor({ ...params, useAppServerPermissionDefault: false }), "local", null), null);
+    await env.resumePlan(frame, "local", null).before(params, true, frame, new AbortController().signal);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read"]);
+    assert.equal(env.coldContexts.length, 0);
+  });
+});
 
 describe("provider and gateway recovery on the same turn", () => {
   async function switchedGateway() {

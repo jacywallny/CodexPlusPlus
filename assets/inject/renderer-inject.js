@@ -25136,6 +25136,7 @@ ${key} = ${value}`]);
       const options = codexManagedSessionRecoveryOptions();
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, options);
       if (read?.thread?.status?.type !== "notLoaded"
+          || read.thread.ephemeral === true
           || (params.path && params.path !== read.thread.path)) return params;
       window.__codexPlusThreadContexts?.delete(threadId);
       const { model } = codexThreadModelRequestState(method, params, read);
@@ -33908,7 +33909,7 @@ ${key} = ${value}`]);
    *   - `agent/request`：params `{ agent, turn, step, signal }`，返回 `{ provider, model, reasoningEffort }`。
    * 同一条用户消息只跑一次这两条链（按 clientUserMessageId 缓存），结果套用到它的所有候选帧上。
    */
-  const codexPlusRpcInterceptorVersion = 20;
+  const codexPlusRpcInterceptorVersion = 21;
   const codexPlusRpcMiddlewareTimeoutMs = (typeof codexPlusRpcMiddlewareTimeoutMsOverride === "number"
     && codexPlusRpcMiddlewareTimeoutMsOverride > 0)
     ? codexPlusRpcMiddlewareTimeoutMsOverride : 5000;
@@ -34265,6 +34266,25 @@ ${key} = ${value}`]);
     return plan;
   }
 
+  async function codexPlusRpcPrepareColdConversation(params, client, signal) {
+    const preflight = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+    const send = codexPlusRpcContextSendRequest(client, preflight);
+    const resume = { threadId: params.conversationId, excludeTurns: true,
+      ...(typeof params.model === "string" && params.model ? { model: params.model } : {}) };
+    try {
+      const prepared = await prepareCodexThreadContextStart("thread/resume", resume, "local", send);
+      if (prepared === resume) return;
+      preflight.throwIfAborted();
+      const result = await send("thread/resume", prepared);
+      noteCodexThreadRuntimeContext("thread/resume", prepared, result, "local");
+    } catch (error) {
+      signal.throwIfAborted();
+      sendCodexPlusDiagnostic("thread_model_context_cold_resume_failed", {
+        message: String(error?.message || error),
+      });
+    }
+  }
+
   function codexPlusRpcPlanResume(frame, hostId, plan) {
     const expr = frame[1];
     const method = expr[2][0];
@@ -34288,6 +34308,13 @@ ${key} = ${value}`]);
         .some((host) => typeof host === "string" && host !== "local")) return plan;
     // 在中间件改写前识别内部恢复；它已持有会话准备锁，不能再次排队等待自己。
     const original = expr[3][index];
+    const coldConversation = method === "resumeConversation" && original.intent === "open"
+      && typeof original.conversationId === "string" && !!original.conversationId
+      && (original.threadAccess == null || original.threadAccess === "owned")
+      && !original.sideConversation && original.config == null && original.path == null
+      && original.permissions == null && original.useAppServerPermissionDefault === true
+      && typeof prepareCodexThreadContextStart === "function"
+      && typeof noteCodexThreadRuntimeContext === "function";
     const preparation = typeof codexThreadProviderPreparations !== "undefined"
       ? codexThreadProviderPreparations.get(original.threadId || original.conversationId) : null;
     const resuming = preparation?.resuming;
@@ -34299,23 +34326,34 @@ ${key} = ${value}`]);
       ?? original.config?.model_provider) === "codex_plus_managed";
     const inspectManaged = typeof codexRemoteSessionActiveProfile === "function" && !!codexRemoteSessionActiveProfile();
     if (!codexPlusBackendSettings.providerSyncEnabled && !preparation?.tail
-        && !managed && !previousManaged && !inspectManaged) return plan;
+        && !managed && !previousManaged && !inspectManaged && !coldConversation) return plan;
     plan ||= async () => null;
     plan.resumeIndex = index;
     plan.before = async (wireParams, dataOnly, _candidate, signal) => {
       signal?.throwIfAborted();
       const params = codexPlusRpcDecode(wireParams);
-      if (!codexPlusBackendSettings.providerSyncEnabled && !managed && !previousManaged && !inspectManaged) {
-        await preparation.tail;
+      const prepareProvider = codexPlusBackendSettings.providerSyncEnabled || managed || previousManaged || inspectManaged;
+      if (!prepareProvider) {
+        await preparation?.tail;
         signal?.throwIfAborted();
+        if (!coldConversation) return wireParams;
+      }
+      let client;
+      try {
+        client = await codexPlusAppServerClient(hostId);
+      } catch (error) {
+        if (prepareProvider) throw error;
         return wireParams;
       }
-      const client = await codexPlusAppServerClient(hostId);
       signal?.throwIfAborted();
-      const prepared = await prepareCodexThreadProviderResume(params, hostId,
+      const prepared = prepareProvider ? await prepareCodexThreadProviderResume(params, hostId,
         (method, params, options) => client.sendRequest(method, params, options), client, null, signal,
-        false, previousManaged || inspectManaged);
+        false, previousManaged || inspectManaged) : null;
       signal?.throwIfAborted();
+      if (coldConversation) {
+        await codexPlusRpcSerializeTurn(params.conversationId,
+          () => codexPlusRpcPrepareColdConversation(params, client, signal));
+      }
       if (prepared && dataOnly && method === "resumeConversation") {
         const cached = await client.getConversation(params.conversationId);
         signal?.throwIfAborted();
@@ -42983,12 +43021,14 @@ ${key} = ${value}`]);
   // this uses stable data attributes instead of retaining DOM node references.
   (() => {
     const styleId = "codex-plus-avatar-overlay-layout-style";
-    const root = document.documentElement;
     const enabledAttribute = "data-codex-plus-activity-overlay-right";
+    let pendingDomReady = false;
 
     function installStyle() {
+      const target = document.head || document.documentElement;
+      if (!target) return false;
       const existing = document.getElementById(styleId);
-      if (existing) return;
+      if (existing) return true;
       const style = document.createElement("style");
       style.id = styleId;
       style.dataset.codexPlusExt = "builtin-avatar-overlay-layout";
@@ -43012,10 +43052,22 @@ ${key} = ${value}`]);
           translate: calc(-100% - 8px) 0 !important;
         }
       `;
-      document.head?.appendChild(style);
+      target.appendChild(style);
+      return true;
     }
 
     function sync() {
+      const root = document.documentElement;
+      if (!root) {
+        if (!pendingDomReady) {
+          pendingDomReady = true;
+          document.addEventListener("DOMContentLoaded", () => {
+            pendingDomReady = false;
+            sync();
+          }, { once: true });
+        }
+        return;
+      }
       installStyle();
       const enabled = typeof codexPlusSettings === "function"
         && codexPlusSettings().activityOverlayRight === true;
@@ -43049,15 +43101,24 @@ ${key} = ${value}`]);
     runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
     scheduleScan(mutations);
   });
-  window.__codexSessionDeleteObserver.observe(document.body || document.documentElement, {
-    childList: true,
-    subtree: true,
-    // Codex may promote a newly-created row from a temporary client ID to its
-    // persisted UUID without replacing the DOM node. Re-scan those rows so the
-    // action button and its delete reference are rebuilt from the canonical ID.
-    attributes: true,
-    attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
-  });
+  const startSessionDeleteObserver = () => {
+    if (window.__codexPlusRuntimeGeneration !== codexPlusRuntimeGeneration) return;
+    const observeTarget = document.body || document.documentElement;
+    if (!observeTarget) {
+      document.addEventListener("DOMContentLoaded", startSessionDeleteObserver, { once: true });
+      return;
+    }
+    window.__codexSessionDeleteObserver?.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+      // Codex may promote a newly-created row from a temporary client ID to its
+      // persisted UUID without replacing the DOM node. Re-scan those rows so the
+      // action button and its delete reference are rebuilt from the canonical ID.
+      attributes: true,
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
+    });
+  };
+  startSessionDeleteObserver();
   // 会话复制 / 自动命名两项已下线；同页重复注入时摘掉旧脚本留下的触发器监听。
   document.removeEventListener("pointerdown", window.__codexSessionActionTriggerHandler, true);
   document.removeEventListener("click", window.__codexSessionActionTriggerClickHandler, true);
