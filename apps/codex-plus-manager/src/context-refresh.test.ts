@@ -45,7 +45,7 @@ function runtime() {
   const send = async (method: string, params: any, options: any) => {
     calls.push({ method, params, options });
     if (state.fail === method && (method !== "thread/resume" || params.config)) throw new Error("fixture failure");
-    if (method === "thread/read") return { thread: { ...snapshot, ephemeral: state.ephemeral,
+    if (method === "thread/read") return { thread: { ...snapshot, ...snapshot.thread, ephemeral: state.ephemeral,
       status: { type: state.unloaded ? "notLoaded" : state.status } } };
     if (method === "model/list") return { data: state.nativeCatalog.map((model) => ({ model })), nextCursor: null };
     if (method === "thread/turns/list") return { data: state.turns ? [{}] : [] };

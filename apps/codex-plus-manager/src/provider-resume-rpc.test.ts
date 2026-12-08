@@ -9,7 +9,7 @@ const service = fragment("30-service-tier.js");
 const provider = service.slice(0, service.indexOf("  function codexManagedSessionConnection("));
 type Frame = any[];
 
-function runtime() {
+function runtime(withContext = false) {
   const sent: Frame[] = [];
   const received: any[] = [];
   const calls: any[] = [];
@@ -63,6 +63,7 @@ function runtime() {
       type: "notification", key: { hostId }, methods: [["thread/tokenUsage/updated"]], listener: ["export", -3],
     }]]]);
   const client = {
+    async resumeThread(params: any) { return this.sendRequest("thread/resume", params, undefined); },
     async sendRequest(method: string, params: any, options: any) {
       calls.push({ method, params, options });
       await new Promise<void>((resolve) => {
@@ -104,14 +105,22 @@ function runtime() {
     state.discoveries++;
     return client;
   };
+  const contextPreparation = Promise.withResolvers<void>();
   const install = new Function("window", "codexPlusBackendSettings", "prepareCodexThreadProviderResume",
     "codexThreadProviderPreparations",
     "codexPlusAppServerClient", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
     "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast",
+    "prepareCodexThreadContextStart", "noteCodexThreadRuntimeContext", "sendCodexPlusDiagnostic",
     `${rpc}\nreturn installCodexPlusRpcFrameInterceptor;`)(
     window, settings, api.align, api.preparations, discover, new Map(), interceptors,
     (_name: string, value: any) => chain(value),
-    (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message));
+    (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message),
+    withContext ? async (_method: string, params: any) => {
+      await contextPreparation.promise;
+      return { ...params, config: { model_context_window: 400000 } };
+    } : undefined,
+    (_method: string, params: any) => calls.push({ noted: params }),
+    (event: string, detail: any) => diagnostics.push({ event, detail }));
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -119,13 +128,28 @@ function runtime() {
   const release = (id = -0.25) => port.dispatchEvent(
     new PortMessageEvent("message", { data: ["release", id, 1] }));
   return { api, settings, state, client, discover, window, port, sent, received, calls, toasts, failures, diagnostics,
-    install, subscribe, settle, release, interceptors, setChain: (next: typeof chain) => { chain = next; } };
+    install, subscribe, settle, release, interceptors, contextPreparation, setChain: (next: typeof chain) => { chain = next; } };
 }
 
 function resume(method: string, params: any, callbacks: any = {}, receiver = -19): Frame {
   return ["push", ["pipeline", receiver, [method],
     method === "sendRequest" ? ["thread/resume", params, callbacks] : [params, callbacks]]];
 }
+
+it("waits on the actual resume argument when the native trace contains an export", async () => {
+  const env = runtime(true);
+  env.settings.providerSyncEnabled = false;
+  env.subscribe();
+  const params = { conversationId: "thread", intent: "open", trace: ["export", -12] };
+  const callbacks = { readResumeInputs: ["export", -7] };
+  env.port.postMessage(resume("resumeConversation", params, callbacks));
+  await env.settle();
+  assert.deepEqual(env.sent.at(-1), resume("resumeConversation", ["promise", -0.25], callbacks));
+  env.contextPreparation.resolve();
+  await env.settle();
+  assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
+  assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, params]);
+});
 
 describe("provider resume RPC gate without context helpers", () => {
   it("does not discover a native client for direct connections when provider sync is off", async () => {

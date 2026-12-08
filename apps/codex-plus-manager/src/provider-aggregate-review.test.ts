@@ -124,7 +124,7 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
     "codexGatewayPreparations", "prepareCodexThreadContextStart", "noteCodexThreadRuntimeContext",
     `${rpc}\nreturn { resolve: codexPlusRpcPlanResolve, resume: codexPlusRpcPlanResume };`)(
     {}, settings, context.prepareCodexThreadProviderResume, vm.runInContext("codexThreadProviderPreparations", context),
-    async () => state.pendingClient ?? client, context.codexManagedSessionConnection,
+    async () => state.pendingClient ?? (coldContext ? { ...client, sendRequest: nativeSend } : client), context.codexManagedSessionConnection,
     context.codexRemoteSessionActiveProfile, context.codexRemoteSessionTargetProvider,
     context.warnCodexActiveOldProvider, 30, context.sendCodexPlusDiagnostic, new Map(), new Map(),
     (_name: string, value: any) => value, () => {}, () => {}, context.codexGatewayRecoveryEnabled,
@@ -143,7 +143,7 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
 }
 
 describe("cold conversation openings through the desktop RPC", () => {
-  const params = { conversationId: "thread", intent: "open", model: null, useAppServerPermissionDefault: true };
+  const params = { conversationId: "thread", intent: "open", model: null, useAppServerPermissionDefault: false };
   const frameFor = (args: object) => ["push", ["pipeline", -19, ["resumeConversation"], [args]]];
 
   it("applies context before the native open, with provider synchronization disabled", async () => {
@@ -167,7 +167,8 @@ describe("cold conversation openings through the desktop RPC", () => {
     const frame = frameFor(params);
     assert.equal(env.resumePlan(frame, "remote", null), null);
     assert.equal(env.resumePlan(frameFor({ ...params, threadAccess: "shared" }), "local", null), null);
-    assert.equal(env.resumePlan(frameFor({ ...params, useAppServerPermissionDefault: false }), "local", null), null);
+    assert.equal(env.resumePlan(frameFor({ ...params, knownCatalogEntry: { hostId: "remote" } }), "local", null), null);
+    assert.equal(env.resumePlan(frameFor({ ...params, permissions: { kind: "agent-mode" } }), "local", null), null);
     await env.resumePlan(frame, "local", null).before(params, true, frame, new AbortController().signal);
     assert.deepEqual(env.calls.map((call) => call.method), ["thread/read"]);
     assert.equal(env.coldContexts.length, 0);

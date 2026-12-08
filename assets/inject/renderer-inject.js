@@ -25136,6 +25136,8 @@ ${key} = ${value}`]);
       const options = codexManagedSessionRecoveryOptions();
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, options);
       if (read?.thread?.status?.type !== "notLoaded"
+          || read.thread.id !== threadId || read.thread.canAcceptDirectInput === false
+          || read.thread.attachedToThreadId != null
           || read.thread.ephemeral === true
           || (params.path && params.path !== read.thread.path)) return params;
       window.__codexPlusThreadContexts?.delete(threadId);
@@ -25143,7 +25145,8 @@ ${key} = ${value}`]);
       const context = await codexThreadRuntimeContext({ ...params, threadId, model }, true);
       if (!context || (context.override !== null
           && !await codexNativeContextModelAvailable(originalSendRequest, context.model, options))) return params;
-      const next = { ...params, config: { ...params.config, ...context.config } };
+      const next = { ...params, model: params.model || context.model,
+        config: { ...params.config, ...context.config } };
       codexColdResumeContexts.set(next, { threadId, model: context.model, signature: context.signature });
       return next;
     } catch {
@@ -34311,8 +34314,9 @@ ${key} = ${value}`]);
     const coldConversation = method === "resumeConversation" && original.intent === "open"
       && typeof original.conversationId === "string" && !!original.conversationId
       && (original.threadAccess == null || original.threadAccess === "owned")
+      && (original.knownCatalogEntry?.hostId == null || original.knownCatalogEntry.hostId === "local")
       && !original.sideConversation && original.config == null && original.path == null
-      && original.permissions == null && original.useAppServerPermissionDefault === true
+      && original.permissions == null
       && typeof prepareCodexThreadContextStart === "function"
       && typeof noteCodexThreadRuntimeContext === "function";
     const preparation = typeof codexThreadProviderPreparations !== "undefined"
@@ -34329,6 +34333,7 @@ ${key} = ${value}`]);
         && !managed && !previousManaged && !inspectManaged && !coldConversation) return plan;
     plan ||= async () => null;
     plan.resumeIndex = index;
+    plan.gateResumeParams = coldConversation;
     plan.before = async (wireParams, dataOnly, _candidate, signal) => {
       signal?.throwIfAborted();
       const params = codexPlusRpcDecode(wireParams);
@@ -34710,8 +34715,10 @@ ${key} = ${value}`]);
             const args = resolving ? { ...next[2] } : [...expr[3]];
             const params = args[plan.resumeIndex];
             const dataOnly = codexPlusRpcDataOnly(params);
+            const gateParams = resolving || dataOnly || plan.gateResumeParams;
             // 含 export 的参数留在原 push 导入，失败时由 Capnweb 正常释放。
-            if (resolving || dataOnly) args[plan.resumeIndex] = ["promise", id];
+            // 冷恢复必须等预热完成才启动原生恢复。把完整参数（含 trace）放到 resolve，保留原回调参数。
+            if (gateParams) args[plan.resumeIndex] = ["promise", id];
             else args.push(["promise", id]);
             original.call(port, resolving
               ? ["resolve", next[1], args, ...next.slice(3)]
@@ -34746,7 +34753,7 @@ ${key} = ${value}`]);
               }
             }).then(
               (prepared) => {
-                if (gates.pending.has(id)) original.call(port, ["resolve", id, dataOnly ? prepared : ["undefined"]]);
+                if (gates.pending.has(id)) original.call(port, ["resolve", id, gateParams ? prepared : ["undefined"]]);
               },
               (error) => {
                 if (gates.pending.has(id)) {

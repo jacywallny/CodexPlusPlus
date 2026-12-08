@@ -1274,6 +1274,8 @@
       const options = codexManagedSessionRecoveryOptions();
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, options);
       if (read?.thread?.status?.type !== "notLoaded"
+          || read.thread.id !== threadId || read.thread.canAcceptDirectInput === false
+          || read.thread.attachedToThreadId != null
           || read.thread.ephemeral === true
           || (params.path && params.path !== read.thread.path)) return params;
       window.__codexPlusThreadContexts?.delete(threadId);
@@ -1281,7 +1283,8 @@
       const context = await codexThreadRuntimeContext({ ...params, threadId, model }, true);
       if (!context || (context.override !== null
           && !await codexNativeContextModelAvailable(originalSendRequest, context.model, options))) return params;
-      const next = { ...params, config: { ...params.config, ...context.config } };
+      const next = { ...params, model: params.model || context.model,
+        config: { ...params.config, ...context.config } };
       codexColdResumeContexts.set(next, { threadId, model: context.model, signature: context.signature });
       return next;
     } catch {
