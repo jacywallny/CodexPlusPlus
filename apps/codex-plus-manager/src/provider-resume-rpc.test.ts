@@ -111,6 +111,7 @@ function runtime(withContext = false) {
     "codexPlusAppServerClient", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
     "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast",
     "prepareCodexThreadContextStart", "noteCodexThreadRuntimeContext", "sendCodexPlusDiagnostic",
+    "codexThreadHasSavedContextOverride",
     `${rpc}\nreturn installCodexPlusRpcFrameInterceptor;`)(
     window, settings, api.align, api.preparations, discover, new Map(), interceptors,
     (_name: string, value: any) => chain(value),
@@ -120,7 +121,8 @@ function runtime(withContext = false) {
       return { ...params, config: { model_context_window: 400000 } };
     } : undefined,
     (_method: string, params: any) => calls.push({ noted: params }),
-    (event: string, detail: any) => diagnostics.push({ event, detail }));
+    (event: string, detail: any) => diagnostics.push({ event, detail }),
+    withContext ? (id: string) => id === "thread" : undefined);
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -149,6 +151,30 @@ it("waits on the actual resume argument when the native trace contains an export
   await env.settle();
   assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
   assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, params]);
+});
+
+it("checks a saved override before the host can cold resume while loading history", async () => {
+  for (const method of ["ensureConversationFirstPage", "loadOlderConversationHistoryPage"]) {
+    const env = runtime(true);
+    env.settings.providerSyncEnabled = false;
+    env.subscribe();
+    const frame = (thread: string, access?: string) => [
+      "push", ["pipeline", -19, [method], method === "ensureConversationFirstPage"
+        ? [thread, null, null, access] : [thread, [[]], null, null, { threadAccess: access }]],
+    ];
+    for (const unmodified of [frame("other"), frame("thread", "shared")]) {
+      env.port.postMessage(unmodified);
+      assert.equal(env.sent.at(-1), unmodified);
+    }
+    env.port.postMessage(frame("thread"));
+    await env.settle();
+    assert.deepEqual(env.sent.at(-1)?.[1]?.[3]?.[0], ["promise", -0.25]);
+    assert.equal(env.calls.length, 0);
+    env.contextPreparation.resolve();
+    await env.settle();
+    assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+  }
 });
 
 describe("provider resume RPC gate without context helpers", () => {

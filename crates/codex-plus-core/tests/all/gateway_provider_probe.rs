@@ -684,13 +684,13 @@ async fn reasoning_levels_are_probed_serially_with_each_levels_effort() {
     .await
     .unwrap();
     let seen = server.await.unwrap();
-    // 每档一条、按勾选顺序发；实际到上游的 effort 就是该档位（走真实的出站映射）。
+    // 每档一条，按勾选顺序发。个人版对 DeepSeek V4 沿用已保存的自动映射，low 和 high 都发 high。
     assert_eq!(seen.len(), 3);
     let efforts: Vec<&str> = seen
         .iter()
         .map(|item| item.body["reasoning_effort"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(efforts, ["low", "high", "max"]);
+    assert_eq!(efforts, ["high", "high", "max"]);
     // 有思考增量 / 有 reasoning token 的算生效，什么都没观察到的算「接受但未生效」。
     let statuses: Vec<&str> = report
         .levels

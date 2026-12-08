@@ -88,7 +88,7 @@ export function rejectedLevels(report: ReasoningProbeReport): string[] {
 export function reasoningVerdictHint(report: ReasoningProbeReport): ProbeHint | null {
   if (report.verdict === "uniform") {
     return {
-      text: "各档位的思考信号一致，上游可能忽略了档位差异；建议对照官方文档确认。",
+      text: "本轮各档位的思考信号一致。可以检查供应商的思考参数与档位映射。",
       args: [],
     };
   }

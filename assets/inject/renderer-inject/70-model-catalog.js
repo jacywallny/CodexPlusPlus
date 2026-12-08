@@ -1078,6 +1078,16 @@
     return codexThreadContextOverridePrefix + JSON.stringify([threadId, model]);
   }
 
+  function codexThreadHasSavedContextOverride(threadId) {
+    const storage = window.localStorage;
+    const prefix = codexThreadContextOverridePrefix + "[" + JSON.stringify(threadId) + ",";
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
+      if (key?.startsWith(prefix) && codexThreadContextOverrideRecord(storage.getItem(key), Date.now())) return true;
+    }
+    return false;
+  }
+
   function codexThreadContextOverrideRecord(raw, now) {
     if (raw === null) return null;
     const [value, savedAt = "0"] = raw.split(":");

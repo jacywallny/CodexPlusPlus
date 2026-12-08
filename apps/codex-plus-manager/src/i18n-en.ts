@@ -3880,7 +3880,7 @@ export const EN_PLAIN: Record<string, string> = {
   "上游没有报思考 token": "The upstream reported no reasoning tokens",
   "观察到思考": "Reasoning observed",
   "没有观察到思考": "No reasoning observed",
-  "各档位的思考信号一致，上游可能忽略了档位差异；建议对照官方文档确认。": "All levels show the same reasoning signal; the upstream may be ignoring the level. Check it against the official docs.",
+  "本轮各档位的思考信号一致。可以检查供应商的思考参数与档位映射。": "This run observed the same reasoning signal at each level. Check the provider's reasoning parameters and level mapping.",
   "本轮观察到各档位的思考信号不同。": "Different reasoning signals were observed across the levels in this run.",
 };
 

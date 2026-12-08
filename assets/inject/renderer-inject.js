@@ -24940,6 +24940,16 @@ ${key} = ${value}`]);
     return codexThreadContextOverridePrefix + JSON.stringify([threadId, model]);
   }
 
+  function codexThreadHasSavedContextOverride(threadId) {
+    const storage = window.localStorage;
+    const prefix = codexThreadContextOverridePrefix + "[" + JSON.stringify(threadId) + ",";
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
+      if (key?.startsWith(prefix) && codexThreadContextOverrideRecord(storage.getItem(key), Date.now())) return true;
+    }
+    return false;
+  }
+
   function codexThreadContextOverrideRecord(raw, now) {
     if (raw === null) return null;
     const [value, savedAt = "0"] = raw.split(":");
@@ -34288,6 +34298,32 @@ ${key} = ${value}`]);
     }
   }
 
+  function codexPlusRpcPlanHistoryOpen(frame, hostId) {
+    const [, , [method], args] = frame[1];
+    const threadId = args[0];
+    const access = method === "ensureConversationFirstPage" ? args[3] : args[4]?.threadAccess;
+    if (hostId !== "local" || typeof threadId !== "string" || !threadId
+        || (access != null && access !== "owned")
+        || typeof codexThreadHasSavedContextOverride !== "function"
+        || !codexThreadHasSavedContextOverride(threadId)) return null;
+    // 历史首屏也可能在宿主内部冷恢复线程，必须和打开会话使用同一份上下文预检。
+    const plan = async () => null;
+    plan.resumeIndex = 0;
+    plan.before = async (id, _dataOnly, _args, signal) => {
+      let client;
+      try {
+        client = await codexPlusAppServerClient(hostId);
+      } catch {
+        return id;
+      }
+      signal.throwIfAborted();
+      await codexPlusRpcSerializeTurn(id,
+        () => codexPlusRpcPrepareColdConversation({ conversationId: id }, client, signal));
+      return id;
+    };
+    return plan;
+  }
+
   function codexPlusRpcPlanResume(frame, hostId, plan) {
     const expr = frame[1];
     const method = expr[2][0];
@@ -34556,6 +34592,9 @@ ${key} = ${value}`]);
       }
       if (["resumeConversation", "resumeThread"].includes(expr[2][0])) {
         return codexPlusRpcPlanResume(frame, hostId, null);
+      }
+      if (["ensureConversationFirstPage", "loadOlderConversationHistoryPage"].includes(expr[2][0])) {
+        return codexPlusRpcPlanHistoryOpen(frame, hostId);
       }
       if (expr[2][0] === "startConversation") return codexPlusRpcPlanStartConversation(frame, hostId);
       return null;

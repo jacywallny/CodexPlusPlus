@@ -100,7 +100,7 @@ test("推理档位验证：收敛只留没被拒的档位", () => {
 
 test("推理档位验证：只在能下判断时给结论", () => {
   assert.deepEqual(reasoningVerdictHint(report({ verdict: "uniform" })), {
-    text: "各档位的思考信号一致，上游可能忽略了档位差异；建议对照官方文档确认。",
+    text: "本轮各档位的思考信号一致。可以检查供应商的思考参数与档位映射。",
     args: [],
   });
   assert.deepEqual(reasoningVerdictHint(report({ verdict: "differentiated" })), {
