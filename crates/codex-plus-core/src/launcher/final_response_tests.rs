@@ -15,6 +15,7 @@ fn log_fixture() -> ProxyRequestLog {
         written: true,
         silent: true,
         final_response_eligible: false,
+        responses_stream_started: false,
     }
 }
 

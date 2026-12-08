@@ -8606,6 +8606,7 @@ mod tests {
             written: true,
             silent: true,
             final_response_eligible: false,
+            responses_stream_started: false,
         };
         let mut trace = crate::request_log::RequestTrace {
             relay_id: "final-supplier".to_string(),
