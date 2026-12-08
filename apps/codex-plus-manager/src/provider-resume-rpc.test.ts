@@ -105,7 +105,8 @@ function runtime(withContext = false) {
     state.discoveries++;
     return client;
   };
-  const contextPreparation = Promise.withResolvers<void>();
+  let finishContextPreparation = () => {};
+  const contextPreparation = new Promise<void>((resolve) => { finishContextPreparation = resolve; });
   const install = new Function("window", "codexPlusBackendSettings", "prepareCodexThreadProviderResume",
     "codexThreadProviderPreparations",
     "codexPlusAppServerClient", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
@@ -117,7 +118,7 @@ function runtime(withContext = false) {
     (_name: string, value: any) => chain(value),
     (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message),
     withContext ? async (_method: string, params: any) => {
-      await contextPreparation.promise;
+      await contextPreparation;
       return { ...params, config: { model_context_window: 400000 } };
     } : undefined,
     (_method: string, params: any) => calls.push({ noted: params }),
@@ -130,7 +131,7 @@ function runtime(withContext = false) {
   const release = (id = -0.25) => port.dispatchEvent(
     new PortMessageEvent("message", { data: ["release", id, 1] }));
   return { api, settings, state, client, discover, window, port, sent, received, calls, toasts, failures, diagnostics,
-    install, subscribe, settle, release, interceptors, contextPreparation, setChain: (next: typeof chain) => { chain = next; } };
+    install, subscribe, settle, release, interceptors, finishContextPreparation, setChain: (next: typeof chain) => { chain = next; } };
 }
 
 function resume(method: string, params: any, callbacks: any = {}, receiver = -19): Frame {
@@ -147,7 +148,7 @@ it("waits on the actual resume argument when the native trace contains an export
   env.port.postMessage(resume("resumeConversation", params, callbacks));
   await env.settle();
   assert.deepEqual(env.sent.at(-1), resume("resumeConversation", ["promise", -0.25], callbacks));
-  env.contextPreparation.resolve();
+  env.finishContextPreparation();
   await env.settle();
   assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
   assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, params]);
@@ -170,7 +171,7 @@ it("checks a saved override before the host can cold resume while loading histor
     await env.settle();
     assert.deepEqual(env.sent.at(-1)?.[1]?.[3]?.[0], ["promise", -0.25]);
     assert.equal(env.calls.length, 0);
-    env.contextPreparation.resolve();
+    env.finishContextPreparation();
     await env.settle();
     assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
     assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
