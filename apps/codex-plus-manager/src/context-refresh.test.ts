@@ -102,6 +102,69 @@ function runtime() {
 }
 
 describe("runtime context refresh", () => {
+  it("applies a saved context while opening an old conversation after restart", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    env.state.unloadPolls = Infinity;
+    env.storage.set('codex-plus:thread-context:["thread","selected"]', "400000");
+    const original = { threadId: "thread", config: { unrelated: true } };
+    const params = await env.api.prepare("thread/resume", original, "local", env.send);
+    assert.equal(params.config.unrelated, true);
+    assert.equal(params.config.model_context_window, 400000);
+    assert.ok(params.config.model_auto_compact_token_limit > 0);
+    const result = await env.send("thread/resume", params, {});
+    env.api.note("thread/resume", params, result, "local");
+    assert.equal(await env.refresh(), null);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [400000]);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list", "thread/resume", "turn/start"]);
+  });
+
+  it("checks the cold resume over the original local host envelope", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    const headers = { hostId: "local", connectionId: "fixture" };
+    const request = { ...headers, method: "thread/resume", params: { threadId: "thread" } };
+    const send = async (method: string, envelope: any, options: any) => {
+      assert.equal(method, "send-cli-request-for-host");
+      assert.equal(envelope.connectionId, "fixture");
+      return env.send(envelope.method, envelope.params, options);
+    };
+    const params = await env.api.prepare("send-cli-request-for-host", request, "local", send);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read"]);
+    assert.equal(params.params.config.model_context_window, 131072);
+    env.api.note("send-cli-request-for-host", params, await send("send-cli-request-for-host", params, {}), "local");
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.length, 2);
+  });
+
+  it("does not remember a cold restore that used a different model", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    const request = { threadId: "thread" };
+    const params = await env.api.prepare("thread/resume", request, "local", env.send);
+    assert.equal(params.config.model_context_window, 131072);
+    const result = await env.send("thread/resume", params, {});
+    env.api.note("thread/resume", params, { ...result, model: "other" }, "local");
+    assert.equal(env.context.window.__codexPlusThreadContexts?.has("thread"), undefined);
+    assert.equal(await env.refresh(), true);
+    assert.ok(env.calls.some((call) => call.method === "thread/unsubscribe"));
+  });
+
+  it("leaves warm, remote and explicitly configured resumes alone", async () => {
+    const env = runtime();
+    const request = { threadId: "thread" };
+    assert.equal(await env.api.prepare("thread/resume", request, "local", env.send), request);
+    env.state.unloaded = true;
+    const compactOnly = { ...request, config: { model_auto_compact_token_limit: 80000 } };
+    assert.equal(await env.api.prepare("thread/resume", compactOnly, "local", env.send), compactOnly);
+    assert.equal(await env.api.prepare("thread/resume", request, "remote", env.send), request);
+    env.state.nativeCatalog = ["other"];
+    env.storage.set('codex-plus:thread-context:["thread","selected"]', "400000");
+    assert.equal(await env.api.prepare("thread/resume", request, "local", env.send), request);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "thread/read", "model/list"]);
+  });
+
   it("resumes an unloaded conversation once with its actual context and permissions", async () => {
     const env = runtime();
     env.state.unloaded = true;

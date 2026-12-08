@@ -802,6 +802,15 @@ fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     Ok(saved)
 }
 
+async fn run_provider_save(
+    save: impl FnOnce() -> CommandResult<Option<GatewayPayload>> + Send + 'static,
+) -> CommandResult<Option<GatewayPayload>> {
+    match tauri::async_runtime::spawn_blocking(save).await {
+        Ok(result) => result,
+        Err(error) => failed(&format!("供应商保存任务异常结束：{error}"), None),
+    }
+}
+
 /// 界面每隔几秒轮询一次：读设置、gateway.json、检查各 Agent 配置漂移都是文件 IO，
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
@@ -1433,19 +1442,22 @@ pub fn gateway_provider_reasoning(id: String) -> CommandResult<Option<ProviderRe
 
 /// 保存供应商按模型的思考等级（模型资料 JSON）；写进 Agent 的模型目录，存完重写 Agent 配置。
 #[tauri::command]
-pub fn save_gateway_provider_metadata(
+pub async fn save_gateway_provider_metadata(
     id: String,
     model_metadata: String,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "思考等级已保存。",
-        "保存思考等级失败",
-        refresh_agents(apply::set_provider_metadata(
-            &GatewayStore::default(),
-            &id,
-            &model_metadata,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "思考等级已保存。",
+            "保存思考等级失败",
+            refresh_agents(apply::set_provider_metadata(
+                &GatewayStore::default(),
+                &id,
+                &model_metadata,
+            )),
+        )
+    })
+    .await
 }
 
 /// 自动组卡片上的设置（模式、会话固定、隐藏成员、手动选中的成员、隐藏整个自动组）。和默认一样时记录会被删掉。
@@ -1535,7 +1547,14 @@ pub fn create_gateway_provider(
 
 /// 编辑网关供应商；Key 留空表示不改。
 #[tauri::command]
-pub fn update_gateway_provider(
+pub async fn update_gateway_provider(
+    id: String,
+    input: ProviderInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || update_gateway_provider_blocking(id, input)).await
+}
+
+fn update_gateway_provider_blocking(
     id: String,
     input: ProviderInput,
 ) -> CommandResult<Option<GatewayPayload>> {
@@ -1679,7 +1698,7 @@ pub fn cancel_gateway_provider_test() -> CommandResult<()> {
 
 /// 只改供应商的价格与独立代理（在供应商池的详情里编辑）。
 #[tauri::command]
-pub fn save_gateway_provider_extras(
+pub async fn save_gateway_provider_extras(
     id: String,
     price: Option<codex_plus_core::gateway::store::ProviderPrice>,
     model_prices: Option<
@@ -1687,11 +1706,14 @@ pub fn save_gateway_provider_extras(
     >,
     proxy: String,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "已保存。",
-        "保存失败",
-        apply::set_provider_extras(&GatewayStore::default(), &id, price, model_prices, &proxy),
-    )
+    run_provider_save(move || {
+        respond(
+            "已保存。",
+            "保存失败",
+            apply::set_provider_extras(&GatewayStore::default(), &id, price, model_prices, &proxy),
+        )
+    })
+    .await
 }
 
 /// 改供应商的主动限速（每个 Key 的 RPM / 并发上限，留空不限）。只影响网关选 Key，不用重写 Agent 配置。
@@ -1737,29 +1759,35 @@ pub fn save_gateway_provider_newapi_access(
 /// 改供应商的上下文窗口（按模型的和其余模型用的默认值）与自动压缩阈值（#3100，可不传）；
 /// 都写在 Agent 的模型资料里，存完重写 Agent 配置。
 #[tauri::command]
-pub fn save_gateway_provider_windows(
+pub async fn save_gateway_provider_windows(
     id: String,
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let store = GatewayStore::default();
-    let result = apply::set_provider_windows(&store, &id, windows, fallback)
-        .and_then(|saved| match auto_compact {
-            // 旧界面不传压缩阈值：原样保留（#3100）。
-            Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
-            None => Ok(saved),
-        })
-        .and_then(|saved| {
-            apply::refresh_enabled(&context())
-                .context("窗口已保存，但刷新 Agent 配置失败")?;
-            Ok(saved)
-        });
-    respond(
-        "上下文窗口已保存。",
-        "更新上下文窗口失败",
-        result,
-    )
+    run_provider_save(move || {
+        // 窗口与压缩阈值作为一项编辑提交，避免两个窗口同时保存时交叉写入。
+        static SAVE_WINDOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SAVE_WINDOWS.lock().unwrap_or_else(|error| error.into_inner());
+        let store = GatewayStore::default();
+        let result = apply::set_provider_windows(&store, &id, windows, fallback)
+            .and_then(|saved| match auto_compact {
+                // 旧界面不传压缩阈值：原样保留（#3100）。
+                Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
+                None => Ok(saved),
+            })
+            .and_then(|saved| {
+                apply::refresh_enabled(&context())
+                    .context("窗口已保存，但刷新 Agent 配置失败")?;
+                Ok(saved)
+            });
+        respond(
+            "上下文窗口已保存。",
+            "更新上下文窗口失败",
+            result,
+        )
+    })
+    .await
 }
 
 /// 用存下的凭据重新拉一个供应商的模型，和现有列表比较（不改列表，只记下差异供界面提示）。
@@ -1803,24 +1831,27 @@ pub async fn preview_gateway_provider_models_sync(
 
 /// 「从上游同步」的第二步：只删用户勾选移除的、只加勾选新增的；被删模型的价格、窗口、思考等级一并清掉。
 #[tauri::command]
-pub fn apply_gateway_provider_models_sync(
+pub async fn apply_gateway_provider_models_sync(
     id: String,
     remove: Vec<String>,
     add: Vec<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let result = model_sync::apply_upstream_sync(&GatewayStore::default(), &id, &remove, &add);
-    let message = match &result {
-        Ok((_, changes)) => sync_models_message(changes),
-        Err(_) => String::new(),
-    };
-    let added = result
-        .as_ref()
-        .is_ok_and(|(_, changes)| !changes.added.is_empty());
-    let result = refresh_agents(result);
-    if added {
-        autofill_prices(Some(id));
-    }
-    respond(&message, "从上游同步模型失败", result)
+    run_provider_save(move || {
+        let result = model_sync::apply_upstream_sync(&GatewayStore::default(), &id, &remove, &add);
+        let message = match &result {
+            Ok((_, changes)) => sync_models_message(changes),
+            Err(_) => String::new(),
+        };
+        let added = result
+            .as_ref()
+            .is_ok_and(|(_, changes)| !changes.added.is_empty());
+        let result = refresh_agents(result);
+        if added {
+            autofill_prices(Some(id));
+        }
+        respond(&message, "从上游同步模型失败", result)
+    })
+    .await
 }
 
 /// 「从上游同步上下文窗口 / 思考等级」的第一步（#2807）：拉上游 `/models`，读每个模型的元数据，
@@ -1845,39 +1876,44 @@ pub async fn preview_gateway_provider_meta_sync(
 
 /// 第二步：只写用户勾选的上下文窗口；窗口写在 Agent 的模型资料里，存完重写 Agent 配置。
 #[tauri::command]
-pub fn apply_gateway_provider_windows_sync(
+pub async fn apply_gateway_provider_windows_sync(
     id: String,
     picks: Vec<meta_sync::WindowPick>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
-        .and_then(|saved| {
-            apply::refresh_enabled(&context())
-                .context("窗口已同步，但刷新 Agent 配置失败")?;
-            Ok(saved)
-        });
-    let message = match &result {
-        Ok((_, written)) => format!("已从上游同步 {written} 个模型的上下文窗口。"),
-        Err(_) => String::new(),
-    };
-    respond(&message, "同步上下文窗口失败", result)
+    run_provider_save(move || {
+        let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
+            .and_then(|saved| {
+                apply::refresh_enabled(&context()).context("窗口已同步，但刷新 Agent 配置失败")?;
+                Ok(saved)
+            });
+        let message = match &result {
+            Ok((_, written)) => format!("已从上游同步 {written} 个模型的上下文窗口。"),
+            Err(_) => String::new(),
+        };
+        respond(&message, "同步上下文窗口失败", result)
+    })
+    .await
 }
 
 /// 第二步：只写用户勾选的思考等级；写进模型资料，存完重写 Agent 配置。
 #[tauri::command]
-pub fn apply_gateway_provider_reasoning_sync(
+pub async fn apply_gateway_provider_reasoning_sync(
     id: String,
     picks: Vec<meta_sync::ReasoningPick>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let result = refresh_agents(meta_sync::apply_reasoning_sync(
-        &GatewayStore::default(),
-        &id,
-        &picks,
-    ));
-    let message = match &result {
-        Ok((_, written)) => format!("已从上游同步 {written} 个模型的思考等级。"),
-        Err(_) => String::new(),
-    };
-    respond(&message, "同步思考等级失败", result)
+    run_provider_save(move || {
+        let result = refresh_agents(meta_sync::apply_reasoning_sync(
+            &GatewayStore::default(),
+            &id,
+            &picks,
+        ));
+        let message = match &result {
+            Ok((_, written)) => format!("已从上游同步 {written} 个模型的思考等级。"),
+            Err(_) => String::new(),
+        };
+        respond(&message, "同步思考等级失败", result)
+    })
+    .await
 }
 
 /// 「从上游同步」的结果提示：新增、移除各几个（列出模型名），都没有就说列表没变。
@@ -1906,21 +1942,24 @@ fn sync_models_message(changes: &model_sync::ModelChanges) -> String {
 
 /// 保存手动编辑或刷新后的模型列表；新加的模型按公开价格表补价格。
 #[tauri::command]
-pub fn save_gateway_provider_models(
+pub async fn save_gateway_provider_models(
     id: String,
     models: Vec<String>,
     default_model: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let result = refresh_agents(model_sync::set_provider_models(
-        &GatewayStore::default(),
-        &id,
-        &models,
-        default_model.as_deref(),
-    ));
-    if result.is_ok() {
-        autofill_prices(Some(id));
-    }
-    respond("模型列表已保存。", "保存模型列表失败", result)
+    run_provider_save(move || {
+        let result = refresh_agents(model_sync::set_provider_models(
+            &GatewayStore::default(),
+            &id,
+            &models,
+            default_model.as_deref(),
+        ));
+        if result.is_ok() {
+            autofill_prices(Some(id));
+        }
+        respond("模型列表已保存。", "保存模型列表失败", result)
+    })
+    .await
 }
 
 /// 添加供应商之后：同 [`refresh_agents`]，并在后台按公开价格表给新模型填好价格。
@@ -3594,7 +3633,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
                 arg(&args, "skipAgents")?,
             )),
-            "update_gateway_provider" => to_value(update_gateway_provider(arg(&args, "id")?, arg(&args, "input")?)),
+            "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))

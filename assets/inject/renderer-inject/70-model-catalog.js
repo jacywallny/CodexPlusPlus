@@ -1235,16 +1235,54 @@
     return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
-  async function prepareCodexThreadContextStart(method, params, hostId) {
+  async function codexNativeContextModelAvailable(sendRequest, model, options) {
+    let cursor = null;
+    do {
+      const page = await sendRequest("model/list", { cursor, includeHidden: true }, options);
+      const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
+      if (nativeModels.some((item) => item.model === model)) return true;
+      cursor = page.nextCursor;
+    } while (cursor);
+    return false;
+  }
+
+  const codexColdResumeContexts = new WeakMap();
+
+  async function prepareCodexThreadContextStart(method, params, hostId, originalSendRequest) {
     if (hostId !== "local" || !codexPerModelContextEnabled()) return params;
     if (method === "send-cli-request-for-host" && params?.method) {
+      const nestedSend = originalSendRequest && ((nestedMethod, nestedParams, options) =>
+        originalSendRequest(method, { ...params, method: nestedMethod, params: nestedParams }, options));
       const nested = await prepareCodexThreadContextStart(String(params.method), params.params,
-        modelResponseHostId(params, hostId));
+        modelResponseHostId(params, hostId), nestedSend);
       return nested === params.params ? params : { ...params, params: nested };
     }
-    if (!["thread/start", "thread/fork"].includes(method)) return params;
-    const context = await codexThreadRuntimeContext(params);
-    return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+    if (["thread/start", "thread/fork"].includes(method)) {
+      const context = await codexThreadRuntimeContext(params);
+      return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+    }
+    // 点开旧会话就可能加载原生线程。把配置放进这次冷恢复，首轮发送无需再等待卸载。
+    if (method !== "thread/resume" || !originalSendRequest || params?.excludeTurns
+        || params?.config?.model_context_window != null
+        || params?.config?.model_auto_compact_token_limit != null) return params;
+    const { threadId } = codexThreadModelRequestState(method, params);
+    if (!threadId) return params;
+    try {
+      const options = codexManagedSessionRecoveryOptions();
+      const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, options);
+      if (read?.thread?.status?.type !== "notLoaded") return params;
+      window.__codexPlusThreadContexts?.delete(threadId);
+      const { model } = codexThreadModelRequestState(method, params, read);
+      const context = await codexThreadRuntimeContext({ ...params, threadId, model }, true);
+      if (!context || (context.override !== null
+          && !await codexNativeContextModelAvailable(originalSendRequest, context.model, options))) return params;
+      const next = { ...params, config: { ...params.config, ...context.config } };
+      codexColdResumeContexts.set(next, { threadId, model: context.model, signature: context.signature });
+      return next;
+    } catch {
+      // 预读失败时照常打开会话，发送前仍有原有的上下文检查。
+      return params;
+    }
   }
 
   function noteCodexThreadRuntimeContext(method, params, result, hostId) {
@@ -1254,6 +1292,18 @@
         modelResponseHostId(params, hostId));
     }
     const state = codexThreadModelRequestState(method, params, result);
+    if (method === "thread/resume") {
+      const cold = codexColdResumeContexts.get(params);
+      if (!cold) return;
+      codexColdResumeContexts.delete(params);
+      if ((result?.thread?.id && result.thread.id !== cold.threadId)
+          || (result?.thread?.status?.type && !["idle", "systemError"].includes(result.thread.status.type))
+          || (result?.model || result?.thread?.model) !== cold.model) return;
+      const contexts = window.__codexPlusThreadContexts ||= new Map();
+      contexts.set(cold.threadId, cold.signature);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
+    }
     if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
         || !params?.config?.model_context_window) return;
     const config = {
@@ -1296,16 +1346,10 @@
         contexts.set(threadId, context.signature);
         return null;
       }
-      if (context.override !== null) {
-        // 磁盘目录可能比原生进程的启动目录更新。未加载的模型会回退到默认窗口。
-        let cursor = null;
-        do {
-          const page = await originalSendRequest("model/list", { cursor, includeHidden: true }, recoveryOptions);
-          const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
-          if (nativeModels.some((item) => item.model === context.model)) break;
-          cursor = page.nextCursor;
-          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
-        } while (cursor);
+      // 磁盘目录可能比原生进程的启动目录更新。未加载的模型会回退到默认窗口。
+      if (context.override !== null
+          && !await codexNativeContextModelAvailable(originalSendRequest, context.model, recoveryOptions)) {
+        throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
       }
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
         throw new Error("请先等待当前回复结束，再应用上下文配置");
@@ -1421,7 +1465,7 @@
         providerRefreshFailed, originalSendRequest, options?.__codexPlusProviderResume, client);
       const connectionParams = await prepareCodexManagedSessionConnection(String(method || ""),
         resumeParams, client.hostId, originalSendRequest);
-      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId);
+      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId, originalSendRequest);
       const gatewayGeneration = await prepareCodexGatewayReconnect(String(method || ""), nextParams, client.hostId, originalSendRequest);
       const modelContextRefresh = await refreshCodexThreadModelBeforeTurn(
         client,
@@ -1681,7 +1725,7 @@
       // 直接 enqueueRequest → createRequest，所以统一挂在下面的 createRequest 上，每个请求只经过一次。
       const connectionParams = await prepareCodexManagedSessionConnection(String(method || ""),
         resumeParams, client.hostId, originalSendRequest.bind(client));
-      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId);
+      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId, originalSendRequest.bind(client));
       const gatewayGeneration = await prepareCodexGatewayReconnect(String(method || ""), nextParams, client.hostId, originalSendRequest.bind(client));
       const modelContextRefresh = await refreshCodexThreadModelBeforeTurn(
         client,

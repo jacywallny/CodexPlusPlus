@@ -4,6 +4,21 @@ import test from "node:test";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
+test("供应商设置写盘在后台，内嵌页继续复用同一个保存实现", () => {
+  const commands = read("../src-tauri/src/gateway_commands.rs");
+  assert.match(commands, /async fn run_provider_save\([^]*?spawn_blocking\(save\)\.await/);
+  for (const name of [
+    "update_gateway_provider", "save_gateway_provider_models", "save_gateway_provider_metadata",
+    "save_gateway_provider_windows", "save_gateway_provider_extras", "apply_gateway_provider_models_sync",
+    "apply_gateway_provider_windows_sync", "apply_gateway_provider_reasoning_sync",
+  ]) {
+    const start = commands.indexOf(`pub async fn ${name}(`);
+    assert.notEqual(start, -1, name);
+    assert.match(commands.slice(start, commands.indexOf("\n}", start)), /run_provider_save\(move \|\|/);
+  }
+  assert.match(commands, /"update_gateway_provider" => to_value\(update_gateway_provider_blocking\(/);
+});
+
 test("模型列表可以手动编辑、从上游刷新，后台发现的新模型直接带进弹窗", () => {
   const dialog = read("ProviderModelsDialog.tsx");
   assert.match(dialog, /invoke<CheckResult>\("check_gateway_provider_models", \{ id: entry\.id \}\)/);
