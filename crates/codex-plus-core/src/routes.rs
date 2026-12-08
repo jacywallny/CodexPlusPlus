@@ -405,6 +405,21 @@ pub async fn handle_bridge_request(
     );
     let result = match path {
         "/settings/get" => settings_value(&ctx, ctx.settings.get_settings().await).await,
+        "/skills/quick-list" => tokio::task::spawn_blocking(|| {
+            let manager = crate::skills::SkillsManager::new(
+                crate::paths::default_skills_source_dir(),
+                crate::paths::default_skill_backups_dir(),
+                crate::paths::default_skills_state_path(),
+                crate::codex_home::default_codex_home_dir(),
+            );
+            let shared = std::env::var_os("CODEX_PLUS_SHARED_SKILLS_DIR").map(std::path::PathBuf::from)
+                .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".agents").join("skills")));
+            let manager = match shared {
+                Some(path) => manager.with_shared_skills_dir(path),
+                None => manager,
+            };
+            manager.composer_skills().map(|skills| json!({ "status": "ok", "skills": skills }))
+        }).await.map_err(anyhow::Error::from).and_then(|result| result),
         "/composer-predictions/generate" => match ctx.settings.get_settings().await {
             Ok(settings) => crate::native_predictions::generate(&settings, &payload).await,
             Err(error) => Err(error),

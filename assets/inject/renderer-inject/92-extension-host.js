@@ -368,18 +368,45 @@
   }
 
   function hideCodexPlusCommandHints() {
+    codexPlusCommandHintsGeneration += 1;
     document.getElementById("codex-plus-command-hints")?.remove();
   }
 
-  /** 输入「/前缀」时在输入框上方列出匹配的拓展命令。 */
+  let codexPlusSlashSkillsCache;
+  let codexPlusCommandHintsGeneration = 0;
+
+  function loadCodexPlusSlashSkills() {
+    if (codexPlusSlashSkillsCache?.expires > Date.now()) return codexPlusSlashSkillsCache.skills;
+    const skills = postJson("/skills/quick-list", {}).then((result) => {
+      if (!Array.isArray(result?.skills)) throw new Error("Skills unavailable");
+      return result.skills;
+    }).catch(() => {
+      if (codexPlusSlashSkillsCache?.skills === skills) codexPlusSlashSkillsCache = undefined;
+      return [];
+    });
+    codexPlusSlashSkillsCache = { expires: Date.now() + 5000, skills };
+    return skills;
+  }
+
+  /** 输入「/前缀」时在同一个菜单列出匹配的拓展命令和 Skills。 */
   function showCodexPlusCommandHints(editor, prefix) {
     const matches = codexPlusExtensionItems(codexPlusRegistry.commands)
       .filter((item) => item.name.startsWith(prefix))
       .slice(0, 8);
-    if (!matches.length) {
-      hideCodexPlusCommandHints();
-      return;
-    }
+    hideCodexPlusCommandHints();
+    const generation = codexPlusCommandHintsGeneration;
+    if (matches.length) renderCodexPlusCommandHints(editor, matches, [], prefix);
+    if (!editor.closest("[data-codex-composer-root], [data-codex-composer]")) return;
+    void loadCodexPlusSlashSkills().then((skills) => {
+      if (generation !== codexPlusCommandHintsGeneration || !editor.isConnected
+        || !editor.contains(document.activeElement) || (editor.innerText || "").trim() !== `/${prefix}`) return;
+      const query = prefix.toLowerCase();
+      const selected = skills.filter((item) => item.name.toLowerCase().includes(query)).slice(0, 8);
+      if (selected.length) renderCodexPlusCommandHints(editor, matches, selected, prefix);
+    });
+  }
+
+  function renderCodexPlusCommandHints(editor, matches, skills, prefix) {
     let panel = document.getElementById("codex-plus-command-hints");
     if (!panel) {
       panel = document.createElement("div");
@@ -403,6 +430,29 @@
       });
       panel.appendChild(row);
     }
+    for (const skill of skills) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "codex-plus-command-hint";
+      row.dataset.codexPlusSlashSkill = skill.name;
+      row.setAttribute("role", "option");
+      row.innerHTML = `<strong>$${escapeHtml(skill.name)}</strong><span>${escapeHtml(skill.description || "")}</span>`;
+      row.addEventListener("pointerdown", (event) => event.preventDefault());
+      row.addEventListener("click", () => {
+        if (!editor.isConnected || (editor.innerText || "").trim() !== `/${prefix}`) return hideCodexPlusCommandHints();
+        editor.focus();
+        const selection = window.getSelection();
+        if (!selection) return;
+        // 只替换斜杠查询，用浏览器的一次编辑操作保留撤销和原生输入状态。
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.execCommand("insertText", false, `$${skill.name} `);
+        hideCodexPlusCommandHints();
+      });
+      panel.appendChild(row);
+    }
     const rect = editor.getBoundingClientRect();
     panel.style.left = `${Math.round(rect.left)}px`;
     panel.style.bottom = `${Math.round(window.innerHeight - rect.top + 8)}px`;
@@ -420,7 +470,7 @@
       const style = document.createElement("style");
       style.id = "codex-plus-command-hints-style";
       markCodexPlusExtensionNode(style, "builtin-commands");
-      style.textContent = `#codex-plus-command-hints{position:fixed;z-index:2147483645;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13px}
+      style.textContent = `#codex-plus-command-hints{position:fixed;z-index:2147483645;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13px;max-height:min(360px,50vh);max-width:min(560px,90vw);overflow:auto}
         .codex-plus-command-hint{display:flex;gap:10px;align-items:baseline;padding:6px 10px;border:0;border-radius:8px;background:transparent;color:inherit;text-align:left;cursor:pointer}
         .codex-plus-command-hint:hover,.codex-plus-command-hint:focus-visible{background:color-mix(in srgb,currentColor 10%,transparent)}
         .codex-plus-command-hint span{opacity:.65}`;
@@ -435,11 +485,13 @@
         hideCodexPlusCommandHints();
         return;
       }
-      if (event.key === "Tab" && document.getElementById("codex-plus-command-hints") && /^\/[\w-]*$/.test(text)) {
+      if (event.key === "Tab" && !event.shiftKey && document.getElementById("codex-plus-command-hints") && /^\/[\p{L}\p{N}_-]*$/u.test(text)) {
         const first = codexPlusExtensionItems(codexPlusRegistry.commands).find((item) => item.name.startsWith(text.slice(1)));
-        if (!first) return;
+        const skill = document.querySelector("#codex-plus-command-hints [data-codex-plus-slash-skill]");
+        if (!first && !skill) return;
         event.preventDefault();
         event.stopImmediatePropagation();
+        if (!first) return skill.click();
         codexPlusClearComposer(editor);
         document.execCommand("insertText", false, `/${first.name} `);
         hideCodexPlusCommandHints();
@@ -469,19 +521,28 @@
       }
     };
     const onInput = (event) => {
+      if (event.isComposing) return;
       const editor = codexPlusComposerEditorFrom(event.target);
       if (!editor) return;
       const text = (editor.innerText || "").trim();
-      const prefix = /^\/([\w-]*)$/.exec(text);
-      if (prefix && codexPlusRegistry.commands.size) showCodexPlusCommandHints(editor, prefix[1]);
+      const prefix = /^\/([\p{L}\p{N}_-]{0,64})$/u.exec(text);
+      if (prefix) showCodexPlusCommandHints(editor, prefix[1]);
       else hideCodexPlusCommandHints();
+    };
+    const onFocusOut = (event) => {
+      if (codexPlusComposerEditorFrom(event.target) && !event.relatedTarget?.closest?.("#codex-plus-command-hints")) {
+        hideCodexPlusCommandHints();
+      }
     };
     document.removeEventListener("keydown", window.__codexPlusCommandKeyHandler, true);
     document.removeEventListener("input", window.__codexPlusCommandInputHandler, true);
+    document.removeEventListener("focusout", window.__codexPlusCommandFocusOutHandler, true);
     window.__codexPlusCommandKeyHandler = onKeyDown;
     window.__codexPlusCommandInputHandler = onInput;
+    window.__codexPlusCommandFocusOutHandler = onFocusOut;
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("input", onInput, true);
+    document.addEventListener("focusout", onFocusOut, true);
   }
 
   /**

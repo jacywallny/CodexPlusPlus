@@ -46,6 +46,10 @@
   // 放在 99-tail 收尾之前，确保 IIFE 结束前 window.codexPlus 已经可用——
   // 用户脚本的注入晚于本脚本，不会撞上这个时间点。
   installCodexPlusBuiltinServices();
+  if (document.head) installCodexPlusCommandHandlers();
+  else document.addEventListener("DOMContentLoaded", () => {
+    if (window.__codexPlusRuntimeGeneration === codexPlusRuntimeGeneration) installCodexPlusCommandHandlers();
+  }, { once: true });
   window.codexPlus = buildCodexPlusExtensionApi();
   // 内置功能挂到拓展内核上（见 96-builtin-extensions.js）。旧版直接挂在 body 上的多开身份提示先摘掉，
   // 现在由内置拓展经 overlay 插槽画。用户脚本注入包下发停用 / 顶替状态后会再调一次。

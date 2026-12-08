@@ -940,11 +940,50 @@ async fn handle_claude_messages(
         session.clone(),
     );
     request_log.set_agent(&agent);
+    let mut cancellation = request_log.cancellation();
+    let forwarded = tokio::select! {
+        biased;
+        _ = crate::request_log::wait_for_cancellation(cancellation.as_mut()) => None,
+        result = forward_dialect_request(
+            stream, path, gateway, &agent, remote_addr_text, dialect, request, client_model,
+            wants_stream, session, user_agent, beta, settings, &mut request_log,
+        ) => Some(result),
+    };
+    if let Some(result) = forwarded {
+        return result;
+    }
+    let response_pending = request_log.entry.status_code == 0;
+    request_log.record_manual_cancellation();
+    if response_pending {
+        // 与 Responses 路由一样，返回不可重试的客户端错误。
+        write_error(stream, &agent, 400, "Request cancelled by user").await?;
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_dialect_request(
+    stream: &mut tokio::net::TcpStream,
+    path: &str,
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    remote_addr_text: Option<String>,
+    dialect: Dialect,
+    request: Value,
+    client_model: String,
+    wants_stream: bool,
+    session: Option<String>,
+    user_agent: Option<String>,
+    beta: Option<String>,
+    settings: crate::settings::BackendSettings,
+    request_log: &mut ProxyRequestLog,
+) -> anyhow::Result<()> {
     let live_request_id = request_log.entry.id.clone();
 
     let plan = match route::resolve_plan_for_request(
         gateway,
-        &agent,
+        agent,
         &client_model,
         session.as_deref(),
         &request,
@@ -1041,7 +1080,7 @@ async fn handle_claude_messages(
             Ok(())
         }
         GatewayUpstream::Native(response) => {
-            write_native(stream, &mut request_log, &trace, response, wants_stream).await
+            write_native(stream, request_log, &trace, response, wants_stream).await
         }
         GatewayUpstream::Pipeline(mut response) => {
             request_log.record_trace(&trace, response.status_code, wants_stream);
@@ -1065,7 +1104,7 @@ async fn handle_claude_messages(
                 let responses_json = match read_pipeline_json(&mut response, &responses_body).await {
                     Ok(json) => json,
                     Err(error) => {
-                        return write_bad_upstream(stream, &dialect, &mut request_log, &error).await;
+                        return write_bad_upstream(stream, &dialect, request_log, &error).await;
                     }
                 };
                 request_log.record_usage_json(&serde_json::to_vec(&responses_json)?);
@@ -1122,7 +1161,7 @@ async fn handle_claude_messages(
             let responses_json = match read_pipeline_json(&mut response, &responses_body).await {
                 Ok(json) => json,
                 Err(error) => {
-                    return write_bad_upstream(stream, &dialect, &mut request_log, &error).await;
+                    return write_bad_upstream(stream, &dialect, request_log, &error).await;
                 }
             };
             request_log.record_usage_json(&serde_json::to_vec(&responses_json)?);

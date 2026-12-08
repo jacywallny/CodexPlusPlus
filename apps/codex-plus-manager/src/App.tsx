@@ -909,6 +909,7 @@ type RequestLogAttemptDetail = {
 };
 
 type RequestLogEntry = {
+  cancellationPending?: boolean;
   id: string;
   /** 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的记录为空。 */
   agent?: string | null;
@@ -7343,6 +7344,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [cancelPending, setCancelPending] = useState<ReadonlySet<string>>(() => new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const hasRunning = entries.some((entry) => entry.state === "running");
@@ -7364,6 +7366,18 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
   const filterRef = useRef(filterArgs);
   filterRef.current = filterArgs;
   const latestLoad = useRef(0);
+  const cancelRequest = async (id: string) => {
+    setCancelPending((current) => new Set(current).add(id));
+    try {
+      const result = await invoke<{ status: string }>("cancel_request_log_live", { id });
+      await load(true);
+      if (result.status !== "ok") setError(t("这条请求已结束或无法取消。"));
+    } catch {
+      setError(t("取消请求失败。"));
+    } finally {
+      setCancelPending((current) => new Set([...current].filter((value) => value !== id)));
+    }
+  };
   const load = async (silent = false) => {
     const id = ++latestLoad.current;
     if (!silent) setLoading(true);
@@ -7617,15 +7631,15 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
                     <span>{formatRequestLogTime(entry.startedAtMs || entry.timestampMs)}</span>
                     {entry.state === "running" ? (
                       <span className="request-log-status running">
-                        {t("运行中")}
+                        {entry.cancellationPending || cancelPending.has(entry.id) ? t("正在取消…") : t("运行中")}
                       </span>
                     ) : (
                       <span
                         className={`request-log-status ${entry.success ? "ok" : "bad"}`}
                         title={entry.error ?? ""}
                       >
-                        {entry.statusCode || (entry.success ? "OK" : "ERR")}
-                        {!entry.success ? (
+                        {entry.streamOutcome === "cancelled_by_user" ? t("已取消") : entry.statusCode || (entry.success ? "OK" : "ERR")}
+                        {!entry.success && entry.streamOutcome !== "cancelled_by_user" ? (
                           <small className="request-log-stream-failed">
                             {entry.stream ? t("流失败") : t("失败")}
                           </small>
@@ -7704,6 +7718,13 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
                   </button>
                   {expanded === entry.id ? (
                     <div className="request-log-detail">
+                      {entry.state === "running" && entry.cancellationPending !== undefined && (
+                        <button type="button" className="cx-link-button"
+                          disabled={entry.cancellationPending || cancelPending.has(entry.id)}
+                          onClick={() => void cancelRequest(entry.id)}>
+                          {t("取消请求")}
+                        </button>
+                      )}
                       <dl>
                         <div><dt>{t("请求 ID")}</dt><dd><code>{entry.id}</code></dd></div>
                         <div>

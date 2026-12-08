@@ -193,7 +193,7 @@
     {
       "name": "92-extension-host.js",
       "description": "拓展宿主：把注册中心里的第三方项渲染成 DOM",
-      "lines": 587
+      "lines": 648
     },
     {
       "name": "92-extension-slots.js",
@@ -273,7 +273,7 @@
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 55
+      "lines": 59
     },
     {
       "name": "99-tail.js",

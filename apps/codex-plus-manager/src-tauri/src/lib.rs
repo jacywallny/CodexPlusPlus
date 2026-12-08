@@ -418,6 +418,7 @@ pub fn run() {
             config_doctor_commands::config_doctor_request,
             remote_control_commands::remote_control_request,
             commands::load_request_logs,
+            commands::cancel_request_log_live,
             commands::load_request_flow,
             commands::clear_request_logs,
             commands::dictation_local_model_status,

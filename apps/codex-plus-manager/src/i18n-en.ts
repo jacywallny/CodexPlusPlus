@@ -5,6 +5,11 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "取消请求": "Cancel request",
+  "取消请求失败。": "Could not cancel the request.",
+  "这条请求已结束或无法取消。": "This request has finished or cannot be cancelled.",
+  "正在取消…": "Cancelling…",
+  "已取消": "Cancelled",
   "在各 Agent 的供应商页维护连接。在本地服务中查看接入状态、配置路由和模型组。": "Manage connections on each agent’s providers page. Open Local service to see connections, routing and model groups.",
   "保存本地服务绑定": "Save local service binding",
   "接入并设为默认模型": "Connect and set as default model",

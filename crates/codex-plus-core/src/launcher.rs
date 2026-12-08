@@ -2883,9 +2883,24 @@ pub(crate) struct ProxyRequestLog {
     /// 网关那一跳会记一条带 Agent 与路由的，这里不重复记。
     silent: bool,
     final_response_eligible: bool,
+    responses_stream_started: bool,
 }
 
 impl ProxyRequestLog {
+    pub(crate) fn cancellation(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        (!self.silent).then(|| crate::request_log::register_cancellation(&self.entry.id))
+    }
+
+    pub(crate) fn record_manual_cancellation(&mut self) {
+        if let Some(current) = crate::request_log::running_request(&self.entry.id)
+            && self.entry.status_code == 0
+        {
+            self.entry = current;
+        }
+        self.record_error("499", "请求已在请求日志中手动取消".to_string());
+        self.entry.stream_outcome = Some("cancelled_by_user".to_string());
+    }
+
     pub(crate) fn begin(
         method: &str,
         path: &str,
@@ -2949,6 +2964,7 @@ impl ProxyRequestLog {
             written: false,
             silent,
             final_response_eligible: false,
+            responses_stream_started: false,
         };
         if !silent {
             crate::request_log::start_request(&log.entry);
@@ -3198,6 +3214,50 @@ async fn handle_protocol_proxy_connection_inner(
         request_thread_id,
         quiet,
     );
+    let mut cancellation = request_log.cancellation();
+    // 取消整个转发 future，覆盖候选选择、等待、流和所有重试路径。
+    let forwarded = tokio::select! {
+        biased;
+        _ = crate::request_log::wait_for_cancellation(cancellation.as_mut()) => None,
+        result = forward_protocol_proxy_request(
+            stream, request_body, request_json, request_user_agent, request_beta_features,
+            session_headers, method, path, remote_addr_text, opener, codex_usage_policy, &mut request_log,
+        ) => Some(result),
+    };
+    if let Some(result) = forwarded {
+        return result;
+    }
+    let response_pending = request_log.entry.status_code == 0;
+    request_log.record_manual_cancellation();
+    if request_log.responses_stream_started {
+        stream.write_all(b"\n\ndata: {\"type\":\"error\",\"code\":\"invalid_request_error\",\"message\":\"Request cancelled by user\"}\n\n").await?;
+    } else if response_pending {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":{"type":"invalid_request_error","code":"request_cancelled","message":"Request cancelled by user"}}"#,
+        ).await?;
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_protocol_proxy_request(
+    stream: &mut tokio::net::TcpStream,
+    request_body: &str,
+    request_json: Option<Value>,
+    request_user_agent: Option<&str>,
+    request_beta_features: Option<&str>,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+    method: &str,
+    path: &str,
+    remote_addr_text: Option<String>,
+    opener: ProxyOpener,
+    codex_usage_policy: bool,
+    request_log: &mut ProxyRequestLog,
+) -> anyhow::Result<()> {
     let live_request_id = request_log.entry.id.clone();
     // 经网关的非 Codex 客户端（Grok 等）不认识 ChatGPT 订阅后端的私有事件。
     let foreign_client =
@@ -3382,6 +3442,7 @@ async fn handle_protocol_proxy_connection_inner(
     }
     if upstream.is_stream {
         write_http_stream_headers_with_usage(stream, "200 OK", "text/event-stream; charset=utf-8", usage_headers).await?;
+        request_log.responses_stream_started = true;
         if let Some(body) = upstream.buffered_body.take() {
             // buffered 模式：整段 SSE 已由协议代理收齐并重试完成，这里一次性转发。
             let mut transformer =

@@ -2277,6 +2277,35 @@ impl SkillsManager {
         Ok(visible)
     }
 
+    /// 输入框只需要 Codex 可用的名字，不读取 Skills 管理页的哈希或远端清单。
+    pub(crate) fn composer_skills(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let config = self.read_native_skill_config()?;
+        let linked = self.linked_dir();
+        let mut roots = vec![linked.join(BUNDLED_SKILLS_DIR), linked];
+        roots.extend(self.shared_skills_dir.iter().cloned());
+        let mut skills = std::collections::BTreeMap::new();
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else { continue };
+            for entry in entries.flatten() {
+                let id = entry.file_name();
+                let Some(id) = id.to_str().filter(|id| !id.starts_with('.')) else { continue };
+                let manifest = entry.path().join(SKILL_MANIFEST_FILE);
+                if !manifest.is_file() { continue; }
+                let (name, description) = read_skill_manifest(&manifest, id);
+                let enabled = config.name_for_matching(&manifest, &name)
+                    .and_then(|name| config.enabled(&manifest, &name));
+                if matches!(enabled, Ok(true)) && !name.is_empty()
+                    && name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                {
+                    skills.entry(name.clone()).or_insert_with(|| serde_json::json!({
+                        "name": name, "description": description,
+                    }));
+                }
+            }
+        }
+        Ok(skills.into_values().collect())
+    }
+
     /// 本地目录 inventory 不混入仅出现在远端/缓存清单中的未安装条目，也不写 TOML。
     pub fn local_inventory(&self) -> Vec<SkillEntry> {
         self.merge_entries(&[])
@@ -7268,6 +7297,26 @@ mod tests {
         assert!(manager.try_list_backups().unwrap().is_empty());
         assert!(manager.delete_backup("alpha-123").is_err());
         assert_eq!(std::fs::read_to_string(target.join(SKILL_MANIFEST_FILE)).unwrap(), "original");
+    }
+
+    #[test]
+    fn composer_lists_enabled_manifest_names_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared");
+        let manager = manager(&temp).with_shared_skills_dir(shared.clone());
+        let local = manager.linked_dir();
+        for (dir, name) in [
+            (local.join("folder"), "visible-skill"),
+            (shared.join("other-folder"), "visible-skill"),
+            (shared.join("hidden-folder"), "disabled-skill"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: Fixture\n---\n")).unwrap();
+        }
+        std::fs::write(local.parent().unwrap().join("config.toml"),
+            "[[skills.config]]\nname = 'disabled-skill'\nenabled = false\n").unwrap();
+        let skills = manager.composer_skills().unwrap();
+        assert_eq!(skills, vec![serde_json::json!({ "name": "visible-skill", "description": "Fixture" })]);
     }
 
     fn manager(temp: &tempfile::TempDir) -> SkillsManager {

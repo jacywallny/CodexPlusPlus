@@ -9176,6 +9176,11 @@ pub fn load_request_logs(
                 .iter()
                 .map(|entry| {
                     let mut value = serde_json::to_value(entry).unwrap_or_else(|_| json!({}));
+                    if entry.state.as_deref() == Some("running")
+                        && let Some(pending) = codex_plus_core::request_log::live_cancellation_pending(&entry.id)
+                    {
+                        value["cancellationPending"] = json!(pending);
+                    }
                     if let Some(title) = entry
                         .thread_id
                         .as_ref()
@@ -9201,6 +9206,15 @@ pub fn load_request_logs(
             &format!("读取请求日志失败：{error}"),
             json!({ "entries": [] }),
         ),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
+    if codex_plus_core::request_log::cancel_live_request(&id) {
+        ok("已请求取消。", json!({}))
+    } else {
+        failed("这条请求已结束或无法取消。", json!({}))
     }
 }
 

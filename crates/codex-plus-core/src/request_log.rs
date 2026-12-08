@@ -217,6 +217,43 @@ fn live_requests() -> &'static std::sync::Mutex<std::collections::BTreeMap<Strin
     LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
+type CancellationMap = std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>;
+
+fn live_cancellations() -> &'static CancellationMap {
+    static CANCELLATIONS: std::sync::OnceLock<CancellationMap> = std::sync::OnceLock::new();
+    CANCELLATIONS.get_or_init(CancellationMap::default)
+}
+
+pub(crate) fn register_cancellation(id: &str) -> tokio::sync::watch::Receiver<bool> {
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    if let Ok(mut active) = live_cancellations().lock() {
+        active.insert(id.to_owned(), sender);
+    }
+    receiver
+}
+
+pub fn live_cancellation_pending(id: &str) -> Option<bool> {
+    let active = live_cancellations().lock().ok()?;
+    let sender = active.get(id).filter(|sender| !sender.is_closed())?;
+    Some(*sender.borrow())
+}
+
+pub fn cancel_live_request(id: &str) -> bool {
+    let Ok(active) = live_cancellations().lock() else { return false };
+    let Some(sender) = active.get(id).filter(|sender| !sender.is_closed()) else { return false };
+    sender.send_replace(true);
+    true
+}
+
+pub(crate) async fn wait_for_cancellation(receiver: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    if let Some(receiver) = receiver {
+        if receiver.wait_for(|cancelled| *cancelled).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// 请求开始：先登记到内存里的进行中列表，管理器即可显示「运行中」并计时。
 pub fn start_request(entry: &RequestLogEntry) {
     let mut live = live_requests()
@@ -235,6 +272,9 @@ pub fn start_request(entry: &RequestLogEntry) {
 
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
+    if let Ok(mut active) = live_cancellations().lock() {
+        active.remove(&entry.id);
+    }
     if let Ok(mut live) = live_requests().lock() {
         live.remove(&entry.id);
     }
@@ -1023,6 +1063,23 @@ mod tests {
         clear_request_logs_at(&path).unwrap();
         assert!(read_request_logs_at(&path, 10).unwrap().is_empty());
         assert!(clear_request_logs_at(&path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn manual_cancellation_targets_one_live_id_and_survives_early_signal() {
+        let mut selected = register_cancellation("manual-cancel-selected");
+        let other = register_cancellation("manual-cancel-other");
+        assert_eq!(live_cancellation_pending("manual-cancel-selected"), Some(false));
+        assert!(cancel_live_request("manual-cancel-selected"));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1), wait_for_cancellation(Some(&mut selected)),
+        ).await.unwrap();
+        assert_eq!(live_cancellation_pending("manual-cancel-selected"), Some(true));
+        assert!(!*other.borrow());
+        drop(selected);
+        assert!(!cancel_live_request("manual-cancel-selected"));
+        assert!(!cancel_live_request("manual-cancel-missing"));
+        live_cancellations().lock().unwrap().retain(|id, _| !id.starts_with("manual-cancel-"));
     }
 
     #[test]
