@@ -5414,6 +5414,14 @@ async fn open_responses_proxy_request_once(
         if let Some(id) = live_request_id {
             crate::request_log::update_running_phase(id, "waiting");
         }
+        let owner_conflict = if status_code == 409 {
+            let (body, rebuilt) =
+                buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
+            upstream = rebuilt;
+            crate::gateway::key_pool::is_encrypted_agent_owner_conflict(status_code, &body)
+        } else {
+            false
+        };
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.upstream_response",
             json!({
@@ -5429,7 +5437,7 @@ async fn open_responses_proxy_request_once(
                 "attempt": attempt + 1,
                 "candidateCount": relay_count,
                 "headerTimeoutSeconds": header_timeout.as_secs(),
-                "willFailover": has_more_candidates && !(200..300).contains(&status_code)
+                "willFailover": has_more_candidates && !owner_conflict && !(200..300).contains(&status_code)
             }),
         );
         if exec_adapted && !(200..300).contains(&status_code)
@@ -5448,7 +5456,7 @@ async fn open_responses_proxy_request_once(
             );
         }
         if !(200..300).contains(&status_code) {
-            if has_more_candidates {
+            if has_more_candidates && !owner_conflict {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "protocol_proxy.upstream_failover",
                     json!({
@@ -5466,7 +5474,7 @@ async fn open_responses_proxy_request_once(
                 continue;
             }
             // 其他网关候选优先；429 交给单模型冷却，额度耗尽和认证失败交回原响应。
-            if auto_retry.as_ref().is_some_and(|retry| {
+            if !owner_conflict && auto_retry.as_ref().is_some_and(|retry| {
                 retry.retries_status(status_code)
                     && retry.remaining > 0
                     && !retry.blocked()

@@ -87,12 +87,25 @@ impl FailureClass {
     }
 }
 
+/// 加密代理消息的归属冲突需要原样返回，换候选或重试都不能恢复。
+pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> bool {
+    if status != 409 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
+    text.contains("encrypted_agent_recovery_owner_conflict")
+        || text.contains("encrypted agent items have conflicting compatible owners")
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
     headers: &reqwest::header::HeaderMap,
     body: &[u8],
 ) -> FailureClass {
+    if is_encrypted_agent_owner_conflict(status, body) {
+        return FailureClass::ClientError;
+    }
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
     let quota_hint = [
         "insufficient_quota",
@@ -1041,6 +1054,19 @@ mod tests {
             map.insert(*name, HeaderValue::from_str(value).unwrap());
         }
         map
+    }
+
+    #[test]
+    fn encrypted_agent_owner_conflict_does_not_fail_over() {
+        let headers = reqwest::header::HeaderMap::new();
+        for body in [
+            br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict"}}"#.as_slice(),
+            b"The encrypted agent items have conflicting compatible owners.".as_slice(),
+        ] {
+            assert_eq!(classify_failure(409, &headers, body), FailureClass::ClientError);
+            assert!(!classify_failure(409, &headers, body).should_failover());
+        }
+        assert_eq!(classify_failure(409, &headers, b"busy"), FailureClass::Failover);
     }
 
     #[test]

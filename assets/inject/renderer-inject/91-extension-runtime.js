@@ -294,8 +294,18 @@
     const seen = new Set();
     const roots = new Set();
     codexPlusFindAppScopes(scopes, seen, roots);
-    const foundAncestorScope = scopes.size > 0;
+    let foundAncestorScope = scopes.size > 0;
     if (!foundAncestorScope) codexPlusFindRootAppScopes(scopes, seen, roots);
+    // 切换会话时 React 可能暂时没有可用的 scope。重取当前 DOM，避免沿用已失效的 scope。
+    for (let attempt = 0; !scopes.size && attempt < 8 && codexPlusInjectionStillCurrent(); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!codexPlusInjectionStillCurrent()) break;
+      seen.clear();
+      roots.clear();
+      codexPlusFindAppScopes(scopes, seen, roots);
+      foundAncestorScope = scopes.size > 0;
+      if (!foundAncestorScope) codexPlusFindRootAppScopes(scopes, seen, roots);
+    }
     if (!scopes.size) throw new Error("Codex 界面还没准备好，稍后再试");
     const managerFrom = (atom) => {
       for (const scope of scopes) {

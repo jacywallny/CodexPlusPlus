@@ -1284,16 +1284,14 @@ fn activate_in_package_context_blocking(
 
 /// 该实例是否已就绪：CDP 端口能连上并返回 Codex 页面 == 启动成功。
 ///
-/// 判据用 `cdp::endpoint_available`（要求 `/json` 里确实有 Codex 的页面目标），不是「端口
-/// 被占用」——端口被无关进程占着不算就绪。`timeout` 为 0 表示只探一次。
-///
-/// 注意：每次探测本身最长会阻塞约 600ms（连接 + 读取各 300ms），所以总时长可能略微超过
-/// `timeout`；这是同步阻塞函数，在 async 上下文里应放到 `spawn_blocking` 里调。
+/// `/json` 必须返回 Codex 页面目标。包上下文冷启动时给单次探测 1 秒，
+/// 避免较慢的响应被普通探测的 300ms 预算反复判为未就绪。
+/// `timeout` 为 0 表示只探一次。本函数会阻塞，异步调用方应使用 `spawn_blocking`。
 pub fn wait_for_instance_ready(debug_port: u16, timeout: Duration) -> bool {
     wait_for_instance_ready_with(
         debug_port,
         timeout,
-        crate::cdp::endpoint_available,
+        |port| crate::cdp::endpoint_available_with_timeout(port, Duration::from_secs(1)),
         READY_POLL_INTERVAL,
     )
 }
@@ -2167,7 +2165,10 @@ mod tests {
         assert!(!wait_for_instance_ready(0, Duration::from_millis(10)));
     }
 
-    fn serve_cdp_once(build_body: impl FnOnce(u16) -> String) -> (u16, thread::JoinHandle<()>) {
+    fn serve_cdp_once(
+        delay: Duration,
+        build_body: impl FnOnce(u16) -> String,
+    ) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let body = build_body(port);
@@ -2175,6 +2176,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut request = [0_u8; 1024];
                 let _ = stream.read(&mut request);
+                thread::sleep(delay);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -2186,8 +2188,8 @@ mod tests {
     }
 
     #[test]
-    fn instance_ready_accepts_a_real_codex_cdp_endpoint() {
-        let (port, server) = serve_cdp_once(|port| {
+    fn instance_ready_accepts_a_slow_codex_cdp_endpoint() {
+        let (port, server) = serve_cdp_once(Duration::from_millis(450), |port| {
             format!(
                 r#"[{{"id":"codex","type":"page","title":"Codex","url":"app://-/index.html","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#
             )
@@ -2200,7 +2202,7 @@ mod tests {
     #[test]
     fn instance_ready_rejects_an_ordinary_http_endpoint() {
         // 端口上确实有 HTTP 服务、但不是 Codex 的 CDP：不能判成就绪。
-        let (port, server) = serve_cdp_once(|_| r#"{"status":"ok"}"#.to_string());
+        let (port, server) = serve_cdp_once(Duration::ZERO, |_| r#"{"status":"ok"}"#.to_string());
 
         assert!(!wait_for_instance_ready(port, Duration::from_millis(300)));
         server.join().unwrap();

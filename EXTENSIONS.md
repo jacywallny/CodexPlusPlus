@@ -969,8 +969,8 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
 - `defaultWindow` 是目录配置的窗口，`override` 是本会话和模型的覆盖值（默认 `null`），`config` 是实际用于启动会话的窗口与压缩阈值，
   `effectiveWindow` 则是按模型可用比例计算的 token 数，可用于用量展示。
 - `set(threadId, model, tokens)` 只允许写当前本机会话所选模型，`tokens` 必须是正安全整数，传 `null` 恢复默认。
-  它不更改供应商配置或其它会话。空闲且可恢复的会话立即重新加载；正在回复或尚无历史的会话不被中断，
-  在后续发送前应用。发生错误时拒绝 Promise 并撤回这次本地覆盖的变更。临时会话不支持写入。
+  覆盖仅保存到当前会话。保存后 `read()` 立即可读，在下一轮发送前检查并应用，不占用原生发送队列。
+  若原生应用失败，保存值仍可修改或重置。临时会话不支持写入。
 - `ctx.on("session-context/changed", handler)` 在目录变化、保存或重置时通知拓展重读。切换模型后应重新读取所选模型。
 - 覆盖保存在当前 Codex 页面配置的 `localStorage` 中，按会话 ID 和完整模型 ID 隔离，随该页面配置保留，不同步到其他设备。
   恢复默认时删除对应项；新保存的项从最后一次写入起保留 90 天，过期项不再生效。

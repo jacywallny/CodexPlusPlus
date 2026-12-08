@@ -35,7 +35,7 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { filterModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
 import { RelayHeaderRows } from "./RelayHeaderRows";
@@ -85,9 +85,11 @@ export function ProviderFormDialog({
   const [picker, setPicker] = useState<PickerState | null>(null);
   const [modelInput, setModelInput] = useState("");
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
+  const pendingModels = pendingPickerModels(picker);
+  const submitDraft = pendingModels ? withModels(draft, pendingModels) : draft;
   const validation = subscriptionEditing
-    ? (!draft.name.trim() ? "名称不能为空" : proxyAddressError(draft.proxy))
-    : validateProviderDraft(draft, editing);
+    ? (!submitDraft.name.trim() ? "名称不能为空" : proxyAddressError(submitDraft.proxy))
+    : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
   const models = draftModels(draft);
   const chosenModel = defaultModel(draft);
@@ -153,7 +155,12 @@ export function ProviderFormDialog({
         className="pf-modal"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!validation) onSubmit({ ...draft, model: chosenModel });
+          if (validation) return;
+          if (pendingModels) {
+            setDraft(submitDraft);
+            setPicker(null);
+          }
+          onSubmit({ ...submitDraft, model: defaultModel(submitDraft) });
         }}
       >
         <header className="pf-head">

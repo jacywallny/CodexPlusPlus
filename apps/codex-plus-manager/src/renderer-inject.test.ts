@@ -2,6 +2,38 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readFile, readdir } from "node:fs/promises";
 
+it("retries AppServer scope discovery while the conversation view remounts", async () => {
+  const source = await readFile(new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8");
+  const start = source.indexOf("  async function codexPlusAppServerClient(");
+  const end = source.indexOf("  async function codexPlusResolveAppServerManager(", start);
+  assert.ok(start >= 0 && end > start);
+  const client = { hostId: "local" };
+  let retries = 0;
+  let current = true;
+  let appearAfter = 2;
+  const connect = new Function("codexPlusFindAppScopes", "codexPlusFindRootAppScopes", "codexPlusInjectionStillCurrent",
+    "codexPlusResolveAppServerManager", "setTimeout",
+    source.slice(start, end) + "\nreturn codexPlusAppServerClient;")(
+    (scopes: Set<unknown>) => {
+      if (retries >= appearAfter) scopes.add({ get: () => ({ forHost: () => client }) });
+    },
+    () => {},
+    () => current,
+    (managerFrom: (atom: object) => unknown) => managerFrom({}),
+    (resume: () => void) => { retries++; resume(); },
+  );
+  assert.equal(await connect(), client);
+  assert.equal(retries, 2);
+  retries = 0;
+  appearAfter = Infinity;
+  await assert.rejects(connect(), /界面还没准备好/);
+  assert.equal(retries, 8);
+  retries = 0;
+  current = false;
+  await assert.rejects(connect(), /界面还没准备好/);
+  assert.equal(retries, 0);
+});
+
 it("keeps short Markdown headings without treating short emphasis as a heading", async () => {
   const source = await readFile(new URL("../../../assets/inject/floating-panel/outline/parser.js", import.meta.url), "utf8");
   class HeadingFixture {

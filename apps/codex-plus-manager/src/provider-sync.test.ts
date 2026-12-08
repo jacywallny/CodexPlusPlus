@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { modelSlug, pickerOutcome, pickerRows, syncOutcome, type ModelSyncPreview } from "./provider-sync-model.ts";
+import { modelSlug, pendingPickerModels, pickerOutcome, pickerRows, syncOutcome, type ModelSyncPreview } from "./provider-sync-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
@@ -52,6 +52,15 @@ test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全�
   assert.match(picker, /t\("将移除"\)/, "取消勾选的已有模型标出「将移除」");
   assert.match(picker, /t\("全选新增"\)/);
   assert.match(picker, /t\("全不选新增"\)/);
+});
+
+test("直接保存供应商时合并还未确认的模型勾选（#3524）", () => {
+  const rows = pickerRows(["old", "kept"], ["new"]);
+  assert.deepEqual(pendingPickerModels({ rows, selected: new Set(["kept", "new"]) }), ["kept", "new"]);
+  assert.equal(pendingPickerModels({ rows, selected: new Set(["old", "kept"]) }), null);
+  assert.equal(pendingPickerModels({ rows, selected: new Set() }), null);
+  const form = read("ProviderFormDialog.tsx");
+  assert.match(form, /onSubmit\(\{ \.\.\.submitDraft, model: defaultModel\(submitDraft\) \}\)/);
 });
 
 test("同步预览弹窗：先拉预览、不写入；下架的默认勾选移除，新增的默认不勾、可搜索、全选 / 全不选", () => {

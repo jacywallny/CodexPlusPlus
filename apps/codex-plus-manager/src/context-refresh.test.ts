@@ -45,7 +45,8 @@ function runtime() {
   const send = async (method: string, params: any, options: any) => {
     calls.push({ method, params, options });
     if (state.fail === method && (method !== "thread/resume" || params.config)) throw new Error("fixture failure");
-    if (method === "thread/read") return { thread: { ephemeral: state.ephemeral, status: { type: state.unloaded ? "notLoaded" : state.status } } };
+    if (method === "thread/read") return { thread: { ...snapshot, ephemeral: state.ephemeral,
+      status: { type: state.unloaded ? "notLoaded" : state.status } } };
     if (method === "model/list") return { data: state.nativeCatalog.map((model) => ({ model })), nextCursor: null };
     if (method === "thread/turns/list") return { data: state.turns ? [{}] : [] };
     if (method === "thread/unsubscribe") {
@@ -79,7 +80,6 @@ function runtime() {
     codexPlusModelMetadata: () => null,
     codexPlusModelPickerNativeLabelKey: (label: string) => label.toLowerCase(),
     codexPlusEmitExtensionEvent: (event: string) => events.push(event),
-    codexPlusRpcSerializeTurn: (_thread: string, run: () => any) => run(),
     codexPlusAppServerClient: () => ({ hostId: "local" }),
     codexPlusRpcContextSendRequest: () => send,
     codexRemoteSessionActiveProfile: () => state.profileEnabled ? { relayMode: state.relayMode } : null,
@@ -102,6 +102,27 @@ function runtime() {
 }
 
 describe("runtime context refresh", () => {
+  it("resumes an unloaded conversation once with its actual context and permissions", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    env.state.nativeWindow = 65536;
+    assert.equal(await env.refresh(), true);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "thread/turns/list", "thread/resume"]);
+    assert.equal(env.calls.at(-1)!.params.modelProvider, "fixture");
+    assert.equal(env.calls.at(-1)!.params.approvalPolicy, "never");
+    assert.equal(env.state.nativeWindow, 131072);
+  });
+
+  it("persists an override without waiting for native unload or blocking stop", async () => {
+    const env = runtime();
+    env.state.unloadPolls = Infinity;
+    await env.api.session.set("thread", "selected", 400000);
+    await env.send("turn/interrupt", { threadId: "thread" }, {});
+    assert.equal(env.api.session.read().override, 400000);
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    assert.equal(env.calls.at(-1)!.method, "turn/interrupt");
+  });
+
   it("waits for a cold resume before sending the first turn with a deferred override", async () => {
     const env = runtime();
     env.state.status = "active";
@@ -129,11 +150,13 @@ describe("runtime context refresh", () => {
     assert.deepEqual(env.state.sentWindows, [400000]);
   });
 
-  it("rejects and rolls back an override for a model missing from the native catalog", async () => {
+  it("keeps a saved override when the native catalog has not loaded the model", async () => {
     const env = runtime();
     env.state.nativeCatalog = ["other"];
-    await assert.rejects(env.api.session.set("thread", "selected", 400000), /尚未加载.*重启/);
-    assert.equal(env.api.session.read().override, null);
+    await env.api.session.set("thread", "selected", 400000);
+    env.calls.length = 0;
+    await assert.rejects(env.refresh(), /尚未加载.*重启/);
+    assert.equal(env.api.session.read().override, 400000);
     assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
   });
 
@@ -142,7 +165,8 @@ describe("runtime context refresh", () => {
     const session = env.api.session;
     env.state.runtime.effectiveWindowPercents = { selected: 95 };
     assert.equal(session.read().defaultWindow, 131072);
-    assert.equal(await session.set("thread", "selected", 200000), true);
+    assert.equal(await session.set("thread", "selected", 200000), null);
+    assert.equal(await env.refresh(), true);
     assert.equal(session.read().effectiveWindow, 190000);
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 200000);
     assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, 179998);
@@ -164,6 +188,7 @@ describe("runtime context refresh", () => {
     env.view.placement = "thread";
     env.state.runtime.models.selected.model_context_window = 150000;
     await session.set("thread", "selected", null);
+    assert.equal(await env.refresh(), true);
     assert.equal(env.storage.size, 0);
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 150000);
     assert.deepEqual(env.events, ["session-context/changed", "session-context/changed"]);
@@ -174,7 +199,7 @@ describe("runtime context refresh", () => {
     const session = env.api.session;
     env.state.status = "active";
     assert.equal(await session.set("thread", "selected", 250000), null);
-    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read"]);
     env.state.status = "idle";
     assert.equal(await env.refresh(), true);
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 250000);

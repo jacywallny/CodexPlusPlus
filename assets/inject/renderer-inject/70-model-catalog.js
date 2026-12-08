@@ -1160,39 +1160,30 @@
       read: codexSessionContextSelection,
       refresh,
       async set(threadId, model, value) {
-        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
-          throw new Error("会话已切换，请重新打开上下文设置");
+        const selected = codexSessionContextSelection();
+        if (!threadId || selected?.threadId !== threadId || selected.model !== model) {
+          throw new Error("会话或模型已切换，请重新打开上下文设置");
         }
         if (value !== null && (!Number.isSafeInteger(value) || value < 1)) {
           throw new Error("上下文窗口必须是正整数");
         }
-        return codexPlusRpcSerializeTurn(threadId, async () => {
-          const client = await codexPlusAppServerClient("local");
-          const selected = await refresh();
-          if (selected?.threadId !== threadId || selected.model !== model) {
-            throw new Error("会话或模型已切换，请重新打开上下文设置");
-          }
-          const storage = window.localStorage;
-          const key = codexThreadContextOverrideKey(threadId, model);
-          const previous = storage.getItem(key);
-          const now = Date.now();
-          if (value === null) storage.removeItem(key);
-          else storage.setItem(key, `${value}:${now}`);
-          let result;
-          try {
-            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
-              "turn/start", { threadId, model }, {
-                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
-              });
-          } catch (error) {
-            if (previous === null) storage.removeItem(key);
-            else storage.setItem(key, previous);
-            throw error;
-          }
-          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
-          codexPlusEmitExtensionEvent("session-context/changed");
-          return result;
-        });
+        const client = await codexPlusAppServerClient("local");
+        const read = await codexPlusRpcContextSendRequest(client)("thread/read",
+          { threadId, includeTurns: false }, codexManagedSessionRecoveryOptions());
+        if (read.thread?.ephemeral === true) throw new Error("临时会话不能修改上下文窗口");
+        const current = codexSessionContextSelection();
+        if (current?.threadId !== threadId || current.model !== model) {
+          throw new Error("会话或模型已切换，请重新打开上下文设置");
+        }
+        // 保存不占用发送队列，下一轮发送按最新覆盖执行原生重载。
+        const storage = window.localStorage;
+        const key = codexThreadContextOverrideKey(threadId, model);
+        const now = Date.now();
+        if (value === null) storage.removeItem(key);
+        else storage.setItem(key, `${value}:${now}`);
+        pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+        codexPlusEmitExtensionEvent("session-context/changed");
+        return null;
       },
     });
   }
@@ -1286,11 +1277,11 @@
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
+    const context = await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
     const needsRefresh = contexts.get(threadId) !== context.signature;
-    if (!needsRefresh && !options?.sessionContext) return null;
+    if (!needsRefresh) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -1302,11 +1293,10 @@
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
-        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
         contexts.set(threadId, context.signature);
         return null;
       }
-      if (options?.sessionContext || context.override !== null) {
+      if (context.override !== null) {
         // 磁盘目录可能比原生进程的启动目录更新。未加载的模型会回退到默认窗口。
         let cursor = null;
         do {
@@ -1317,9 +1307,7 @@
           if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
         } while (cursor);
       }
-      if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
-        if (options?.sessionContext) return null;
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
@@ -1328,37 +1316,40 @@
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
-        if (options?.sessionContext || context.override !== null) {
+        if (context.override !== null) {
           throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
         }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
-      const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) {
-        if (options?.sessionContext) return null;
+      const alreadyUnloaded = read.thread.status.type === "notLoaded";
+      const current = alreadyUnloaded ? { ...read, ...read.thread }
+        : await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
+      if (!alreadyUnloaded && !["idle", "systemError"].includes(current.thread.status.type)) {
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
       let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
-      resumeParams.modelProvider = current.modelProvider;
+      if (current.modelProvider !== undefined) resumeParams.modelProvider = current.modelProvider;
       resumeParams.config = { ...resumeParams.config, ...context.config };
       resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
       resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
       contexts.delete(threadId);
-      await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
-      // 退订只释放当前连接。等待原生线程卸载，配置覆盖才会在恢复时生效。
-      const unloadDeadline = Date.now() + 70000;
-      let cursor = null;
-      for (;;) {
-        const loaded = await originalSendRequest("thread/loaded/list", { cursor }, recoveryOptions);
-        if (!loaded.data.includes(threadId) && !loaded.nextCursor) break;
-        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
-        if (!loaded.data.includes(threadId)) {
-          cursor = loaded.nextCursor;
-          continue;
+      if (!alreadyUnloaded) {
+        await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+        // 退订只释放当前连接。等待原生线程卸载，配置覆盖才会在恢复时生效。
+        const unloadDeadline = Date.now() + 70000;
+        let cursor = null;
+        for (;;) {
+          const loaded = await originalSendRequest("thread/loaded/list", { cursor }, recoveryOptions);
+          if (!loaded.data.includes(threadId) && !loaded.nextCursor) break;
+          if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+          if (!loaded.data.includes(threadId)) {
+            cursor = loaded.nextCursor;
+            continue;
+          }
+          cursor = null;
+          await new Promise((resolve) => setTimeout(resolve, 500));
         }
-        cursor = null;
-        await new Promise((resolve) => setTimeout(resolve, 500));
       }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
