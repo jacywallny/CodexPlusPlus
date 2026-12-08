@@ -107,9 +107,10 @@ describe("runtime context refresh", () => {
     env.state.unloaded = true;
     env.state.unloadPolls = Infinity;
     env.storage.set('codex-plus:thread-context:["thread","selected"]', "400000");
-    const original = { threadId: "thread", config: { unrelated: true } };
+    const original = { threadId: "thread", excludeTurns: true, config: { unrelated: true } };
     const params = await env.api.prepare("thread/resume", original, "local", env.send);
     assert.equal(params.config.unrelated, true);
+    assert.equal(params.excludeTurns, true);
     assert.equal(params.config.model_context_window, 400000);
     assert.ok(params.config.model_auto_compact_token_limit > 0);
     const result = await env.send("thread/resume", params, {});
@@ -136,6 +137,18 @@ describe("runtime context refresh", () => {
     env.api.note("send-cli-request-for-host", params, await send("send-cli-request-for-host", params, {}), "local");
     assert.equal(await env.refresh(), null);
     assert.equal(env.calls.length, 2);
+  });
+
+  it("loads the catalog for a cold resume before the initial catalog snapshot arrives", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    env.state.relayMode = "official";
+    const runtimeContext = env.state.runtime;
+    env.state.runtime = null;
+    env.context.loadCodexModelCatalog = async () => ({ model: "selected", runtimeContext });
+    const params = await env.api.prepare("thread/resume", { threadId: "thread", excludeTurns: true }, "local", env.send);
+    assert.equal(params.config.model_context_window, 131072);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read"]);
   });
 
   it("does not remember a cold restore that used a different model", async () => {
