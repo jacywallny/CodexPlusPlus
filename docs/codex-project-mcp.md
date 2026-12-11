@@ -33,3 +33,11 @@ cwd = 'D:\virtuoso_design'
 L-Edit 用 `ledit` 和 `ledit_mcp` 所在源码目录，项目桥只提供只读工具。两个服务需要本次适配的 `create_project_tools` 入口，运行环境使用已验证的 MCP Python SDK 1.28.1。在官方 Codex 中启用 `mcp_connection_sharing`。回滚时恢复项目原有 stdio 的 `command` 和 `args`。若项目有同名全局定义，检查 `env` 等继承字段是否符合预期。
 
 迁移时把团队或科研专用 MCP 留在项目的 `.codex/config.toml`，通用服务器留在 `CODEX_HOME/config.toml`。从 Codex 的信任入口核准项目后，回到管理器选择该目录核对来源。如有需要长期使用的供应商模板专用 MCP，请在核对后由用户明确放入适当的全局或项目配置。
+
+## Windows v2.9.9.25 发布验收
+
+2026-12-12 01:01:54（Asia/Shanghai）已在个人 fork 正式发布 Windows x64。源码 `3bc1292c0667432757bb55d041b2f5f56bcb60f0`，全量构建 `48827600288`，发布 `48831205609`。发布使用同一份通过测试的 EXE，SHA-256 为 `e6a6dcb7bd44346a5e27e6de74b620efea19d5a1f89ba3be30d3a8828dcb2949`。安装包、便携包的 GitHub 资源摘要均与发布清单一致，更新源已指向 `v2.9.9.25`。
+
+隔离 Windows 实例通过正常点击验证了全局与项目互锁、停用后解锁、取消确认、同名冲突拦截及双向迁移。回读确认保留参数与无关 TOML 项。本机正式安装和活动 Codex 保持原版本，未验证旧会话里已启动 MCP 的即时停止。
+
+[Windows x64 Release](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.25) · [全量构建](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48827600288) · [发布运行](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48831205609)
