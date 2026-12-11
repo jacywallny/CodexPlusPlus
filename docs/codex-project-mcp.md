@@ -16,4 +16,20 @@
 
 原生 MCP 由 Codex app-server 启动、共享和释放。配置检查仅发出 `config/read`，不会创建会话、调用 MCP 状态枚举或发出 reload。每条生效定义含稳定配置指纹，供应商模板的来源提示不参与该指纹。官方进程的 stdio 共享取决于运行时协议、协商及会话所有权。项目目录选择只改变管理器的检查范围。已有协作 MCP 的原有专用刷新路径继续运行。
 
+### Windows 旧协议项目桥
+
+Virtuoso 和 L-Edit 可通过受信任项目中的 stdio 声明使用项目桥。旧版服务的工具处理器在同一个进程中按 Codex 会话分别初始化。启动、共享以及最后一个引用后的释放由 Codex 原生连接池负责，管理器不需要常驻。固定 `cwd` 为项目根目录，使同一项目的子目录会话共用启动参数，不同项目保持隔离。供应商和模型切换不需要改写该声明。
+
+在要启用的项目配置中替换已有同名 MCP 的启动设置。以下为示例，各路径使用本机绝对路径，`source` 对应含 Python 包的 `src` 目录，`state` 使用当前用户私有的 D 盘目录。保留原有 MCP ID、工具设置和服务环境，项目级配置仍留在项目中。
+
+```toml
+[mcp_servers.virtuoso]
+command = 'D:\Codex++\codex-plus-plus.exe'
+args = ['--codex-plus-project-mcp', 'virtuoso', 'D:\mcp\_venvs\virtuoso-mcp\Scripts\python.exe', 'D:\mcp\virtuoso-mcp\src', 'D:\virtuoso_design', 'D:\mcp\project-state']
+startup_timeout_sec = 30
+cwd = 'D:\virtuoso_design'
+```
+
+L-Edit 用 `ledit` 和 `ledit_mcp` 所在源码目录，项目桥只提供只读工具。两个服务需要本次适配的 `create_project_tools` 入口，运行环境使用已验证的 MCP Python SDK 1.28.1。在官方 Codex 中启用 `mcp_connection_sharing`。回滚时恢复项目原有 stdio 的 `command` 和 `args`。若项目有同名全局定义，检查 `env` 等继承字段是否符合预期。
+
 迁移时把团队或科研专用 MCP 留在项目的 `.codex/config.toml`，通用服务器留在 `CODEX_HOME/config.toml`。从 Codex 的信任入口核准项目后，回到管理器选择该目录核对来源。如有需要长期使用的供应商模板专用 MCP，请在核对后由用户明确放入适当的全局或项目配置。
