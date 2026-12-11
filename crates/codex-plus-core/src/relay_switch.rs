@@ -79,7 +79,11 @@ pub fn switch_relay_profile_in_home_resolving_conflict(
     if !selected_settings.relay_profiles_enabled {
         anyhow::bail!("供应商配置总开关已关闭，未写入 config.toml / auth.json。");
     }
-    crate::relay_config::validate_live_config_for_profile_apply(home)?;
+    // Explicit gateway reconnection has its own recovery snapshot and must
+    // still recover a broken external provider configuration.
+    if selected_settings.active_relay_id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        crate::relay_config::validate_live_config_for_profile_apply(home)?;
+    }
     // 读不到当前设置时不要用默认值继续：回滚分支会把「仅剩默认供应商」写回磁盘，
     // 这正是供应商列表被清空的成因。读失败直接中止切换，保住原文件。
     let saved_settings = store

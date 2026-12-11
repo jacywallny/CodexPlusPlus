@@ -1086,7 +1086,9 @@ pub fn apply_relay_profile_with_preservation(
     if !preserve_nonprovider {
         return apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, profile, common, proxy_port);
     }
-    validate_live_config_for_profile_apply(home)?;
+    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        validate_live_config_for_profile_apply(home)?;
+    }
     let mut effective = profile.clone();
     // The inner writer filters template MCPs. Apply the public MCP layer
     // there, after preserving other live settings on this snapshot.
@@ -1213,7 +1215,9 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_proxy_port(
     common_config_contents: &str,
     proxy_port: u16,
 ) -> anyhow::Result<RelayApplyResult> {
-    validate_live_config_for_profile_apply(home)?;
+    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        validate_live_config_for_profile_apply(home)?;
+    }
     let resolved_profile = crate::native_auth::resolve_profile_credentials(profile)?;
     let profile = &resolved_profile;
     let previous_model = live_root_model(home);
