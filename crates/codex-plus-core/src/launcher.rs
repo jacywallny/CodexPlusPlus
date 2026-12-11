@@ -6925,9 +6925,54 @@ async fn verify_packaged_activation(
     }
 }
 
-/// 宿主已经等过端口时，`wait_for_instance_ready` 至少再等这么久（判 CDP 页面是否就绪）。
+/// 宿主没有确认端口就绪时，留一小段时间检查 CDP 页面。
 #[cfg(windows)]
 const PACKAGED_CONTEXT_READY_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(windows)]
+fn packaged_context_ready_timeout(
+    activation_elapsed: std::time::Duration,
+    port_ready_in_host: Option<bool>,
+) -> std::time::Duration {
+    if port_ready_in_host == Some(true) {
+        // TCP 已可连接，Electron 主页面仍可能在冷启动中（#3559）。
+        return std::time::Duration::from_secs(60);
+    }
+    PACKAGED_CONTEXT_READY_TIMEOUT
+        .saturating_sub(activation_elapsed)
+        .max(PACKAGED_CONTEXT_READY_MIN_WAIT)
+}
+
+#[cfg(windows)]
+async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
+    let Ok(targets) = crate::cdp::list_targets(debug_port).await else {
+        return (false, serde_json::json!({ "ok": false }));
+    };
+    let matched = crate::cdp::pick_injectable_codex_page_target(&targets)
+        .ok()
+        .and_then(|target| target.web_socket_debugger_url)
+        .is_some_and(|url| crate::cdp::validate_cdp_websocket_url(&url, debug_port).is_ok());
+    let items: Vec<_> = targets
+        .iter()
+        .take(8)
+        .map(|target| {
+            let parsed = reqwest::Url::parse(target.url.trim()).ok();
+            let url = parsed.as_ref().map(|url| {
+                format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
+            });
+            serde_json::json!({
+                "type": target.target_type,
+                "url": url,
+                "has_query": parsed.as_ref().is_some_and(|url| url.query().is_some()),
+                "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|url| !url.is_empty()),
+            })
+        })
+        .collect();
+    (
+        matched,
+        serde_json::json!({ "ok": true, "matched": matched, "targets": items }),
+    )
+}
 
 /// 与 Codex 主程序同名的进程 PID（仅诊断用：判断 Codex 是「没起来 / 起来又退了」
 /// 还是「活着但没开调试端口」，以及回退前 AUMID 激活是否有残留进程）。
@@ -7277,15 +7322,22 @@ async fn launch_packaged_main_in_package_context(
             anyhow::bail!("Codex 包上下文启动失败：{error:#}");
         }
     };
-    // 宿主已经等过端口时只补一段短等待，总时长与原先的 30 秒上限保持一致。
-    let ready_timeout = PACKAGED_CONTEXT_READY_TIMEOUT
-        .saturating_sub(std::time::Duration::from_millis(activation.elapsed_ms))
-        .max(PACKAGED_CONTEXT_READY_MIN_WAIT);
-    let ready = tokio::task::spawn_blocking(move || {
+    let ready_timeout = packaged_context_ready_timeout(
+        std::time::Duration::from_millis(activation.elapsed_ms),
+        activation.port_ready_in_host,
+    );
+    let mut ready = tokio::task::spawn_blocking(move || {
         crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
     })
     .await
     .unwrap_or(false);
+    let cdp_probe_after_timeout = if ready {
+        None
+    } else {
+        let (matched, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
+        ready = matched;
+        Some(summary)
+    };
     let codex_pids_after = codex_process_ids_for_diagnostics(&executable);
     // 宿主观察期间新出现过的进程（不在回退前的快照里）。
     let codex_pids_new_in_host = activation.seen_process_ids.as_ref().map(|seen| {
@@ -7303,6 +7355,8 @@ async fn launch_packaged_main_in_package_context(
             "wrapper_path": wrapper_path,
             "debug_port": debug_port,
             "ready": ready,
+            "ready_timeout_secs": ready_timeout.as_secs(),
+            "cdp_probe_after_timeout": cdp_probe_after_timeout,
             "cmd_pid": (activation.process_id != crate::packaged_launch::UNKNOWN_PROCESS_ID)
                 .then_some(activation.process_id),
             "port_ready_in_host": activation.port_ready_in_host,
@@ -7324,7 +7378,7 @@ async fn launch_packaged_main_in_package_context(
         anyhow::bail!(
             "Codex 包上下文启动后 {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
-            PACKAGED_CONTEXT_READY_TIMEOUT.as_secs(),
+            ready_timeout.as_secs(),
             match activation.port_ready_in_host {
                 Some(true) => "曾可连接",
                 Some(false) => "始终不可连接",
@@ -7814,7 +7868,10 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
     let settings = crate::builtin_takeover::mask_settings(SettingsStore::default().load().unwrap_or_default());
-    let mut scripts = vec![crate::assets::injection_script_with_settings(helper_port, &settings)];
+    let mut scripts = vec![
+        crate::assets::injection_script_with_settings(helper_port, &settings),
+        crate::user_scripts::BOOTSTRAP_SCRIPT.to_string(),
+    ];
     // 拓展的页面最早期脚本（codexpp.json 的 `preload`）：增强开着时随新文档脚本一起登记，在 Codex 自己的脚本之前执行。
     if settings.enhancements_enabled
         && let Ok((entries, _)) = crate::user_scripts::default_user_script_manager().enabled_preloads()
@@ -8489,6 +8546,20 @@ fn activate_packaged_app_blocking(app_user_model_id: &str, arguments: &str) -> a
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn packaged_context_waits_for_the_page_when_the_host_confirmed_the_port() {
+        let host_wait = std::time::Duration::from_secs(29);
+        assert_eq!(
+            super::packaged_context_ready_timeout(host_wait, Some(true)),
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            super::packaged_context_ready_timeout(host_wait, Some(false)),
+            std::time::Duration::from_secs(5),
+        );
+    }
+
     #[test]
     fn local_app_server_requires_api_key_without_chatgpt_auth() {
         let temp = tempfile::tempdir().unwrap();

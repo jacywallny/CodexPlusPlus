@@ -4184,11 +4184,14 @@ fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
+    static NEXT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
     let mut temp_path = path.to_path_buf();
     let extension = path.extension().and_then(|value| value.to_str());
     temp_path.set_extension(match extension {
-        Some(extension) => format!("{extension}.tmp"),
-        None => "tmp".to_string(),
+        Some(extension) => format!("{extension}.{pid}.{seq}.tmp"),
+        None => format!("{pid}.{seq}.tmp"),
     });
     temp_path
 }
@@ -4373,8 +4376,18 @@ mod tests {
         atomic_write(&path, b"new").unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert!(!dir.join("settings.json.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn temp_paths_are_distinct_for_the_same_file() {
+        let destination = Path::new("config.toml");
+        let first = temp_path_for(destination);
+        let second = temp_path_for(destination);
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|value| value.to_str()), Some("tmp"));
+        assert_eq!(first.parent(), destination.parent());
     }
 
     #[test]
