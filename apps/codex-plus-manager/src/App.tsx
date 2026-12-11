@@ -5516,6 +5516,7 @@ export function App() {
           {route === "context" ? (
             <McpPage
               hiddenAgents={hiddenSidebarAgents}
+              providerId={settingsForm.activeRelayId}
               entries={[...contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "mcp"), ...contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "plugin")]}
               onSave={async (kind, id, body) => {
                 const next = await actions.upsertContextEntry(settingsForm, kind, id, body);

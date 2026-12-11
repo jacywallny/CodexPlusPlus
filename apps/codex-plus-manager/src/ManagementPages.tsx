@@ -14,6 +14,7 @@ import { AgentGlyph } from "./HubOverview";
 import { MCP_AGENTS, editedEnabledState, mcpCount, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { visibleManagementAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
+import { CodexEffectiveMcp } from "./CodexEffectiveMcp";
 import "./ManagementPages.css";
 
 type Result = { status: string; message: string };
@@ -131,11 +132,12 @@ async function copyValue(text: string, notify: Notify) {
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents }: {
+export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents, providerId }: {
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
   onImport: (json: string) => Promise<boolean>; notify: Notify;
   hiddenAgents: readonly string[];
+  providerId: string;
 }) {
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<"mcp" | "plugin">("mcp");
@@ -144,6 +146,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const [deleteTarget, setDeleteTarget] = useState<McpRow | null>(null);
   const [agentConfigs, setAgentConfigs] = useState<Partial<Record<"claude" | "grok", AgentMcpConfig>>>({});
   const [busy, setBusy] = useState(false); const lock = useRef(false);
+  const [mcpRevision, setMcpRevision] = useState(0);
   // 只管理 Codex 时只有 Codex 一列（只用增强功能时是 Codex、Claude Code 两列），隐藏的 Agent 不读配置，
   // 编辑、删除都不会碰它们的文件。
   const focus = useAgentFocus();
@@ -179,7 +182,11 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const agents: McpAgentId[] = kind === "mcp" ? shownAgents : ["codex"];
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
-    try { return await task(); } catch (e) { await notify("MCP", String(e), "failed"); return false; } finally { lock.current = false; setBusy(false); }
+    try {
+      const saved = await task();
+      if (saved) setMcpRevision((revision) => revision + 1);
+      return saved;
+    } catch (e) { await notify("MCP", String(e), "failed"); return false; } finally { lock.current = false; setBusy(false); }
   };
   /** 写一家：Codex 走公共配置，Claude / Grok 走各自的文件；body 为 null 表示移除。 */
   const writeAgent = async (agent: McpAgentId, id: string, body: string | null): Promise<boolean> => {
@@ -199,7 +206,11 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     if (agent === "codex") return writeAgent("codex", row.id, enabledBody(row.byAgent.codex?.tomlBody ?? row.body, !on));
     return writeAgent(agent, row.id, on ? null : enabledBody(row.body, true));
   });
-  const refreshAll = async () => { await onRefresh(); await loadAgents(); };
+  const refreshAll = async () => {
+    await onRefresh();
+    setMcpRevision((revision) => revision + 1);
+    await loadAgents();
+  };
   // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
   // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
   const connected = visible.filter((row) => agents.some((agent) => mcpOn(row, agent)));
@@ -228,6 +239,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     <CxToolbar query={query} onQuery={setQuery} placeholder={kind === "mcp" ? t("搜索名称、命令或 URL") : t("搜索插件")}>
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
+    {kind === "mcp" && shownAgents.includes("codex") && <CodexEffectiveMcp revision={mcpRevision} query={query} providerId={providerId} />}
     {kind === "plugin" ? <CxBanner icon={<BookOpen size={16} />} title={t("插件配置")} detail={t("插件只有 Codex 支持")}><button className="cx-secondary" type="button" onClick={() => setKind("mcp")}>{t("返回 MCP")}</button></CxBanner> : null}
     {connected.length ? <CxSection title={t("已连接")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
     {idle.length ? <CxSection title={t("未启用")} count={idle.length}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}

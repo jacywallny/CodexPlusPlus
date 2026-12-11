@@ -1682,6 +1682,51 @@ pub fn native_installed_plugins(home: &Path) -> anyhow::Result<Vec<Value>> {
         .collect())
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedMcpDeclaration {
+    pub id: String,
+    pub plugin_id: String,
+    pub source_path: PathBuf,
+    pub enabled: bool,
+}
+
+/// The cache is a declaration inventory. Only Codex may decide which plugin
+/// registrations are active in a running thread.
+pub(crate) fn cached_mcp_declarations(home: &Path, plugins: &Value) -> Vec<CachedMcpDeclaration> {
+    let mut declarations = Vec::new();
+    let Some(plugins) = plugins.as_object() else { return declarations };
+    for (plugin_id, settings) in plugins {
+        let Some((name, market)) = plugin_id.split_once('@') else { continue };
+        if !valid_component(name, false) || !valid_component(market, false) {
+            continue;
+        }
+        let cache = home.join("plugins/cache").join(market).join(name);
+        let Some((version, manifest)) = native_cached_manifest(&cache, name) else { continue };
+        let directory = cache.join(version);
+        let relative = manifest["mcpServers"].as_str().unwrap_or(".mcp.json");
+        let Some(path) = safe_local_path(&directory, relative) else { continue };
+        let Ok(directory) = directory.canonicalize() else { continue };
+        let Ok(resolved) = path.canonicalize() else { continue };
+        if !resolved.starts_with(directory) || !fs::metadata(&resolved).is_ok_and(|meta| meta.is_file() && meta.len() <= 1024 * 1024) {
+            continue;
+        }
+        let Some(config) = fs::read(&resolved).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { continue };
+        let Some(servers) = config["mcpServers"].as_object() else { continue };
+        for (id, config) in servers {
+            if config.is_object() {
+                declarations.push(CachedMcpDeclaration {
+                    id: id.clone(),
+                    plugin_id: plugin_id.clone(),
+                    source_path: path.clone(),
+                    enabled: settings["enabled"].as_bool().unwrap_or(true) && config["enabled"].as_bool().unwrap_or(true),
+                });
+            }
+        }
+    }
+    declarations
+}
+
 fn native_cached_manifest(root: &Path, name: &str) -> Option<(String, Value)> {
     let read_manifest = |version: &str| {
         let package = root.join(version);

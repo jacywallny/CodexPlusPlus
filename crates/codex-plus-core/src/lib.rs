@@ -67,6 +67,7 @@ pub mod macos_window;
 pub mod manager_navigation;
 pub mod managed_mcp;
 pub mod mcp_config;
+pub mod project_mcp;
 pub mod model_catalog;
 pub mod model_pricing;
 pub mod model_suffix;

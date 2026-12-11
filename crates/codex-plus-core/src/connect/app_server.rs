@@ -234,7 +234,11 @@ fn spawn_failure_hint(executable: &str, kind: std::io::ErrorKind) -> &'static st
 }
 
 impl CodexAppServer {
-    pub async fn start(mut config: AppServerConfig) -> anyhow::Result<Self> {
+    pub async fn start(config: AppServerConfig) -> anyhow::Result<Self> {
+        Self::start_with_home(config, None).await
+    }
+
+    pub(crate) async fn start_with_home(mut config: AppServerConfig, home: Option<&Path>) -> anyhow::Result<Self> {
         config.work_dir = std::path::absolute(&config.work_dir).context("无法解析微信工作目录")?;
         let executable = resolve_startup_executable(config.executable.trim());
         validate_codex_executable(&executable)?;
@@ -247,6 +251,9 @@ impl CodexAppServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(home) = home {
+            command.env("CODEX_HOME", home);
+        }
         // Windows 下不设 CREATE_NO_WINDOW 时，app-server 会拿到可见控制台并弹出
         // CMD/Windows Terminal 窗口，它派生的 MCP 子进程（memory 等）也会各起一个
         // conhost。仓库其它 spawn 路径都已设该标志，仅此处遗漏（issue #2048）。

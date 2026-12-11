@@ -8306,10 +8306,12 @@ fn official_profile_window_without_model_list_keeps_builtin_models() {
 }
 
 #[test]
-fn unparsable_live_config_does_not_block_switching_provider() {
-    // #2478/#2500：live config.toml 被改坏（这里表头缺右括号）时，切换供应商照常写出新配置。
+fn unparsable_live_config_is_not_overwritten_by_provider_apply() {
+    // A provider snapshot cannot reconstruct MCP entries from invalid TOML.
     let temp = tempfile::tempdir().unwrap();
-    std::fs::write(temp.path().join("config.toml"), "model = \"old\"\n[mcp_servers.a\ncommand = \"x\"\n").unwrap();
+    let invalid = "model = \"old\"\n[mcp_servers.a\ncommand = \"x\"\n";
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, invalid).unwrap();
     let profile = RelayProfile {
         id: "relay-a".to_string(),
         name: "Relay A".to_string(),
@@ -8319,10 +8321,8 @@ fn unparsable_live_config_does_not_block_switching_provider() {
         auth_contents: r#"{"OPENAI_API_KEY":"sk-new"}"#.to_string(),
         ..RelayProfile::default()
     };
-    apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
-    let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains("base_url = \"https://relay.example/v1\""), "{config}");
-    assert!(config.parse::<toml_edit::DocumentMut>().is_ok(), "写出的配置必须可解析：{config}");
+    assert!(apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
 }
 
 fn responses_profile_with_model(model: &str) -> RelayProfile {

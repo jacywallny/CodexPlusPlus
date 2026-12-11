@@ -701,6 +701,7 @@ pub fn run() {
             commands::backfill_relay_profile_from_live,
             commands::list_context_entries,
             commands::read_live_context_entries,
+            commands::inspect_effective_mcp,
             commands::sync_live_context_entries,
             commands::upsert_context_entry,
             commands::delete_context_entry,

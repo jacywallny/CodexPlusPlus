@@ -10160,6 +10160,26 @@ pub fn list_context_entries(
 }
 
 #[tauri::command]
+pub async fn inspect_effective_mcp(cwd: Option<String>) -> CommandResult<Value> {
+    let home = codex_plus_core::relay_config::default_codex_home_dir();
+    let settings = match codex_plus_core::settings::SettingsStore::default().load() {
+        Ok(settings) => settings,
+        Err(_) => return failed("无法读取当前供应商设置", json!({})),
+    };
+    let provider = settings.active_relay_profile();
+    match codex_plus_core::project_mcp::inspect(
+        &home,
+        cwd.map(PathBuf::from),
+        &provider.config_contents,
+    )
+    .await
+    {
+        Ok(report) => ok("已读取 Codex 生效 MCP", json!({ "report": report })),
+        Err(error) => failed(&error.to_string(), json!({})),
+    }
+}
+
+#[tauri::command]
 pub fn read_live_context_entries() -> CommandResult<LiveContextEntriesPayload> {
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");

@@ -1,0 +1,137 @@
+use std::fs;
+
+use codex_plus_core::project_mcp::from_config_read;
+use codex_plus_core::relay_config::apply_relay_profile_to_home_with_switch_rules;
+use codex_plus_core::settings::{RelayMode, RelayProfile};
+use serde_json::json;
+
+#[test]
+fn project_report_preserves_native_precedence_and_ignores_disabled_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("PMUT_layout");
+    let child = project.join("sub");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(project.join(".fixture-project"), "").unwrap();
+    let home = temp.path().join("codex-home");
+    let response = json!({
+        "config": {"mcp_servers": {"ledit": {"command":"fixture-ledit", "args":["secret-value"], "enabled":true}}},
+        "layers": [
+            {"name":{"type":"project", "dotCodexFolder":child.join(".codex")},
+             "disabledReason":"untrusted", "config":{"mcp_servers":{"another":{"command":"ignore"}}}},
+            {"name":{"type":"project","dotCodexFolder":project.join(".codex")},
+             "disabledReason":null, "config":{"mcp_servers":{"ledit":{"args":["secret-value"]}}}},
+            {"name":{"type":"user","file":home.join("config.toml")},
+             "disabledReason":null, "config":{"project_root_markers":[".fixture-project"],
+             "mcp_servers":{"ledit":{"command":"fixture-ledit"}}}}
+        ]
+    });
+    let scope = from_config_read(&response, Some(child), "[mcp_servers.ledit]\ncommand='template'").unwrap();
+    assert_eq!(scope.project_root, Some(project.clone()));
+    assert_eq!(scope.trust, "mixed");
+    assert_eq!(scope.entries.len(), 1);
+    let entry = &scope.entries[0];
+    assert_eq!(entry.id, "ledit");
+    assert_eq!(entry.origin.source, "project");
+    assert_eq!(entry.origin.source_path, Some(project.join(".codex/config.toml")));
+    assert_eq!(entry.sources.iter().map(|source| source.source).collect::<Vec<_>>(),
+        ["project", "global", "provider"]);
+    assert!(!serde_json::to_string(&scope).unwrap().contains("secret-value"));
+    let reopened = from_config_read(&response, scope.cwd, "").unwrap();
+    assert_eq!(entry.effective_config_hash, reopened.entries[0].effective_config_hash);
+}
+
+#[test]
+fn ordinary_and_untrusted_directories_keep_only_global_mcp() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("virtuoso_design");
+    fs::create_dir(&work).unwrap();
+    let global = json!({"name":{"type":"user","file":temp.path().join("config.toml")},
+        "config":{"mcp_servers":{"analog-canvas":{"command":"fixture"}}}});
+    let effective = json!({"mcp_servers":{"analog-canvas":{"command":"fixture","enabled":true}}});
+    let ordinary = from_config_read(&json!({"config":effective, "layers":[global]}), Some(work.clone()), "").unwrap();
+    assert_eq!(ordinary.project_root, None);
+    assert_eq!(ordinary.trust, "none");
+    assert_eq!(ordinary.entries[0].origin.source, "global");
+    let response = json!({"config":effective, "layers":[
+        {"name":{"type":"project","dotCodexFolder":work.join(".codex")}, "disabledReason":"untrusted",
+         "config":{"mcp_servers":{"virtuoso":{"command":"fixture-virtuoso"}}}},
+        global
+    ]});
+    let untrusted = from_config_read(&response, Some(work), "").unwrap();
+    assert_eq!(untrusted.trust, "untrusted");
+    assert_eq!(untrusted.entries.len(), 1);
+    assert_eq!(untrusted.entries[0].id, "analog-canvas");
+}
+
+fn provider() -> RelayProfile {
+    RelayProfile {
+        id: "fixture-relay".into(),
+        relay_mode: RelayMode::PureApi,
+        config_contents: r#"model = "fixture"
+model_provider = "custom"
+project_root_markers = [".wrong-marker"]
+
+[model_providers.custom]
+name = "fixture"
+wire_api = "responses"
+base_url = "https://fixture.invalid/v1"
+requires_openai_auth = true
+
+[mcp_servers.ledit]
+url = "https://fixture.invalid/mcp"
+
+[mcp_servers.virtuoso]
+url = "https://fixture.invalid/virtuoso"
+
+[projects."/snapshot"]
+trust_level = "trusted"
+"#.into(),
+        auth_contents: r#"{"OPENAI_API_KEY":"fixture-only"}"#.into(),
+        ..RelayProfile::default()
+    }
+}
+
+#[test]
+fn profile_apply_preserves_global_and_project_references_on_switch_and_restart() {
+    let _state = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("virtuoso_design/.codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let project_config = project.join("config.toml");
+    let bytes = b"# independent project\n[mcp_servers.virtuoso]\ncommand = 'fixture'\n";
+    fs::write(&project_config, bytes).unwrap();
+    fs::write(home.join("config.toml"), r#"project_root_markers = [".fixture-project"]
+[mcp_servers.ledit]
+command = "fixture-ledit"
+enabled = false
+[projects."/user"]
+trust_level = "untrusted"
+"#).unwrap();
+    for _ in 0..2 {
+        apply_relay_profile_to_home_with_switch_rules(&home, &provider(), "").unwrap();
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        let config: toml::Value = toml::from_str(&config).unwrap();
+        let ledit = &config["mcp_servers"]["ledit"];
+        assert_eq!(ledit["command"].as_str(), Some("fixture-ledit"));
+        assert_eq!(ledit["enabled"].as_bool(), Some(false));
+        assert!(ledit.get("url").is_none());
+        assert!(config["mcp_servers"].get("virtuoso").is_none());
+        assert_eq!(config["projects"]["/user"]["trust_level"].as_str(), Some("untrusted"));
+        assert!(config["projects"].get("/snapshot").is_none());
+        assert_eq!(config["project_root_markers"][0].as_str(), Some(".fixture-project"));
+        assert_eq!(fs::read(&project_config).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn switching_aborts_before_writing_corrupt_global_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let invalid = b"[mcp_servers.ledit\ncommand = 'broken'\n";
+    fs::write(&path, invalid).unwrap();
+    assert!(apply_relay_profile_to_home_with_switch_rules(temp.path(), &provider(), "").is_err());
+    assert_eq!(fs::read(path).unwrap(), invalid);
+    assert!(!temp.path().join("auth.json").exists());
+}
