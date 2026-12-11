@@ -10427,6 +10427,12 @@ pub fn sync_live_context_entries(
             );
         }
     }
+    if updated_config == current_config {
+        return match codex_plus_core::relay_config::list_context_entries_from_common_config(&current_config) {
+            Ok(entries) => ok("live MCP&插件无需更新。", LiveContextEntriesPayload { entries }),
+            Err(_) => failed("无法读取 live MCP&插件", LiveContextEntriesPayload { entries: empty_context_entries() }),
+        };
+    }
     // 覆盖前给现有 live 文件留一份备份，出问题可手工恢复。
     if let Err(error) = codex_plus_core::relay_config::create_live_backup(
         &home,
@@ -10441,6 +10447,12 @@ pub fn sync_live_context_entries(
             LiveContextEntriesPayload {
                 entries: empty_context_entries(),
             },
+        );
+    }
+    if !read_optional_text_file(&config_path).is_ok_and(|current| current == current_config) {
+        return failed(
+            "全局 config.toml 已变化，请刷新后再保存。",
+            LiveContextEntriesPayload { entries: empty_context_entries() },
         );
     }
     // 必须原子替换：`fs::write` 先截断再写，Codex 若在这一瞬间读 config.toml

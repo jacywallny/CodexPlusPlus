@@ -1085,12 +1085,28 @@ pub fn apply_relay_profile_with_preservation(
         return apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, profile, common, proxy_port);
     }
     let mut effective = profile.clone();
+    // The inner writer filters template MCPs. Apply the public MCP layer
+    // there, after preserving other live settings on this snapshot.
+    let provider_config = provider_config_without_mcp(&profile.config_contents)?;
+    let selected_common = if profile.use_common_config {
+        provider_config_without_mcp(&prepare_common_config_for_apply(common)?)?
+    } else {
+        String::new()
+    };
     let config = if profile.use_common_config {
-        merge_common_config_into_config(&profile.config_contents, &prepare_common_config_for_apply(common)?)?
-    } else { profile.config_contents.clone() };
+        merge_common_config_into_config(&provider_config, &selected_common)?
+    } else {
+        provider_config
+    };
     effective.config_contents = preserve_live_nonprovider_settings(home, &config)?;
-    effective.use_common_config = false;
-    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, common, proxy_port)
+    let mut context = DocumentMut::new();
+    if profile.use_common_config
+        && let Some(servers) = parse_toml_document(common)?.get("mcp_servers")
+    {
+        context["mcp_servers"] = servers.clone();
+    }
+    let context = context.to_string();
+    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, &context, proxy_port)
 }
 
 /// 多开实例专用（issue #2794）：把纯 API 供应商整理成「只用供应商 Key」的形态。
@@ -2655,9 +2671,8 @@ pub fn sync_live_config_context_entries(
     live_config: &str,
     context_config: &str,
 ) -> anyhow::Result<String> {
-    let normalized_live = normalize_duplicate_toml_text(live_config);
     let normalized_context = normalize_duplicate_toml_text(context_config);
-    let mut live_doc = parse_toml_document(&normalized_live)?;
+    let mut live_doc = parse_toml_document(live_config)?;
     if normalized_context.trim().is_empty() {
         return Ok(normalize_optional_toml(live_doc));
     }
@@ -2955,6 +2970,7 @@ fn write_codex_live_atomic_with_options(
     let _guard = crate::official_login::native_auth_write_guard(home)?;
     std::fs::create_dir_all(home)?;
     let config_path = home.join("config.toml");
+    let old_config = read_optional_bytes(&config_path)?;
     let auth_path = home.join("auth.json");
     let old_auth = read_optional_bytes(&auth_path)?;
     let native_selection = if crate::native_auth::is_default_home(home) {
@@ -3005,7 +3021,6 @@ fn write_codex_live_atomic_with_options(
         validate_auth_json(auth_bytes, &auth_path)?;
     }
 
-    let old_config = read_optional_bytes(&config_path)?;
     let backup_path = create_live_backup(home, old_config.as_deref(), old_auth.as_deref())?;
     let mut auth_written = false;
 

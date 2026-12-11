@@ -9042,7 +9042,7 @@ fn stale_codex_managed_mcp_in_snapshot_is_not_written_back() {
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
     assert!(!config.contains("cua_repl"), "快照里的旧条目不应写回：\n{config}");
     assert!(!config.contains("stale-home"), "{config}");
-    assert!(config.contains("snapshot-tool"), "{config}");
+    assert!(!config.contains("snapshot-tool"), "供应商快照中的 MCP 不应写入全局：{config}");
 }
 
 #[test]

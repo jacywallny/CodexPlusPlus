@@ -35,7 +35,16 @@ pub struct EffectiveMcpEntry {
     pub enabled: bool,
     pub config: Value,
     pub sources: Vec<McpSource>,
+    pub field_sources: Vec<McpFieldSource>,
     pub effective_config_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpFieldSource {
+    pub field: String,
+    #[serde(flatten)]
+    pub origin: McpSource,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -122,6 +131,14 @@ pub fn from_config_read(
             if provider_candidates.contains(id) {
                 contributors.push(McpSource { source: "provider", source_path: None });
             }
+            let prefix = format!("mcp_servers.{id}.");
+            let field_sources = response["origins"].as_object().into_iter().flatten()
+                .filter_map(|(key, metadata)| {
+                    let key = key.strip_prefix(&prefix)?;
+                    // Names under env/headers and all values stay inside the process.
+                    let field = key.split('.').next()?;
+                    Some(McpFieldSource { field: field.to_owned(), origin: source(&metadata["name"]) })
+                }).collect();
             entries.push(EffectiveMcpEntry {
                 id: id.clone(),
                 origin,
@@ -129,6 +146,7 @@ pub fn from_config_read(
                 enabled: definition["enabled"].as_bool().unwrap_or(true),
                 config: safe_config(definition),
                 sources: contributors,
+                field_sources,
                 effective_config_hash: format!("{:x}", Sha256::digest(canonical_json(definition))),
             });
         }

@@ -15,6 +15,10 @@ fn project_report_preserves_native_precedence_and_ignores_disabled_layers() {
     let home = temp.path().join("codex-home");
     let response = json!({
         "config": {"mcp_servers": {"ledit": {"command":"fixture-ledit", "args":["secret-value"], "enabled":true}}},
+        "origins": {
+            "mcp_servers.ledit.command": {"name":{"type":"user","file":home.join("config.toml")}},
+            "mcp_servers.ledit.args.0": {"name":{"type":"project","dotCodexFolder":project.join(".codex")}}
+        },
         "layers": [
             {"name":{"type":"project", "dotCodexFolder":child.join(".codex")},
              "disabledReason":"untrusted", "config":{"mcp_servers":{"another":{"command":"ignore"}}}},
@@ -35,9 +39,26 @@ fn project_report_preserves_native_precedence_and_ignores_disabled_layers() {
     assert_eq!(entry.origin.source_path, Some(project.join(".codex/config.toml")));
     assert_eq!(entry.sources.iter().map(|source| source.source).collect::<Vec<_>>(),
         ["project", "global", "provider"]);
+    assert!(entry.field_sources.iter().any(|field| field.field == "args" && field.origin.source == "project"));
+    assert!(entry.field_sources.iter().any(|field| field.field == "command" && field.origin.source == "global"));
     assert!(!serde_json::to_string(&scope).unwrap().contains("secret-value"));
     let reopened = from_config_read(&response, scope.cwd, "").unwrap();
     assert_eq!(entry.effective_config_hash, reopened.entries[0].effective_config_hash);
+}
+
+#[test]
+fn preservation_preference_keeps_public_mcp_layer_when_replaying_profile() {
+    let _state = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("config.toml"), "[mcp_servers.ledit]\ncommand = 'old-global'\n").unwrap();
+    let common = "[mcp_servers.ledit]\ncommand = 'edited-global'\n";
+    codex_plus_core::relay_config::apply_relay_profile_with_preservation(
+        temp.path(), &provider(), common, 57321, true,
+    ).unwrap();
+    let config: toml::Value = fs::read_to_string(temp.path().join("config.toml")).unwrap().parse().unwrap();
+    assert_eq!(config["mcp_servers"]["ledit"]["command"].as_str(), Some("edited-global"));
+    assert!(config["mcp_servers"]["ledit"].get("url").is_none());
+    assert!(config["mcp_servers"].get("virtuoso").is_none());
 }
 
 #[test]

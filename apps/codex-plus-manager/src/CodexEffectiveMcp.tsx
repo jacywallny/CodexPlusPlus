@@ -11,6 +11,7 @@ type EffectiveEntry = Origin & {
   enabled: boolean;
   config: Record<string, unknown>;
   sources: Origin[];
+  fieldSources: (Origin & { field: string })[];
 };
 type Report = {
   projectRoot?: string;
@@ -87,6 +88,11 @@ export function CodexEffectiveMcp({ revision, query, providerId }: { revision: n
         {entry.sources.length > 1 && <ul>{entry.sources.map((origin, index) => <li key={index}>
           {sourceLabel(origin)}{origin.sourcePath && ` · ${origin.sourcePath}`}
         </li>)}</ul>}
+        {entry.sources.length > 1 && entry.fieldSources.length > 0 && <ul>
+          {Array.from(new Set(entry.fieldSources.map((origin) =>
+            `${origin.field} · ${sourceLabel(origin)}${origin.sourcePath ? ` · ${origin.sourcePath}` : ""}`
+          ))).map((label) => <li key={label}>{label}</li>)}
+        </ul>}
         <pre className="mg-code">{JSON.stringify(entry.config, null, 2)}</pre>
       </details>)}
       {report.providerCandidates.length > 0 && <details>
