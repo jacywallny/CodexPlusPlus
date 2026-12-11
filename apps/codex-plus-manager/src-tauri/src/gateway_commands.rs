@@ -786,7 +786,7 @@ fn respond<T>(
 fn refresh_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     notify_settings_changed();
     if result.is_ok()
-        && let Err(error) = apply::refresh_enabled(&context())
+        && let Err(error) = apply::refresh_enabled_coalesced(&context())
     {
         let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
             "gateway.refresh_agents_failed",
