@@ -5,6 +5,18 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "全局": "Global",
+  "项目": "Project",
+  "选择项目": "Choose project",
+  "切换项目": "Change project",
+  "未选择项目": "No project selected",
+  "请选择已信任的项目": "Choose a trusted project",
+  "同名配置需先处理": "Resolve duplicate configurations first",
+  "请先停用当前范围": "Disable the current scope first",
+  "MCP 作用范围": "MCP scope",
+  "切换 MCP 作用范围": "Change MCP scope",
+  "配置来源与生效详情": "Configuration sources and details",
+  "请先保存公共 MCP 配置，再切换范围": "Save the shared MCP configuration before changing scope",
   "取消请求": "Cancel request",
   "取消请求失败。": "Could not cancel the request.",
   "这条请求已结束或无法取消。": "This request has finished or cannot be cancelled.",
@@ -3891,6 +3903,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "将 {0} 从 {1} 移到 {2} 并启用？": "Move {0} from {1} to {2} and enable it?",
   "{0}–3600 秒，留空使用 {1} 秒": "{0}–3600 seconds. Leave blank to use {1} seconds.",
   "当前上限 {0} 秒，且受请求剩余总预算限制。": "Current limit: {0} seconds, subject to the remaining request budget.",
   "{0} 个 Skill 失败": "{0} skill operation(s) failed",

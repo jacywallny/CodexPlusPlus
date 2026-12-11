@@ -353,3 +353,31 @@
 .mg-skill-file-times ul { display:grid; gap:4px; max-height:220px; margin:6px 0; padding:0; overflow:auto; list-style:none; }
 .mg-skill-file-times li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:2px 12px; overflow-wrap:anywhere; }
 .mg-skill-file-times time { white-space:nowrap; color:hsl(var(--muted-foreground)); }
+.cx-mcp-scope-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+:root .shell .cx-mcp-scope[aria-pressed="true"] {
+  background: hsl(var(--accent));
+  border-color: hsl(var(--input));
+  color: hsl(var(--foreground));
+}
+
+:root .shell .cx-mcp-power:not(:disabled) {
+  border-color: hsl(var(--input));
+  color: hsl(var(--foreground));
+}
+
+.cx-mcp-context .cx-banner { margin: 0; }
+
+.cx-mcp-diagnostics details > summary {
+  padding: 9px 14px;
+  cursor: pointer;
+}
+
+.cx-mcp-diagnostics details > :not(summary) {
+  margin: 4px 14px;
+  overflow-wrap: anywhere;
+}

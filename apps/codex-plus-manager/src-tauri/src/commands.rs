@@ -10185,6 +10185,36 @@ pub async fn inspect_effective_mcp(cwd: Option<String>) -> CommandResult<Value> 
 }
 
 #[tauri::command]
+pub async fn change_codex_mcp_scope(
+    request: codex_plus_core::project_mcp::McpScopeChange,
+    settings_revision: String,
+) -> CommandResult<Value> {
+    use codex_plus_core::{project_mcp, settings::SettingsStore};
+
+    let home = codex_plus_core::relay_config::default_codex_home_dir();
+    let store = SettingsStore::default();
+    let Ok(settings) = store.load() else {
+        return failed("无法读取当前供应商设置", json!({}));
+    };
+    let report = match project_mcp::inspect(&home, request.cwd.clone(), &settings.active_relay_profile().config_contents).await {
+        Ok(report) => report,
+        Err(error) => return failed(&error.to_string(), json!({})),
+    };
+    let Ok(_guard) = relay_switch_mutex().lock() else {
+        return failed("无法获取配置写入锁", json!({}));
+    };
+    if !store.load().is_ok_and(|latest| latest.settings_revision == settings_revision) {
+        return failed("管理器设置已更改，请重载后重试", json!({}));
+    }
+    match project_mcp::change_scope(&home, &store, &request, &report) {
+        Ok((common, revision)) => ok("已保存 MCP 配置", json!({
+            "relayContextConfigContents": common, "settingsRevision": revision,
+        })),
+        Err(error) => failed(&format!("{error:#}"), json!({})),
+    }
+}
+
+#[tauri::command]
 pub fn read_live_context_entries() -> CommandResult<LiveContextEntriesPayload> {
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");
@@ -10385,6 +10415,9 @@ pub fn import_mcp_servers_json(request: McpImportRequest) -> CommandResult<Conte
 pub fn sync_live_context_entries(
     request: ContextSettingsRequest,
 ) -> CommandResult<LiveContextEntriesPayload> {
+    let Ok(_guard) = relay_switch_mutex().lock() else {
+        return failed("无法获取配置写入锁", LiveContextEntriesPayload { entries: empty_context_entries() });
+    };
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");
     let current_config = match read_optional_text_file(&config_path) {

@@ -1,5 +1,7 @@
-//! Read-only MCP inspection. The Codex app-server owns native configuration
-//! resolution and native MCP processes.
+//! Native MCP inspection and edits to user-owned configuration layers.
+mod scope;
+pub use scope::{McpScopeChange, change_scope};
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -82,8 +84,19 @@ pub struct EffectiveMcp {
     pub trust: &'static str,
     pub layers: Vec<McpLayer>,
     pub entries: Vec<EffectiveMcpEntry>,
+    pub project_entries: Vec<ProjectMcpDeclaration>,
     pub provider_candidates: Vec<String>,
     pub plugin_declarations: Vec<crate::plugin_market::CachedMcpDeclaration>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMcpDeclaration {
+    pub id: String,
+    pub source_path: PathBuf,
+    pub active: bool,
+    pub enabled: bool,
+    pub config: Value,
 }
 
 /// A disposable config-only client. Never start a thread, list MCP tools or
@@ -141,6 +154,15 @@ pub fn from_config_read(
     }).collect();
     let root = cwd.as_ref().and_then(|cwd| project_root(cwd, layers));
     let trust = project_trust(cwd.as_deref(), root.as_deref(), layers, &sources);
+    let project_entries = layers.iter().zip(&sources).filter_map(|(layer, source)| {
+        if source.origin.source != "project" { return None; }
+        let path = source.origin.source_path.as_ref()?;
+        let servers = layer["config"]["mcp_servers"].as_object()?;
+        Some(servers.iter().map(move |(id, config)| ProjectMcpDeclaration {
+            id: id.clone(), source_path: path.clone(), active: source.active,
+            enabled: config["enabled"].as_bool().unwrap_or(true), config: safe_config(config),
+        }))
+    }).flatten().collect();
     let provider_candidates: Vec<_> = provider_config.parse::<toml::Value>().ok()
         .and_then(|config| config.get("mcp_servers")?.as_table().map(|table| table.keys().cloned().collect()))
         .unwrap_or_default();
@@ -179,7 +201,7 @@ pub fn from_config_read(
         }
     }
     Ok(EffectiveMcp {
-        cwd, project_root: root, trust, layers: sources, entries, provider_candidates,
+        cwd, project_root: root, trust, layers: sources, entries, project_entries, provider_candidates,
         plugin_declarations: Vec::new(),
     })
 }

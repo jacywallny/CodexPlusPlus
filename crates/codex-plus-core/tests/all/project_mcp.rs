@@ -6,6 +6,61 @@ use codex_plus_core::settings::{RelayMode, RelayProfile};
 use serde_json::json;
 
 #[test]
+fn scope_change_requires_stop_and_moves_the_real_definition_both_ways() {
+    use codex_plus_core::project_mcp::{McpScopeChange, change_scope};
+    use codex_plus_core::settings::SettingsStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("workspace");
+    fs::create_dir_all(project.join(".codex")).unwrap();
+    fs::create_dir(&home).unwrap();
+    let global = home.join("config.toml");
+    let local = project.join(".codex/config.toml");
+    let body = "[mcp_servers.fixture]\ncommand = 'fixture'\nargs = ['dummy-value']\n[mcp_servers.fixture.env]\nKEEP = 'untouched'\n";
+    fs::write(&global, format!("# global\n{body}")).unwrap();
+    fs::write(&local, "# project\n[features]\nfixture = true\n").unwrap();
+    let store = SettingsStore::new(home.join("manager.json"));
+    let mut settings = store.load().unwrap();
+    settings.relay_context_config_contents = body.into();
+    store.save(&settings).unwrap();
+
+    let report = from_config_read(&json!({ "config": {}, "layers": [
+        { "name": { "type": "project", "dotCodexFolder": project.join(".codex") }, "config": {} }
+    ] }), Some(project.clone()), "").unwrap();
+    let change = |from: &str, to: &str, enabled: bool| {
+        let request: McpScopeChange = serde_json::from_value(json!({
+            "id": "fixture", "cwd": project, "from": from, "to": to, "enabled": enabled,
+        })).unwrap();
+        change_scope(&home, &store, &request, &report)
+    };
+    assert!(change("global", "project", true).is_err());
+    assert_eq!(fs::read_to_string(&global).unwrap(), format!("# global\n{body}"));
+    change("global", "global", false).unwrap();
+    let disabled = fs::read_to_string(&global).unwrap();
+    fs::write(&local, "[mcp_servers.fixture]\ncommand = 'other'\n").unwrap();
+    assert!(change("global", "project", true).is_err());
+    assert_eq!(fs::read_to_string(&global).unwrap(), disabled);
+    assert!(fs::read_to_string(&local).unwrap().contains("other"));
+
+    fs::write(&local, "# project\n[features]\nfixture = true\n").unwrap();
+    change("global", "project", true).unwrap();
+    assert!(!fs::read_to_string(&global).unwrap().contains("command"));
+    assert!(!store.load().unwrap().relay_context_config_contents.contains("[mcp_servers.fixture]"));
+    let local_config: toml::Value = fs::read_to_string(&local).unwrap().parse().unwrap();
+    assert_eq!(local_config["mcp_servers"]["fixture"]["env"]["KEEP"].as_str(), Some("untouched"));
+    assert_eq!(local_config["features"]["fixture"].as_bool(), Some(true));
+    assert!(change("project", "global", true).is_err());
+
+    change("project", "project", false).unwrap();
+    change("project", "global", true).unwrap();
+    let restored: toml::Value = fs::read_to_string(&global).unwrap().parse().unwrap();
+    assert_eq!(restored["mcp_servers"]["fixture"]["enabled"].as_bool(), Some(true));
+    assert_eq!(restored["mcp_servers"]["fixture"]["args"][0].as_str(), Some("dummy-value"));
+    assert!(!fs::read_to_string(&local).unwrap().contains("command"));
+}
+
+#[test]
 fn project_report_preserves_native_precedence_and_ignores_disabled_layers() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("PMUT_layout");

@@ -13,12 +13,23 @@ type EffectiveEntry = Origin & {
   sources: Origin[];
   fieldSources: (Origin & { field: string })[];
 };
+export type ProjectMcpDeclaration = {
+  id: string;
+  sourcePath: string;
+  active: boolean;
+  enabled: boolean;
+  config: Record<string, unknown>;
+};
+export type McpScope = "global" | "project";
+export type McpScopeChange = { id: string; cwd: string | null; from: McpScope; to: McpScope; enabled: boolean };
+
 type Report = {
   cwd?: string;
   projectRoot?: string;
   trust: string;
   layers: (Origin & { active: boolean })[];
   entries: EffectiveEntry[];
+  projectEntries: ProjectMcpDeclaration[];
   providerCandidates: string[];
   pluginDeclarations: { id: string; pluginId: string; sourcePath: string; enabled: boolean }[];
 };
@@ -35,19 +46,20 @@ function sourceLabel(origin: Origin) {
   return t(sourceLabels[origin.source] ?? origin.source);
 }
 
-export function CodexEffectiveMcp({ revision, query, providerId }: { revision: number; query: string; providerId: string }) {
+export function useCodexMcpInspection(revision: number, providerId: string, enabled: boolean) {
   const [cwd, setCwd] = useState(() => localStorage.getItem(savedProjectKey));
   const [result, setResult] = useState<{ cwd: string | null; revision: number; providerId: string; report?: Report; error?: string }>();
   const [pickerError, setPickerError] = useState("");
   const current = result?.cwd === cwd && result.revision === revision && result.providerId === providerId ? result : undefined;
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     invoke<{ status: string; message: string; report?: Report }>("inspect_effective_mcp", { cwd })
       .then((reply) => { if (active) setResult({ cwd, revision, providerId, report: reply.report, error: reply.status === "ok" ? undefined : reply.message }); })
       .catch(() => { if (active) setResult({ cwd, revision, providerId, error: t("无法读取 Codex 生效 MCP") }); });
     return () => { active = false; };
-  }, [cwd, revision, providerId]);
+  }, [cwd, revision, providerId, enabled]);
 
   const select = (path: string | null) => {
     setPickerError("");
@@ -63,21 +75,32 @@ export function CodexEffectiveMcp({ revision, query, providerId }: { revision: n
       setPickerError(t("无法打开目录选择器"));
     }
   };
-  const report = current?.report;
-  const filter = query.trim().toLocaleLowerCase();
-  const entries = report?.entries.filter((entry) => entry.id.toLocaleLowerCase().includes(filter)) ?? [];
+  return { cwd, current, select, pick, pickerError, report: current?.report };
+}
 
-  return <CxSection title={t("Codex 生效 MCP")} count={report ? entries.length : undefined}>
-    <CxBanner icon={<Folder size={16} />} title={report?.projectRoot || report?.cwd || cwd || t("全局配置")}
-      detail={report ? t(trustLabels[report.trust] ?? "信任状态未确认") : undefined}>
-      <button type="button" className="cx-secondary" onClick={() => void pick()}>{t("选择工作目录")}</button>
-      {cwd !== "" && <button type="button" className="cx-secondary" onClick={() => select("")}>{t("查看全局配置")}</button>}
+export function McpProjectContext({ inspection }: { inspection: ReturnType<typeof useCodexMcpInspection> }) {
+  const { cwd, current, select, pick, pickerError, report } = inspection;
+  const project = report?.projectRoot || report?.cwd || cwd;
+  return <div className="cx-mcp-context">
+    <CxBanner icon={<Folder size={16} />} title={project || t("未选择项目")}
+      detail={!current ? t("正在读取生效配置…") : report ? t(trustLabels[report.trust] ?? "信任状态未确认") : undefined}>
+      <button type="button" className="cx-secondary" onClick={() => void pick()}>{t(project ? "切换项目" : "选择项目")}</button>
       {cwd !== null && <button type="button" className="cx-secondary" onClick={() => select(null)}>{t("跟随当前项目")}</button>}
     </CxBanner>
     {pickerError && <p role="alert" className="mg-error">{pickerError}</p>}
-    {!current && <p role="status" className="mg-muted">{t("正在读取生效配置…")}</p>}
     {current?.error && <p role="alert" className="mg-error">{current.error}</p>}
-    {report && <CxCard>
+  </div>;
+}
+
+export function CodexEffectiveMcp({ inspection, query }: { inspection: ReturnType<typeof useCodexMcpInspection>; query: string }) {
+  const { report } = inspection;
+  const filter = query.trim().toLocaleLowerCase();
+  if (!report) return null;
+  const entries = report.entries.filter((entry) => entry.id.toLocaleLowerCase().includes(filter));
+
+  return <CxSection className="cx-mcp-diagnostics">
+    <CxCard><details>
+      <summary>{t("配置来源与生效详情")}</summary>
       <details>
         <summary>{t("配置来源")}</summary>
         <ul>{report.layers.map((layer, index) => <li key={index}>
@@ -108,6 +131,6 @@ export function CodexEffectiveMcp({ revision, query, providerId }: { revision: n
           {plugin.id} · {plugin.pluginId} · {plugin.sourcePath}{plugin.enabled ? "" : ` · ${t("未启用")}`}
         </li>)}</ul>
       </details>}
-    </CxCard>}
+    </details></CxCard>
   </CxSection>;
 }

@@ -702,6 +702,7 @@ pub fn run() {
             commands::list_context_entries,
             commands::read_live_context_entries,
             commands::inspect_effective_mcp,
+            commands::change_codex_mcp_scope,
             commands::sync_live_context_entries,
             commands::upsert_context_entry,
             commands::delete_context_entry,

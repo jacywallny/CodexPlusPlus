@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, Copy, Download, Edit3, ExternalLink, Folder, History, MoreHorizontal, Plus, RefreshCw, Search, Server, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, Copy, Download, Edit3, ExternalLink, Folder, Globe2, History, MoreHorizontal, Play, Plus, RefreshCw, Search, Server, Square, Trash2, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxAddRow, CxBadge, CxBanner, CxCard, CxEmpty, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AppSelect } from "./AppSelect";
@@ -14,7 +14,7 @@ import { AgentGlyph } from "./HubOverview";
 import { MCP_AGENTS, editedEnabledState, mcpCount, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { visibleManagementAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
-import { CodexEffectiveMcp } from "./CodexEffectiveMcp";
+import { CodexEffectiveMcp, McpProjectContext, useCodexMcpInspection, type McpScope, type McpScopeChange } from "./CodexEffectiveMcp";
 import "./ManagementPages.css";
 
 type Result = { status: string; message: string };
@@ -124,6 +124,34 @@ export function MatrixCell({ name, enabled, disabled, onToggle, agent = "codex",
 export function AgentToggle({ name, enabled, disabled, onToggle, agent, title, hint, statusUnknown }: { name: string; enabled: boolean; disabled?: boolean; onToggle: () => void; agent: McpAgentId; title?: string; hint?: string; statusUnknown?: boolean }) {
   return <button className="cx-agent-toggle" type="button" aria-pressed={statusUnknown ? undefined : enabled} aria-label={`${name} · ${agentLabel(agent)}：${statusUnknown ? t("状态未知") : enabled ? t("已启用") : t("已停用")}`} title={hint ? `${agentLabel(agent)}：${hint}` : title ? `${agentLabel(agent)} · ${title}` : agentLabel(agent)} disabled={disabled} onClick={(event) => { event.stopPropagation(); onToggle(); }}><AgentGlyph agent={agent} /><span>{agentLabel(agent)}</span></button>;
 }
+
+function McpScopeButtons({ name, selected, enabled, busy, conflict, projectBlocked, from, projectPath, onSelect, onToggle }: {
+  name: string; selected: McpScope; enabled: boolean; busy: boolean; conflict: boolean;
+  projectBlocked: boolean; from: McpScope; projectPath?: string;
+  onSelect: (scope: McpScope) => void; onToggle: () => void;
+}) {
+  const scopeButton = (scope: McpScope, label: string, icon: ReactNode) => {
+    const locked = enabled && scope !== from;
+    const unavailable = scope === "project" && projectBlocked;
+    const hint = conflict ? t("同名配置需先处理") : locked ? t("请先停用当前范围")
+      : unavailable ? t("请选择已信任的项目") : scope === "project" ? projectPath : label;
+    return <span title={hint}>
+      <button className="cx-agent-toggle cx-mcp-scope" type="button" aria-pressed={selected === scope} aria-label={`${name} · ${label}`}
+        disabled={busy || conflict || locked || unavailable} onClick={() => onSelect(scope)}>{icon}<span>{label}</span></button>
+    </span>;
+  };
+  const action = t(enabled ? "停用" : "启用");
+  return <div className="cx-mcp-scope-actions" role="group" aria-label={`${name} · ${t("MCP 作用范围")}`}>
+    {scopeButton("global", t("全局"), <Globe2 aria-hidden="true" />)}
+    {scopeButton("project", t("项目"), <Folder aria-hidden="true" />)}
+    <span title={conflict ? t("同名配置需先处理") : from === "project" && projectBlocked ? t("请选择已信任的项目") : action}>
+      <button className="cx-agent-toggle cx-mcp-power" type="button" aria-label={`${name} · ${action}`}
+        disabled={busy || conflict || ((from === "project" || selected === "project") && projectBlocked)} onClick={onToggle}>
+        {enabled ? <Square aria-hidden="true" /> : <Play aria-hidden="true" />}<span>{action}</span>
+      </button>
+    </span>
+  </div>;
+}
 async function copyValue(text: string, notify: Notify) {
   try { await navigator.clipboard.writeText(text); await notify(t("复制"), t("已复制。"), "ok"); }
   catch (e) { await notify(t("复制失败"), String(e), "failed"); }
@@ -132,10 +160,11 @@ async function copyValue(text: string, notify: Notify) {
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents, providerId }: {
+export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScopeChange, notify, hiddenAgents, providerId }: {
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
   onImport: (json: string) => Promise<boolean>; notify: Notify;
+  onScopeChange: (change: McpScopeChange) => Promise<boolean>;
   hiddenAgents: readonly string[];
   providerId: string;
 }) {
@@ -147,12 +176,26 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const [agentConfigs, setAgentConfigs] = useState<Partial<Record<"claude" | "grok", AgentMcpConfig>>>({});
   const [busy, setBusy] = useState(false); const lock = useRef(false);
   const [mcpRevision, setMcpRevision] = useState(0);
+  const [scopeDraft, setScopeDraft] = useState<Record<string, McpScope>>({});
+  const [scopeMove, setScopeMove] = useState<{ change: McpScopeChange; projectPath: string } | null>(null);
   // 只管理 Codex 时只有 Codex 一列（只用增强功能时是 Codex、Claude Code 两列），隐藏的 Agent 不读配置，
   // 编辑、删除都不会碰它们的文件。
   const focus = useAgentFocus();
   const shownAgents = visibleManagementAgents(focus, MCP_AGENTS, hiddenAgents);
   const showClaude = shownAgents.includes("claude");
   const showGrok = shownAgents.includes("grok");
+  const showCodexScope = kind === "mcp" && shownAgents.includes("codex");
+  const inspection = useCodexMcpInspection(mcpRevision, providerId, showCodexScope);
+  const report = inspection.report;
+  const projectPath = report?.projectRoot;
+  useEffect(() => { setScopeDraft({}); }, [inspection.cwd, projectPath, providerId]);
+  const declarations = showCodexScope ? report?.projectEntries ?? [] : [];
+  const projects = new Map<string, typeof declarations>();
+  for (const declaration of declarations) {
+    const list = projects.get(declaration.id) ?? [];
+    list.push(declaration);
+    projects.set(declaration.id, list);
+  }
   const loadRevision = useRef(0);
   const loadAgents = async () => {
     const revision = ++loadRevision.current;
@@ -178,7 +221,9 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       { claude: showClaude ? agentConfigs.claude?.entries : undefined, grok: showGrok ? agentConfigs.grok?.entries : undefined },
     )
     : mergeMcpRows(codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled })), {});
-  const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
+  const rowIds = new Set(rows.map((row) => row.id));
+  for (const [id] of projects) if (!rowIds.has(id)) rows.push({ id, body: "", byAgent: {} });
+  const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body, JSON.stringify(projects.get(row.id)?.[0]?.config ?? {})], query));
   const agents: McpAgentId[] = kind === "mcp" ? shownAgents : ["codex"];
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
@@ -211,25 +256,54 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     setMcpRevision((revision) => revision + 1);
     await loadAgents();
   };
-  // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
-  // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
-  const connected = visible.filter((row) => agents.some((agent) => mcpOn(row, agent)));
-  const idle = visible.filter((row) => !agents.some((agent) => mcpOn(row, agent)));
+  const applyScope = (change: McpScopeChange) => void write(async () => {
+    if (!await onScopeChange(change)) return false;
+    setScopeMove(null);
+    setScopeDraft((old) => ({ ...old, [change.id]: change.to }));
+    return true;
+  });
+  const projectOn = (id: string) => projects.get(id)?.some((entry) => entry.active && entry.enabled) ?? false;
+  const rowEnabled = (row: McpRow) => agents.some((agent) => mcpOn(row, agent)) || projectOn(row.id);
+  const connected = visible.filter(rowEnabled);
+  const idle = visible.filter((row) => !rowEnabled(row));
   const noun = kind === "mcp" ? t("服务器") : t("插件");
   const renderRow = (row: McpRow) => {
-    const on = agents.filter((agent) => mcpOn(row, agent));
+    const local = projects.get(row.id) ?? [];
+    const project = local[0];
+    const global = row.byAgent.codex;
+    const scoped = showCodexScope && Boolean(global || project);
+    const from: McpScope = global ? "global" : "project";
+    const isEnabled = global ? global.enabled : projectOn(row.id);
+    const target = isEnabled ? from : scopeDraft[row.id] ?? from;
+    const conflict = local.length > 1 || Boolean(global && project);
+    const trusted = report?.trust === "trusted" && Boolean(projectPath);
+    const projectBlocked = !trusted || (project !== undefined && !project.active);
+    const toggleScope = () => {
+      const change = { id: row.id, cwd: report?.cwd ?? null, from, to: target, enabled: !isEnabled };
+      if (from === target) applyScope(change);
+      else if (projectPath) setScopeMove({ change, projectPath });
+    };
+    const canEdit = !project;
     return <CxRow
       key={`${kind}-${row.id}`}
-      icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><Server size={16} /></CxStatusIcon>}
+      icon={<CxStatusIcon tone={rowEnabled(row) ? "ok" : "off"}><Server size={16} /></CxStatusIcon>}
       title={row.id}
-      badges={<CxBadge>{row.body.includes("url =") ? "HTTP" : kind === "mcp" ? "stdio" : "plugin"}</CxBadge>}
-      detail={mcpSummary(row.body)}
-      onClick={busy ? undefined : () => setEditor({ row })}
+      badges={<>{(row.body || project?.config.url || project?.config.command) ? <CxBadge>{row.body.includes("url =") || project?.config.url ? "HTTP" : kind === "mcp" ? "stdio" : "plugin"}</CxBadge> : null}
+        {conflict && <CxBadge tone="warn">{t("同名配置")}</CxBadge>}</>}
+      detail={project?.sourcePath ?? mcpSummary(row.body)}
+      onClick={busy || !canEdit ? undefined : () => setEditor({ row })}
     >
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
-        {agents.map((agent) => <AgentToggle agent={agent} disabled={busy} enabled={mcpOn(row, agent)} key={agent} name={row.id} title={agentConfigs[agent as "claude" | "grok"]?.configPath} onToggle={() => toggle(row, agent)} />)}
+        {scoped && <McpScopeButtons name={row.id} selected={target} enabled={isEnabled} busy={busy || !report}
+          conflict={conflict} projectBlocked={projectBlocked} from={from} projectPath={projectPath}
+          onSelect={(scope) => setScopeDraft((old) => ({ ...old, [row.id]: scope }))} onToggle={toggleScope} />}
+        {agents.filter((agent) => !(scoped && agent === "codex") && (canEdit || row.byAgent[agent])).map((agent) => <AgentToggle agent={agent} disabled={busy} enabled={mcpOn(row, agent)} key={agent} name={row.id} title={agentConfigs[agent as "claude" | "grok"]?.configPath} onToggle={() => toggle(row, agent)} />)}
       </div>
-      <Menu><MenuItem onClick={() => setEditor({ row })}>{t("编辑")}</MenuItem><MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem><MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem></Menu>
+      <Menu>{canEdit ? <><MenuItem onClick={() => setEditor({ row })}>{t("编辑")}</MenuItem><MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem><MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem></>
+        : <MenuItem onClick={() => {
+          const details = document.querySelector<HTMLDetailsElement>(".cx-mcp-diagnostics details");
+          if (details) { details.open = true; details.scrollIntoView({ block: "nearest" }); }
+        }}>{t("配置来源与生效详情")}</MenuItem>}</Menu>
     </CxRow>;
   };
   return <div className="mg-page cx-page"><PageHeader icon={<Server size={20} strokeWidth={1.5} />} title={kind === "mcp" ? "MCP" : t("插件配置")} actions={<>
@@ -239,12 +313,20 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     <CxToolbar query={query} onQuery={setQuery} placeholder={kind === "mcp" ? t("搜索名称、命令或 URL") : t("搜索插件")}>
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
-    {kind === "mcp" && shownAgents.includes("codex") && <CodexEffectiveMcp revision={mcpRevision} query={query} providerId={providerId} />}
+    {showCodexScope && <McpProjectContext inspection={inspection} />}
     {kind === "plugin" ? <CxBanner icon={<BookOpen size={16} />} title={t("插件配置")} detail={t("插件只有 Codex 支持")}><button className="cx-secondary" type="button" onClick={() => setKind("mcp")}>{t("返回 MCP")}</button></CxBanner> : null}
-    {connected.length ? <CxSection title={t("已连接")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
+    {connected.length ? <CxSection title={t("已启用")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
     {idle.length ? <CxSection title={t("未启用")} count={idle.length}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
     {!visible.length ? <CxCard><CxEmpty title={rows.length ? tf("没有匹配的{0}", [noun]) : kind === "mcp" ? t("还没有 MCP 服务器") : t("还没有插件")} detail={t("从各 Agent 读取现有配置，或添加一个服务器。")}>{query ? <button className="cx-secondary" type="button" onClick={() => setQuery("")}>{t("清除搜索")}</button> : null}</CxEmpty></CxCard> : null}
     <CxAddRow title={kind === "mcp" ? t("新建 MCP 服务器") : t("新建插件")} detail={kind === "mcp" ? t("添加一个自定义 MCP 服务器，选择写入哪些 Agent") : t("添加一个 Codex 插件配置")} onClick={() => setEditor({})} disabled={busy} />
+    {showCodexScope && <CodexEffectiveMcp inspection={inspection} query={query} />}
+    {scopeMove && <ManagementDrawer title={t("切换 MCP 作用范围")} onClose={() => { if (!busy) setScopeMove(null); }} footer={<>
+      <Action onClick={() => setScopeMove(null)} disabled={busy}>{t("取消")}</Action>
+      <Action primary onClick={() => applyScope(scopeMove.change)} disabled={busy || projectPath !== scopeMove.projectPath || report?.cwd !== scopeMove.change.cwd}>{t("启用")}</Action>
+    </>}><p>{tf("将 {0} 从 {1} 移到 {2} 并启用？", [scopeMove.change.id,
+      scopeMove.change.from === "global" ? t("全局") : scopeMove.projectPath,
+      scopeMove.change.to === "global" ? t("全局") : scopeMove.projectPath,
+    ])}</p></ManagementDrawer>}
     {editor && <McpEditor
       entry={editor.row ? { kind, id: editor.row.id, title: editor.row.id, tomlBody: editor.row.body, enabled: true } : undefined}
       kind={kind}

@@ -180,6 +180,7 @@ import { extensionEnabledForHost, extensionsForHost, extensionStateForHost, type
 import { ReleaseNotes } from "./ReleaseNotes";
 import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
 import { McpPage, Menu, MenuItem, PageHeader } from "./ManagementPages";
+import type { McpScopeChange } from "./CodexEffectiveMcp";
 import { SkillsPage } from "./ManagementExtra";
 import { ProjectSessionPage } from "./ProjectSessionPage";
 import { managerNavigationDestination, type ManagerNavigationIntent } from "./enhancement-navigation";
@@ -3038,6 +3039,28 @@ export function App() {
     return result;
   };
 
+  const changeCodexMcpScope = async (request: McpScopeChange) => {
+    const saved = settings?.settings;
+    if (!saved || settingsForm.relayContextConfigContents !== normalizeSettings(saved).relayContextConfigContents) {
+      showNotice("MCP", t("请先保存公共 MCP 配置，再切换范围"), "failed");
+      return false;
+    }
+    const result = await run(() => call<CommandResult<{ relayContextConfigContents: string; settingsRevision: string }>>(
+      "change_codex_mcp_scope", { request, settingsRevision: saved.revision ?? "missing" },
+    ));
+    if (!result || !isSuccessStatus(result.status)) {
+      if (result) showResultNotice("MCP", result);
+      return false;
+    }
+    const update = (latest: BackendSettings) => latest.revision === saved.revision ? normalizeSettings({
+      ...latest, revision: result.settingsRevision, relayContextConfigContents: result.relayContextConfigContents,
+    }) : latest;
+    setSettings((latest) => latest && { ...latest, settings: update(latest.settings) });
+    setSettingsForm(update);
+    await refreshLiveContextEntries(true);
+    return true;
+  };
+
   const refreshLogs = async (silent = false) => {
     const result = await run(() => call<LogsResult>("read_latest_logs", { request: { lines: 240 } }));
     if (result) {
@@ -5531,6 +5554,7 @@ export function App() {
                 return Boolean(synced && isSuccessStatus(synced.status));
               }}
               onRefresh={async () => { await actions.refreshLiveContextEntries(); await actions.refreshRelayFiles(); }}
+              onScopeChange={changeCodexMcpScope}
               onImport={async (json) => {
                 const next = await actions.importMcpServersJson(settingsForm, json);
                 if (!next) return false;
