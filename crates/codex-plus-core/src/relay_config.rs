@@ -1092,7 +1092,9 @@ pub fn apply_relay_profile_with_preservation(
     // there, after preserving other live settings on this snapshot.
     let provider_config = provider_config_without_mcp(&profile.config_contents)?;
     let selected_common = if profile.use_common_config {
-        provider_config_without_mcp(&prepare_common_config_for_apply(common)?)?
+        let mut common = parse_toml_document(&prepare_common_config_for_apply(common)?)?;
+        common.as_table_mut().remove("mcp_servers");
+        normalize_optional_toml(common)
     } else {
         String::new()
     };
@@ -2771,8 +2773,33 @@ fn provider_config_without_mcp(config: &str) -> anyhow::Result<String> {
     let mut document = parse_toml_document(config)?;
     // A provider-only definition written into global config would be merged
     // into every trusted project, including projects using another transport.
-    document.as_table_mut().remove("mcp_servers");
+    if let Some(servers) = document.get_mut("mcp_servers").and_then(Item::as_table_like_mut) {
+        let ids: Vec<_> = servers.iter()
+            .filter(|(id, entry)| !owned_generated_mcp(id, entry))
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        for id in ids {
+            servers.remove(&id);
+        }
+        if servers.is_empty() {
+            document.as_table_mut().remove("mcp_servers");
+        }
+    } else {
+        document.as_table_mut().remove("mcp_servers");
+    }
     Ok(normalize_optional_toml(document))
+}
+
+fn owned_generated_mcp(id: &str, entry: &Item) -> bool {
+    let Some(args) = entry.get("args").and_then(Item::as_array) else { return false };
+    let flag = args.get(0).and_then(toml_edit::Value::as_str);
+    [
+        crate::agent_collaboration::integration::SPEC,
+        crate::dsh_plugins::SPEC,
+        crate::extension_creator::SPEC,
+    ]
+    .iter()
+    .any(|spec| spec.server_id == id && flag == Some(spec.flag))
 }
 
 fn merge_managed_context_tables(target: &mut toml_edit::Table, managed: &toml_edit::Table) {
@@ -2899,8 +2926,11 @@ fn preserve_unmanaged_context_table(
         if table_name == "skills" && id == SKILLS_CONFIG_KEY {
             continue;
         }
+        let managed_replacement = target_table.get(id).is_some_and(|target| {
+            owned_generated_mcp(id, target) && owned_generated_mcp(id, item)
+        });
         let user_mcp = table_name == "mcp_servers"
-            && !CODEX_PLUS_OWNED_MCP_SERVER_IDS.contains(&id)
+            && !managed_replacement
             && item.as_table_like().is_some_and(mcp_server_entry_has_transport);
         if !managed_ids.contains(id) && (user_mcp || target_table.get(id).is_none()) {
             target_table.insert(id, item.clone());

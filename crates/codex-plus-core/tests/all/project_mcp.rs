@@ -84,6 +84,21 @@ fn ordinary_and_untrusted_directories_keep_only_global_mcp() {
     assert_eq!(untrusted.entries[0].id, "analog-canvas");
 }
 
+#[test]
+fn active_workspace_detection_defers_ambiguous_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let state = temp.path().join(".codex-global-state.json");
+    fs::write(&state, json!({"active-workspace-roots":[workspace]}).to_string()).unwrap();
+    assert_eq!(
+        codex_plus_core::codex_app_state::single_active_workspace_root(temp.path()),
+        Some(workspace.clone())
+    );
+    fs::write(&state, json!({"active-workspace-roots":[workspace,temp.path()]}).to_string()).unwrap();
+    assert_eq!(codex_plus_core::codex_app_state::single_active_workspace_root(temp.path()), None);
+}
+
 fn provider() -> RelayProfile {
     RelayProfile {
         id: "fixture-relay".into(),

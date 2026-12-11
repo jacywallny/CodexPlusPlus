@@ -22,6 +22,19 @@ const WORKSPACE_PATH_ARRAY_KEYS: &[&str] = &["electron-saved-workspace-roots", "
 
 const ACTIVE_WORKSPACE_ROOTS_KEY: &str = "active-workspace-roots";
 
+/// An automatic inspection is only meaningful when Desktop has one active
+/// workspace. Several active roots require the caller to let the user choose.
+pub fn single_active_workspace_root(home: &Path) -> Option<PathBuf> {
+    let state = fs::read(home.join(GLOBAL_STATE_FILE)).ok()?;
+    let state: Value = serde_json::from_slice(&state).ok()?;
+    let roots = state[ACTIVE_WORKSPACE_ROOTS_KEY].as_array()?;
+    if roots.len() != 1 {
+        return None;
+    }
+    let path = PathBuf::from(roots[0].as_str()?);
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
 const WORKSPACE_PATH_MAP_KEYS: &[&str] = &["electron-workspace-root-labels"];
 
 const THREAD_STATE_MAP_KEYS: &[&str] = &[

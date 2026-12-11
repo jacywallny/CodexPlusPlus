@@ -890,9 +890,9 @@ args = ["--codex-plus-agent-mcp", "--port", "2222"]
     );
 }
 
-/// #3016 默认行为不变：不开「切换时保留」时模板快照里的同 id 条目仍胜出。
+/// 普通用户 MCP 与供应商解耦，包括关闭一般非供应商设置保留时。
 #[test]
-fn unpreserved_apply_keeps_snapshot_mcp_entry() {
+fn unpreserved_apply_keeps_global_mcp_entry() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
         temp.path().join("config.toml"),
@@ -915,10 +915,10 @@ command = "/opt/tools/old/bin"
     apply_relay_profile_with_preservation(temp.path(), &profile, "", 57321, false).unwrap();
     let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
 
-    assert!(updated.contains("/opt/tools/old/bin"), "{updated}");
+    assert!(updated.contains("/opt/tools/new/bin"), "{updated}");
     assert!(
-        !updated.contains("/opt/tools/new/bin"),
-        "未开保留时模板仍胜出：{updated}"
+        !updated.contains("/opt/tools/old/bin"),
+        "未开保留时全局 MCP 仍不能被供应商覆盖：{updated}"
     );
 }
 

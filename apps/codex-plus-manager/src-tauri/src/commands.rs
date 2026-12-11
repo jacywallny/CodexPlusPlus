@@ -10167,9 +10167,14 @@ pub async fn inspect_effective_mcp(cwd: Option<String>) -> CommandResult<Value> 
         Err(_) => return failed("无法读取当前供应商设置", json!({})),
     };
     let provider = settings.active_relay_profile();
+    let cwd = match cwd.as_deref() {
+        Some("") => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => codex_plus_core::codex_app_state::single_active_workspace_root(&home),
+    };
     match codex_plus_core::project_mcp::inspect(
         &home,
-        cwd.map(PathBuf::from),
+        cwd,
         &provider.config_contents,
     )
     .await

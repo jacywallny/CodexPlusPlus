@@ -14,6 +14,7 @@ type EffectiveEntry = Origin & {
   fieldSources: (Origin & { field: string })[];
 };
 type Report = {
+  cwd?: string;
   projectRoot?: string;
   trust: string;
   layers: (Origin & { active: boolean })[];
@@ -35,23 +36,24 @@ function sourceLabel(origin: Origin) {
 }
 
 export function CodexEffectiveMcp({ revision, query, providerId }: { revision: number; query: string; providerId: string }) {
-  const [cwd, setCwd] = useState(() => localStorage.getItem(savedProjectKey) ?? "");
-  const [result, setResult] = useState<{ cwd: string; revision: number; providerId: string; report?: Report; error?: string }>();
+  const [cwd, setCwd] = useState(() => localStorage.getItem(savedProjectKey));
+  const [result, setResult] = useState<{ cwd: string | null; revision: number; providerId: string; report?: Report; error?: string }>();
   const [pickerError, setPickerError] = useState("");
   const current = result?.cwd === cwd && result.revision === revision && result.providerId === providerId ? result : undefined;
 
   useEffect(() => {
     let active = true;
-    invoke<{ status: string; message: string; report?: Report }>("inspect_effective_mcp", { cwd: cwd || null })
+    invoke<{ status: string; message: string; report?: Report }>("inspect_effective_mcp", { cwd })
       .then((reply) => { if (active) setResult({ cwd, revision, providerId, report: reply.report, error: reply.status === "ok" ? undefined : reply.message }); })
       .catch(() => { if (active) setResult({ cwd, revision, providerId, error: t("无法读取 Codex 生效 MCP") }); });
     return () => { active = false; };
   }, [cwd, revision, providerId]);
 
-  const select = (path: string) => {
+  const select = (path: string | null) => {
     setPickerError("");
     setCwd(path);
-    localStorage.setItem(savedProjectKey, path);
+    if (path === null) localStorage.removeItem(savedProjectKey);
+    else localStorage.setItem(savedProjectKey, path);
   };
   const pick = async () => {
     try {
@@ -66,10 +68,11 @@ export function CodexEffectiveMcp({ revision, query, providerId }: { revision: n
   const entries = report?.entries.filter((entry) => entry.id.toLocaleLowerCase().includes(filter)) ?? [];
 
   return <CxSection title={t("Codex 生效 MCP")} count={report ? entries.length : undefined}>
-    <CxBanner icon={<Folder size={16} />} title={report?.projectRoot || cwd || t("全局配置")}
+    <CxBanner icon={<Folder size={16} />} title={report?.projectRoot || report?.cwd || cwd || t("全局配置")}
       detail={report ? t(trustLabels[report.trust] ?? "信任状态未确认") : undefined}>
       <button type="button" className="cx-secondary" onClick={() => void pick()}>{t("选择工作目录")}</button>
-      {cwd && <button type="button" className="cx-secondary" onClick={() => select("")}>{t("查看全局配置")}</button>}
+      {cwd !== "" && <button type="button" className="cx-secondary" onClick={() => select("")}>{t("查看全局配置")}</button>}
+      {cwd !== null && <button type="button" className="cx-secondary" onClick={() => select(null)}>{t("跟随当前项目")}</button>}
     </CxBanner>
     {pickerError && <p role="alert" className="mg-error">{pickerError}</p>}
     {!current && <p role="status" className="mg-muted">{t("正在读取生效配置…")}</p>}
