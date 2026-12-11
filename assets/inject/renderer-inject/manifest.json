@@ -193,7 +193,7 @@
     {
       "name": "92-extension-host.js",
       "description": "拓展宿主：把注册中心里的第三方项渲染成 DOM",
-      "lines": 648
+      "lines": 666
     },
     {
       "name": "92-extension-slots.js",
@@ -218,7 +218,7 @@
     {
       "name": "95-conversation-view.js",
       "description": "会话视图运行时、官方用量策略重写、扫描主循环",
-      "lines": 686
+      "lines": 687
     },
     {
       "name": "96-feature-lab.js",

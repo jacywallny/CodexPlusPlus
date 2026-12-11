@@ -2,6 +2,41 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readFile, readdir } from "node:fs/promises";
 
+it("discards pending and visible slash suggestions when the editor is reused by a different conversation", async () => {
+  const source = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-host.js", import.meta.url), "utf8");
+  const start = source.indexOf("  function hideCodexPlusCommandHints()");
+  const end = source.indexOf("  function renderCodexPlusCommandHints(", start);
+  assert.ok(start >= 0 && end > start);
+  let session = "a";
+  let removed = 0;
+  let rendered = 0;
+  const editor = { isConnected: true, innerText: "/", closest: () => editor, contains: () => true };
+  let resolveSkills!: (value: { skills: { name: string }[] }) => void;
+  const skills = new Promise<{ skills: { name: string }[] }>((resolve) => { resolveSkills = resolve; });
+  const runtime = new Function(
+    "codexPlusCurrentSessionId", "codexPlusExtensionItems", "codexPlusRegistry",
+    "document", "window", "postJson", "renderCodexPlusCommandHints",
+    source.slice(start, end) + "\nreturn { showCodexPlusCommandHints, pruneCodexPlusCommandHints };",
+  )(
+    () => session, () => [], { commands: [] },
+    { getElementById: () => ({ remove: () => { removed += 1; } }), activeElement: editor },
+    { location: { href: "app://-/index.html" } },
+    () => skills, () => { rendered += 1; },
+  );
+  runtime.showCodexPlusCommandHints(editor, "");
+  session = "b";
+  resolveSkills({ skills: [{ name: "fixture" }] });
+  await new Promise(setImmediate);
+  assert.equal(rendered, 0);
+  runtime.showCodexPlusCommandHints(editor, "");
+  await new Promise(setImmediate);
+  assert.equal(rendered, 1);
+  const before = removed;
+  session = "c";
+  runtime.pruneCodexPlusCommandHints();
+  assert.equal(removed, before + 1);
+});
+
 it("retries AppServer scope discovery while the conversation view remounts", async () => {
   const source = await readFile(new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8");
   const start = source.indexOf("  async function codexPlusAppServerClient(");

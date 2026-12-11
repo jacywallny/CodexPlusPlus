@@ -188,6 +188,7 @@
   }
 
   function scanLightweight() {
+    pruneCodexPlusCommandHints();
     // 轻量扫描里的拓展步骤（轮次回退、滚动位置恢复……），同样经 ctx.onScan 登记。
     runCodexPlusScanSteps("light");
     installStyle();

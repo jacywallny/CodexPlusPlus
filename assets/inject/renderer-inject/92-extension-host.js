@@ -369,11 +369,22 @@
 
   function hideCodexPlusCommandHints() {
     codexPlusCommandHintsGeneration += 1;
+    codexPlusCommandHintsOwner = undefined;
     document.getElementById("codex-plus-command-hints")?.remove();
   }
 
   let codexPlusSlashSkillsCache;
   let codexPlusCommandHintsGeneration = 0;
+  let codexPlusCommandHintsOwner;
+
+  function pruneCodexPlusCommandHints() {
+    const owner = codexPlusCommandHintsOwner;
+    if (owner && (!owner.editor.isConnected
+      || owner.sessionId !== codexPlusCurrentSessionId()
+      || owner.href !== window.location.href)) {
+      hideCodexPlusCommandHints();
+    }
+  }
 
   function loadCodexPlusSlashSkills() {
     if (codexPlusSlashSkillsCache?.expires > Date.now()) return codexPlusSlashSkillsCache.skills;
@@ -394,10 +405,16 @@
       .filter((item) => item.name.startsWith(prefix))
       .slice(0, 8);
     hideCodexPlusCommandHints();
+    codexPlusCommandHintsOwner = {
+      editor,
+      sessionId: codexPlusCurrentSessionId(),
+      href: window.location.href,
+    };
     const generation = codexPlusCommandHintsGeneration;
     if (matches.length) renderCodexPlusCommandHints(editor, matches, [], prefix);
     if (!editor.closest("[data-codex-composer-root], [data-codex-composer]")) return;
     void loadCodexPlusSlashSkills().then((skills) => {
+      pruneCodexPlusCommandHints();
       if (generation !== codexPlusCommandHintsGeneration || !editor.isConnected
         || !editor.contains(document.activeElement) || (editor.innerText || "").trim() !== `/${prefix}`) return;
       const query = prefix.toLowerCase();
@@ -478,6 +495,7 @@
     }
     const onKeyDown = (event) => {
       if (event.isComposing) return;
+      pruneCodexPlusCommandHints();
       const editor = codexPlusComposerEditorFrom(event.target);
       if (!editor) return;
       const text = (editor.innerText || "").trim();
