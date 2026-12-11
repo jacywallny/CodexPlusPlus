@@ -5,7 +5,7 @@
  * 宿主事件兜底保证窗口收起到托盘后立刻暂停全部前端轮询、避免后台唤醒主进程。
  */
 import { isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 export const WINDOW_VISIBILITY_EVENT = "codex-plus-window-visibility";
 
@@ -46,7 +46,7 @@ function ensureWired() {
   }
   try {
     if (isTauri()) {
-      void listen<boolean>(WINDOW_VISIBILITY_EVENT, (event) => {
+      void getCurrentWebviewWindow().listen<boolean>(WINDOW_VISIBILITY_EVENT, (event) => {
         if (typeof event.payload === "boolean") {
           hostVisible = event.payload;
           notifyIfChanged();

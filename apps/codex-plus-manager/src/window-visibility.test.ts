@@ -32,11 +32,13 @@ function harness() {
     },
     require: (name: string) => {
       if (name === "@tauri-apps/api/core") return { isTauri: () => true };
-      if (name === "@tauri-apps/api/event") return {
-        listen: (eventName: string, cb: (event: { payload: unknown }) => void) => {
-          eventListeners.set(eventName, cb);
-          return Promise.resolve(() => eventListeners.delete(eventName));
-        },
+      if (name === "@tauri-apps/api/webviewWindow") return {
+        getCurrentWebviewWindow: () => ({
+          listen: (eventName: string, cb: (event: { payload: unknown }) => void) => {
+            eventListeners.set(eventName, cb);
+            return Promise.resolve(() => eventListeners.delete(eventName));
+          },
+        }),
       };
       assert.fail(name);
     },
@@ -88,6 +90,8 @@ test("Rust 宿主在隐藏与显示主窗口和托盘面板时同步底层 WebVi
   assert.match(libRs, /WINDOW_VISIBILITY_EVENT: &str = "codex-plus-window-visibility"/);
   assert.match(libRs, /webview\.hide\(\)/);
   assert.match(libRs, /webview\.show\(\)/);
+  assert.match(libRs, /window\.emit_to\(\s*tauri::EventTarget::webview_window\(window\.label\(\)\),\s*WINDOW_VISIBILITY_EVENT/);
+  assert.match(source, /getCurrentWebviewWindow\)\(\)\.listen/);
   assert.match(libRs, /sync_webview_visibility\(&close_event_window, false\)/);
   assert.match(libRs, /sync_webview_visibility\(&window, true\)/);
   assert.match(trayRs, /sync_webview_visibility\(window, false\)/);
