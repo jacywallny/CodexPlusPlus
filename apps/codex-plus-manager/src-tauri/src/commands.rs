@@ -13237,15 +13237,14 @@ base_url = "https://example.invalid/v1"
         assert!(!config.contains(r#"base_url = "https://source.example/v1""#));
     }
 
-    /// #3115：重启时的同步也要遵守「切换时保留」——live 里改过的 MCP 条目（路径、超时、env）
-    /// 不被供应商快照里的旧条目顶掉；不开时仍按快照写，默认行为不变。
+    /// 重启同步始终保护当前全局 MCP。普通通知设置仍由「切换时保留」控制。
     #[test]
-    fn active_relay_sync_honors_preserve_nonprovider_setting() {
+    fn active_relay_sync_preserves_global_mcp_and_honors_other_settings() {
         for preserve in [true, false] {
             let temp = tempfile::tempdir().unwrap();
             std::fs::write(
                 temp.path().join("config.toml"),
-                "model = \"gpt-5\"\n\n[mcp_servers.my_tool]\ncommand = \"/new/my-tool\"\ntool_timeout_sec = 120\n\n[mcp_servers.my_tool.env]\nMY_TOKEN = \"live-token\"\n",
+                "model = \"gpt-5\"\nnotify = [\"custom-notify\"]\n\n[mcp_servers.my_tool]\ncommand = \"/new/my-tool\"\ntool_timeout_sec = 120\n\n[mcp_servers.my_tool.env]\nMY_TOKEN = \"live-token\"\n",
             )
             .unwrap();
             let settings = BackendSettings {
@@ -13267,12 +13266,10 @@ base_url = "https://example.invalid/v1"
 
             let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
             assert!(config.contains("https://relay.example/v1"), "{config}");
-            // 开：live 的新路径、超时、env 胜出；关：快照里的旧条目胜出（与切换路径一致）。
-            assert_eq!(config.contains("/new/my-tool"), preserve, "preserve={preserve}：{config}");
-            assert_eq!(config.contains("/old/my-tool"), !preserve, "preserve={preserve}：{config}");
-            if preserve {
-                assert!(config.contains("tool_timeout_sec = 120") && config.contains("live-token"), "{config}");
-            }
+            assert!(config.contains("/new/my-tool"), "preserve={preserve}：{config}");
+            assert!(!config.contains("/old/my-tool"), "preserve={preserve}：{config}");
+            assert!(config.contains("tool_timeout_sec = 120") && config.contains("live-token"), "{config}");
+            assert_eq!(config.contains("custom-notify"), preserve, "preserve={preserve}：{config}");
         }
     }
 
