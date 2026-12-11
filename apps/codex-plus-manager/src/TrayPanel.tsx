@@ -38,6 +38,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { t, tf } from "./i18n";
+import { startVisiblePolling } from "./window-visibility";
 import { useEscapeLayer } from "./use-escape-layer";
 import { ModelList, Floating, ownCurrent } from "./GatewayAgents";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
@@ -250,10 +251,7 @@ export function TrayPanel() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadTab(tab);
-    }, REFRESH_MS[tab]);
-    return () => window.clearInterval(timer);
+    return startVisiblePolling(() => loadTab(tab), REFRESH_MS[tab], false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 

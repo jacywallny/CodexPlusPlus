@@ -11,6 +11,7 @@ import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountNa
 import { AgentIcon } from "./gateway-ui";
 import { clockTime, flowAgent, flowElapsed, flowStatus, returningLinks, type FlowEntry } from "./request-flow-model";
 import "./RequestFlow.css";
+import { startVisiblePolling } from "./window-visibility";
 
 /**
  * 按间隔轮询 `load_request_flow`，窗口不可见时不读。
@@ -22,25 +23,16 @@ export function useRequestFlow(intervalMs: number, limit = 30): { entries: FlowE
 
   useEffect(() => {
     let cancelled = false;
-    let timer: number | undefined;
     const tick = async () => {
-      if (document.visibilityState === "visible") {
-        try {
-          const result = await invoke<{ entries?: FlowEntry[] }>("load_request_flow", { limit });
-          if (cancelled) return;
-          const next = result.entries ?? [];
-          setEntries(next);
-          setLoaded(true);
-        } catch {
-          // 读不到时保持上一轮的列表。
-        }
-      }
-      if (!cancelled) timer = window.setTimeout(() => void tick(), intervalMs);
+      const result = await invoke<{ entries?: FlowEntry[] }>("load_request_flow", { limit });
+      if (cancelled) return;
+      setEntries(result.entries ?? []);
+      setLoaded(true);
     };
-    void tick();
+    const stop = startVisiblePolling(tick, intervalMs);
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      stop();
     };
   }, [intervalMs, limit]);
 

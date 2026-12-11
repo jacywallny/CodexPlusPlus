@@ -2,6 +2,7 @@
 import { createContext, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { rememberAgentNames, type GatewayPayload, type GatewayResult } from "./gateway-model";
+import { startVisiblePolling } from "./window-visibility";
 
 const shared: { payload: GatewayPayload | null } = { payload: null };
 const listeners = new Set<(payload: GatewayPayload) => void>();
@@ -50,11 +51,10 @@ export function useGatewayPayload(intervalMs: number): GatewayPayload | null {
         })
         .catch(() => undefined);
     };
-    void load();
-    const timer = window.setInterval(load, intervalMs);
+    const stop = startVisiblePolling(load, intervalMs);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [intervalMs]);
   return payload;

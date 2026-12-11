@@ -149,6 +149,7 @@ import { AppDialogHost, appAlert, appConfirm, appPrompt } from "./app-dialog";
 import { GatewayPage, type GatewayTab } from "./GatewayPage";
 import { AgentGlyph, HubOverview, useGatewayPayload, useTodayUsage } from "./HubOverview";
 import { publishGatewayPayload } from "./gateway-store";
+import { startVisiblePolling } from "./window-visibility";
 import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "./log-view-model";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { paletteShortcut } from "./command-palette-model";
@@ -4574,11 +4575,10 @@ export function App() {
     if (route !== "sessions") return;
     let disposed = false;
     const refresh = () => void refreshSessionIndexRepairReport(() => !disposed);
-    refresh();
-    const timer = window.setInterval(refresh, 15_000);
+    const stop = startVisiblePolling(refresh, 15_000);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [route]);
 
@@ -4589,11 +4589,10 @@ export function App() {
       if (disposed) return;
       void refreshMultiLaunchInstances(true);
     };
-    refresh();
-    const timer = window.setInterval(refresh, 3_000);
+    const stop = startVisiblePolling(refresh, 3_000);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [route]);
 
@@ -4608,11 +4607,11 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      void refreshPendingProviderImport(true);
-      void refreshPendingDreamSkinCommunity();
-    }, 1200);
-    return () => window.clearInterval(timer);
+    return startVisiblePolling(
+      () => Promise.all([refreshPendingProviderImport(true), refreshPendingDreamSkinCommunity()]),
+      1200,
+      false,
+    );
   }, []);
 
   useEffect(() => {
@@ -4648,8 +4647,7 @@ export function App() {
 
   useEffect(() => {
     if (route !== "weixin") return;
-    const timer = window.setInterval(() => void refreshWeixinStatus(true), 2_000);
-    return () => window.clearInterval(timer);
+    return startVisiblePolling(() => refreshWeixinStatus(true), 2_000, false);
   }, [route]);
 
   useEffect(() => watchSystemTheme(setSystemDark), []);
@@ -5055,17 +5053,16 @@ export function App() {
   // 窗口可见时每 5 秒只查一次进程是否还在，和当前显示不一致再完整刷新概览。
   useEffect(() => {
     let disposed = false;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      void invoke<boolean | null>("codex_app_running")
+    const stop = startVisiblePolling(() =>
+      invoke<boolean | null>("codex_app_running")
         .then((running) => {
           if (!disposed && typeof running === "boolean" && running !== codexAppRunning) void refreshOverview(true);
         })
-        .catch(() => undefined);
-    }, codexRunningPollMs);
+        .catch(() => undefined),
+    codexRunningPollMs, false);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [codexAppRunning]);
   /**
@@ -7406,10 +7403,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void load(true);
-    }, 1000);
-    return () => window.clearInterval(timer);
+    return startVisiblePolling(() => load(true), 1000, false);
   }, [autoRefresh]);
 
   const clearLogs = async () => {

@@ -27,6 +27,7 @@ import { useAgentFocus } from "./agent-focus-store";
 import { ProviderAdder } from "./GatewayProviders";
 import "./HubOverview.css";
 import { CxCard, CxEmpty, CxSection, CxStats } from "./cx-layout";
+import { startVisiblePolling } from "./window-visibility";
 
 const LIVE_REFRESH_MS = 3000;
 /** 拓扑图光点和「最近请求」跟着真实请求走，读得勤一些（只读日志末尾，开销很小）。 */
@@ -49,11 +50,10 @@ export function useTodayUsage(): UsageSummary | null {
           if (!cancelled && result.status === "ok" && result.totals) setSummary(result as UsageSummary);
         })
         .catch(() => undefined);
-    void load();
-    const timer = window.setInterval(load, USAGE_REFRESH_MS);
+    const stop = startVisiblePolling(load, USAGE_REFRESH_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, []);
   return summary;

@@ -103,8 +103,13 @@ pub fn handle_tray_event<R: Runtime>(app: &AppHandle<R>, event: &TrayIconEvent) 
 
 pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.hide();
+        hide_window(&window);
     }
+}
+
+fn hide_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    let _ = window.hide();
+    crate::sync_webview_visibility(window, false);
 }
 
 /// 面板因失去焦点收起的时刻。Windows 上按下托盘图标先让面板失焦收起，松开时的点击事件再来切换，
@@ -121,7 +126,7 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, anchor: PhysicalPosition<f64>) {
         },
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
+        hide_window(&window);
         return;
     }
     let just_hidden = HIDDEN_BY_BLUR_AT
@@ -134,6 +139,7 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, anchor: PhysicalPosition<f64>) {
     }
     place(&window, anchor);
     let _ = window.show();
+    crate::sync_webview_visibility(&window, true);
     round_corners(app, &window);
     let _ = window.set_focus();
 }
@@ -184,7 +190,7 @@ fn create<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWindow<R>> {
             {
                 *at = Some(std::time::Instant::now());
             }
-            let _ = handle.hide();
+            hide_window(&handle);
         }
     });
     Some(window)

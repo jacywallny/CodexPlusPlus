@@ -1123,6 +1123,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             // 同步框架状态，否则后续 hide() 会被当作重复操作而跳过。
             #[cfg(windows)]
             let _ = focus_event_window.show();
+            sync_webview_visibility(&focus_event_window, true);
             let _ = focus_event_window.emit(MANAGER_NAVIGATION_EVENT, ());
         }
         WindowEvent::Destroyed => {
@@ -1141,6 +1142,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             #[cfg(windows)]
             let _ = close_event_window.show();
             let _ = close_event_window.hide();
+            sync_webview_visibility(&close_event_window, false);
             set_manager_activation_policy(&close_event_app, false);
             // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
             lightweight::schedule_release(&close_event_app);
@@ -1161,8 +1163,28 @@ fn manager_hide_to_tray<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) {
     let app_handle = window.app_handle();
     lightweight::remember_geometry(&window);
     let _ = window.hide();
+    sync_webview_visibility(&window, false);
     set_manager_activation_policy(&app_handle, false);
     lightweight::schedule_release(app_handle);
+}
+
+const WINDOW_VISIBILITY_EVENT: &str = "codex-plus-window-visibility";
+
+pub(crate) fn sync_webview_visibility<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    visible: bool,
+) {
+    // Windows 上隐藏外层窗口并不会更新 WebView2 控制器的可见性（#3623）。
+    #[cfg(windows)]
+    {
+        let webview: &tauri::Webview<R> = window.as_ref();
+        if visible {
+            let _ = webview.show();
+        } else {
+            let _ = webview.hide();
+        }
+    }
+    let _ = window.emit(WINDOW_VISIBILITY_EVENT, visible);
 }
 
 #[tauri::command]
@@ -1209,6 +1231,7 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     set_manager_activation_policy(app_handle, true);
     let _ = window.unminimize();
     let _ = window.show();
+    sync_webview_visibility(&window, true);
     if created && lightweight::was_maximized() {
         let _ = window.maximize();
     }
