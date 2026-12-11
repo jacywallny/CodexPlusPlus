@@ -156,3 +156,22 @@ fn switching_aborts_before_writing_corrupt_global_config() {
     assert_eq!(fs::read(path).unwrap(), invalid);
     assert!(!temp.path().join("auth.json").exists());
 }
+
+#[test]
+fn generated_provider_config_keeps_project_discovery_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(&config, r#"project_root_markers = [".test-project"]
+[projects."/test"]
+trust_level = "untrusted"
+[mcp_servers.global]
+command = "fixture"
+"#).unwrap();
+    codex_plus_core::relay_config::apply_pure_api_config_to_home(
+        temp.path(), "https://fixture.invalid/v1", "fixture-only",
+    ).unwrap();
+    let config: toml::Value = fs::read_to_string(config).unwrap().parse().unwrap();
+    assert_eq!(config["project_root_markers"][0].as_str(), Some(".test-project"));
+    assert_eq!(config["projects"]["/test"]["trust_level"].as_str(), Some("untrusted"));
+    assert_eq!(config["mcp_servers"]["global"]["command"].as_str(), Some("fixture"));
+}

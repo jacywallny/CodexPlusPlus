@@ -186,7 +186,12 @@ fn project_root(cwd: &Path, layers: &[Value]) -> Option<PathBuf> {
         marker.is_relative() && marker.components().all(|part| matches!(part, std::path::Component::Normal(_)))
             && directory.join(marker).exists()
     })).map(Path::to_path_buf).or_else(|| {
-        layers.iter().any(|layer| layer["name"]["type"] == "project").then(|| cwd.to_owned())
+        layers.iter().rev().filter_map(|layer| {
+            (layer["name"]["type"] == "project").then(|| {
+                let directory = Path::new(layer["name"]["dotCodexFolder"].as_str()?);
+                directory.parent().filter(|candidate| cwd.starts_with(candidate)).map(Path::to_path_buf)
+            }).flatten()
+        }).next()
     })
 }
 

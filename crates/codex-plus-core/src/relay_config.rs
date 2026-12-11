@@ -769,6 +769,7 @@ pub fn apply_relay_config_to_home_with_session_provider(
     proxy_port: u16,
     session_provider: RelaySessionProvider,
 ) -> anyhow::Result<RelayApplyResult> {
+    validate_live_config_for_profile_apply(home)?;
     let base_url = base_url.trim();
     if base_url.is_empty() {
         anyhow::bail!("中转 Base URL 不能为空");
@@ -791,6 +792,7 @@ pub fn apply_relay_config_to_home_with_session_provider(
     // 保留 live auth.json 里已有的其它凭据（尤其是官方 OAuth `tokens`）：
     // 整体覆盖成只含代理 Key 的 JSON 会清掉登录态，重启后 Codex 退回登录页
     // （issue #1604 / PR #1813 的数据完整性风险）。
+    let updated = preserve_unmanaged_live_context_entries(home, &updated, "")?;
     let auth_contents = auth_contents_with_proxy_key(home, "", bearer_token, None)?;
     let backup_path =
         write_codex_live_atomic(home, Some(&updated), Some(auth_contents.as_bytes()))?;
@@ -1084,6 +1086,7 @@ pub fn apply_relay_profile_with_preservation(
     if !preserve_nonprovider {
         return apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, profile, common, proxy_port);
     }
+    validate_live_config_for_profile_apply(home)?;
     let mut effective = profile.clone();
     // The inner writer filters template MCPs. Apply the public MCP layer
     // there, after preserving other live settings on this snapshot.
@@ -1412,6 +1415,7 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
     proxy_port: u16,
     session_provider: RelaySessionProvider,
 ) -> anyhow::Result<RelayApplyResult> {
+    validate_live_config_for_profile_apply(home)?;
     let base_url = base_url.trim();
     if base_url.is_empty() {
         anyhow::bail!("中转 Base URL 不能为空");
@@ -1431,6 +1435,7 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
         false,
         session_provider,
     )?;
+    let updated = preserve_unmanaged_live_context_entries(home, &updated, "")?;
     let auth_contents = serde_json::to_string_pretty(&json!({
         "OPENAI_API_KEY": bearer_token
     }))?;
