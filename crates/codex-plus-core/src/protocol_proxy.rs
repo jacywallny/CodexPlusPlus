@@ -4889,7 +4889,14 @@ async fn open_responses_proxy_request_once(
         }
         let header_timeout = crate::gateway::http_wait::HTTP_ATTEMPT
             .try_with(|attempt| attempt.deadline().map(|end| end.saturating_duration_since(tokio::time::Instant::now())))
-            .unwrap_or_else(|_| responses_request_header_timeout(is_stream, is_compaction_request, via_gateway));
+            .unwrap_or_else(|_| {
+                resolve_responses_request_header_timeout(
+                    settings.upstream_stream_header_timeout_secs,
+                    is_stream,
+                    is_compaction_request,
+                    via_gateway,
+                )
+            });
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.upstream_request",
             json!({
@@ -6782,19 +6789,6 @@ fn response_header_timeout(is_stream: bool) -> Option<Duration> {
     model_response_header_timeout(is_stream)
 }
 
-/// Responses 代理一次上游请求等响应头的上限：
-/// - 配置 `0` 时关闭响应头超时（返回 `None`）；
-/// - 自定义正数时覆盖流式与非流式模型请求，压缩/网关跳至少保持 [`UPSTREAM_SLOW_HEADER_TIMEOUT`]；
-/// - 未配置时沿用内置默认（压缩/网关跳/非流式 600s，流式 120s）。
-fn responses_request_header_timeout(
-    is_stream: bool,
-    compaction: bool,
-    via_gateway: bool,
-) -> Option<Duration> {
-    let configured = configured_model_header_timeout();
-    resolve_responses_request_header_timeout(configured, is_stream, compaction, via_gateway)
-}
-
 fn image_header_timeout() -> Option<Duration> {
     let configured = configured_model_header_timeout();
     resolve_image_header_timeout(configured)
@@ -6846,10 +6840,11 @@ pub async fn open_chat_completions_proxy_request(
         attach_upstream_json_body(request, &request_json, compress, &relay.name, &endpoint)
     };
     let (request, compressed) = build(relay.compresses_zstd_request_body());
-    let mut upstream = send_upstream_request_for_responses(request, is_stream).await?;
+    let timeout = resolve_response_header_timeout(settings.upstream_stream_header_timeout_secs, is_stream);
+    let mut upstream = send_upstream_request_with_header_timeout(request, timeout).await?;
     if compressed && upstream.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
         drop(upstream);
-        upstream = send_upstream_request_for_responses(build(false).0, is_stream).await?;
+        upstream = send_upstream_request_with_header_timeout(build(false).0, timeout).await?;
     }
     let status_code = upstream.status().as_u16();
     let content_type = upstream

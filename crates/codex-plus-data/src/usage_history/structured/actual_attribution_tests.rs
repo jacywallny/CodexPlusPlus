@@ -861,6 +861,7 @@ mod actual_attribution {
             fixture._root.path().join("gateway.json"),
             json!({"providers":[
                 {"source":"codex:old-id", "relay":gateway},
+                {"linkedCodexRelay":"old-id", "relay":relay("reference", "https://reference.example/v1")},
                 {"relay":relay("only-gateway", "https://two.example/v1")}
             ]})
             .to_string(),

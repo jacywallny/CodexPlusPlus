@@ -6738,6 +6738,25 @@ experimental_bearer_token = "sk-existing""#
     }
 
     #[test]
+    fn zstd_opt_in_enables_local_processing_only_for_api_upstreams() {
+        let mut profile = RelayProfile {
+            relay_mode: RelayMode::PureApi,
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&profile).unwrap();
+        assert!(saved.get("zstdRequestCompression").is_none());
+        assert!(saved.get("compactionModel").is_none());
+        assert!(!profile.compresses_zstd_request_body());
+        profile.zstd_request_compression = true;
+        assert!(profile.compresses_zstd_request_body());
+        assert!(profile.requires_local_request_processing());
+        for mode in [RelayMode::Official, RelayMode::Aggregate] {
+            profile.relay_mode = mode;
+            assert!(!profile.compresses_zstd_request_body());
+        }
+    }
+
+    #[test]
     fn image_compress_routes_through_protocol_proxy_only_when_enabled() {
         let mut profile: RelayProfile = serde_json::from_str(
             r#"{"id":"image-relay","name":"Image Relay","relayMode":"pureApi","baseUrl":"https://example.test/v1"}"#,

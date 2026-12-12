@@ -4609,6 +4609,32 @@ fn reasoning_levels_are_edited_per_model_and_survive_provider_edits() {
     );
 }
 
+#[test]
+fn gateway_provider_preserves_and_resets_zstd_and_compaction_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let mut input = ProviderInput {
+        protocol: RelayProtocol::Responses,
+        zstd_request_compression: Some(true),
+        compaction_model: Some(" deepseek-v4-flash ".to_string()),
+        ..deepseek_input()
+    };
+    let (_, id) = create_provider(&store, &input, "", None).unwrap();
+    let read = || store.load().unwrap().provider(&id).unwrap().relay.clone();
+    assert!(read().compresses_zstd_request_body());
+    assert_eq!(read().compaction_model, "deepseek-v4-flash");
+    input.zstd_request_compression = None;
+    input.compaction_model = None;
+    update_provider(&store, &id, &input).unwrap();
+    assert!(read().compresses_zstd_request_body());
+    assert_eq!(read().compaction_model, "deepseek-v4-flash");
+    input.zstd_request_compression = Some(false);
+    input.compaction_model = Some(String::new());
+    update_provider(&store, &id, &input).unwrap();
+    assert!(!read().compresses_zstd_request_body());
+    assert!(read().compaction_model.is_empty());
+}
+
 /// #228：网关供应商的「移除托管生图工具」随新建写入，编辑时不传沿用原值，传了才改。
 #[test]
 fn gateway_provider_keeps_strip_image_generation_tool_across_edits() {

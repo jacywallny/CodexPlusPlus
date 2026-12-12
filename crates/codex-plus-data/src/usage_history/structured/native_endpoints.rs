@@ -75,7 +75,8 @@ pub(super) fn profiles(
             gateway
                 .providers
                 .into_iter()
-                .filter(|provider| provider.linked_codex_relay.is_none())
+                // 个人版的 GatewayProvider 通过 extra 保存新版网关的引用字段。
+                .filter(|provider| provider.extra.get("linkedCodexRelay").is_none_or(Value::is_null))
                 .map(|provider| provider.relay),
         );
     }

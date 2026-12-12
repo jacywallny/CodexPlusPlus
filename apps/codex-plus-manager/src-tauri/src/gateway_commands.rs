@@ -2120,7 +2120,7 @@ async fn prefetch_changed_quotas(before: &GatewaySettings) {
     }
 }
 
-/// 手动刷新一个账号的额度。
+/// 只读本地额度采样、请求日志和已有价目表。
 #[tauri::command]
 pub async fn load_gateway_quota_value(
     id: String,
@@ -2139,6 +2139,7 @@ pub async fn load_gateway_quota_value(
     }
 }
 
+/// 手动刷新一个账号的额度。
 #[tauri::command]
 pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPayload>> {
     let relay = GatewayStore::default()
