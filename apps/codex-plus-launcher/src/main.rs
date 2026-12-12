@@ -1661,12 +1661,14 @@ impl BridgeDataService for LauncherDataService {
         session.require_local_delete()?;
         let db_paths = self.candidate_db_paths();
         let backup_store = codex_plus_data::BackupStore::new(self.backup_dir.clone());
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
+            // 数据层入口持有共享生命周期锁，覆盖备份、删除以及索引回退。
             codex_plus_data::delete_local_from_paths(
                 db_paths,
                 backup_store,
                 &session,
-                Some(&codex_plus_core::codex_sqlite::default_codex_home_dir()),
+                Some(&home),
             )
         })
         .await
@@ -1675,6 +1677,7 @@ impl BridgeDataService for LauncherDataService {
 
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult> {
         let adapter = self.storage_adapter();
+        // 同一个数据层入口持锁并在写入前登记所有备份的恢复保护。
         tokio::task::spawn_blocking(move || adapter.undo(&undo_token))
             .await
             .map_err(|error| anyhow::anyhow!("undo task failed: {error}"))
@@ -1720,6 +1723,25 @@ impl BridgeDataService for LauncherDataService {
         })
         .await
         .unwrap_or_else(|_| json!({"status":"failed","code":"archive-task-failed"})))
+    }
+
+    async fn usage_executions(&self, query: Value) -> anyhow::Result<Value> {
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        tokio::task::spawn_blocking(move || {
+            codex_plus_data::usage_history::query_executions(&home, &query)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("usage executions task failed: {error}"))
+    }
+
+    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
+        tokio::task::spawn_blocking(|| {
+            codex_plus_data::usage_history::storage_info(
+                &codex_plus_core::codex_sqlite::default_codex_home_dir(),
+                &codex_plus_core::paths::default_settings_path(),
+            )
+        })
+        .await?
     }
 
     async fn clear_usage_history(&self) {
@@ -2086,6 +2108,7 @@ async fn try_inject_with_context(
         script,
         codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string(),
     ];
+    let ctx = ctx.with_helper_port(helper_port);
     codex_plus_core::bridge::install_bridge(
         websocket_url,
         codex_plus_core::bridge::BRIDGE_BINDING_NAME,

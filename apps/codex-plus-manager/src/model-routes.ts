@@ -19,6 +19,7 @@ export type RelayModelRouteProfile = {
   stripImageGenerationTool?: boolean;
   stripResponsesImageDetail?: boolean;
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
   pureApiImageGeneration?: boolean;
   autoReviewModel?: string;
   modelMetadata?: string;
@@ -162,6 +163,7 @@ export function profileRequiresLocalProxy(profile: RelayModelRouteProfile): bool
     || stripImageGenerationToolEnabled(profile)
     || stripResponsesImageDetailEnabled(profile)
     || imageCompressEnabled(profile)
+    || profile.zstdRequestCompression === true
     || pureApiImageGenerationEnabled(profile)
     || Boolean(profile.autoReviewModel?.trim())
     || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));

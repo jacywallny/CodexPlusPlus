@@ -2966,6 +2966,19 @@ body.gw-sorting * {
   content: "";
 }
 
+.shell .gw-quota-estimate {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
+.shell .gw-quota-estimate span {
+  margin-inline-start: 8px;
+  color: var(--gw-mute);
+  white-space: nowrap;
+}
+
 .shell .gw-quota-windows {
   display: inline-flex;
   flex-wrap: wrap;

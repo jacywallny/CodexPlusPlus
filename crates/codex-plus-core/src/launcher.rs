@@ -1784,6 +1784,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                 .args(&command[1..])
                 // `open` 会把自身环境带给新启动的应用：回环地址不走系统代理（issue #3131）。
                 .envs(crate::proxy::codex_launch_no_proxy_env())
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1803,6 +1804,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         let mut child_command = Command::new(executable);
         child_command
             .args(&command[1..])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Some(user_data_dir) = multi_instance_user_data_dir_from_args(&launch_extra_args) {
@@ -3616,6 +3618,7 @@ async fn forward_protocol_proxy_request(
                 matches!(&opener, ProxyOpener::Gateway(crate::tools::ToolId::Codex)),
                 Some(live_request_id.as_str()),
                 &mut final_usage,
+                &mut request_log.entry.usage,
                 _key_slot.as_ref(),
                 &mut continuation_attempted,
             )
@@ -5779,7 +5782,7 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     Option<u64>,
 )> {
     forward_protocol_proxy_stream_for_client_with_live_request(
-        stream, prefix, response, wire_api, request, thread_id, foreign_client, false, None, &mut None, None, &mut false,
+        stream, prefix, response, wire_api, request, thread_id, foreign_client, false, None, &mut None, &mut None, None, &mut false,
     )
     .await
 }
@@ -5796,6 +5799,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     stop_codex_replay: bool,
     live_request_id: Option<&str>,
     final_response_usage: &mut Option<crate::request_log::FinalResponseUsage>,
+    observed_usage: &mut Option<crate::request_log::RequestUsage>,
     key_slot: Option<&crate::gateway::key_pool::KeySlot>,
     continuation_attempted: &mut bool,
 ) -> anyhow::Result<(
@@ -5846,6 +5850,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         // 代理预读过的开头必须先原样补写，否则 Codex 会丢掉 response.created 等事件。
         if !prefix.is_empty() {
             let out = transformer.push_bytes(prefix);
+            if let Some(usage) = transformer.observed_usage() {
+                *observed_usage = Some(usage);
+            }
             observe(prefix, &transformer, &mut health);
             stream.send(&out).await?;
             if transformer.has_failed() {
@@ -5888,6 +5895,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             match chunk {
                 Ok(bytes) => {
                     let out = transformer.push_bytes(&bytes);
+                    if let Some(usage) = transformer.observed_usage() {
+                        *observed_usage = Some(usage);
+                    }
                     observe(&bytes, &transformer, &mut health);
                     stream.send(&out).await?;
                     // 超限等终态失败要立即结束流，不能等上游 EOF；
@@ -5934,6 +5944,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             };
             if let Ok(events) = recovered {
                 let out = transformer.push_bytes(&events);
+                if let Some(usage) = transformer.observed_usage() {
+                    *observed_usage = Some(usage);
+                }
                 stream.send(&out).await?;
                 return Ok((None, None, None, first_output_at_ms));
             }
@@ -5943,6 +5956,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             return Ok((Some("自动续写未完成".to_owned()), None, None, first_output_at_ms));
         }
         let pending = transformer.flush_pending();
+        if let Some(usage) = transformer.observed_usage() {
+            *observed_usage = Some(usage);
+        }
         if !pending.is_empty() {
             stream.send(&pending).await?;
         }
@@ -5973,6 +5989,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         &bytes, &mut first_output_at_ms, live_request_id,
                     );
                     let converted = converter.push_bytes(&bytes);
+                    if let Some(usage) = converter.request_usage() {
+                        *observed_usage = Some(usage);
+                    }
                     if !converted.is_empty() {
                         stream.send(&converted).await?;
                     }
@@ -6028,6 +6047,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                     &bytes, &mut first_output_at_ms, live_request_id,
                 );
                 let converted = converter.push_bytes(&bytes);
+                if let Some(usage) = converter.request_usage() {
+                    *observed_usage = Some(usage);
+                }
                 stream.send(&converted).await?;
                 if converter.has_failed() {
                     return Ok((
@@ -7882,7 +7904,8 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
     let ctx = crate::routes::BridgeContext::core(Arc::new(crate::routes::CoreRuntimeService::new(
         debug_port,
         StatusStore::default(),
-    )));
+    )))
+    .with_helper_port(helper_port);
     crate::bridge::install_bridge(
         websocket_url,
         crate::bridge::BRIDGE_BINDING_NAME,
@@ -10780,7 +10803,7 @@ mod proxy_stream_tests {
         let forwarded = tokio::spawn(async move {
             let (result, usage, _detail, first_output_at_ms) =
                 super::forward_protocol_proxy_stream_for_client_with_live_request(
-                    &mut writer, &prefix, response, wire, None, None, false, stop_codex_replay, None, &mut None, None, &mut false,
+                    &mut writer, &prefix, response, wire, None, None, false, stop_codex_replay, None, &mut None, &mut None, None, &mut false,
                 ).await.unwrap();
             writer.shutdown().await.unwrap();
             (result, first_output_at_ms, usage)
@@ -10914,8 +10937,9 @@ mod proxy_stream_tests {
             let mut sink = NotifyingSink(Some(sent));
             let mut final_usage = None;
             let mut recovered = false;
+            let mut observed_usage = None;
             let forward = super::forward_protocol_proxy_stream_for_client_with_live_request(
-                &mut sink, &[], response, wire, None, None, false, false, Some(&log.entry.id), &mut final_usage, None, &mut recovered,
+                &mut sink, &[], response, wire, None, None, false, false, Some(&log.entry.id), &mut final_usage, &mut observed_usage, None, &mut recovered,
             );
             tokio::pin!(forward);
             send_body.send(()).unwrap();

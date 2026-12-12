@@ -1,7 +1,7 @@
 /** 页面结构、尺寸参考 cc-switch v7 (MIT), Jason Young / farion1231。
  * https://github.com/farion1231/cc-switch — Codex 写入使用本仓库的原有后端。
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, Copy, Download, Edit3, ExternalLink, Folder, Globe2, History, MoreHorizontal, Plus, RefreshCw, Search, Server, Trash2, X } from "lucide-react";
@@ -22,6 +22,11 @@ type Result = { status: string; message: string };
 type Notify = (title: string, message: string, status?: "ok" | "failed" | "pending" | "notFound" | "unsupported" | "notApplicable") => Promise<void>;
 type ContextEntry = { kind: "mcp" | "skill" | "plugin"; id: string; title: string; tomlBody: string; enabled: boolean };
 const succeeded = (result: Result) => result.status === "ok";
+
+export function PageButton({ children, primary, danger, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { primary?: boolean; danger?: boolean }) {
+  const base = className ?? (primary ? "cx-primary" : "cx-secondary");
+  return <button type="button" className={danger ? `${base} mg-danger-button` : base} {...props}>{children}</button>;
+}
 
 export function Action({ children, onClick, disabled, primary = false, title }: { children: ReactNode; onClick: () => void; disabled?: boolean; primary?: boolean; title?: string }) {
   return <button type="button" className={`mg-button ${primary ? "mg-primary" : ""}`} onClick={onClick} disabled={disabled} title={title}>{children}</button>;
@@ -86,9 +91,10 @@ export function Menu({ label = t("更多操作"), children }: { label?: string; 
 export function MenuItem({ children, onClick, disabled, danger, checked, title }: { children: ReactNode; onClick: () => void; disabled?: boolean; danger?: boolean; checked?: boolean; title?: string }) {
   return <button type="button" role={checked === undefined ? "menuitem" : "menuitemradio"} aria-checked={checked} className={danger ? "mg-danger" : ""} disabled={disabled} onClick={onClick} title={title}>{children}</button>;
 }
-export function ManagementDrawer({ title, onClose, children, footer, wide = false, dismissOnBackdrop = true }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; dismissOnBackdrop?: boolean }) {
+export function ManagementDrawer({ title, onClose, children, footer, wide = false, dismissOnBackdrop = true, closeDisabled = false }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; dismissOnBackdrop?: boolean; closeDisabled?: boolean }) {
   const ref = useRef<HTMLElement>(null);
   const closeRef = useRef(onClose); closeRef.current = onClose;
+  const closeDisabledRef = useRef(closeDisabled); closeDisabledRef.current = closeDisabled;
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const root = ref.current;
@@ -97,7 +103,7 @@ export function ManagementDrawer({ title, onClose, children, footer, wide = fals
       // 多层抽屉只让最上层处理 Escape/Tab，保留下层页面的状态。
       const layers = document.querySelectorAll(".mg-drawer-backdrop");
       if (e.defaultPrevented || layers.item(layers.length - 1) !== root?.parentElement) return;
-      if (e.key === "Escape") { e.preventDefault(); closeRef.current(); }
+      if (e.key === "Escape") { e.preventDefault(); if (!closeDisabledRef.current) closeRef.current(); }
       if (e.key !== "Tab" || !root) return;
       const nodes = [...root.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]')];
       const first = nodes[0]; const last = nodes.at(-1);
@@ -107,7 +113,7 @@ export function ManagementDrawer({ title, onClose, children, footer, wide = fals
     document.addEventListener("keydown", keyboard);
     return () => { document.removeEventListener("keydown", keyboard); previous?.focus({ preventScroll: true }); };
   }, []);
-  return <div className="mg-drawer-backdrop" onMouseDown={(e) => { if (dismissOnBackdrop && e.target === e.currentTarget) onClose(); }}><section className={"mg-drawer" + (wide ? " mg-drawer-wide" : "")} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconAction label={t("关闭窗口")} onClick={onClose}><X size={18} /></IconAction></header><div className="mg-drawer-body">{children}</div>{footer && <footer>{footer}</footer>}</section></div>;
+  return <div className="mg-drawer-backdrop" onMouseDown={(e) => { if (!closeDisabled && dismissOnBackdrop && e.target === e.currentTarget) onClose(); }}><section className={"mg-drawer" + (wide ? " mg-drawer-wide" : "")} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconAction label={t("关闭窗口")} onClick={onClose} disabled={closeDisabled}><X size={18} /></IconAction></header><div className="mg-drawer-body">{children}</div>{footer && <footer>{footer}</footer>}</section></div>;
 }
 function Empty({ title, detail, children }: { title: string; detail?: string; children?: ReactNode }) {
   return <div className="mg-empty"><h2>{title}</h2>{detail && <p>{detail}</p>}<div>{children}</div></div>;

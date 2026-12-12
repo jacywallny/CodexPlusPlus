@@ -530,6 +530,8 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     stripImageGenerationTool: false,
     stripResponsesImageDetail: false,
     imageCompress: false,
+    zstdRequestCompression: false,
+    compactionModel: "",
     disableToolSearch: false,
     multiAgent: "",
     customHeaders: [],
@@ -539,6 +541,11 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerInput({ ...editing, stripImageGenerationTool: true }).stripImageGenerationTool, true);
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], stripResponsesImageDetail: true }).stripResponsesImageDetail, true);
   assert.equal(providerInput({ ...editing, stripResponsesImageDetail: true }).stripResponsesImageDetail, true);
+  const optimized = providerDraftFromEntry({ ...payload().pool[0], zstdRequestCompression: true, compactionModel: " gpt-5-mini " });
+  assert.equal(optimized.compactionModel, "gpt-5-mini");
+  assert.equal(providerInput(optimized).zstdRequestCompression, true);
+  assert.equal(providerInput({ ...optimized, zstdRequestCompression: false }).zstdRequestCompression, false);
+  assert.equal(providerInput({ ...optimized, compactionModel: " self " }).compactionModel, "self");
   const compressed = providerDraftFromEntry({ ...payload().pool[0], imageCompress: true });
   assert.equal(compressed.imageCompress, true);
   assert.equal(providerInput(compressed).imageCompress, true);

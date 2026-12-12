@@ -35,6 +35,11 @@ import {
   providerInput,
   skippedAgents,
   quotaSupported,
+  currentQuotaValue,
+  quotaWindowFresh,
+  quotaWindowLabel,
+  type ProviderQuota,
+  type QuotaValueEstimate,
   subscriptionBlockReason,
   maskAccountText,
   agentName,
@@ -615,6 +620,44 @@ export function ProviderAdder({
   );
 }
 
+/** 只在供应商详情展开且存在有效读数时读取本机估算，不触发额度或价格刷新。 */
+function QuotaEstimates({ id, quota, maxAgeSeconds }: {
+  id: string; quota: ProviderQuota; maxAgeSeconds?: number;
+}) {
+  type Summary = { providerId: string; windows: QuotaValueEstimate[] };
+  const [loaded, setLoaded] = useState<Summary>();
+  const now = Date.now();
+  const fresh = quota.windows.some(window => quotaWindowFresh(quota, window, now, maxAgeSeconds));
+  useEffect(() => {
+    if (!fresh) return;
+    let active = true;
+    invoke<Summary>("load_gateway_quota_value", { id }).then(
+      summary => { if (active) setLoaded(summary); },
+      () => { if (active) setLoaded(undefined); },
+    );
+    return () => { active = false; };
+  }, [id, quota.updatedAtMs, fresh]);
+  if (!fresh || loaded?.providerId !== id || !loaded.windows?.length) return null;
+  const usd = (value: number) => `$${value.toFixed(2)}`;
+  return <>{quota.windows.map((window, index) => {
+    const estimate = currentQuotaValue(quota, window, loaded.windows, now, maxAgeSeconds);
+    if (!estimate) return null;
+    const label = quotaWindowLabel(window);
+    const name = label.args.length ? tf(label.text, label.args) : t(label.text);
+    const confidence = estimate.confidence === "high" ? t("高置信") : estimate.confidence === "low" ? t("样本较少") : t("参考估值");
+    const tip = [
+      tf("区间消耗 {0}% · 本机约 {1}（{2} 笔请求）", [estimate.deltaPercent, usd(estimate.observedCostUsd), estimate.requestCount]),
+      estimate.basis === "cycle" ? t("按本周期累计用量估算") : t("按两次采样之间的用量估算"),
+      estimate.unpricedRequests ? tf("{0} 笔请求缺少参考单价", [estimate.unpricedRequests]) : "",
+      t("跨设备使用或本机记录不完整时，估算可能偏低。"),
+    ].filter(Boolean).join("\n");
+    return <small key={index} className="gw-quota-estimate" title={tip}>
+      {tf("{0} API 等价估算 · 100% 约 {1} · 剩余约 {2}", [name, usd(estimate.equivalentFullUsd), usd(estimate.remainingUsd)])}
+      <span>{confidence}</span>
+    </small>;
+  })}</>;
+}
+
 function PoolRow({
   agentScope,
   entry,
@@ -888,6 +931,7 @@ function PoolRow({
               <span className="gw-detail-label">{t("额度")}</span>
               <div className="gw-detail-value gw-chip-row">
                 {entry.quota ? <QuotaWindows maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} /> : <span className="gw-muted">{entry.account ? t("尚未取得官方用量") : t("尚未取得套餐用量")}</span>}
+                {entry.quota && <QuotaEstimates id={entry.id} quota={entry.quota} maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} />}
               </div>
               <span className="gw-detail-actions">
                 <button

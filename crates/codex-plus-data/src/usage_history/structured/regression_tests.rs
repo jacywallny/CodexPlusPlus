@@ -1,7 +1,396 @@
 use super::*;
 
+#[test]
+fn classification_evidence_matches_previous_boolean_aggregation() {
+    let mut fixture = Fixture::new();
+    fixture.write_segment(
+        "rollout-evidence.jsonl",
+        vec![fixture.context(500, "model-a"), fixture.usage(1_000, 1)],
+    );
+    let original = fixture.snapshot().events.remove(0);
+    let mut variants = Vec::new();
+    for source in [
+        None,
+        Some("upstream-exact-bidirectional"),
+        Some("request-log-exact"),
+        Some("upstream-counter-bidirectional-supplier-only"),
+        Some("session-context-inferred"),
+    ] {
+        for conflict in 0..5 {
+            let mut event = original.clone();
+            event.provider_source = source.map(str::to_owned);
+            event.context_conflicts = ContextConflicts {
+                model: conflict == 1,
+                provider: conflict == 2,
+                role: conflict == 3,
+                turn: conflict == 4,
+            };
+            variants.push(event);
+        }
+    }
+    for first in &variants {
+        for second in &variants {
+            for third in &variants {
+                let events = [first, second, third];
+                let (mut exact, mut request_proof, mut supplier_proof) = (true, false, true);
+                for event in events {
+                    exact &= !event.context_conflicts.any()
+                        && matches!(
+                            event.provider_source.as_deref(),
+                            Some("upstream-exact-bidirectional" | "request-log-exact")
+                        );
+                    request_proof |= event.provider_source.as_deref() == Some("request-log-exact");
+                    supplier_proof &= !event.context_conflicts.any()
+                        && event.provider_source.as_deref()
+                            == Some("upstream-counter-bidirectional-supplier-only");
+                }
+                let mut expected = json!({});
+                if exact {
+                    expected["classificationEvidence"] = json!(if request_proof {
+                        "request-log-exact"
+                    } else {
+                        "upstream-exact-bidirectional"
+                    });
+                }
+                if supplier_proof {
+                    expected["supplierClassificationEvidence"] =
+                        json!("upstream-counter-bidirectional-supplier-only");
+                }
+                let mut actual = json!({});
+                ClassificationEvidence::of(first)
+                    .intersect(ClassificationEvidence::of(second))
+                    .intersect(ClassificationEvidence::of(third))
+                    .write_to(&mut actual);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn scope_members_preserve_alias_descendants_and_root_first_order() {
+    let mut snapshot = Snapshot::default();
+    snapshot.sessions = ["root", "a-child", "z-child", "grandchild", "other"]
+        .map(str::to_owned)
+        .into();
+    snapshot.aliases.insert("alias".into(), "root".into());
+    snapshot.scope_parents = [
+        ("a-child".into(), "root".into()),
+        ("z-child".into(), "root".into()),
+        ("grandchild".into(), "a-child".into()),
+    ]
+    .into();
+    let (session, members) = snapshot.scope_members("alias");
+    assert_eq!(session, "root");
+    assert_eq!(
+        ordered_scope_ids(session, &members),
+        ["root", "a-child", "grandchild", "z-child"]
+    );
+    let query = Query::parse(&json!({}), Local::now().date_naive()).unwrap();
+    let response = snapshot.scoped_usage("alias", &query, None);
+    assert_eq!(response["sessionId"], "root");
+    assert_eq!(
+        response["sessionIds"],
+        json!(["root", "a-child", "grandchild", "z-child"])
+    );
+    let (session, members) = snapshot.scope_members("a-child");
+    assert_eq!(ordered_scope_ids(session, &members), ["a-child", "grandchild"]);
+    let (session, members) = snapshot.scope_members("missing");
+    assert_eq!(session, "missing");
+    assert!(members.is_empty());
+    assert_eq!(
+        snapshot.scoped_usage("missing", &query, None)["sessionIds"],
+        json!([])
+    );
+}
+
+#[test]
+fn nonempty_scoped_response_matches_previous_aggregation_for_custom_range() {
+    let mut fixture = Fixture::new();
+    fixture.start = Local::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    fixture.write_segment(
+        "rollout-response.jsonl",
+        vec![fixture.context(500, "model-a"), fixture.usage(1_000, 1)],
+    );
+    let original = fixture.snapshot().events.remove(0);
+    let exact = Some("upstream-exact-bidirectional");
+    let request = Some("request-log-exact");
+    let supplier = Some("upstream-counter-bidirectional-supplier-only");
+    let cases = [
+        ("root", 1_000, "model-a", "main", exact, true),
+        ("a-child", 2_000, "model-a", "main", request, false),
+        ("grandchild", 3_000, "model-b", "subagent", supplier, true),
+        ("z-child", 4_000, "model-b", "subagent", supplier, true),
+        ("root", 5_000, "model-c", "main", exact, true),
+        ("a-child", 6_000, "model-c", "main", Some("session-context-inferred"), true),
+        ("z-child", 7_000, "model-d", "subagent", request, true),
+        ("other", 8_000, "unrelated", "main", exact, true),
+        ("root", 999, "outside", "main", request, true),
+        ("a-child", 9_000, "outside", "main", request, true),
+    ];
+    let events: Vec<_> = cases.into_iter().enumerate().map(|(i, (session, at, model, role, source, known))| {
+        let mut event = original.clone();
+        event.id = [i as u8 + 1; 32];
+        event.session = session.into();
+        event.timestamp = fixture.at(at);
+        event.model = model.into();
+        event.provider = "supplier-a".into();
+        event.role = role.into();
+        event.provider_source = source.map(str::to_owned);
+        event.delta.cached_known = known;
+        event.context_conflicts.provider = i == 6;
+        event
+    }).collect();
+    let snapshot = Snapshot {
+        // 输出指纹仍按事件身份排序，不依赖输入顺序。
+        events: events.iter().rev().cloned().collect(),
+        sessions: ["root", "a-child", "z-child", "grandchild", "other"].map(str::to_owned).into(),
+        aliases: [("alias".into(), "root".into())].into(),
+        scope_parents: [
+            ("a-child".into(), "root".into()),
+            ("z-child".into(), "root".into()),
+            ("grandchild".into(), "a-child".into()),
+        ].into(),
+        provider_names: [("supplier-a".into(), "Supplier A".into())].into(),
+        count_cache_available: true,
+        ..Snapshot::default()
+    };
+    // 独立保留提取前的布尔汇总规则，并显式给出应选中的事件。
+    let previous_days = |indices: &[usize]| {
+        if indices.is_empty() {
+            return json!([]);
+        }
+        let mut day = Aggregate::default();
+        let mut day_digest = Sha256::new();
+        let mut models = BTreeMap::<String, Aggregate>::new();
+        let mut groups = BTreeMap::<(String, String, String, bool, bool), Vec<usize>>::new();
+        for &i in indices {
+            let event = &events[i];
+            let record = Record {
+                session_id: event.session.clone(),
+                turn_id: event.turn.clone(),
+                model: Some(event.model.clone()),
+                date: Some(event.date),
+                usage: Some(event.delta),
+            };
+            day.add(&record);
+            models.entry(event.model.clone()).or_default().add(&record);
+            event.update_membership_digest(&mut day_digest);
+            // 同会话推断出的供应商单独成组并标注（与精确证据分开），和读端的分组键一致。
+            groups.entry((event.model.clone(), event.provider.clone(), event.role.clone(),
+                event.context_conflicts.provider,
+                event.provider_source.as_deref() == Some(SESSION_PROVIDER_INFERENCE))).or_default().push(i);
+        }
+        let mut result = day.value();
+        result["date"] = json!(original.date.to_string());
+        result["accountingFingerprint"] = json!(format!("{:x}", day_digest.finalize()));
+        result["models"] = json!(models.into_iter().map(|(model, aggregate)| {
+            let mut row = aggregate.value();
+            row["model"] = json!(model);
+            row
+        }).collect::<Vec<_>>());
+        result["breakdowns"] = json!(groups.into_iter().map(|((model, provider, role, conflict, inferred), members)| {
+            let mut aggregate = Aggregate::default();
+            let mut priceable = Tokens::default();
+            let mut digest = Sha256::new();
+            let (mut exact, mut request_proof, mut supplier_proof) = (true, false, true);
+            for i in members {
+                let event = &events[i];
+                aggregate.add(&Record {
+                    session_id: event.session.clone(), turn_id: event.turn.clone(),
+                    model: Some(model.clone()), date: Some(event.date), usage: Some(event.delta),
+                });
+                if event.delta.cached_known {
+                    priceable.add(event.delta);
+                }
+                event.update_membership_digest(&mut digest);
+                exact &= !event.context_conflicts.any() && matches!(event.provider_source.as_deref(),
+                    Some("upstream-exact-bidirectional" | "request-log-exact"));
+                request_proof |= event.provider_source.as_deref() == Some("request-log-exact");
+                supplier_proof &= !event.context_conflicts.any()
+                    && event.provider_source.as_deref() == Some("upstream-counter-bidirectional-supplier-only");
+            }
+            let mut row = aggregate.value();
+            row["model"] = json!(model);
+            row["provider"] = json!(provider);
+            row["providerName"] = json!("Supplier A");
+            row["role"] = json!(role);
+            row["membershipFingerprint"] = json!(format!("{:x}", digest.finalize()));
+            if !aggregate.usage.cached_known && priceable.total_tokens != 0 {
+                row["priceableUsage"] = json!({"inputTokens":priceable.input_tokens,
+                    "cachedInputTokens":priceable.cached_input_tokens,"outputTokens":priceable.output_tokens});
+            }
+            if conflict {
+                row["providerConflict"] = json!(true);
+            }
+            if inferred {
+                row["providerInferred"] = json!(true);
+                row["providerInferenceSource"] = json!(SESSION_PROVIDER_INFERENCE);
+            }
+            if exact {
+                row["classificationEvidence"] = json!(if request_proof {
+                    "request-log-exact"
+                } else {
+                    "upstream-exact-bidirectional"
+                });
+            }
+            if supplier_proof {
+                row["supplierClassificationEvidence"] = json!("upstream-counter-bidirectional-supplier-only");
+            }
+            row
+        }).collect::<Vec<_>>());
+        json!([result])
+    };
+    let bounds = Some((fixture.start + 1_000, fixture.start + 9_000));
+    let query = Query::parse(&json!({}), original.date).unwrap();
+    for (selected, root, members, indices) in [
+        ("alias", "root", vec!["root", "a-child", "grandchild", "z-child"], vec![0, 1, 2, 3, 4, 5, 6]),
+        ("a-child", "a-child", vec!["a-child", "grandchild"], vec![1, 2, 5]),
+        ("z-child", "z-child", vec!["z-child"], vec![3, 6]),
+        ("missing", "missing", vec![], vec![]),
+    ] {
+        assert_eq!(snapshot.scoped_usage(selected, &query, bounds), json!({
+            "sessionId":root,"sessionIds":members,"days":previous_days(&indices)
+        }), "{selected}");
+    }
+    let page = snapshot.response_page(&query, false, 1, None, bounds);
+    assert_eq!(page["days"], previous_days(&[0, 1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(page["rangeApplied"], true);
+    assert_eq!(page["days"][0]["recordCount"], 8);
+    let breakdowns = page["days"][0]["breakdowns"].as_array().unwrap();
+    let mixed = breakdowns.iter().find(|row| row["model"] == "model-a").unwrap();
+    assert_eq!(mixed["classificationEvidence"], "request-log-exact");
+    assert_eq!(mixed["priceableUsage"], json!({"inputTokens":100,"cachedInputTokens":20,"outputTokens":10}));
+    let supplier = breakdowns.iter().find(|row| row["model"] == "model-b").unwrap();
+    assert_eq!(supplier["supplierClassificationEvidence"], "upstream-counter-bidirectional-supplier-only");
+    // 同会话推断的那一条单独成组，不和精确证据混在一起，也不带分类证据。
+    let exact = breakdowns.iter().find(|row| row["model"] == "model-c" && row["providerInferred"].is_null()).unwrap();
+    assert_eq!(exact["classificationEvidence"], "upstream-exact-bidirectional");
+    let inferred = breakdowns.iter().find(|row| row["model"] == "model-c" && row["providerInferred"] == true).unwrap();
+    assert_eq!(inferred["providerInferenceSource"], SESSION_PROVIDER_INFERENCE);
+    assert!(inferred["classificationEvidence"].is_null());
+    assert!(inferred["supplierClassificationEvidence"].is_null());
+    let conflict = breakdowns.iter().find(|row| row["model"] == "model-d").unwrap();
+    assert_eq!(conflict["providerConflict"], true);
+    assert!(conflict["classificationEvidence"].is_null());
+}
+
+const BASE_ROLLOUT: &str = "00000000-0000-4000-8000-000000000081";
+const NEXT_ROLLOUT: &str = "00000000-0000-4000-8000-000000000082";
+
+#[test]
+fn discovers_active_and_archived_rollouts_beyond_4096_sources() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let active = home.join("sessions");
+    let archive = home.join("archived_sessions");
+    fs::create_dir(&active)?;
+    fs::create_dir(&archive)?;
+    let mut expected = Vec::new();
+    for index in 0..4097 {
+        let path = if index % 2 == 0 {
+            active.join(format!("rollout-{index:04}.jsonl"))
+        } else {
+            archive.join(format!("rollout-{index:04}.jsonl.zst"))
+        };
+        File::create(&path)?;
+        expected.push(path);
+    }
+    expected.sort_unstable();
+    for cold in [true, false] {
+        let mut errors = 0;
+        let mut paths = discover(&home, cold, &mut errors);
+        assert_eq!(errors, 0);
+        paths.sort_unstable();
+        assert_eq!(paths, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_scan_reads_recently_changed_rollout_before_historical_backlog() {
+    let mut fixture = Fixture::new();
+    let older = fixture.home.join("sessions/rollout-a.jsonl");
+    let recent = fixture.home.join("sessions/rollout-z.jsonl");
+    let tool_free_row = json!({
+        "type":"response_item",
+        "payload":{"type":"message","text":"a".repeat(128 * 1024)}
+    });
+    // 一个旧来源就可耗尽整轮读取配额。
+    fixture.write_segment("rollout-a.jsonl", vec![tool_free_row; 136]);
+    fixture.write_segment(
+        "rollout-z.jsonl",
+        vec![
+            fixture.context(500, "current-model"),
+            fixture.usage(1_000, 1),
+        ],
+    );
+    File::options()
+        .write(true)
+        .open(&older)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+    let first = fixture
+        .index
+        .update_with_request_log(&fixture.home, &fixture.log);
+    assert!(first.indexed < first.files);
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].model, "current-model");
+    assert_eq!(first.events[0].delta.total_tokens, 110);
+    let response = snapshot_response(&first);
+    assert_eq!(response["status"], "partial");
+    assert_eq!(response["days"][0]["usage"]["totalTokens"], 110);
+    assert_eq!(
+        fixture.index.files[&recent].offset,
+        fs::metadata(recent).unwrap().len()
+    );
+    let finished = fixture.snapshot();
+    assert!(finished.ready);
+    assert_eq!(finished.indexed, 2);
+    assert_eq!(finished.events.len(), 1);
+    assert_eq!(finished.events[0].id, first.events[0].id);
+}
+
 #[path = "actual_attribution_tests.rs"]
 mod actual_attribution_tests;
+
+#[test]
+fn request_evidence_waits_for_in_process_log_trimming() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("request-log.jsonl");
+    fs::write(&path, "").unwrap();
+    let guard = codex_plus_core::request_log::lock_request_log().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let read_path = path.clone();
+    let thread = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let mut cache = RequestEvidenceCache::default();
+        cache.refresh(&read_path);
+        result_tx.send(cache.records).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(matches!(
+        result_rx.recv_timeout(std::time::Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    fs::write(&path, "{\"id\":\"retained\"}\n").unwrap();
+    drop(guard);
+    let records = result_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, "retained");
+    thread.join().unwrap();
+}
 
 #[test]
 fn local_large_json_strings_keep_only_safe_skill_receipts() {
@@ -44,13 +433,10 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     fs::write(&path, format!("{head}\n{}", "x".repeat(MAX_LINE + 64))).unwrap();
     let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
     let mut state = FileState::default();
-    for _ in 0..(MAX_LINE / (4 * 1024 * 1024) + 2) {
-        let mut budget = index_budget::Budget::new(std::iter::empty());
-        assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
-        if state.reader.is_none() {
-            break;
-        }
-    }
+    let mut budget = index_budget::Budget::new(std::iter::empty());
+    assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+    let mut budget = index_budget::Budget::new(std::iter::empty());
+    assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
     assert!(state.skipping);
     assert!(state.reader.is_none());
     assert_eq!(state.pending.capacity(), 0);
@@ -86,18 +472,301 @@ fn local_evidence_placeholder_is_never_a_verified_model() {
 }
 
 #[test]
+fn supplier_only_evidence_accepts_routing_models_without_resolving_the_model() {
+    for source in ["session-context-inferred", "request-log-recovered-supplier-only"] {
+        for model in ["group/routing", "unknown"] {
+            let mut fixture = Fixture::new();
+            fixture.write_segment(
+                "rollout-a.jsonl",
+                vec![fixture.context(500, model), fixture.usage(1_000, 1)],
+            );
+            let original = fixture.snapshot();
+            let mut record = evidence(&original.events[0], &original.events[0].model);
+            record["source"] = json!(source);
+            fixture.write_evidence(vec![record]);
+            reopen_index(&mut fixture);
+            let repaired = fixture.snapshot();
+            assert_eq!(repaired.events[0].provider, "supplier-a", "{source}/{model}");
+            assert_eq!(repaired.events[0].provider_source.as_deref(), Some(source));
+            assert_eq!(repaired.events[0].model, original.events[0].model);
+            assert_eq!(repaired.events[0].delta, original.events[0].delta);
+            assert_eq!(repaired.events[0].id, original.events[0].id);
+            assert_eq!(repaired.provider_evidence["appliedEvents"], 1);
+            fixture.write_evidence(vec![]);
+            let withdrawn = fixture.snapshot();
+            assert_eq!(withdrawn.events[0].provider, original.events[0].provider);
+        }
+    }
+}
+
+#[test]
+fn supplier_only_evidence_keeps_unknown_cache_and_conflict_boundaries() {
+    for (source, allowed) in [
+        ("session-context-inferred", true),
+        ("request-log-recovered-supplier-only", true),
+        ("model-namespace", true),
+        ("upstream-exact-bidirectional", false),
+        ("user-classified", false),
+        ("user-provider-classification", false),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut row = fixture.usage(1_000, 1);
+        for name in ["total_token_usage", "last_token_usage"] {
+            row["payload"]["info"][name].as_object_mut().unwrap().remove("cached_input_tokens");
+        }
+        fixture.write_segment("rollout-a.jsonl",
+            vec![fixture.context(500, "supplier-a/model-a"), row]);
+        let original = fixture.snapshot();
+        assert!(!original.events[0].delta.cached_known);
+        let mut record = evidence(&original.events[0], &original.events[0].model);
+        record["source"] = json!(source);
+        fixture.write_evidence(vec![record.clone()]);
+        reopen_index(&mut fixture);
+        let mut repaired = fixture.snapshot();
+        assert_eq!(repaired.provider_evidence["appliedEvents"], usize::from(allowed), "{source}");
+        if allowed {
+            assert_eq!(repaired.events[0].provider, "supplier-a", "{source}");
+            assert_eq!(repaired.events[0].provider_source.as_deref(), Some(source));
+            repaired.events[0].provider.clone_from(&original.events[0].provider);
+            repaired.events[0].provider_source.clone_from(&original.events[0].provider_source);
+        }
+        assert!(repaired.events[0] == original.events[0], "{source}: changed raw usage");
+        fixture.write_evidence(vec![]);
+        let withdrawn = fixture.snapshot();
+        assert!(withdrawn.events[0] == original.events[0], "{source}: revocation changed usage");
+        if !allowed {
+            continue;
+        }
+        for conflict in ["context", "uncertain", "incomplete", "provider"] {
+            let mut event = original.events[0].clone();
+            match conflict {
+                "context" => event.context_conflicts.provider = true,
+                "uncertain" => event.count_uncertain = true,
+                "incomplete" => event.count_incomplete = true,
+                "provider" => event.provider = "supplier-b".into(),
+                _ => unreachable!(),
+            }
+            let mut snapshot = Snapshot::default();
+            snapshot.events.push(event.clone());
+            let document = serde_json::from_value(json!({"version":1, "records":[record]})).unwrap();
+            LegacyEvidenceCache::default().apply(Ok(Some(document)), &mut snapshot);
+            assert!(snapshot.events[0] == event, "{source}/{conflict}");
+            assert_eq!(snapshot.provider_evidence["appliedEvents"], 0, "{source}/{conflict}");
+            assert_eq!(snapshot.provider_evidence["conflictedEvents"], 1, "{source}/{conflict}");
+        }
+    }
+}
+
+#[test]
+fn historical_direct_evidence_upgrades_inference_without_overwriting_direct_proof() {
+    let mut fixture = Fixture::new();
+    fixture.write_segment(
+        "rollout-a.jsonl",
+        vec![fixture.context(500, "model-a"), fixture.usage(1_000, 1)],
+    );
+    let original = fixture.snapshot().events.remove(0);
+    for previous_source in [
+        "model-namespace",
+        "session-context-inferred",
+        "request-log-exact",
+        "request-log-recovered-supplier-only",
+    ] {
+        for source in [
+            "upstream-exact-bidirectional",
+            "request-log-recovered-supplier-only",
+            "session-context-inferred",
+        ] {
+            for provider in ["supplier-a", "supplier-b"] {
+                let mut event = original.clone();
+                event.provider = provider.into();
+                event.provider_source = Some(previous_source.into());
+                let mut record = evidence(&event, &event.model);
+                record["source"] = json!(source);
+                let upgrade = matches!(
+                    previous_source,
+                    "model-namespace" | "session-context-inferred"
+                ) && source != "session-context-inferred";
+                let document = serde_json::from_value(
+                    json!({"version":1, "records":[record.clone()]}),
+                ).unwrap();
+                let mut cache = LegacyEvidenceCache::default();
+                let mut snapshot = Snapshot::default();
+                snapshot.events.push(event.clone());
+                cache.apply(Ok(Some(document)), &mut snapshot);
+                let mut expected = event.clone();
+                if upgrade {
+                    expected.provider = "supplier-a".into();
+                    expected.provider_source = Some(source.into());
+                }
+                assert!(snapshot.events[0] == expected, "{previous_source}/{source}/{provider}");
+                assert_eq!(snapshot.provider_evidence["appliedEvents"], usize::from(upgrade));
+                // 历史覆盖从原始快照重建，撤回后恢复原归属和原始计数。
+                snapshot.events = vec![event.clone()];
+                cache.apply(Ok(None), &mut snapshot);
+                assert!(snapshot.events[0] == event);
+                if upgrade {
+                    for conflict in ["context", "signature", "duplicate"] {
+                        let mut rejected = event.clone();
+                        let mut invalid_record = record.clone();
+                        match conflict {
+                            "context" => rejected.context_conflicts.provider = true,
+                            "signature" => invalid_record["output"] = json!(11),
+                            "duplicate" => {}
+                            _ => unreachable!(),
+                        }
+                        let document = serde_json::from_value(
+                            json!({"version":1, "records":[invalid_record]}),
+                        ).unwrap();
+                        let mut snapshot = Snapshot::default();
+                        snapshot.events.push(rejected.clone());
+                        if conflict == "duplicate" {
+                            snapshot.events.push(rejected.clone());
+                        }
+                        LegacyEvidenceCache::default().apply(Ok(Some(document)), &mut snapshot);
+                        assert!(snapshot.events.iter().all(|row| *row == rejected), "{conflict}");
+                        assert_eq!(snapshot.provider_evidence["appliedEvents"], 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn local_missing_initial_baseline_does_not_assign_lifetime_usage_to_today() {
     let mut fixture = Fixture::new();
     let mut segment = fixture.usage(2_000, 100);
     segment["payload"]["info"]["last_token_usage"] = Value::Null;
-    fixture.write_continuation_segment("rollout-b.jsonl", vec![segment]);
+    let prefix = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 99)]);
+    let continuation = fixture.paged_segment(
+        SESSION,
+        Some((BASE_ROLLOUT, 2, prefix.len())),
+        vec![segment],
+    );
+    fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
     let response = snapshot_response(&fixture.snapshot());
     assert_eq!(response["complete"], false);
     assert_eq!(response["days"], json!([]));
-    fixture.write_segment("rollout-a.jsonl", vec![fixture.usage(1_000, 99)]);
+    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
     let response = snapshot_response(&fixture.snapshot());
     assert_eq!(response["complete"], true);
     assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+}
+
+#[test]
+fn local_fork_and_revert_bind_physical_prefix_instead_of_later_source_tail() {
+    for owner in [SESSION, "00000000-0000-4000-8000-000000000083"] {
+        let mut fixture = Fixture::new();
+        let prefix_event = fixture.usage(1_000, 1);
+        let prefix = fixture.paged_segment(SESSION, None, vec![prefix_event.clone()]);
+        let full_source = fixture.paged_segment(
+            SESSION,
+            None,
+            vec![prefix_event.clone(), fixture.usage(2_000, 4)],
+        );
+        fixture.write_paged_segment(BASE_ROLLOUT, &full_source);
+        let mut replayed = prefix_event;
+        replayed["timestamp"] = json!(fixture.at(3_000));
+        let continuation = fixture.paged_segment(
+            owner,
+            Some((BASE_ROLLOUT, 2, prefix.len())),
+            vec![replayed.clone(), fixture.usage(4_000, 2)],
+        );
+        fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
+        let snapshot = fixture.snapshot();
+        let response = snapshot_response(&snapshot);
+        assert_eq!(response["complete"], true, "{owner}");
+        assert_eq!(response["days"][0]["usage"]["inputTokens"], 500, "{owner}");
+        assert_eq!(snapshot.events.len(), 3);
+        assert_eq!(
+            snapshot
+                .events
+                .iter()
+                .filter(|event| event.session == owner)
+                .last()
+                .unwrap()
+                .delta
+                .input_tokens,
+            100
+        );
+
+        let wrong_cutoff = fixture.paged_segment(
+            owner,
+            Some((BASE_ROLLOUT, 2, full_source.len())),
+            vec![replayed, fixture.usage(4_000, 2)],
+        );
+        fixture.write_paged_segment(NEXT_ROLLOUT, &wrong_cutoff);
+        let snapshot = fixture.snapshot();
+        assert_eq!(snapshot_response(&snapshot)["complete"], false);
+        assert!(snapshot.events.iter().any(|event| event.count_pending));
+    }
+}
+
+#[test]
+fn local_revert_uses_expired_count_as_baseline_without_replaying_it() {
+    let mut fixture = Fixture::new();
+    let mut old_count = fixture.usage(1_000, 1);
+    old_count["timestamp"] = json!((Local::now() - Days::days(RETENTION_DAYS + 2)).to_rfc3339());
+    let prefix = fixture.paged_segment(SESSION, None, vec![old_count]);
+    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+    let mut next = fixture.usage(2_000, 2);
+    next["payload"]["info"]["last_token_usage"] = Value::Null;
+    fixture.write_paged_segment(
+        NEXT_ROLLOUT,
+        &fixture.paged_segment(SESSION, Some((BASE_ROLLOUT, 2, prefix.len())), vec![next]),
+    );
+    let response = snapshot_response(&fixture.snapshot());
+    assert_eq!(response["complete"], true);
+    assert_eq!(response["days"][0]["usage"]["inputTokens"], 100);
+}
+
+#[test]
+fn unanchored_continuation_only_blocks_nearby_request_log_proof() {
+    for gap in [2_000, 300_000] {
+        let mut fixture = Fixture::new();
+        fixture.start -= 400_000;
+        let prefix = fixture.paged_segment(SESSION, None, vec![fixture.usage(500, 1)]);
+        fixture.write_paged_segment(
+            NEXT_ROLLOUT,
+            &fixture.paged_segment(
+                SESSION,
+                Some((BASE_ROLLOUT, 2, prefix.len())),
+                vec![
+                    fixture.context(700, "model-a"),
+                    fixture.usage(1_000, 2),
+                    fixture.usage(1_000 + gap, 3),
+                ],
+            ),
+        );
+        let before = fixture.snapshot();
+        assert!(before.events[0].count_pending);
+        assert!(before.events[0].count_uncertain && !before.events[0].count_incomplete);
+        let mut proof = request();
+        proof.timestamp_ms = fixture.start + 990 + gap;
+        proof.started_at_ms = proof.timestamp_ms - 100;
+        fs::write(
+            &fixture.log,
+            format!("{}\n", serde_json::to_string(&proof).unwrap()),
+        )
+        .unwrap();
+        let after = fixture.snapshot();
+        assert_eq!(after.events.len(), 2);
+        assert_eq!(after.events[1].provider, "supplier-a");
+        assert_eq!(
+            after.events[1].provider_source.as_deref(),
+            Some(if gap > DELAYED_REQUEST_MATCH_WINDOW_MS {
+                "request-log-exact"
+            } else {
+                SESSION_PROVIDER_INFERENCE
+            })
+        );
+        assert_eq!(before.events[1].delta, after.events[1].delta);
+        fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+        let recovered = fixture.snapshot();
+        assert_eq!(snapshot_response(&recovered)["complete"], true);
+        assert_eq!(recovered.events.len(), 3);
+        assert!(!recovered.events[1].count_uncertain);
+    }
 }
 
 #[test]
@@ -136,6 +805,186 @@ fn local_component_corrections_change_proof_without_replaying_consumption() {
     assert_ne!(
         original["days"][0]["accountingFingerprint"],
         response["days"][0]["accountingFingerprint"]
+    );
+}
+
+#[test]
+fn local_exclusive_cache_usage_preserves_last_and_cumulative_counts() {
+    let parse = |value: Value| {
+        let raw = Tokens::parse(&value).unwrap();
+        raw.normalize_cache_input(CacheAccounting::parse(&value, raw), None, None)
+    };
+    let before = parse(json!({
+        "input_tokens": 32_489, "cached_input_tokens": 0,
+        "cache_write_input_tokens": 0, "output_tokens": 285, "total_tokens": 32_774
+    }));
+    let total = parse(json!({
+        "input_tokens": 43_781, "cached_input_tokens": 32_486,
+        "cache_write_input_tokens": 0, "output_tokens": 590, "total_tokens": 76_857
+    }));
+    let last = parse(json!({
+        "input_tokens": 11_292, "cached_input_tokens": 32_486,
+        "cache_write_input_tokens": 0, "output_tokens": 305,
+        "reasoning_output_tokens": 10, "total_tokens": 44_083
+    }));
+    assert_eq!(last.input_tokens, 43_778);
+    assert_eq!(last.cached_input_tokens, 32_486);
+    assert_eq!(last.total_tokens, 44_083);
+    assert!(last.cached_known);
+    assert_eq!(last.reasoning_output_tokens, Some(10));
+    let delta = total.usage_delta(Some(before), Some(last));
+    assert_eq!(delta.input_tokens, last.input_tokens);
+    assert_eq!(delta.output_tokens, last.output_tokens);
+    assert_eq!(delta.cached_input_tokens, last.cached_input_tokens);
+    assert_eq!(delta.total_tokens, last.total_tokens);
+    assert!(delta.cached_known);
+    assert_eq!(total.usage_delta(Some(total), Some(last)).total_tokens, 0);
+}
+
+#[test]
+fn local_exclusive_cache_usage_counts_write_once_and_keeps_read_separate() {
+    for (input, cached, written, output) in [(10, 5, 3, 2), (0, 40, 10, 5)] {
+        let inclusive_input = input + cached + written;
+        let value = json!({
+            "input_tokens": input, "cached_input_tokens": cached,
+            "cache_write_input_tokens": written, "output_tokens": output,
+            "reasoning_output_tokens": 1, "total_tokens": inclusive_input + output
+        });
+        let raw = Tokens::parse(&value).unwrap();
+        let parsed = raw.normalize_cache_input(CacheAccounting::parse(&value, raw), None, None);
+        assert_eq!(parsed.input_tokens, inclusive_input);
+        assert_eq!(parsed.cached_input_tokens, cached);
+        assert_eq!(parsed.total_tokens, inclusive_input + output);
+        assert_eq!(parsed.reasoning_output_tokens, Some(1));
+        assert!(parsed.cached_known);
+    }
+}
+
+#[test]
+fn local_cache_usage_requires_a_complete_consistent_exclusive_equation() {
+    for value in [
+        json!({"input_tokens": 100, "cached_input_tokens": 80,
+            "cache_write_input_tokens": 20, "output_tokens": 10, "total_tokens": 110}),
+        json!({"input_tokens": 100, "cached_input_tokens": 80,
+            "cache_write_input_tokens": 20, "output_tokens": 10, "total_tokens": 500}),
+        json!({"input_tokens": 100, "cached_input_tokens": 80,
+            "cache_write_input_tokens": 20, "output_tokens": 10}),
+        json!({"input_tokens": 100, "cached_input_tokens": 80,
+            "output_tokens": 10, "total_tokens": 190}),
+    ] {
+        let raw = Tokens::parse(&value).unwrap();
+        let parsed = raw.normalize_cache_input(CacheAccounting::parse(&value, raw), None, None);
+        assert_eq!(parsed.input_tokens, 100);
+        assert_eq!(parsed.cached_input_tokens, 80);
+        assert_eq!(parsed.total_tokens, 110);
+        assert!(parsed.cached_known);
+    }
+    let missing_cache = Tokens::parse(&json!({
+        "input_tokens": 100, "cache_write_input_tokens": 20,
+        "output_tokens": 10, "total_tokens": 210
+    }))
+    .unwrap();
+    assert_eq!(missing_cache.input_tokens, 100);
+    assert!(!missing_cache.cached_known);
+    let overflow = Tokens::parse(&json!({
+        "input_tokens": u64::MAX, "cached_input_tokens": 1,
+        "cache_write_input_tokens": 0, "output_tokens": 1, "total_tokens": 1
+    }))
+    .unwrap();
+    assert_eq!(overflow.input_tokens, u64::MAX);
+}
+
+#[test]
+fn local_mixed_cache_input_keeps_each_model_delta_and_deduplicates_repeated_counts() {
+    for (first_exclusive, missing_last) in [(true, false), (false, false), (true, true)] {
+        let mut fixture = Fixture::new();
+        let mut cumulative = [0; 5];
+        let mut expected = Vec::new();
+        let mut rows = Vec::new();
+        for (index, exclusive) in [first_exclusive, !first_exclusive, first_exclusive]
+            .into_iter()
+            .enumerate()
+        {
+            let usage = if exclusive {
+                [10, 40, 3, 5, 58]
+            } else {
+                [100, 80, 4, 10, 110]
+            };
+            let normalized = if exclusive {
+                Tokens::new(53, 40, 5)
+            } else {
+                Tokens::new(100, 80, 10)
+            };
+            let source = if exclusive {
+                ("model-b", "supplier-b")
+            } else {
+                ("model-a", "supplier-a")
+            };
+            expected.push((source, normalized));
+            let at = 1_000 + index as i64 * 2_000;
+            for (total, part) in cumulative.iter_mut().zip(usage) {
+                *total += part;
+            }
+            let counts = |[input, cached, written, output, total]: [u64; 5]| {
+                json!({
+                    "input_tokens": input, "cached_input_tokens": cached, "cache_write_input_tokens": written,
+                    "output_tokens": output, "total_tokens": total,
+                })
+            };
+            let mut row = fixture.usage(at, index as u64);
+            row["payload"]["info"] = json!({
+                "total_token_usage": counts(cumulative),
+                "last_token_usage": if index == 1 && missing_last { Value::Null } else { counts(usage) }
+            });
+            let mut context = fixture.context(at - 1, source.0);
+            context["payload"]["model_provider"] = json!(source.1);
+            rows.push(context);
+            rows.push(row.clone());
+            row["timestamp"] = json!(fixture.at(at + 1));
+            rows.push(row);
+        }
+        fixture.write_segment("rollout-a.jsonl", rows);
+        let snapshot = fixture.snapshot();
+        assert_eq!(snapshot.events.len(), expected.len());
+        for (event, ((model, provider), counts)) in snapshot.events.iter().zip(expected) {
+            assert_eq!(
+                (&*event.model, &*event.provider, event.delta),
+                (model, provider, counts)
+            );
+        }
+    }
+}
+
+#[test]
+fn local_partial_cache_omission_requires_independent_counts() {
+    let last = CacheAccounting {
+        input: 100,
+        read: 80,
+        write: 0,
+        output: 10,
+        total: 110,
+    };
+    let mut value = json!({
+        "input_tokens": 110, "cached_input_tokens": 120, "cache_write_input_tokens": 0,
+        "output_tokens": 15, "total_tokens": 165
+    });
+    let raw = Tokens::parse(&value).unwrap();
+    let cumulative = CacheAccounting::parse(&value, raw);
+    assert_eq!(raw.normalize_cache_input(cumulative, None, None), raw);
+    assert_eq!(
+        raw.normalize_cache_input(cumulative, None, Some(last)),
+        Tokens::new(150, 120, 15)
+    );
+    for total in [90, 125, 140, 166, 246, u64::MAX] {
+        value["total_tokens"] = json!(total);
+        let cumulative = CacheAccounting::parse(&value, raw);
+        assert_eq!(raw.normalize_cache_input(cumulative, None, Some(last)), raw);
+    }
+    value["total_tokens"] = json!(165);
+    value["cache_write_input_tokens"] = Value::Null;
+    assert_eq!(
+        raw.normalize_cache_input(CacheAccounting::parse(&value, raw), None, Some(last)),
+        raw
     );
 }
 
@@ -194,6 +1043,124 @@ fn local_invalid_usage_time_is_partial_and_recovers_after_source_repair() {
         let response = snapshot_response(&recovered);
         assert_eq!(response["complete"], true);
         assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+    }
+}
+
+#[test]
+fn mixed_cache_breakdown_only_prices_known_records() {
+    let mut fixture = Fixture::new();
+    let start = Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap();
+    fixture.start = start
+        .and_local_timezone(Local)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let mut first = fixture.usage(1_000, 1);
+    for key in ["total_token_usage", "last_token_usage"] {
+        first["payload"]["info"][key]["cached_input_tokens"] = json!(0);
+    }
+    let mut second = fixture.usage(2_000, 2);
+    second["payload"]["info"]["total_token_usage"]["cached_input_tokens"] = json!(20);
+    let missing_cache = |at, ordinal| {
+        let mut row = fixture.usage(at, ordinal);
+        for key in ["total_token_usage", "last_token_usage"] {
+            row["payload"]["info"][key]
+                .as_object_mut()
+                .unwrap()
+                .remove("cached_input_tokens");
+        }
+        row
+    };
+    fixture.write_segment(
+        "rollout-a.jsonl",
+        vec![
+            fixture.context(100, "mixed"),
+            first,
+            second,
+            missing_cache(3_000, 3),
+            fixture.context(3_100, "unknown-only"),
+            missing_cache(4_000, 4),
+            fixture.context(4_100, "known-only"),
+            fixture.usage(5_000, 5),
+        ],
+    );
+    let snapshot = fixture.snapshot();
+    let response = snapshot_response(&snapshot);
+    let day = &response["days"][0];
+    assert_eq!(day["recordCount"], 5);
+    assert_eq!(day["usage"]["totalTokens"], 550);
+    assert_eq!(day["usage"]["cachedKnown"], false);
+    let groups = day["breakdowns"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    let group = |model: &str| groups.iter().find(|row| row["model"] == model).unwrap();
+    let mixed = group("mixed");
+    assert_eq!(mixed["recordCount"], 3);
+    assert_eq!(mixed["usage"]["totalTokens"], 330);
+    assert_eq!(mixed["usage"]["cachedKnown"], false);
+    assert_eq!(
+        mixed["priceableUsage"],
+        json!({"inputTokens":200,"cachedInputTokens":20,"outputTokens":20})
+    );
+    for (model, known) in [("known-only", true), ("unknown-only", false)] {
+        let row = group(model);
+        assert_eq!(row["recordCount"], 1);
+        assert_eq!(row["usage"]["cachedKnown"], known);
+        assert!(row.get("priceableUsage").is_none());
+    }
+}
+
+#[test]
+fn warm_legacy_evidence_upgrades_inference_without_replacing_verified_proof() {
+    for source in ["model-namespace", "session-context-inferred"] {
+        let mut fixture = Fixture::new();
+        let model = "supplier-b/gpt-test";
+        fixture.write_segment(
+            "rollout-a.jsonl",
+            vec![fixture.context(500, model), fixture.usage(1_000, 1)],
+        );
+        let initial = fixture.snapshot();
+        let original = snapshot_response(&initial)["days"][0].clone();
+        let direct = evidence(&initial.events[0], model);
+        let mut inferred = direct.clone();
+        inferred["provider"] = json!("supplier-b");
+        inferred["providerName"] = json!("Supplier B");
+        inferred["source"] = json!(source);
+
+        fixture.write_evidence(vec![inferred.clone()]);
+        let warm = fixture.snapshot();
+        assert_eq!(warm.events[0].provider, "supplier-b");
+        assert_eq!(warm.events[0].provider_source.as_deref(), Some(source));
+
+        fixture.write_evidence(vec![direct.clone()]);
+        let updated = fixture.snapshot();
+        assert_eq!(updated.events[0].provider, "supplier-a");
+        assert_eq!(
+            updated.events[0].provider_source.as_deref(),
+            Some("upstream-exact-bidirectional")
+        );
+        assert_eq!(updated.provider_evidence["invalid"], 0);
+        let current = snapshot_response(&updated)["days"][0].clone();
+        assert_eq!(original["usage"], current["usage"]);
+        assert_eq!(
+            original["accountingFingerprint"],
+            current["accountingFingerprint"]
+        );
+        assert_eq!(
+            original["breakdowns"][0]["membershipFingerprint"],
+            current["breakdowns"][0]["membershipFingerprint"]
+        );
+
+        fixture.write_evidence(vec![]);
+        assert_ne!(
+            fixture.snapshot().events[0].provider_source.as_deref(),
+            Some("upstream-exact-bidirectional")
+        );
+        fixture.write_evidence(vec![direct]);
+        assert_eq!(fixture.snapshot().events[0].provider, "supplier-a");
+        fixture.write_evidence(vec![inferred]);
+        let downgraded = fixture.snapshot();
+        assert_eq!(downgraded.provider_evidence["invalid"], 1);
+        assert_ne!(downgraded.events[0].provider_source.as_deref(), Some(source));
     }
 }
 
@@ -384,8 +1351,16 @@ fn local_missing_cache_preserves_cumulative_counts_across_segments() {
         });
         let third = fixture.usage(3_000, 3);
         if split {
-            fixture.write_segment("rollout-a.jsonl", vec![first]);
-            fixture.write_continuation_segment("rollout-b.jsonl", vec![second, third]);
+            let prefix = fixture.paged_segment(SESSION, None, vec![first]);
+            fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+            fixture.write_paged_segment(
+                NEXT_ROLLOUT,
+                &fixture.paged_segment(
+                    SESSION,
+                    Some((BASE_ROLLOUT, 2, prefix.len())),
+                    vec![second, third],
+                ),
+            );
         } else {
             fixture.write_segment("rollout-a.jsonl", vec![first, second, third]);
         }
@@ -572,13 +1547,9 @@ fn local_competing_last_values_are_incomplete_in_both_orders() {
             fixture.write_segment("rollout-b.jsonl", vec![second]);
             let snapshot = fixture.snapshot();
             let response = snapshot_response(&snapshot);
-            let uncertain = if metadata_variant == 0 { 2 } else { 3 };
             assert_eq!(response["complete"], false);
-            assert_eq!(response["scan"]["uncertainCountEvents"], uncertain);
-            assert_eq!(
-                response["days"][0]["usage"]["totalTokens"],
-                if metadata_variant == 0 { 220 } else { 110 }
-            );
+            assert_eq!(response["scan"]["uncertainCountEvents"], 2);
+            assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
             assert!(!snapshot.events.last().unwrap().count_uncertain);
             let db = rusqlite::Connection::open(
                 fixture
@@ -600,6 +1571,40 @@ fn local_competing_last_values_are_incomplete_in_both_orders() {
                     2
                 );
             }
+            if !short_first && metadata_variant == 0 {
+                let downstream = snapshot.events.last().unwrap();
+                let mut marker: Value = serde_json::from_str(
+                    &db.query_row(
+                        "SELECT data FROM native_attributions WHERE id=?1",
+                        [snapshot.events[0].id.as_slice()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                marker.as_object_mut().unwrap().remove("count_basis");
+                marker["at"] = json!(
+                    DateTime::parse_from_rfc3339(&downstream.timestamp)
+                        .unwrap()
+                        .timestamp_millis()
+                );
+                db.execute(
+                    "INSERT INTO native_attributions(id,at,data) VALUES(?1,?2,?3)",
+                    rusqlite::params![
+                        downstream.id.as_slice(),
+                        marker["at"].as_i64().unwrap(),
+                        marker.to_string()
+                    ],
+                )
+                .unwrap();
+                drop(db);
+                reopen_index(&mut fixture);
+                let upgraded = fixture.snapshot();
+                assert!(!upgraded.events.last().unwrap().count_uncertain);
+                let response = snapshot_response(&upgraded);
+                assert_eq!(response["scan"]["uncertainCountEvents"], 2);
+                assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+            }
         }
     }
 }
@@ -607,9 +1612,18 @@ fn local_competing_last_values_are_incomplete_in_both_orders() {
 #[test]
 fn local_original_event_id_retains_legacy_provider_evidence() {
     let mut fixture = Fixture::new();
-    let row = fixture.usage(1_000, 1);
-    let total = Tokens::parse(&row["payload"]["info"]["total_token_usage"]).unwrap();
-    let last = Tokens::parse(&row["payload"]["info"]["last_token_usage"]);
+    let mut row = fixture.usage(1_000, 1);
+    let reported = json!({
+        "input_tokens": 10, "cached_input_tokens": 40, "cache_write_input_tokens": 0,
+        "output_tokens": 5, "total_tokens": 55,
+    });
+    row["payload"]["info"] = json!({
+        "total_token_usage": reported, "last_token_usage": reported,
+    });
+    let raw = json!({
+        "inputTokens":10, "cachedInputTokens":10, "outputTokens":5,
+        "totalTokens":15, "reasoningOutputTokens":null,
+    });
     let timestamp = DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap())
         .unwrap()
         .with_timezone(&chrono::Utc)
@@ -617,11 +1631,12 @@ fn local_original_event_id_retains_legacy_provider_evidence() {
     let mut hash = Sha256::new();
     hash.update(SESSION.as_bytes());
     hash.update(timestamp.as_bytes());
-    hash.update(serde_json::to_vec(&json!([total, last])).unwrap());
+    hash.update(serde_json::to_vec(&json!([raw, raw])).unwrap());
     let legacy_id: [u8; 32] = hash.finalize().into();
     fixture.write_segment("rollout-a.jsonl", vec![row]);
     let initial = fixture.snapshot();
     assert_eq!(initial.events[0].id, legacy_id);
+    assert_eq!(initial.events[0].delta, Tokens::new(50, 40, 5));
     let mut record = evidence(&initial.events[0], "model-a");
     record["eventId"] = json!(
         legacy_id
@@ -630,11 +1645,23 @@ fn local_original_event_id_retains_legacy_provider_evidence() {
             .collect::<String>()
     );
     fixture.write_evidence(vec![record]);
+    let mut inherited_conflict = initial.events[0].clone();
+    inherited_conflict.inherited = true;
+    inherited_conflict.count_uncertain = true;
+    let mut old_cache = native_endpoints::Cache::default();
+    assert!(old_cache.observe_count_conflicts(&mut [inherited_conflict], true));
+    fixture
+        .index
+        .provider_cache
+        .save_native(&old_cache.verified)
+        .unwrap();
     reopen_index(&mut fixture);
     let restored = fixture.snapshot();
     assert_eq!(restored.events[0].id, legacy_id);
     assert_eq!(restored.events[0].provider, "supplier-a");
     assert_eq!(restored.provider_evidence["appliedEvents"], 1);
+    assert_eq!(restored.unobserved_count_conflicts, 0);
+    assert_eq!(snapshot_response(&restored)["complete"], true);
 }
 
 #[test]
@@ -652,8 +1679,16 @@ fn local_missing_last_after_reset_does_not_claim_complete() {
             "reasoning_output_tokens": 2
         });
         if split {
-            fixture.write_segment("rollout-a.jsonl", vec![first]);
-            fixture.write_continuation_segment("rollout-b.jsonl", vec![reset, later]);
+            let prefix = fixture.paged_segment(SESSION, None, vec![first]);
+            fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+            fixture.write_paged_segment(
+                NEXT_ROLLOUT,
+                &fixture.paged_segment(
+                    SESSION,
+                    Some((BASE_ROLLOUT, 2, prefix.len())),
+                    vec![reset, later],
+                ),
+            );
         } else {
             fixture.write_segment("rollout-a.jsonl", vec![first, reset, later]);
         }
@@ -760,7 +1795,7 @@ impl Fixture {
         let home = fs::canonicalize(home).unwrap();
         fs::write(
             &settings,
-            r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
         )
         .unwrap();
         fs::write(&log, "").unwrap();
@@ -820,14 +1855,40 @@ impl Fixture {
         fs::write(self.home.join("sessions").join(name), text).unwrap();
     }
 
-    fn write_continuation_segment(&self, name: &str, mut rows: Vec<Value>) {
-        rows.insert(
-            0,
-            json!({"type":"session_meta","payload":{
-                "id":SESSION,"history_base":{"end_ordinal_exclusive":1}
-            }}),
-        );
-        self.write_segment(name, rows);
+    fn paged_segment(
+        &self,
+        session: &str,
+        base: Option<(&str, u64, usize)>,
+        rows: Vec<Value>,
+    ) -> String {
+        let mut head = json!({
+            "type":"session_meta", "timestamp":self.at(0),
+            "payload":{"id":session,"model_provider":"custom","history_mode":"paginated"}
+        });
+        if let Some((rollout, ordinal, bytes)) = base {
+            head["payload"]["history_base"] = json!({
+                "thread_id":rollout, "end_ordinal_exclusive":ordinal, "end_byte_offset":bytes
+            });
+        }
+        let start = base.map_or(0, |(_, ordinal, _)| ordinal);
+        std::iter::once(head)
+            .chain(rows)
+            .enumerate()
+            .map(|(index, mut row)| {
+                row["ordinal"] = json!(start + index as u64);
+                format!("{row}\n")
+            })
+            .collect()
+    }
+
+    fn write_paged_segment(&self, rollout: &str, text: &str) {
+        fs::write(
+            self.home
+                .join("sessions")
+                .join(format!("rollout-{rollout}.jsonl")),
+            text,
+        )
+        .unwrap();
     }
 
     fn write_classified_segment(&self, name: &str, model: &str, provider: &str, role: &str) {
@@ -880,6 +1941,67 @@ impl Fixture {
     }
 }
 
+#[test]
+fn indexed_context_inference_retains_rank_and_all_tied_suppliers() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new();
+    fixture.write_segment(
+        "rollout-inference.jsonl",
+        vec![fixture.context(500, "gpt-target"), fixture.usage(1_000, 1)],
+    );
+    let event = fixture.snapshot().events.pop().unwrap();
+    let at = DateTime::parse_from_rfc3339(&event.timestamp)?.timestamp_millis();
+    let request = |id: &str, model: &str, offset, input, response: Option<&str>| {
+        serde_json::from_value::<RequestEvidence>(json!({
+            "id":id,"threadId":event.session,"relayId":id,"model":model,"upstreamModel":model,
+            "success":true,"state":"success","statusCode":200,"attempts":1,"autoRetries":0,
+            "timestampMs":at+offset,"startedAtMs":at+offset-1,
+            "finalResponseId":response,
+            "usage":{"inputTokens":input,"outputTokens":10,"cachedTokens":20},
+        })).unwrap()
+    };
+    let resolve = |event: &UsageEvent| {
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None, exact_observation: None }))
+    };
+    let scope = AttributionScope {
+        targets: 0..1, gateway_blocked: false, native_blocked: false,
+        paired_only: false, resolve_terminal: Some(&resolve),
+    };
+    let far = DELAYED_REQUEST_MATCH_WINDOW_MS + 10_000;
+    let cases = [
+        (vec![request("close", "gpt-target", 0, 105, None),
+            request("match", "gpt-target", 1000, 100, None)], None, "match"),
+        (vec![request("other", "gpt-other", 0, 100, None),
+            request("same-model", "gpt-target", -far, 100, None)], None, "same-model"),
+        (vec![request("before", "gpt-other", -1000, 100, None),
+            request("after", "gpt-other", 1000, 100, None)], None, "custom"),
+        (vec![request("before", "gpt-target", -1000, 100, None),
+            request("after", "gpt-target", 1000, 100, None)], None, "custom"),
+        (vec![request("near", "gpt-target", 0, 100, None),
+            request("receipt", "gpt-other", -far, 200, Some("r"))], Some("r"), "receipt"),
+        (vec![request("near", "gpt-target", 0, 100, None),
+            request("receipt-a", "gpt-other", -far, 200, Some("r")),
+            request("receipt-b", "gpt-other", -2 * far, 200, Some("r"))], Some("r"), "custom"),
+    ];
+    for (records, terminal, expected) in cases {
+        let mut observed = event.clone();
+        observed.terminal_response = terminal.map(Into::into);
+        RequestEvidenceCache { records, ..RequestEvidenceCache::default() }.infer_scoped(
+            std::slice::from_mut(&mut observed),
+            &mut BTreeMap::new(),
+            &BTreeMap::new(),
+            &scope,
+        )?;
+        assert_eq!(observed.provider, expected);
+        assert_eq!(observed.delta, event.delta);
+        assert_eq!(observed.provider_source.as_deref(), match expected {
+            "custom" => None,
+            "receipt" => Some("request-log-recovered-supplier-only"),
+            _ => Some("session-context-inferred"),
+        });
+    }
+    Ok(())
+}
+
 fn evidence(event: &UsageEvent, model: &str) -> Value {
     json!({
         "eventId": event.id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
@@ -918,13 +2040,13 @@ fn assert_accounting(snapshot: &Snapshot, count: usize) {
 }
 
 #[test]
-fn model_lengths_are_indexed_and_filtered_by_utf8_bytes() {
+fn long_model_names_are_indexed_and_queryable_after_reopen() {
     let mut fixture = Fixture::new();
     let models = [
         "a".repeat(200),
         "b".repeat(201),
-        "c".repeat(256),
-        format!("{}a", "模".repeat(85)),
+        "c".repeat(640),
+        format!("{}a", "模".repeat(240)),
     ];
     let mut rows = Vec::new();
     for (position, model) in models.iter().enumerate() {
@@ -950,10 +2072,18 @@ fn model_lengths_are_indexed_and_filtered_by_utf8_bytes() {
             "{phase}"
         );
     }
+    let long = &models[3];
+    let filters = Query::parse(
+        &json!({"turnId":long,"search":long}),
+        Local::now().date_naive(),
+    )
+    .unwrap();
+    assert_eq!(filters.turn_id.as_deref(), Some(long.as_str()));
+    assert_eq!(&filters.search, long);
 }
 
 #[test]
-fn oversized_model_blocks_old_context_evidence_and_duplicate_recovery() {
+fn conflicting_models_stay_ambiguous_when_one_name_is_long() {
     let mut fixture = Fixture::new();
     let oversized = "x".repeat(257);
     let rows = vec![
@@ -990,15 +2120,19 @@ fn oversized_model_blocks_old_context_evidence_and_duplicate_recovery() {
         assert_eq!(events[0].model, "old-model", "{phase}");
         assert!(events[1].model.is_empty(), "{phase}");
         assert!(events[1].context_conflicts.model, "{phase}");
-        assert_eq!(snapshot.session_info[SESSION]["model"], "", "{phase}");
+        assert_eq!(snapshot.session_info[SESSION]["model"], oversized, "{phase}");
     }
+    fixture.write_segment("rollout-c.jsonl", vec![fixture.context(1_500, "other-model")]);
+    let tied = fixture.snapshot();
+    assert_eq!(tied.session_info[SESSION]["model"], "");
 }
 
 #[test]
-fn oversized_context_recovers_on_a_later_continuation() {
+fn long_model_context_survives_continuation_until_the_next_model_change() {
     let mut fixture = Fixture::new();
-    fixture.write_segment(
-        "rollout-a.jsonl",
+    let prefix = fixture.paged_segment(
+        SESSION,
+        None,
         vec![
             fixture.context(500, "old-model"),
             fixture.usage(1_000, 1),
@@ -1006,10 +2140,17 @@ fn oversized_context_recovers_on_a_later_continuation() {
             fixture.usage(2_000, 2),
         ],
     );
-    fixture.write_continuation_segment(
-        "rollout-b.jsonl",
-        vec![fixture.context(2_500, "new-model"), fixture.usage(3_000, 3)],
+    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+    let continuation = fixture.paged_segment(
+        SESSION,
+        Some((BASE_ROLLOUT, 5, prefix.len())),
+        vec![
+            fixture.context(1_500, &"x".repeat(257)),
+            fixture.context(2_500, "new-model"),
+            fixture.usage(3_000, 3),
+        ],
     );
+    fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
     for phase in ["fresh", "reopened"] {
         if phase == "reopened" {
             reopen_index(&mut fixture);
@@ -1019,7 +2160,7 @@ fn oversized_context_recovers_on_a_later_continuation() {
         let mut events = snapshot.events.clone();
         events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
         assert_eq!(events[0].model, "old-model", "{phase}");
-        assert!(events[1].model.is_empty(), "{phase}");
+        assert_eq!(events[1].model, "x".repeat(257), "{phase}");
         assert_eq!(events[2].model, "new-model", "{phase}");
         assert_eq!(
             snapshot.session_info[SESSION]["model"], "new-model",
@@ -1055,13 +2196,57 @@ fn request() -> RequestEvidence {
         attempts: Some(1),
         auto_retries: Some(0),
         final_response_evidence: None,
+        final_response_id: None,
         usage: Some(RequestEvidenceUsage {
             input_tokens: Some(100),
             output_tokens: Some(10),
             cached_tokens: Some(20),
+            cached_tokens_known: None,
         }),
         agent: String::new(),
     }
+}
+
+#[test]
+fn gateway_proofs_and_rejections_survive_the_old_row_limit_on_reopen() {
+    let mut fixture = Fixture::new();
+    fixture.write_classified_segment("rollout-a.jsonl", "auto", "custom", "main");
+    let mut event = fixture.snapshot().events.remove(0);
+    let at = DateTime::parse_from_rfc3339(&event.timestamp).unwrap().timestamp_millis();
+    let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
+    let root = tempfile::tempdir().unwrap();
+    let mut storage = provider_cache::ProviderCache::default();
+    storage.open(root.path(), cutoff).unwrap();
+    let mut cache = RequestEvidenceCache::default();
+    let mut conflict = event.clone();
+    conflict.id = [0xfe; 32];
+    cache.reject_conflicting_event(&conflict);
+    let marker = cache.verified.remove(&conflict.id).unwrap();
+    let db = rusqlite::Connection::open(provider_cache::database_path(root.path()).unwrap()).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO verified_requests SELECT CAST(printf('%032d',i) AS BLOB),?2,?3 FROM n",
+        rusqlite::params![MAX_EVENTS, at, serde_json::to_string(&marker).unwrap()],
+    ).unwrap();
+    drop(db);
+    cache.restore_verified(storage.load_verified(cutoff).unwrap());
+    let mut proof = request();
+    proof.timestamp_ms = at - 10;
+    proof.started_at_ms = at - 100;
+    cache.records.push(proof);
+    cache.attribute(std::slice::from_mut(&mut event), &mut BTreeMap::new(), &BTreeMap::new());
+    assert_eq!(event.provider_source.as_deref(), Some("request-log-exact"));
+    cache.reject_conflicting_event(&conflict);
+    assert_eq!(storage.save(&cache.verified, &BTreeMap::new()).unwrap(), 2);
+    drop(cache);
+    drop(storage);
+    let mut storage = provider_cache::ProviderCache::default();
+    storage.open(root.path(), cutoff).unwrap();
+    let mut restored = RequestEvidenceCache::default();
+    restored.restore_verified(storage.load_verified(cutoff).unwrap());
+    assert_eq!(restored.verified.len(), MAX_EVENTS + 2);
+    assert_eq!(restored.verified[&event.id].request.id, "request-1");
+    assert!(restored.verified[&conflict.id].rejected);
 }
 
 #[test]
@@ -1237,6 +2422,7 @@ fn request_routing_restores_legacy_aggregate_proof() {
             at,
             request: proof,
             rejected: false,
+            ambiguity_rejected: false,
             version: 0,
         },
     );
@@ -1327,6 +2513,7 @@ fn aggregate_original_request_identity_blocks_upstream_only_event_matches() {
                 at,
                 request: record,
                 rejected: false,
+                ambiguity_rejected: false,
                 version: 1,
             },
         );
@@ -1445,6 +2632,7 @@ fn legacy_proof_with_bare_event_restores_after_reopen() {
         at,
         request: record,
         rejected: false,
+        ambiguity_rejected: false,
         version: 0,
     };
     let root = tempfile::tempdir().unwrap();
@@ -1493,6 +2681,7 @@ fn legacy_cpx_request_proof_keeps_its_original_v2_result() {
         at,
         request: record,
         rejected: false,
+        ambiguity_rejected: false,
         version: 0,
     };
     let mut cache = RequestEvidenceCache::default();
@@ -1550,6 +2739,7 @@ fn legacy_cpx_request_proof_does_not_attribute_an_unknown_upstream_model() {
             at,
             request: record,
             rejected: false,
+            ambiguity_rejected: false,
             version: 0,
         },
     );
@@ -1995,7 +3185,7 @@ fn shared_session_baseline_can_make_different_file_deltas_agree() {
 }
 
 #[test]
-fn zero_or_missing_reasoning_delta_cannot_hide_a_duplicate_conflict() {
+fn missing_reasoning_preserves_counts_but_zero_delta_remains_a_conflict() {
     for zero_delta in [false, true] {
         for baseline_first in [false, true] {
             let mut fixture = Fixture::new();
@@ -2018,9 +3208,15 @@ fn zero_or_missing_reasoning_delta_cannot_hide_a_duplicate_conflict() {
             let snapshot = fixture.snapshot();
             let response = snapshot_response(&snapshot);
             assert_eq!(snapshot.events.len(), 1);
-            assert_eq!(response["complete"], false);
-            assert_eq!(response["scan"]["uncertainCountEvents"], 1);
-            assert_eq!(response["days"], json!([]));
+            if zero_delta {
+                assert_eq!(response["complete"], false);
+                assert_eq!(response["scan"]["uncertainCountEvents"], 1);
+                assert_eq!(response["days"], json!([]));
+            } else {
+                assert_eq!(response["complete"], true);
+                assert_eq!(response["days"][0]["usage"]["totalTokens"], 110);
+                assert_eq!(response["days"][0]["usage"]["reasoningKnown"], false);
+            }
         }
     }
 }
@@ -2103,6 +3299,42 @@ fn conflict_survives_first_cache_open_failure_and_retry() {
 }
 
 #[test]
+fn incomplete_source_and_cache_failure_recover_without_a_durable_conflict() {
+    let mut fixture = Fixture::new();
+    let cache = fixture._root.path().join("cache");
+    fs::write(&cache, "not a directory").unwrap();
+    let event = fixture.usage(1_000, 1);
+    let mut previous = fixture.usage(0, 1);
+    previous["timestamp"] = json!((Local::now() - Days::days(RETENTION_DAYS + 2)).to_rfc3339());
+    previous["payload"]["info"]["total_token_usage"] = json!({
+        "input_tokens": 80, "output_tokens": 5, "cached_input_tokens": 10,
+        "reasoning_output_tokens": 1
+    });
+    let mut invalid = fixture.usage(2_000, 2);
+    invalid["payload"]["info"]["total_token_usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_tokens");
+    fixture.write_segment("rollout-a.jsonl", vec![previous, event.clone(), invalid]);
+    fixture.write_segment("rollout-b.jsonl", vec![event.clone()]);
+    let failed = fixture
+        .index
+        .update_with_request_log(&fixture.home, &fixture.log);
+    assert!(failed.issues > 0);
+    assert!(failed.events[0].count_incomplete);
+    assert!(!failed.events[0].count_uncertain);
+
+    fs::remove_file(&cache).unwrap();
+    fixture.write_segment("rollout-a.jsonl", vec![event.clone()]);
+    fixture.write_segment("rollout-b.jsonl", vec![event]);
+    let recovered = snapshot_response(&fixture.snapshot());
+    assert_eq!(recovered["complete"], true);
+    assert_eq!(recovered["days"][0]["usage"]["totalTokens"], 110);
+    reopen_index(&mut fixture);
+    assert_eq!(snapshot_response(&fixture.snapshot())["complete"], true);
+}
+
+#[test]
 fn unsupported_cache_version_is_not_modified() {
     let mut fixture = Fixture::new();
     let cache = fixture._root.path().join("cache");
@@ -2130,7 +3362,7 @@ fn unsupported_cache_version_is_not_modified() {
 }
 
 #[test]
-fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
+fn native_cache_persists_conflicts_past_the_old_row_limit_after_restart() {
     let mut fixture = Fixture::new();
     fixture.snapshot();
     let db = rusqlite::Connection::open(
@@ -2187,7 +3419,7 @@ fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
     let first = fixture.snapshot();
     assert_eq!(
         snapshot_response(&first)["scan"]["countCacheAvailable"],
-        false
+        true
     );
     let db = rusqlite::Connection::open(
         fixture
@@ -2201,23 +3433,11 @@ fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
             row.get(0)
         })
         .unwrap();
-    assert!(
-        count <= MAX_EVENTS,
-        "native attribution rows exceed budget: {count}"
-    );
-    let guard_at: i64 = db
-        .query_row(
-            "SELECT at FROM structured_count_guard WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
+    assert_eq!(count, MAX_EVENTS + 1);
+    let guarded: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM structured_count_guard)", [], |row| row.get(0))
         .unwrap();
-    assert!(guard_at >= at);
-    db.execute(
-        "DELETE FROM native_attributions WHERE id=CAST(printf('%032d',1) AS BLOB)",
-        [],
-    )
-    .unwrap();
+    assert!(!guarded);
     drop(db);
 
     for name in ["rollout-one-a.jsonl", "rollout-two-a.jsonl"] {
@@ -2228,9 +3448,9 @@ fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
     assert_eq!(snapshot_response(&restarted)["complete"], false);
     assert_eq!(
         snapshot_response(&restarted)["scan"]["countCacheAvailable"],
-        false
+        true
     );
-    assert_eq!(snapshot_response(&restarted)["days"], json!([]));
+    assert_eq!(snapshot_response(&restarted)["scan"]["uncertainCountEvents"], 2);
 }
 
 #[test]
@@ -2613,6 +3833,9 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         "same",
         "unidentified",
         "pending",
+        "pending-after-record",
+        "same-pending",
+        "same-unreadable",
         "identity-conflict",
         "inherited",
     ] {
@@ -2648,6 +3871,9 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             "same" => format!("{}\n\0\0\n", header(SESSION)),
             "unidentified" => "\0\0\n".into(),
             "pending" => "{".into(),
+            "pending-after-record" => format!("{}\n{{", header(OTHER)),
+            "same-pending" => format!("{}\n{{", header(SESSION)),
+            "same-unreadable" => "not a zstd stream".into(),
             "identity-conflict" => format!("{}\n{}\n\0\0\n", header(OTHER), header(SESSION)),
             "inherited" => format!(
                 "{}\n{}\n\0\0\n",
@@ -2657,7 +3883,12 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             ),
             _ => unreachable!(),
         };
-        fs::write(fixture.home.join("sessions/rollout-damaged.jsonl"), damaged).unwrap();
+        let name = if kind == "same-unreadable" {
+            format!("rollout-damaged-{SESSION}.jsonl.zst")
+        } else {
+            "rollout-damaged.jsonl".into()
+        };
+        fs::write(fixture.home.join("sessions").join(name), damaged).unwrap();
         for restart in [false, true] {
             if restart {
                 reopen_index(&mut fixture);
@@ -2672,8 +3903,13 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             );
             assert_eq!(snapshot.events.len(), 1, "{kind}");
             assert_eq!(snapshot.events[0].delta, event.delta, "{kind}");
+            assert_eq!(snapshot.events[0].last, event.last, "{kind}");
+            assert_eq!(snapshot.events[0].total, event.total, "{kind}");
             assert_eq!(snapshot.events[0].id, event.id, "{kind}");
-            if matches!(kind, "complete" | "unrelated" | "unidentified" | "pending") {
+            if matches!(
+                kind,
+                "complete" | "pending" | "unrelated" | "unidentified" | "pending-after-record"
+            ) {
                 assert_eq!(
                     snapshot.events[0].provider, "supplier-a",
                     "restart={restart}"
@@ -2744,6 +3980,322 @@ fn uncertain_counts_do_not_make_another_event_match_a_request_uniquely() {
     let result = cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new());
     assert_eq!(result["recoveredEvents"], 0);
     assert!(unknown_provider(&events[0].provider));
+}
+
+#[test]
+fn uncertain_events_only_block_requests_in_their_competition_window() {
+    let mut fixture = Fixture::new();
+    fixture.write_classified_segment("rollout-a.jsonl", "model-a", "custom", "main");
+    let mut event = fixture.snapshot().events.remove(0);
+    let at = DateTime::parse_from_rfc3339(&event.timestamp)
+        .unwrap()
+        .timestamp_millis();
+    let mut proof = request();
+    proof.started_at_ms = at - 100;
+    proof.timestamp_ms = at - 10;
+    event.provider.clear();
+
+    for lag in [10, 100_000] {
+        proof.timestamp_ms = at - lag;
+        proof.started_at_ms = proof.timestamp_ms - 100;
+        for kind in ["counts", "cache", "context"] {
+            for scope in ["same", "alias", "other"] {
+                for offset in [-120_001, -120_000, 120_000, 120_001] {
+                    let mut uncertain = event.clone();
+                    uncertain.id = [33; 32];
+                    uncertain.timestamp =
+                        DateTime::from_timestamp_millis(proof.timestamp_ms + offset)
+                            .unwrap()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    uncertain.delta = Tokens::new(20, 0, 2);
+                    match kind {
+                        "counts" => uncertain.count_uncertain = true,
+                        "cache" => uncertain.delta.cached_known = false,
+                        "context" => uncertain.context_conflicts.model = true,
+                        _ => unreachable!(),
+                    }
+                    let mut aliases = BTreeMap::new();
+                    match scope {
+                        "alias" => {
+                            uncertain.session = "alias-child".into();
+                            aliases.insert(uncertain.session.clone(), event.session.clone());
+                        }
+                        "other" => uncertain.session = "another-session".into(),
+                        _ => {}
+                    }
+                    let mut events = vec![event.clone(), uncertain.clone()];
+                    let mut cache = RequestEvidenceCache::default();
+                    cache.records.push(proof.clone());
+                    let result = cache.attribute(&mut events, &mut BTreeMap::new(), &aliases);
+                    let recovered =
+                        scope == "other" || offset.abs() > DELAYED_REQUEST_MATCH_WINDOW_MS;
+                    assert_eq!(
+                        result["recoveredEvents"],
+                        usize::from(recovered),
+                        "{kind}, {scope}, {lag}, {offset}"
+                    );
+                    assert_eq!(
+                        events[0].delta, event.delta,
+                        "{kind}, {scope}, {lag}, {offset}"
+                    );
+                    assert_eq!(
+                        events[1].delta, uncertain.delta,
+                        "{kind}, {scope}, {lag}, {offset}"
+                    );
+                    assert_eq!(
+                        unknown_provider(&events[0].provider),
+                        !recovered,
+                        "{kind}, {scope}, {lag}, {offset}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn request_log_recovers_after_a_distant_uncertain_counter_reset() {
+    for reset_gap in [2_000, 300_000] {
+        let mut fixture = Fixture::new();
+        fixture.start -= 400_000;
+        let mut reset = fixture.usage(2_000, 1);
+        reset["payload"]["info"]["total_token_usage"] = json!({
+            "input_tokens": 5, "cached_input_tokens": 0, "output_tokens": 1
+        });
+        reset["payload"]["info"]["last_token_usage"] = Value::Null;
+        let mut target = fixture.usage(2_000 + reset_gap, 1);
+        target["payload"]["info"]["total_token_usage"] = json!({
+            "input_tokens": 105, "cached_input_tokens": 20, "output_tokens": 11
+        });
+        fixture.write_segment(
+            "rollout-a.jsonl",
+            vec![
+                fixture.context(500, "model-a"),
+                fixture.usage(1_000, 1),
+                reset,
+                target,
+            ],
+        );
+        let before = fixture.snapshot();
+        assert_eq!(before.events.len(), 3);
+        assert!(before.events[1].count_uncertain);
+        assert!(!before.events[2].count_uncertain);
+        assert!(unknown_provider(&before.events[2].provider));
+        let original = before.events[2].clone();
+        let at = DateTime::parse_from_rfc3339(&original.timestamp)
+            .unwrap()
+            .timestamp_millis();
+        let mut proof = request();
+        proof.started_at_ms = at - 100;
+        proof.timestamp_ms = at - 10;
+        fs::write(
+            &fixture.log,
+            format!("{}\n", serde_json::to_string(&proof).unwrap()),
+        )
+        .unwrap();
+        let after = fixture.snapshot();
+        assert_eq!(after.events.len(), before.events.len());
+        for (left, right) in before.events.iter().zip(&after.events) {
+            assert_eq!(left.id, right.id);
+            assert_eq!(left.delta, right.delta);
+            assert_eq!(left.timestamp, right.timestamp);
+        }
+        let recovered = reset_gap > DELAYED_REQUEST_MATCH_WINDOW_MS;
+        assert_eq!(
+            after.events[2].provider, "supplier-a",
+            "reset_gap={reset_gap}"
+        );
+        assert_eq!(
+            after.events[2].provider_source.as_deref(),
+            Some(if recovered {
+                "request-log-exact"
+            } else {
+                SESSION_PROVIDER_INFERENCE
+            }),
+            "reset_gap={reset_gap}"
+        );
+        if recovered {
+            assert_eq!(after.events[2].provider, "supplier-a");
+            reopen_index(&mut fixture);
+            let restored = fixture.snapshot();
+            assert_eq!(restored.events[2].provider, "supplier-a");
+            assert_eq!(restored.events[2].delta, original.delta);
+        }
+    }
+}
+
+#[test]
+fn incomplete_counts_remain_a_session_wide_attribution_gap() {
+    let mut fixture = Fixture::new();
+    fixture.write_classified_segment("rollout-a.jsonl", "model-a", "custom", "main");
+    let mut event = fixture.snapshot().events.remove(0);
+    let at = DateTime::parse_from_rfc3339(&event.timestamp)
+        .unwrap()
+        .timestamp_millis();
+    let mut proof = request();
+    proof.started_at_ms = at - 100;
+    proof.timestamp_ms = at - 10;
+    event.provider.clear();
+    let mut incomplete = event.clone();
+    incomplete.id = [33; 32];
+    incomplete.count_incomplete = true;
+    incomplete.timestamp = DateTime::from_timestamp_millis(at + 600_000)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut cache = RequestEvidenceCache::default();
+    cache.records.push(proof);
+    let mut events = vec![event, incomplete];
+    let result = cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new());
+    assert_eq!(result["recoveredEvents"], 0);
+    assert!(unknown_provider(&events[0].provider));
+}
+
+#[test]
+fn temporary_uncertain_competition_does_not_reject_saved_attribution() {
+    let mut fixture = Fixture::new();
+    fixture.write_classified_segment("rollout-a.jsonl", "model-a", "custom", "main");
+    let mut event = fixture.snapshot().events.remove(0);
+    let at = DateTime::parse_from_rfc3339(&event.timestamp)
+        .unwrap()
+        .timestamp_millis();
+    let mut proof = request();
+    proof.started_at_ms = at - 100;
+    proof.timestamp_ms = at - 10;
+    event.provider.clear();
+    let mut cache = RequestEvidenceCache::default();
+    cache.records.push(proof);
+    let mut events = vec![event.clone()];
+    assert_eq!(
+        cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+        1
+    );
+    for same_counts in [false, true] {
+        let mut uncertain = event.clone();
+        uncertain.id = [33; 32];
+        uncertain.count_uncertain = true;
+        if !same_counts {
+            uncertain.delta = Tokens::new(20, 0, 2);
+        }
+        events = vec![event.clone(), uncertain];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            0
+        );
+        assert!(!cache.verified[&event.id].rejected);
+        events = vec![event.clone()];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            1
+        );
+    }
+    let mut confirmed_competitor = event.clone();
+    confirmed_competitor.id = [33; 32];
+    events = vec![event.clone(), confirmed_competitor];
+    assert_eq!(
+        cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+        0
+    );
+    assert!(cache.verified[&event.id].rejected);
+    events = vec![event];
+    assert_eq!(
+        cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+        0
+    );
+}
+
+#[test]
+fn uncertain_competition_does_not_hide_a_saved_evidence_conflict() {
+    for conflict in ["event-model", "request-identity"] {
+        let mut fixture = Fixture::new();
+        fixture.write_classified_segment("rollout-a.jsonl", "model-a", "custom", "main");
+        let mut event = fixture.snapshot().events.remove(0);
+        let at = DateTime::parse_from_rfc3339(&event.timestamp)
+            .unwrap()
+            .timestamp_millis();
+        let mut proof = request();
+        proof.started_at_ms = at - 100;
+        proof.timestamp_ms = at - 10;
+        event.provider.clear();
+        let mut cache = RequestEvidenceCache::default();
+        cache.records.push(proof.clone());
+        let mut events = vec![event.clone()];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            1
+        );
+        let mut changed = event.clone();
+        if conflict == "event-model" {
+            changed.model = "model-b".into();
+        } else {
+            let mut conflicting_request = proof.clone();
+            conflicting_request.relay_id = "supplier-b".into();
+            cache.records.push(conflicting_request);
+            let mut other_request = proof.clone();
+            other_request.id = "another-request".into();
+            cache.records.push(other_request);
+        }
+        let mut uncertain = event.clone();
+        uncertain.id = [33; 32];
+        uncertain.count_uncertain = true;
+        uncertain.delta = Tokens::new(20, 0, 2);
+        events = vec![changed, uncertain];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            0,
+            "{conflict}"
+        );
+        assert!(cache.verified[&event.id].rejected, "{conflict}");
+        cache.records = vec![proof];
+        events = vec![event.clone()];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            0,
+            "{conflict}"
+        );
+    }
+}
+
+#[test]
+fn temporary_event_count_gaps_do_not_reject_saved_attribution() {
+    let mut fixture = Fixture::new();
+    fixture.write_classified_segment("rollout-a.jsonl", "model-a", "custom", "main");
+    let mut event = fixture.snapshot().events.remove(0);
+    let at = DateTime::parse_from_rfc3339(&event.timestamp)
+        .unwrap()
+        .timestamp_millis();
+    let mut proof = request();
+    proof.started_at_ms = at - 100;
+    proof.timestamp_ms = at - 10;
+    event.provider.clear();
+    let mut cache = RequestEvidenceCache::default();
+    cache.records.push(proof);
+    let mut events = vec![event.clone()];
+    assert_eq!(
+        cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+        1
+    );
+    for gap in ["uncertain", "incomplete", "cache"] {
+        let mut incomplete = event.clone();
+        match gap {
+            "uncertain" => incomplete.count_uncertain = true,
+            "incomplete" => incomplete.count_incomplete = true,
+            "cache" => incomplete.delta.cached_known = false,
+            _ => unreachable!(),
+        }
+        events = vec![incomplete];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            0,
+            "{gap}"
+        );
+        assert!(!cache.verified[&event.id].rejected, "{gap}");
+        events = vec![event.clone()];
+        assert_eq!(
+            cache.attribute(&mut events, &mut BTreeMap::new(), &BTreeMap::new())["recoveredEvents"],
+            1,
+            "{gap}"
+        );
+    }
 }
 
 #[test]
@@ -2924,6 +4476,7 @@ fn fallback_merged_receipt_requires_each_original_request_to_match() {
         input_tokens: Some(50),
         output_tokens: Some(5),
         cached_tokens: Some(10),
+        cached_tokens_known: None,
     });
     let mut second = first.clone();
     second.id = "request-2".into();
@@ -3243,6 +4796,38 @@ fn legacy_child_evidence_migration_is_exact_unique_and_does_not_change_usage() {
     )
     .unwrap();
     assert!(unknown_provider(&fixture.snapshot().events[0].provider));
+}
+
+#[test]
+fn legacy_provider_inference_allows_a_missing_role_only_in_old_history() {
+    let mut fixture = Fixture::new();
+    legacy_child_segment(&fixture, LEGACY_CHILD, true);
+    let base = fixture.snapshot().events.remove(0);
+    for (age, source, role, accepted) in [
+        (90, "session-context-inferred", "", true),
+        (0, "session-context-inferred", "", false),
+        (90, "upstream-exact-bidirectional", "", false),
+        (90, "session-context-inferred", "main", false),
+    ] {
+        let mut event = base.clone();
+        let at = Local::now() - chrono::Duration::days(age);
+        event.timestamp = at.to_rfc3339();
+        event.date = at.date_naive();
+        event.role = role.into();
+        event.legacy_identity = None;
+        let mut record = evidence(&event, &event.model);
+        record["role"] = json!("");
+        record["source"] = json!(source);
+        let mut snapshot = Snapshot { events: vec![event], ..Snapshot::default() };
+        LegacyEvidenceCache::default().apply(
+            Ok(Some(serde_json::from_value(json!({"version":1,"records":[record]})).unwrap())),
+            &mut snapshot,
+        );
+        let result = &snapshot.events[0];
+        assert_eq!(result.provider_source.as_deref(), accepted.then_some(source));
+        assert_eq!(result.id, base.id);
+        assert_eq!(result.delta, base.delta);
+    }
 }
 
 #[test]

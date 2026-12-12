@@ -222,6 +222,8 @@ fn cached_relay_client(
             redirect: (!follow_redirects).then(reqwest::redirect::Policy::none),
             // 网关的重试由请求阶段和预算统一控制。
             disable_retries: !follow_redirects,
+            // 关闭响应头超时仍须限制 TCP / TLS 建连时间。
+            connect_timeout: Some(crate::protocol_proxy::UPSTREAM_CONNECT_TIMEOUT),
             pool_idle_timeout: Some(RELAY_CLIENT_POOL_IDLE_TIMEOUT),
             ..ClientOptions::default()
         },

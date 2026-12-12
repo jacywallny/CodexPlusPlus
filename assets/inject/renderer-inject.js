@@ -2749,6 +2749,16 @@
       .codex-plus-settings .codex-plus-width-input,
       .codex-plus-settings .codex-plus-service-input { height: 28px; padding: 0 10px; }
       .codex-plus-settings .codex-plus-width-input { width: 72px; min-width: 48px; }
+      .codex-plus-settings .codex-plus-usage-policy { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] {
+        width: 96px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        appearance: textfield;
+      }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"]::-webkit-inner-spin-button { appearance: none; }
+      .codex-plus-settings .codex-plus-usage-policy .codex-plus-usage-unit { width: 52px; padding-inline: 6px; }
+      .codex-plus-settings .codex-plus-usage-unit:disabled { opacity: .55; cursor: default; }
       .codex-plus-settings .codex-plus-action-button,
       .codex-plus-settings .codex-plus-issue-button { white-space: normal; overflow-wrap: anywhere; }
       .codex-plus-settings .codex-plus-action-button:hover,
@@ -3714,7 +3724,7 @@
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -3738,6 +3748,7 @@
     turnRewind: "codexAppTurnRewind",
     pasteFix: "codexAppPasteFix",
     promptArgs: "codexAppPromptArgs",
+    slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
@@ -3799,6 +3810,7 @@
         sideChatSave: false,
         pasteFix: false,
         promptArgs: false,
+        slashSkillsBar: false,
         offlineAutoReview: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,
@@ -7899,6 +7911,16 @@
    * 值没变就不写属性，避免无谓的 DOM 变更触发扫描。
    */
   function syncCodexPlusBackendToggleButtons() {
+    document.querySelectorAll("[data-codex-plus-usage-policy]").forEach((input) => {
+      const saving = input.dataset.saving === "true";
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true || saving;
+      if (input.disabled !== disabled) input.disabled = disabled;
+      const unit = input.parentElement.querySelector("[data-codex-plus-usage-unit]");
+      if (unit && unit.disabled !== disabled) unit.disabled = disabled;
+      const stored = codexPlusBackendSettings[input.name];
+      const value = stored == null ? input.defaultValue : usagePolicyDisplay(stored, Number(input.dataset.usageScale));
+      if (!saving && document.activeElement !== input && input.value !== value) input.value = value;
+    });
     document.querySelectorAll(".codex-plus-toggle[data-codex-backend-setting]").forEach((button) => {
       const key = button.getAttribute("data-codex-backend-setting");
       const enabled = String(!!codexPlusBackendSettings[key]);
@@ -9894,6 +9916,9 @@
   // 没有设置项的内置拓展（清单顶层 builtins）经 /user-scripts/set-script-enabled 启停。
   // 这里不写任何一份设置文案：拿不到清单时只显示原因与重试，绝不退回写死的副本。
   let codexPlusSettingsCatalog = null;
+  const usageCapacityMinMiB = 64;
+  const usageCapacityMaxMiB = 65536;
+  let usageCapacityScale = null;
   // idle / loading / failed / ok。idle 与 loading 渲染相同的“正在读取”。
   let codexPlusSettingsCatalogStatus = { status: "idle", message: "" };
   let codexPlusSettingsCatalogRequest = null;
@@ -10297,10 +10322,13 @@
       if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || result.bytes < 0 || typeof result.directory !== "string") {
         throw new Error(result.message || "未取得用量库存储信息");
       }
-      size.textContent = result.bytes < 1024 ** 2
-        ? `${result.bytes.toLocaleString()} B`
-        : `${(result.bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
-      path.textContent = result.directory;
+      const scale = result.bytes >= 1024 ** 3 ? 1024 ** 3 : result.bytes >= 1024 ** 2 ? 1024 ** 2 : 1;
+      const unit = scale === 1 ? "B" : scale === 1024 ** 2 ? "MiB" : "GiB";
+      size.textContent = `${(result.bytes / scale).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+      path.textContent = result.directory
+        .replace(/^\/Users\/[^/]+(?=\/|$)/, "~")
+        .replace(/^\/home\/[^/]+(?=\/|$)/, "~")
+        .replace(/^(?:\\\\\?\\)?[a-z]:[\\/]Users[\\/][^\\/]+(?=[\\/]|$)/i, "~");
     } catch (error) {
       size.textContent = "读取失败";
       path.textContent = error.message;
@@ -10309,14 +10337,20 @@
     }
   }
 
+  function usagePolicyDisplay(value, scale) {
+    // 四位小数足以无损往返整数 MiB，避免单位切换改写设置。
+    return scale === 1 ? String(value) : String(Number((value / scale).toFixed(4)));
+  }
+
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
     const title = escapeHtml(item.title);
+    const catalogInputs = Array.isArray(item.codexInputs) ? item.codexInputs : [];
     let control = "";
     if (item.control === "bool") {
       const localKey = codexPlusLocalSettingKey(item.key);
       const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"` : `data-codex-backend-setting="${escapeHtml(item.key)}"`;
       const toggle = `<button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>`;
-      const inputs = (Array.isArray(item.codexInputs) ? item.codexInputs : []).map(renderCodexPlusSettingsCatalogInput).join("");
+      const inputs = catalogInputs.map(renderCodexPlusSettingsCatalogInput).join("");
       control = inputs ? `<div class="codex-plus-width-control">${inputs}${toggle}</div>` : toggle;
     }
     // 不认识的控件类型宁可不显示，也不显示一个点了不生效的行。
@@ -10333,7 +10367,26 @@
                     <div class="codex-plus-row-title">用量库占用 <span data-usage-storage-bytes>正在读取</span></div>
                     <div class="codex-plus-row-description">保存目录 <span data-usage-storage-directory></span></div>
                   </div>
-                </div>` : "";
+                </div>${catalogInputs.map(({ id, label, hint }) => {
+      const capacity = id === "usageHistoryStorageMiB";
+      if (!capacity && id !== "usageHistoryPreciseDays") return "";
+      const value = codexPlusBackendSettings[id] ?? (capacity ? 4096 : 60);
+      const scale = capacity ? usageCapacityScale ?? (value >= 1024 ? 1024 : 1) : 1;
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true ? " disabled" : "";
+      return `
+                <div class="codex-plus-row">
+                  <div>
+                    <label class="codex-plus-row-title" for="codex-plus-${id}">${escapeHtml(label)}</label>
+                    <div class="codex-plus-row-description" id="codex-plus-${id}-help">${escapeHtml(hint)}</div>
+                  </div>
+                  <div class="codex-plus-usage-policy">
+                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy data-usage-scale="${scale}" type="number" inputmode="${scale === 1 ? "numeric" : "decimal"}" required min="${capacity ? usageCapacityMinMiB / scale : 1}" max="${capacity ? usageCapacityMaxMiB / scale : 365}" step="${scale === 1 ? "1" : "any"}" value="${usagePolicyDisplay(value, scale)}" aria-describedby="codex-plus-${id}-help"${disabled}>
+                    ${capacity
+                      ? '<button type="button" class="codex-plus-action-button codex-plus-usage-unit" data-codex-plus-usage-unit title="切换容量单位（MiB / GiB）" aria-label="切换容量单位（MiB / GiB）"' + disabled + '>' + (scale === 1 ? "MiB" : "GiB") + '</button>'
+                      : '<span>天</span>'}
+                  </div>
+                </div>`;
+    }).join("")}` : "";
     const predictionRelay = item.key === "codexAppNativePredictions" ? `
                 <div class="codex-plus-row" data-codex-plus-setting-row="composerPredictionRelayId" data-codex-plus-builtin-param="true">
                   <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div><div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
@@ -10600,6 +10653,33 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
     }, true);
     overlay.addEventListener("change", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const policy = target?.closest("[data-codex-plus-usage-policy]");
+      if (policy) {
+        const key = policy.name;
+        if (policy.disabled || (key !== "usageHistoryStorageMiB" && key !== "usageHistoryPreciseDays")) return;
+        const scale = Number(policy.dataset.usageScale);
+        const previous = codexPlusBackendSettings[key] ?? Math.round(Number(policy.defaultValue) * scale);
+        if (!policy.reportValidity()) {
+          policy.value = usagePolicyDisplay(previous, scale);
+          return;
+        }
+        const value = Math.round(policy.valueAsNumber * scale);
+        if (previous === value) return;
+        policy.dataset.saving = "true";
+        syncCodexPlusBackendToggleButtons();
+        void postJson("/settings/set", { [key]: value }).then((saved) => {
+          if (saved[key] !== value) throw new Error(saved.message || "设置未保存");
+          codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
+          emitCodexPlusSettingsChanged(key, value, true);
+        }).catch((error) => {
+          policy.value = usagePolicyDisplay(previous, scale);
+          showToast(`保存用量设置失败：${error.message}`, { type: "error" });
+        }).finally(() => {
+          delete policy.dataset.saving;
+          syncCodexPlusBackendToggleButtons();
+        });
+        return;
+      }
       if (typeof handleCodexPlusExtensionConfigChange === "function" && handleCodexPlusExtensionConfigChange(target)) return;
       if (typeof handleCodexPlusServiceSettingsChange === "function" && handleCodexPlusServiceSettingsChange(target)) return;
       const widthInput = target?.closest("[data-codex-plus-conversation-view-width]");
@@ -10621,6 +10701,22 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
     }, true);
     overlay.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const usageUnit = target?.closest("[data-codex-plus-usage-unit]");
+      if (usageUnit) {
+        const policy = usageUnit.parentElement.querySelector("[data-codex-plus-usage-policy]");
+        if (!policy || policy.disabled || policy.name !== "usageHistoryStorageMiB") return;
+        const scale = Number(policy.dataset.usageScale);
+        const value = codexPlusBackendSettings[policy.name] ?? Math.round(Number(policy.defaultValue) * scale);
+        const next = usageCapacityScale = scale === 1 ? 1024 : 1;
+        policy.dataset.usageScale = String(next);
+        policy.min = String(usageCapacityMinMiB / next);
+        policy.max = String(usageCapacityMaxMiB / next);
+        policy.step = next === 1 ? "1" : "any";
+        policy.inputMode = next === 1 ? "numeric" : "decimal";
+        policy.defaultValue = policy.value = usagePolicyDisplay(value, next);
+        usageUnit.textContent = next === 1 ? "MiB" : "GiB";
+        return;
+      }
       // 拓展注册的菜单项。放在最前面是因为它的判定完全基于自己的 data 属性，
       // 与下面那些内置分支不会重叠；万一将来重叠，也应当由拓展优先拿到。
       if (handleCodexPlusExtensionMenuClick(target)) return;
@@ -13149,7 +13245,7 @@ var codexPlusProviderEditing = (() => {
   function profileRequiresLocalProxy(profile) {
     if (profile.relayMode === "aggregate") return true;
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
+    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || profile.zstdRequestCompression === true || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
   }
   function requestCompatibilityEnabled(profile) {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
@@ -13421,7 +13517,7 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
       const baseUrlForConfig = profileRequiresLocalProxy(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
@@ -14508,6 +14604,8 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       imageCompress: profile.imageCompress === true,
+      zstdRequestCompression: profile.zstdRequestCompression === true,
+      compactionModel: profile.compactionModel?.trim() ?? "",
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
@@ -14552,6 +14650,7 @@ ${key} = ${value}`]);
     connectedAgents: () => connectedAgents,
     costText: () => costText,
     currencySymbol: () => currencySymbol,
+    currentQuotaValue: () => currentQuotaValue,
     defaultProviderAgents: () => defaultProviderAgents,
     disabledGroup: () => disabledGroup,
     dispatchStatus: () => dispatchStatus,
@@ -15485,6 +15584,10 @@ ${key} = ${value}`]);
     const observed = window.observedAtMs ?? quota.updatedAtMs;
     return observed <= nowMs && nowMs - observed <= maxAgeSeconds * 1e3 && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100 && (window.resetsAtMs === null || window.resetsAtMs > nowMs);
   }
+  function currentQuotaValue(quota, window, estimates, nowMs, maxAgeSeconds = 600) {
+    if (!quotaWindowFresh(quota, window, nowMs, maxAgeSeconds)) return void 0;
+    return estimates.find((value) => value.windowMinutes === window.windowMinutes && value.toMs === (window.observedAtMs ?? quota.updatedAtMs) && Number.isFinite(value.equivalentFullUsd) && value.equivalentFullUsd > 0 && Number.isFinite(value.remainingUsd) && value.remainingUsd >= 0);
+  }
   function subscriptionBlockReason(entry, nowMs = Date.now()) {
     if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
     const policy = normalizeSubscriptionPolicy(entry.subscriptionPolicy);
@@ -15738,7 +15841,7 @@ ${key} = ${value}`]);
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, disableToolSearch: false };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -15768,6 +15871,8 @@ ${key} = ${value}`]);
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       imageCompress: entry.imageCompress === true,
+      zstdRequestCompression: entry.zstdRequestCompression === true,
+      compactionModel: entry.compactionModel?.trim() ?? "",
       disableToolSearch: entry.disableToolSearch === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       customHeaders: providerHeaderRows(entry.customHeaders)
@@ -15788,6 +15893,8 @@ ${key} = ${value}`]);
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       imageCompress: draft.imageCompress === true,
+      zstdRequestCompression: draft.zstdRequestCompression === true,
+      compactionModel: draft.compactionModel?.trim() ?? "",
       disableToolSearch: draft.disableToolSearch === true,
       ...draft.multiAgent === void 0 ? {} : {
         multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : ""
@@ -18893,8 +19000,15 @@ ${key} = ${value}`]);
     return `<button type="button" class="codex-plus-toggle" role="switch" aria-label="${escapeHtml(label)}" aria-checked="${String(on)}" data-enabled="${String(on)}" data-pending="${String(Boolean(codexPlusWeixinPageState.busy))}" data-codex-weixin-toggle="${field}" ${off ? "disabled" : ""}><span></span></button>`;
   }
 
+  function codexPlusWeixinFieldDisplay(field, value) {
+    return field === "weixinConnectWorkDir"
+      ? value.replace(/^\\\\\?\\UNC\\(?=[^\\]+\\[^\\]+)/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "")
+      : value;
+  }
+
   function codexPlusWeixinInput(field, value, label, placeholder = "") {
-    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${escapeHtml(value || "")}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(value || "")}" spellcheck="false" autocomplete="off">`;
+    const display = escapeHtml(codexPlusWeixinFieldDisplay(field, value || ""));
+    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${display}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${display}" spellcheck="false" autocomplete="off">`;
   }
 
   /**
@@ -18998,8 +19112,9 @@ ${key} = ${value}`]);
       target.blur();
     } else if (typing && event.key === "Escape") {
       // 放弃这次输入：恢复成已保存的值。
-      const saved = codexPlusWeixinPageState.data?.settings?.[target.getAttribute("data-codex-weixin-field")];
-      if (typeof saved === "string") target.value = saved;
+      const field = target.getAttribute("data-codex-weixin-field");
+      const saved = codexPlusWeixinPageState.data?.settings?.[field];
+      if (typeof saved === "string") target.value = codexPlusWeixinFieldDisplay(field, saved);
       target.blur();
     }
   }
@@ -19011,7 +19126,7 @@ ${key} = ${value}`]);
     const field = input.getAttribute("data-codex-weixin-field");
     const value = input.value.trim();
     const saved = codexPlusWeixinPageState.data?.settings?.[field] ?? "";
-    if (value === saved) return;
+    if (value === saved || value === codexPlusWeixinFieldDisplay(field, saved)) return;
     void codexPlusWeixinSave({ [field]: value });
   }
 
@@ -24286,12 +24401,12 @@ ${key} = ${value}`]);
   }
 
   function usesDeclaredReasoningEfforts(modelName) {
-    return /(?:^|\/)gpt-6\.2-(?:astra|sol)$/i.test(codexServiceTierModelFromValue(modelName));
+    return /(?:^|\/)gpt-6\.(?:2-(?:astra|sol)|3-astra)$/i.test(codexServiceTierModelFromValue(modelName));
   }
 
   function modelReasoningEfforts(modelName) {
     const supported = codexPlusModelMetadata(modelName)?.supportedReasoningEfforts;
-    // GPT-6.2 的滑杆和 app-server 校验使用同一份目录档位。
+    // GPT-6.2 / 6.3 Astra 的滑杆和 app-server 校验使用同一份目录档位。
     if (Array.isArray(supported) && usesDeclaredReasoningEfforts(modelName)) {
       return supported.map((entry) => ({ ...entry }));
     }
@@ -25125,12 +25240,11 @@ ${key} = ${value}`]);
       return codexThreadModelRequestState(String(params.method), params.params, result);
     }
     const requestMethod = String(method || "");
+    // thread/fork 的 params.threadId 是父会话 ID，新分叉会话 ID 只在 result 里（#3615）。
     const threadId = String(
-      params?.threadId
-      || params?.conversationId
-      || result?.thread?.id
-      || result?.threadId
-      || ""
+      requestMethod === "thread/fork"
+        ? (result?.thread?.id || result?.threadId || "")
+        : (params?.threadId || params?.conversationId || result?.thread?.id || result?.threadId || "")
     ).trim();
     const model = String(params?.collaborationMode?.settings?.model
       || params?.model || result?.model || result?.thread?.model || "").trim();
@@ -25190,6 +25304,8 @@ ${key} = ${value}`]);
       return nested === params.params ? params : { ...params, params: nested };
     }
     if (["thread/start", "thread/fork"].includes(method)) {
+      // 原生继承分支禁止同时传 config；其父会话已持有上下文快照。
+      if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       if (!codexPerModelContextEnabled()) return params;
       const context = await codexThreadRuntimeContext(params);
       return context ? { ...params, config: { ...params.config, ...context.config } } : params;
@@ -25245,13 +25361,21 @@ ${key} = ${value}`]);
       sendCodexPlusDiagnostic("thread_model_context_cold_resumed", { threadId: cold.threadId, model: cold.model });
       return;
     }
-    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
-        || !params?.config?.model_context_window) return;
+    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)) return;
+    const contexts = window.__codexPlusThreadContexts ||= new Map();
+    if (method === "thread/fork" && params?.experimentalPredictionMode === true) {
+      const parentId = String(params?.threadId || params?.conversationId || "").trim();
+      const inherited = parentId ? contexts.get(parentId) : undefined;
+      if (!inherited) return;
+      contexts.set(state.threadId, inherited);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
+    }
+    if (!params?.config?.model_context_window) return;
     const config = {
       model_context_window: params.config.model_context_window,
       model_auto_compact_token_limit: params.config.model_auto_compact_token_limit,
     };
-    const contexts = window.__codexPlusThreadContexts ||= new Map();
     contexts.set(state.threadId, codexThreadContextSignature(config));
     if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
   }
@@ -31940,6 +32064,8 @@ ${key} = ${value}`]);
     "/diagnostics/log",
     "/thread-usage-history",
     "/usage/history",
+    // 沿用本机用量历史开关，只返回工具分类和执行元数据。
+    "/usage/executions",
     // Daily 固定 schema 的消费者封存；写入只影响其独立数据库。
     "/usage/archive",
     "/archived-thread",
@@ -34001,7 +34127,7 @@ ${key} = ${value}`]);
    *   - `agent/request`：params `{ agent, turn, step, signal }`，返回 `{ provider, model, reasoningEffort }`。
    * 同一条用户消息只跑一次这两条链（按 clientUserMessageId 缓存），结果套用到它的所有候选帧上。
    */
-  const codexPlusRpcInterceptorVersion = 21;
+  const codexPlusRpcInterceptorVersion = 22;
   const codexPlusRpcMiddlewareTimeoutMs = (typeof codexPlusRpcMiddlewareTimeoutMsOverride === "number"
     && codexPlusRpcMiddlewareTimeoutMsOverride > 0)
     ? codexPlusRpcMiddlewareTimeoutMsOverride : 5000;
@@ -34316,6 +34442,7 @@ ${key} = ${value}`]);
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
         const params = await prepareCodexThreadContextStart(method, codexPlusRpcDecode(nextArgs[1]), hostId);
+        codexPlusRpcStartRecords.set(frame, { method, params });
         return ["push", [...nextExpr.slice(0, 3), [method, codexPlusRpcEncode(params), ...nextArgs.slice(2)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
@@ -34350,6 +34477,7 @@ ${key} = ${value}`]);
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
         const params = await prepareCodexThreadContextStart("thread/start", codexPlusRpcDecode(nextArgs[0]), hostId);
+        codexPlusRpcStartRecords.set(frame, { method: "thread/start", params });
         return ["push", [...nextExpr.slice(0, 3), [codexPlusRpcEncode(params), ...nextArgs.slice(1)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
@@ -34734,7 +34862,53 @@ ${key} = ${value}`]);
     }
   }
 
+  // 原生 RPC 的序号由每个端口的 push 顺序隐式决定；pull 和回包校准中途挂载的起点。
+  const codexPlusRpcStartRecords = new WeakMap();
+  const codexPlusRpcStartPorts = window.__codexPlusRpcStartPorts ||= new WeakMap();
+  function codexPlusTrackStart(port, frame) {
+    if (!Array.isArray(frame) || !["push", "pull"].includes(frame[0])) return;
+    let tracker = codexPlusRpcStartPorts.get(port);
+    if (!tracker) {
+      tracker = { count: 0, base: null, pending: new Map() };
+      codexPlusRpcStartPorts.set(port, tracker);
+    }
+    if (frame[0] === "pull") {
+      if (Number.isInteger(frame[1]) && frame[1] > 0) {
+        tracker.base = Math.max(tracker.base ?? 0, frame[1] - tracker.count);
+      }
+      return;
+    }
+    const ordinal = ++tracker.count;
+    const expr = frame[1];
+    if (expr?.[0] !== "pipeline" || !Array.isArray(expr[3])) return;
+    const entry = expr[2]?.[0];
+    if (entry !== "startConversation" && !(entry === "sendRequest" && ["thread/start", "thread/fork"].includes(expr[3][0]))) return;
+    if (!codexPlusRpcContextEnabled() || codexPlusRpcReceiverHost(port, expr) !== "local") return;
+    tracker.pending.set(ordinal, frame);
+    if (tracker.pending.size > 64) tracker.pending.delete(tracker.pending.keys().next().value);
+  }
+
+  function codexPlusNoteStartReply(port, incoming) {
+    const tracker = codexPlusRpcStartPorts.get(port);
+    if (!tracker) return;
+    if (incoming === null) return void codexPlusRpcStartPorts.delete(port);
+    if (!["resolve", "reject"].includes(incoming?.[0]) || !Number.isInteger(incoming[1]) || incoming[1] <= 0) return;
+    tracker.base = Math.max(tracker.base ?? 0, incoming[1] - tracker.count);
+    const ordinal = incoming[1] - tracker.base;
+    const frame = tracker.pending.get(ordinal);
+    if (!frame) return;
+    tracker.pending.delete(ordinal);
+    const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
+    if (!record || incoming[0] !== "resolve" || typeof noteCodexThreadRuntimeContext !== "function") return;
+    const result = codexPlusRpcDecode(incoming[2]);
+    const id = result?.thread?.id || result?.threadId || (result?.status === "created" && result.conversationId);
+    if (typeof id !== "string" || !id) return;
+    noteCodexThreadRuntimeContext(record.method, record.params, { thread: { id } }, "local");
+  }
+
   function codexPlusRpcIncomingFrame(port, incoming) {
+    try { codexPlusNoteStartReply(port, incoming); } catch {}
     const creation = codexPlusRpcCreationFailures.get(port);
     const rejections = codexPlusRpcRejectionPorts.get(port);
     const gates = codexPlusRpcResumeGates.get(port);
@@ -34932,6 +35106,7 @@ ${key} = ${value}`]);
       if (message?.[0] === "release" && codexPlusRpcCreationFailures.get(this)?.pending.delete(message[1])) {
         return undefined;
       }
+      try { codexPlusTrackStart(this, message); } catch {}
       const state = codexPlusRpcPortQueues.get(this);
       let plan = null;
       try {
@@ -35380,8 +35555,10 @@ ${key} = ${value}`]);
     const generation = codexPlusCommandHintsGeneration;
     if (matches.length) renderCodexPlusCommandHints(editor, matches, [], prefix);
     if (!editor.closest("[data-codex-composer-root], [data-codex-composer]")) return;
+    if (typeof codexPlusSettings === "function" && codexPlusSettings().slashSkillsBar === false) return;
     void loadCodexPlusSlashSkills().then((skills) => {
       pruneCodexPlusCommandHints();
+      if (typeof codexPlusSettings === "function" && codexPlusSettings().slashSkillsBar === false) return;
       if (generation !== codexPlusCommandHintsGeneration || !editor.isConnected
         || !editor.contains(document.activeElement) || (editor.innerText || "").trim() !== `/${prefix}`) return;
       const query = prefix.toLowerCase();

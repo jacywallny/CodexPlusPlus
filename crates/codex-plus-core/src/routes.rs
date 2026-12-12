@@ -20,6 +20,7 @@ pub struct BridgeContext {
     settings: Arc<dyn BridgeSettingsService>,
     runtime: Arc<dyn BridgeRuntimeService>,
     data: Arc<dyn BridgeDataService>,
+    helper_port: Option<u16>,
 }
 
 impl BridgeContext {
@@ -41,7 +42,13 @@ impl BridgeContext {
             settings,
             runtime,
             data,
+            helper_port: None,
         }
+    }
+
+    pub fn with_helper_port(mut self, helper_port: u16) -> Self {
+        self.helper_port = Some(helper_port);
+        self
     }
 
     pub fn core(runtime: Arc<dyn BridgeRuntimeService>) -> Self {
@@ -289,9 +296,16 @@ pub trait BridgeDataService: Send + Sync {
             "message": "结构化用量历史服务未接入",
         }))
     }
+    /// 本机工具分类元数据，不读取原会话正文。
+    async fn usage_executions(&self, _query: Value) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable","complete":false}))
+    }
     /// 独立消费者封存，不是原生账单或归属验证，不参与 usage_history。
     async fn usage_archive(&self, _request: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","code":"archive-unavailable"}))
+    }
+    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
+        Ok(json!({"status": "unavailable"}))
     }
     /// 关闭查询时释放本进程的只读缓存，默认实现兼容其他数据服务。
     async fn clear_usage_history(&self) {}
@@ -494,6 +508,7 @@ pub async fn handle_bridge_request(
         }
         // 只读：设置项清单（标题、说明、分组等），注入页据此生成设置行。
         "/settings/catalog" => crate::settings_catalog::enhancement_settings_catalog(),
+        "/settings/usage-history-storage" => ctx.data.usage_history_storage_info().await,
         // 只读：Codex 自定义 prompt（<CODEX_HOME>/prompts/*.md），给「prompt 参数展开」发送前展开占位符。
         "/custom-prompts/list" => Ok(json!({
             "status": "ok",
@@ -556,11 +571,15 @@ pub async fn handle_bridge_request(
         // Codex 页面里的「远程控制」页（46-remote-control-page.js）。不在拓展路由白名单里：能开关服务、管理设备。
         // 启停要等监听线程就绪，放到阻塞线程池里跑。
         "/remote-control" => {
-            let payload = payload.clone();
-            tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
+            if let Some(handler) = host_route(path) {
+                handler(payload.clone()).await
+            } else {
+                let payload = payload.clone();
+                tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+            }
         }
         // Codex 页面里的「微信连接」页（45-weixin-connect-page.js）。不在拓展路由白名单里：能扫码登录、启停连接、改微信设置。
         // 扫码会话和运行中的连接都在管理器进程内存里，由管理器启动时登记成宿主路由（与它的 Tauri 命令共用实现）；
@@ -758,6 +777,14 @@ pub async fn handle_bridge_request(
             }
             _ => Ok(json!({"status":"unavailable","enabled":false})),
         },
+        "/usage/executions" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => ctx.data.usage_executions(payload.clone()).await,
+            _ => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({"status":"unavailable","enabled":false,"complete":false,
+                    "message":"本机用量历史未开启或设置不可用"}))
+            }
+        },
         "/usage/history" => match ctx.settings.usage_history_enabled().await {
             Ok(true) => {
                 ctx.data.usage_history(payload.clone()).await
@@ -939,7 +966,7 @@ pub async fn handle_bridge_request(
             // 的只读路由取一份快照，供 Codex 页面里的状态条轮询。
             let client = reqwest::Client::new();
             match client
-                .post(format!("http://127.0.0.1:{}/proxy-status", crate::protocol_proxy::protocol_proxy_port()))
+                .post(format!("http://127.0.0.1:{}/proxy-status", ctx.helper_port.unwrap_or_else(crate::protocol_proxy::protocol_proxy_port)))
                 .json(&serde_json::json!({}))
                 .timeout(std::time::Duration::from_secs(2))
                 .send()

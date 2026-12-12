@@ -30,6 +30,8 @@ fn input(name: &str, base_url: &str, protocol: RelayProtocol, key: &str, models:
         subscription_policy: None,
         strip_responses_image_detail: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,

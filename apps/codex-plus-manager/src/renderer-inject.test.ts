@@ -870,12 +870,14 @@ ${slice("  let codexPlusSettingsCatalog = null;", "  function refreshCodexPlusSe
   function refreshCodexPlusSettingsCatalogView() { refreshes += 1; }
   return {
     load: loadCodexPlusSettingsCatalog,
+    loadUsageStorage: loadCodexPlusUsageStorage,
     sections: renderCodexPlusSettingsCatalogSections,
     status: () => codexPlusSettingsCatalogStatus,
     refreshes: () => refreshes,
   };`,
   )(postJson, (name: string, detail: unknown) => { diagnostics.push({ name, detail }); }, platform.windows, platform.mac, backendSettings) as {
     load: () => Promise<unknown>;
+    loadUsageStorage: (details: unknown) => Promise<void>;
     sections: () => string;
     status: () => { status: string; message: string };
     refreshes: () => number;
@@ -3293,6 +3295,8 @@ describe("拓展接口层", () => {
       assert.ok(!routes.includes(forbidden), `${forbidden} 不应默认开放给拓展`);
     }
     assert.ok(routes.includes("/usage/history"), "只读用量历史应开放给拓展");
+    assert.ok(!routes.includes("/usage/execution-detail"), "用量授权不向拓展开放工具原文");
+    assert.ok(!routes.includes("/settings/usage-history-storage"), "用量数据库路径只在内置设置页展示");
     assert.ok(routes.includes("/usage/archive"), "固定 schema 的独立消费者封存应开放给拓展");
     assert.ok(routes.includes("/diagnostics/log"), "诊断上报应保持开放");
     assert.ok(routes.includes("/cdp/targets"), "CDP 页面列表应开放给拓展");
@@ -3316,7 +3320,7 @@ describe("拓展接口层", () => {
     const routeType = declarations.match(/type CodexPlusExtensionRoute\s*=([\s\S]*?);/);
     assert.ok(routeType, "找不到公开路由类型");
     const declared = Array.from(routeType[1].matchAll(/"([^"]+)"/g), ([, route]) => route);
-    for (const route of ["/usage/history", "/usage/archive"]) {
+    for (const route of ["/usage/history", "/usage/executions", "/usage/archive"]) {
       assert.ok(routes.includes(route), `${route} 未开放`);
       assert.ok(declared.includes(route), `${route} 缺少公开类型`);
     }
@@ -3779,6 +3783,15 @@ describe("renderer model reasoning efforts patch", () => {
     );
   });
 
+  it("GPT-6.3 Astra 仅显示目录声明的思考档位，保留 persistent", async () => {
+    const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
+    const efforts = reasoningRuntime(renderer, {
+      supportedReasoningEfforts: ["low", "medium", "high", "persistent"].map((reasoningEffort) => ({ reasoningEffort })),
+    })("chatgpt/gpt-6.3-astra");
+
+    assert.deepEqual(efforts.map((entry) => entry.reasoningEffort), ["low", "medium", "high", "persistent"]);
+  });
+
   it("仍为名单内确认支持 ultra 的模型补 max 与 ultra", async () => {
     const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
     const efforts = reasoningRuntime(renderer, {
@@ -3844,6 +3857,56 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     }
   });
 
+  it("用量保留策略显示容量和明细天数，存储占用按需读取", async () => {
+    const catalog = await readCatalog();
+    const requests: string[] = [];
+    const page = await settingsCatalogRuntime(async (path) => {
+      if (path === "/settings/catalog") return catalog;
+      requests.push(path);
+      if (requests.length === 1) return { status: "ok", bytes: 2.5 * 1024 ** 3, directory: "example/usage-history" };
+      if (requests.length === 2) return { status: "ok", bytes: 512 * 1024 ** 2, directory: "C:\\Users\\example\\usage-history" };
+      throw new Error("storage unavailable");
+    });
+    await page.load();
+    const sections = page.sections();
+    assert.match(sections, /data-codex-plus-usage-storage/);
+    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*min="0\.0625" max="64" step="any" value="4"[^>]* disabled/);
+    assert.match(sections, /data-codex-plus-usage-unit[^>]*>GiB</);
+    assert.match(sections, /优先淘汰可重建的归档回放缓存/);
+    assert.match(sections, /name="usageHistoryPreciseDays"[^>]*min="1" max="365" step="1" value="60"[^>]* disabled/);
+    assert.doesNotMatch(sections, /usageExecutionDetailEnabled/);
+    assert.equal(requests.length, 0);
+    const bytes = { textContent: "" }, directory = { textContent: "" };
+    const nodes = new Map([
+      ["[data-usage-storage-bytes]", bytes],
+      ["[data-usage-storage-directory]", directory],
+    ]);
+    const details = {
+      dataset: {},
+      querySelector: (selector: string) => nodes.get(selector),
+    };
+    await page.loadUsageStorage(details);
+    assert.equal(bytes.textContent, `${(2.5).toLocaleString()} GiB`);
+    assert.equal(directory.textContent, "example/usage-history");
+    await page.loadUsageStorage(details);
+    assert.equal(bytes.textContent, "512 MiB");
+    assert.equal(directory.textContent, "~\\usage-history");
+    await page.loadUsageStorage(details);
+    assert.equal(bytes.textContent, "读取失败");
+    assert.equal(directory.textContent, "storage unavailable");
+    assert.deepEqual(details.dataset, {});
+    assert.deepEqual(requests, Array(3).fill("/settings/usage-history-storage"));
+    const active = await settingsCatalogRuntime(async () => catalog, undefined, {
+      usageHistoryEnabled: true, usageHistoryStorageMiB: 512, usageHistoryPreciseDays: 7,
+    });
+    await active.load();
+    const html = active.sections();
+    assert.match(html, /name="usageHistoryStorageMiB"[^>]*min="64" max="65536" step="1" value="512"[^>]*>/);
+    assert.match(html, /data-codex-plus-usage-unit[^>]*>MiB</);
+    assert.match(html, /name="usageHistoryPreciseDays"[^>]*value="7"/);
+    assert.doesNotMatch(html, /data-codex-plus-usage-policy[^>]* disabled/);
+  });
+
   it("每个在 Codex 显示的设置项生成一行，文案与绑定都取自清单", async () => {
     const catalog = await readCatalog();
     const page = await settingsCatalogRuntime(async (path) => {
@@ -3905,7 +3968,12 @@ describe("Codex++ 设置页按设置项清单生成", () => {
         assert.match(row.control, /data-codex-plus-setting="[^"]+"|data-codex-backend-setting="[^"]+"/);
       }
       for (const input of item.codexInputs ?? []) {
-        assert.ok(row.control.includes(`aria-label="${input.label}"`), `${item.key} 缺少行内输入框 ${input.id}`);
+        if (item.key === "usageHistoryEnabled") {
+          assert.ok(html.includes(`for="codex-plus-${input.id}">${input.label}</label>`), `${input.id} 缺少可见标签`);
+          assert.ok(html.includes(`id="codex-plus-${input.id}" name="${input.id}"`), `${input.id} 缺少对应输入框`);
+        } else {
+          assert.ok(row.control.includes(`aria-label="${input.label}"`), `${item.key} 缺少行内输入框 ${input.id}`);
+        }
       }
     }
     // 第一组最前面固定是后端连接状态，它不是设置项。

@@ -21,7 +21,7 @@
    *   - `agent/request`：params `{ agent, turn, step, signal }`，返回 `{ provider, model, reasoningEffort }`。
    * 同一条用户消息只跑一次这两条链（按 clientUserMessageId 缓存），结果套用到它的所有候选帧上。
    */
-  const codexPlusRpcInterceptorVersion = 21;
+  const codexPlusRpcInterceptorVersion = 22;
   const codexPlusRpcMiddlewareTimeoutMs = (typeof codexPlusRpcMiddlewareTimeoutMsOverride === "number"
     && codexPlusRpcMiddlewareTimeoutMsOverride > 0)
     ? codexPlusRpcMiddlewareTimeoutMsOverride : 5000;
@@ -336,6 +336,7 @@
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
         const params = await prepareCodexThreadContextStart(method, codexPlusRpcDecode(nextArgs[1]), hostId);
+        codexPlusRpcStartRecords.set(frame, { method, params });
         return ["push", [...nextExpr.slice(0, 3), [method, codexPlusRpcEncode(params), ...nextArgs.slice(2)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
@@ -370,6 +371,7 @@
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
         const params = await prepareCodexThreadContextStart("thread/start", codexPlusRpcDecode(nextArgs[0]), hostId);
+        codexPlusRpcStartRecords.set(frame, { method: "thread/start", params });
         return ["push", [...nextExpr.slice(0, 3), [codexPlusRpcEncode(params), ...nextArgs.slice(1)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
@@ -754,7 +756,53 @@
     }
   }
 
+  // 原生 RPC 的序号由每个端口的 push 顺序隐式决定；pull 和回包校准中途挂载的起点。
+  const codexPlusRpcStartRecords = new WeakMap();
+  const codexPlusRpcStartPorts = window.__codexPlusRpcStartPorts ||= new WeakMap();
+  function codexPlusTrackStart(port, frame) {
+    if (!Array.isArray(frame) || !["push", "pull"].includes(frame[0])) return;
+    let tracker = codexPlusRpcStartPorts.get(port);
+    if (!tracker) {
+      tracker = { count: 0, base: null, pending: new Map() };
+      codexPlusRpcStartPorts.set(port, tracker);
+    }
+    if (frame[0] === "pull") {
+      if (Number.isInteger(frame[1]) && frame[1] > 0) {
+        tracker.base = Math.max(tracker.base ?? 0, frame[1] - tracker.count);
+      }
+      return;
+    }
+    const ordinal = ++tracker.count;
+    const expr = frame[1];
+    if (expr?.[0] !== "pipeline" || !Array.isArray(expr[3])) return;
+    const entry = expr[2]?.[0];
+    if (entry !== "startConversation" && !(entry === "sendRequest" && ["thread/start", "thread/fork"].includes(expr[3][0]))) return;
+    if (!codexPlusRpcContextEnabled() || codexPlusRpcReceiverHost(port, expr) !== "local") return;
+    tracker.pending.set(ordinal, frame);
+    if (tracker.pending.size > 64) tracker.pending.delete(tracker.pending.keys().next().value);
+  }
+
+  function codexPlusNoteStartReply(port, incoming) {
+    const tracker = codexPlusRpcStartPorts.get(port);
+    if (!tracker) return;
+    if (incoming === null) return void codexPlusRpcStartPorts.delete(port);
+    if (!["resolve", "reject"].includes(incoming?.[0]) || !Number.isInteger(incoming[1]) || incoming[1] <= 0) return;
+    tracker.base = Math.max(tracker.base ?? 0, incoming[1] - tracker.count);
+    const ordinal = incoming[1] - tracker.base;
+    const frame = tracker.pending.get(ordinal);
+    if (!frame) return;
+    tracker.pending.delete(ordinal);
+    const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
+    if (!record || incoming[0] !== "resolve" || typeof noteCodexThreadRuntimeContext !== "function") return;
+    const result = codexPlusRpcDecode(incoming[2]);
+    const id = result?.thread?.id || result?.threadId || (result?.status === "created" && result.conversationId);
+    if (typeof id !== "string" || !id) return;
+    noteCodexThreadRuntimeContext(record.method, record.params, { thread: { id } }, "local");
+  }
+
   function codexPlusRpcIncomingFrame(port, incoming) {
+    try { codexPlusNoteStartReply(port, incoming); } catch {}
     const creation = codexPlusRpcCreationFailures.get(port);
     const rejections = codexPlusRpcRejectionPorts.get(port);
     const gates = codexPlusRpcResumeGates.get(port);
@@ -952,6 +1000,7 @@
       if (message?.[0] === "release" && codexPlusRpcCreationFailures.get(this)?.pending.delete(message[1])) {
         return undefined;
       }
+      try { codexPlusTrackStart(this, message); } catch {}
       const state = codexPlusRpcPortQueues.get(this);
       let plan = null;
       try {

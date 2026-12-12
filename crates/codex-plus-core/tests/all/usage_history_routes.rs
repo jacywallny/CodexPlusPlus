@@ -81,6 +81,13 @@ impl BridgeDataService for MockData {
         self.queries.lock().unwrap().push(payload.clone());
         Ok(json!({"status":"ok","complete":true,"echo":payload}))
     }
+    async fn usage_executions(&self, payload: Value) -> anyhow::Result<Value> {
+        self.queries.lock().unwrap().push(payload.clone());
+        Ok(json!({"status":"ok","echo":payload}))
+    }
+    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
+        Ok(json!({"status":"ok","bytes":1024,"directory":"usage-history/current"}))
+    }
     async fn usage_archive(&self, payload: Value) -> anyhow::Result<Value> {
         self.archive_queries.lock().unwrap().push(payload.clone());
         Ok(json!({"status":"ok","echo":payload}))
@@ -136,6 +143,30 @@ async fn disabled_usage_history_rejects_and_clears_without_querying() {
 #[tokio::test(flavor = "current_thread")]
 async fn settings_failure_rejects_and_clears_without_querying() {
     assert_rejected(None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn usage_storage_is_local_and_metadata_queries_require_history_permission() {
+    let _state = crate::common::IsolatedTestState::new();
+    for enabled in [None, Some(false), Some(true)] {
+        let (ctx, data) = context(enabled);
+        let result = handle_bridge_request(
+            ctx, "/settings/usage-history-storage", json!({"path":"not-a-choice"})
+        ).await;
+        assert_eq!(result, json!({"status":"ok","bytes":1024,"directory":"usage-history/current"}));
+        assert!(data.queries.lock().unwrap().is_empty());
+        let (ctx, data) = context(enabled);
+        let payload = json!({"startAt":1, "endAt":2, "limit":1});
+        let result = handle_bridge_request(ctx, "/usage/executions", payload.clone()).await;
+        if enabled == Some(true) {
+            assert_eq!(result, json!({"status":"ok","echo":payload}));
+            assert_eq!(*data.queries.lock().unwrap(), vec![payload]);
+        } else {
+            assert_eq!(result["enabled"], false);
+            assert!(data.queries.lock().unwrap().is_empty());
+            assert_eq!(data.clears.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

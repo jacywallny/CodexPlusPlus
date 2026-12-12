@@ -1,3 +1,4 @@
+import { displayWeixinWorkDir } from "./weixin-work-dir-display";
 import { buildCodexUnifiedProviders } from "./codex-unified-providers";
 import {
   closestCenter,
@@ -183,6 +184,8 @@ import { McpPage, Menu, MenuItem, PageHeader } from "./ManagementPages";
 import type { McpScopeChange } from "./CodexEffectiveMcp";
 import { SkillsPage } from "./ManagementExtra";
 import { ProjectSessionPage } from "./ProjectSessionPage";
+import { sameLocalSessionFilter, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type SessionSourceRule } from "./management-model";
+import type { LocalSession, LocalSessionsResult, SessionRetentionPolicy, SaveSessionSourceRulesResult, SaveSessionRetentionPolicyResult, SessionRetentionPolicyInput } from "./session-types";
 import { managerNavigationDestination, type ManagerNavigationIntent } from "./enhancement-navigation";
 import {
   builtinSettingValue,
@@ -567,6 +570,9 @@ export type BackendSettings = WhaleBalanceSettings & {
   providerSyncEnabled: boolean;
   /** 「启动前修复会话索引」与 providerSyncEnabled 分开（#2846）：只补投影、不改会话归属。 */
   sessionIndexRepairEnabled?: boolean;
+  sessionSourceRules?: SessionSourceRule[];
+  sessionRetentionPolicies?: SessionRetentionPolicy[];
+  importPreviewRevision?: string;
   /** 使用模式在设置文件里的备份（#2902），本地存储丢了时用它补回。 */
   managerAgentFocus?: string;
   hiddenSidebarAgents?: string[];
@@ -579,6 +585,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 检查到新版本时在后台下好安装包，但不安装；点「安装」才安装。默认开。 */
   updateAutoDownload?: boolean;
   /** 更新提示里「跳过此版本」记下的版本（#1272）。 */
+  updateChannel?: string;
+  updateDownloadMirror?: string;
   updateSkippedVersion?: string;
   ccsDbPath: string;
   providerSyncSavedProviders: string[];
@@ -639,6 +647,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   helperMaxRequestBodyMib: number;
   codexAppCapacityAutoRetry: boolean;
   codexAppTurnRewind: boolean;
+  codexAppSlashSkillsBar: boolean;
   codexAppStepwiseEnabled: boolean;
   codexAppAnswerOutlineEnabled: boolean;
   codexAppStepwiseDirectSend: boolean;
@@ -770,6 +779,8 @@ export type RelayProfile = {
   stripResponsesImageDetail?: boolean;
   /** 转发前压缩过大的内联图像，默认关闭。 */
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
+  compactionModel?: string;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
   disableToolSearch?: boolean;
   /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求经本地代理发给本供应商，默认关闭。 */
@@ -1028,25 +1039,13 @@ type RelayFilesResult = CommandResult<{
   authContents: string;
 }>;
 
-type LocalSession = {
-  id: string;
-  title: string;
-  cwd: string;
-  modelProvider: string;
-  archived: boolean;
-  updatedAtMs: number | null;
-  rolloutPath: string;
-  dbPath: string;
-};
+type NoticeAction = { label: string; run: () => void };
 
-type LocalSessionsResult = CommandResult<{
-  dbPath: string;
-  dbPaths: string[];
-  sessions: LocalSession[];
-  offset: number;
-  limit: number;
-  hasMore: boolean;
-  totalCount: number;
+type DeleteLocalSessionsResult = CommandResult<{
+  results: Array<{ sessionId: string; title: string; deleted: boolean; message: string }>;
+  succeeded: number;
+  failed: number;
+  undoToken: string | null;
 }>;
 
 type DeleteLocalSessionResult = CommandResult<{
@@ -1705,10 +1704,14 @@ const defaultSettings: BackendSettings = {
   dictation: defaultDictationSettings(),
   providerSyncEnabled: false,
   sessionIndexRepairEnabled: true,
+  sessionSourceRules: [],
+  sessionRetentionPolicies: [],
   threadModelFollowSwitchEnabled: false,
   keepProjectsWithoutAccount: false,
   updateAutoCheck: true,
   updateAutoDownload: true,
+  updateChannel: "stable",
+  updateDownloadMirror: "",
   updateSkippedVersion: "",
   ccsDbPath: "",
   providerSyncSavedProviders: [],
@@ -1757,6 +1760,7 @@ const defaultSettings: BackendSettings = {
   helperMaxRequestBodyMib: 128,
   codexAppCapacityAutoRetry: false,
   codexAppTurnRewind: false,
+  codexAppSlashSkillsBar: true,
   codexAppStepwiseEnabled: false,
   codexAppAnswerOutlineEnabled: false,
   codexAppStepwiseDirectSend: false,
@@ -1856,7 +1860,7 @@ export function App() {
   const [relayAdvancedOpen, setRelayAdvancedOpen] = useState(false);
   /** 进设置模式前停的页面：侧栏「返回」回到这里。 */
   const lastMainRoute = useRef<Route>("hub");
-  const [notice, setNotice] = useState<{ title: string; message: string; status?: Status } | null>(null);
+  const [notice, setNotice] = useState<{ title: string; message: string; status?: Status; action?: NoticeAction } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -2098,6 +2102,10 @@ export function App() {
 
   const call = <T,>(command: string, args?: Record<string, unknown>) => {
     const snapshot = args?.settings as BackendSettings | undefined;
+    // 导入时保留预览版本，禁止冲突后用最新版本自动重试旧规则。
+    if (command === "save_settings" && snapshot?.importPreviewRevision) {
+      return invoke<T>("save_imported_settings", { settings: snapshot, expectedRevision: snapshot.importPreviewRevision });
+    }
     return invoke<T>(command, command === "save_settings"
       ? { ...args, expectedRevision: snapshot?.revision || "" }
       : args).then(async (result) => {
@@ -2483,18 +2491,73 @@ export function App() {
     }
   };
 
-  const refreshLocalSessions = async (silent = false, offset = 0): Promise<LocalSessionsResult | null> => {
+  /** 会话页的搜索词和归档筛选；导航、删除后的刷新沿用最近一次的条件。 */
+  const localSessionFilter = useRef<LocalSessionFilter>({ query: "", archived: false });
+  const localSessionRequest = useRef(0);
+  const updateLocalSessionFilter = (filter: LocalSessionFilter) => {
+    if (!sameLocalSessionFilter(localSessionFilter.current, filter)) localSessionRequest.current += 1;
+    localSessionFilter.current = filter;
+  };
+  const refreshLocalSessions = async (silent = false, offset = 0, filter?: LocalSessionFilter): Promise<LocalSessionsResult | null> => {
+    if (filter) updateLocalSessionFilter(filter);
+    const requestedFilter = localSessionFilter.current;
+    const { query, archived, sourceGroupKey = null } = requestedFilter;
+    const sequence = ++localSessionRequest.current;
     const result = await run(() =>
       call<LocalSessionsResult>("list_local_sessions", {
-        request: { offset, limit: 50 },
+        request: { offset, limit: 50, query, archived, sourceGroupKey },
       }),
     );
     if (result) {
-      if (!result.sessions.length && result.offset > 0) {
+      if (sequence !== localSessionRequest.current || !sameLocalSessionFilter(requestedFilter, localSessionFilter.current)) return null;
+      if (isSuccessStatus(result.status) && !result.sessions.length && result.offset > 0) {
         return refreshLocalSessions(silent, Math.max(0, result.offset - result.limit));
       }
       setLocalSessions(result);
       if (!silent || !isSuccessStatus(result.status)) showResultNotice(t("会话管理"), result, { silentSuccess: true });
+    }
+    return result;
+  };
+
+  const listSourceGroupSessions = (request: ListSourceGroupSessionsRequest) =>
+    run(() => call<LocalSessionsResult>("list_source_group_sessions", { request }));
+
+  const saveSessionSourceRules = async (rules: SessionSourceRule[], expectedRevision: string) => {
+    const result = await run(() => call<SaveSessionSourceRulesResult>("save_session_source_rules", { request: { rules, expectedRevision } }));
+    if (result && isSuccessStatus(result.status)) {
+      localSessionRequest.current += 1;
+      setLocalSessions(null);
+      const disabled = new Set(result.disabledPolicyGroupKeys ?? []);
+      const applySavedRules = (current: BackendSettings): BackendSettings => {
+        const saved = { ...current, sessionSourceRules: result.rules, revision: result.settingsRevision };
+        if (disabled.size) {
+          saved.sessionRetentionPolicies = (current.sessionRetentionPolicies ?? []).flatMap((policy) => {
+            if (!disabled.has(policy.groupKey)) return [policy];
+            // 后端会移除不再有匹配规则的策略，而不只是关闭它。
+            const [kind, field, value] = JSON.parse(policy.groupKey);
+            if (kind === "rule" && !result.rules.some((rule) => rule.field === field && rule.value === value)) return [];
+            const { approvedRulesDigest: _approval, ...retained } = policy;
+            return [{ ...retained, enabled: false }];
+          });
+        }
+        return saved;
+      };
+      setSettings((current) => current && { ...current, settings: applySavedRules(current.settings) });
+      setSettingsForm(applySavedRules);
+      showResultNotice(t("会话来源分组规则"), disabled.size ? {
+        ...result,
+        message: t("规则匹配条件已更改，受影响的自动清理策略已自动停用。请确认新的匹配范围后再手动启用。"),
+      } : result);
+    }
+    return result;
+  };
+
+  const saveSessionRetentionPolicy = async (policy: SessionRetentionPolicyInput, expectedRevision: string) => {
+    const result = await call<SaveSessionRetentionPolicyResult>("save_session_retention_policy", { request: { policy, expectedRevision } });
+    if (result.status === "ok" && result.settingsRevision && result.policies?.some((saved) => saved.groupKey === policy.groupKey)) {
+      const savedFields = { sessionRetentionPolicies: result.policies, revision: result.settingsRevision };
+      setSettings((current) => current && { ...current, settings: { ...current.settings, ...savedFields } });
+      setSettingsForm((current) => ({ ...current, ...savedFields }));
     }
     return result;
   };
@@ -2514,6 +2577,18 @@ export function App() {
     call<DeleteLocalSessionResult>("delete_local_session", {
       request: { sessionId: session.id, title: session.title, dbPath: session.dbPath },
     });
+
+  /** 删除后提示里的「撤销」：按删除结果里的 token 从备份恢复。 */
+  const undoDeleteLocalSessions = async (token: string) => {
+    const result = await run(() => call<DeleteLocalSessionResult>("undo_delete_local_sessions", { token }));
+    if (!result) return;
+    showNotice(t("撤销删除"), result.message, result.status === "undone" ? "ok" : "failed");
+    await refreshLocalSessions(true, localSessions?.offset ?? 0);
+  };
+  const undoDeleteAction = (token: string | null | undefined): NoticeAction | undefined => {
+    const normalized = token?.trim();
+    return normalized ? { label: t("撤销"), run: () => void undoDeleteLocalSessions(normalized) } : undefined;
+  };
 
   const confirmSessionDelete = (title: string, message: string) =>
     new Promise<boolean>((resolve) => {
@@ -2954,14 +3029,20 @@ export function App() {
 
   const deleteLocalSession = async (session: LocalSession) => {
     const title = session.title || session.id;
-    const confirmed = await confirmSessionDelete(t("删除会话"), tf("删除会话“{0}”？此操作会删除本地数据库记录和 rollout 文件，并创建备份。", [title]));
+    const confirmed = await appConfirm(tf("删除会话“{0}”？此操作会删除本地数据库记录和 rollout 文件，并创建备份。", [title]), {
+      title: t("删除会话"),
+      confirmText: t("删除"),
+      danger: true,
+    });
     if (!confirmed) return false;
     const result = await run(() => requestDeleteLocalSession(session));
+    const deleted = !!result && sessionDeleteSucceeded(result.status);
     if (result) {
-      showResultNotice(t("会话删除"), result);
-      await refreshLocalSessions(true, localSessions?.offset ?? 0);
+      const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+      const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+      showNotice(t("会话删除"), error ? `${result.message}\n${error}` : result.message, deleted && !error ? "ok" : "failed", undoDeleteAction(result.undo_token));
     }
-    return !!result && sessionDeleteSucceeded(result.status);
+    return deleted;
   };
 
   const deleteLocalSessions = async (sessions: LocalSession[]) => {
@@ -2975,33 +3056,20 @@ export function App() {
       .map((session) => `- ${truncateSessionDeletePreview(session.title || session.id)}`)
       .join("\n");
     const extraCount = uniqueSessions.length > 6 ? tf("\n...以及另外 {0} 个会话", [uniqueSessions.length - 6]) : "";
-    const confirmed = await confirmSessionDelete(
-      t("批量删除会话"),
+    const confirmed = await appConfirm(
       tf("删除选中的 {0} 个会话？此操作会删除本地数据库记录和 rollout 文件，并为每个会话创建备份。\n\n{1}{2}", [uniqueSessions.length, preview, extraCount]),
+      { title: t("批量删除会话"), confirmText: t("删除"), danger: true },
     );
     if (!confirmed) return false;
-
-    let succeeded = 0;
-    const failed: string[] = [];
-    for (const session of uniqueSessions) {
-      const result = await run(() => requestDeleteLocalSession(session));
-      if (result && sessionDeleteSucceeded(result.status)) {
-        succeeded += 1;
-      } else {
-        failed.push(session.title || session.id);
-      }
+    // 一次调用在后台逐个删除，不会每删一个就往返一次、卡住窗口；所有备份合成一个撤销 token。
+    const result = await run(() => call<DeleteLocalSessionsResult>("delete_local_sessions", {
+      request: { sessions: uniqueSessions.map((session) => ({ sessionId: session.id, title: session.title, dbPath: session.dbPath })) },
+    }));
+    const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    if (result) {
+      const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+      showNotice(t("批量删除会话"), error ? `${result.message}\n${error}` : result.message, error ? "failed" : result.status, undoDeleteAction(result.undoToken));
     }
-
-    if (failed.length) {
-      showNotice(
-        t("批量删除会话"),
-        tf("已删除 {0} 个，失败 {1} 个：{2}", [succeeded, failed.length, failed.slice(0, 3).map(truncateSessionDeletePreview).join(t("、"))]),
-        succeeded ? "ok" : "failed",
-      );
-    } else {
-      showNotice(t("批量删除会话"), tf("已删除 {0} 个会话。", [succeeded]), "ok");
-    }
-    await refreshLocalSessions(true, localSessions?.offset ?? 0);
     return true;
   };
 
@@ -3854,7 +3922,7 @@ export function App() {
         return;
       }
       setSettings(settings ?? result);
-      setSettingsForm(normalizeSettings(result.settings));
+      setSettingsForm({ ...normalizeSettings(result.settings), importPreviewRevision: result.settings.revision });
       showNotice(t("导入 Codex++ 配置"), result.message, "ok");
     } catch (error) {
       showNotice(t("导入 Codex++ 配置"), stringifyError(error), "failed");
@@ -4442,8 +4510,8 @@ export function App() {
     }
   };
 
-  const showNotice = (title: string, message: string, status?: Status) => {
-    setNotice({ title, message: t(message), status });
+  const showNotice = (title: string, message: string, status?: Status, action?: NoticeAction) => {
+    setNotice({ title, message: t(message), status, action });
   };
 
   const exitManagerApp = async () => {
@@ -5512,11 +5580,19 @@ export function App() {
           {route === "sessions" && shownSessionTab === "codex" ? (
             <ProjectSessionPage
               sessions={localSessions}
-              onRefresh={async (offset) => { await actions.refreshLocalSessions(false, offset ?? 0); }}
+              initialFilter={localSessionFilter.current}
+              onRefresh={(offset, filter) => actions.refreshLocalSessions(false, offset ?? 0, filter)}
+              onFilterChange={updateLocalSessionFilter}
               onDelete={actions.deleteLocalSession}
               onDeleteMany={actions.deleteLocalSessions}
               onArchiveMany={actions.archiveLocalSessions}
               onListProjectSessions={actions.listProjectSessions}
+              onListSourceGroupSessions={listSourceGroupSessions}
+              sourceRules={settingsForm.sessionSourceRules ?? []}
+              retentionPolicies={settingsForm.sessionRetentionPolicies ?? []}
+              settingsRevision={settingsForm.revision}
+              onSaveSourceRules={saveSessionSourceRules}
+              onSaveRetentionPolicy={saveSessionRetentionPolicy}
               onPickFolder={async (title) => {
                 try {
                   const selected = await open({ directory: true, multiple: false, title });
@@ -6056,7 +6132,7 @@ type Actions = {
   setExtensionConfig: (key: string, values: Record<string, unknown>, options?: { silent?: boolean }) => Promise<boolean>;
   showExtensionNotice: (title: string, message: string) => void;
   deleteUserScript: (key: string) => Promise<void>;
-  refreshLocalSessions: (silent?: boolean, offset?: number) => Promise<LocalSessionsResult | null>;
+  refreshLocalSessions: (silent?: boolean, offset?: number, filter?: LocalSessionFilter) => Promise<LocalSessionsResult | null>;
   listProjectSessions: (cwd: string) => Promise<LocalSession[]>;
   // 返回是否真正执行（用户取消时为 false），调用方据此决定是否清空选择。
   deleteLocalSession: (session: LocalSession) => Promise<boolean>;
@@ -6507,9 +6583,14 @@ function WeixinConnectScreen({
                   onFormChange({ ...form, weixinConnectWorkDir: value });
                 }}
                 options={workDirOptions}
-                placeholder={t("搜索或输入工作目录")}
-                value={form.weixinConnectWorkDir}
+                placeholder={t("默认目录（可输入路径）")}
+                value={displayWeixinWorkDir(form.weixinConnectWorkDir)}
               />
+              <button aria-label={t("恢复默认工作目录")} title={t("恢复默认工作目录")} type="button" className="cx-icon-button"
+                disabled={!form.weixinConnectWorkDir || form.weixinConnectAllowOutboundAttachments}
+                onClick={() => { setSelectedSessionId(""); onFormChange({ ...form, weixinConnectWorkDir: "" }); }}>
+                <RotateCcw aria-hidden="true" />
+              </button>
               <button aria-label={t("选择工作目录")} className="cx-icon-button" onClick={onChooseWorkDir} title={t("选择工作目录")} type="button">
                 <FolderOpen />
               </button>
@@ -11393,6 +11474,15 @@ function AboutScreen({
             >
               <Switch label={t("有可用更新时自动下载")} on={form.updateAutoDownload !== false} onToggle={() => onFormChange({ ...form, updateAutoDownload: form.updateAutoDownload === false })} />
             </CxRow>
+            <CxRow title={t("接收 Beta 预发布版")} detail={t("仅检查个人仓库，默认只接收稳定版")}>
+              <Switch label={t("接收 Beta 预发布版")} on={form.updateChannel === "beta"}
+                onToggle={() => onFormChange({ ...form, updateChannel: form.updateChannel === "beta" ? "stable" : "beta" })} />
+            </CxRow>
+            <CxRow title={t("安装包下载源")} detail={t("填入 HTTPS 镜像前缀，留空或失败时直连个人仓库。摘要始终从个人仓库获取。")}>
+              <input aria-label={t("安装包下载源")} className="cx-set-input-wide" spellCheck={false}
+                placeholder="https://mirror.example/{url}" value={form.updateDownloadMirror || ""}
+                onChange={(event) => onFormChange({ ...form, updateDownloadMirror: event.currentTarget.value })} />
+            </CxRow>
             {update?.updateAvailable && update.releaseSummary ? (
               <details className="app-update-notes cx-set-disclosure">
                 <summary>{tf("{0} 更新说明", [update.latestVersion ?? ""])}</summary>
@@ -12581,6 +12671,7 @@ function RelayProfileEditor({
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
     profile.imageCompress === true,
+    profile.zstdRequestCompression === true,
     profile.disableToolSearch === true,
     profile.pureApiImageGeneration === true,
   ].filter(Boolean).length;
@@ -14184,6 +14275,12 @@ function RelayProfileEditor({
                   </label>
                 ) : null}
                 {showApiFields && profile.relayMode !== "aggregate" ? (
+                  <label className="switch-row compact relay-switch-row">
+                    <input type="checkbox" checked={profile.zstdRequestCompression === true} onChange={(event) => updateDraft({ zstdRequestCompression: event.currentTarget.checked })} />
+                    <span><strong>{t("上游 Zstd 请求体压缩")}</strong><small>{t("仅在上游支持 Zstd 时开启。无损压缩 HTTP JSON 请求，若上游返回 415，将用未压缩的请求重试一次。")}</small></span><ToggleVisual />
+                  </label>
+                ) : null}
+                {showApiFields && profile.relayMode !== "aggregate" ? (
                   <label className="switch-row compact relay-switch-row relay-field-image-compress">
                     <input type="checkbox" checked={profile.imageCompress === true} onChange={(event) => updateDraft({ imageCompress: event.currentTarget.checked })} />
                     <span><strong>{t("压缩随请求发送的大图")}</strong><small>{t("通过本地代理压缩原样发送的大型内联图片，支持 JPEG、PNG 和静态 WebP。压缩可以减小截图和历史图片占用的请求体，也可能降低图片清晰度。默认关闭。")}</small></span><ToggleVisual />
@@ -15690,11 +15787,11 @@ function NoticeDialog({
   notice,
   onClose,
 }: {
-  notice: { title: string; message: string; status?: Status };
+  notice: { title: string; message: string; status?: Status; action?: NoticeAction };
   onClose: () => void;
 }) {
   const tone = noticeTone(notice.status);
-  const duration = noticeDuration(tone, notice.message);
+  const duration = notice.action ? Math.max(10000, noticeDuration(tone, notice.message)) : noticeDuration(tone, notice.message);
   const [paused, setPaused] = useState(false);
   const [copied, setCopied] = useState(false);
   const remaining = useRef(duration);
@@ -15730,6 +15827,7 @@ function NoticeDialog({
         <div className="toast-body">
           <h2>{notice.title}</h2>
           {notice.message ? <p>{notice.message}</p> : null}
+          {notice.action ? <button type="button" className="toast-action" onClick={() => { onClose(); notice.action?.run(); }}>{notice.action.label}</button> : null}
           {tone === "error" && notice.message ? (
             <button className="toast-action" onClick={copyDetails} type="button">
               {copied ? <CheckCircle2 aria-hidden="true" /> : <Copy aria-hidden="true" />}
@@ -18499,6 +18597,8 @@ function normalizeSettings(settings: BackendSettings): BackendSettings {
     ...settings,
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),
+    sessionSourceRules: settings.sessionSourceRules ?? [],
+    sessionRetentionPolicies: settings.sessionRetentionPolicies ?? [],
     ccsDbPath: (settings.ccsDbPath || "").trim(),
     weixinConnectReasoningEffort: (settings.weixinConnectReasoningEffort || "").trim(),
     weixinConnectProjectId: (settings.weixinConnectProjectId || "").trim(),

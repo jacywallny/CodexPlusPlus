@@ -161,6 +161,11 @@ pub fn installed_codex_version() -> Option<String> {
             return memo.version.clone();
         }
     }
+    refresh_installed_codex_version()
+}
+
+/// 用户主动刷新上游目录时跳过 5 分钟缓存，扫描结果仍供热路径复用。
+pub fn refresh_installed_codex_version() -> Option<String> {
     store_scan(scan_installed_versions().into_iter().max().map(|(_, text)| text))
 }
 

@@ -96,3 +96,15 @@ test("Codex 左侧图标栏的「远程控制」入口：登记进所有写死�
   }
   assert.match(pageSource, /codexPlusRemoteRun\("setDeviceRole", \{ id: deviceId, role \}\)/);
 });
+
+test("多开只将远程控制请求交回父管理器，默认窗口仍由本地宿主处理", async () => {
+  const worker = await read("../src-tauri/src/remote_control_worker.rs");
+  const commands = await read("../src-tauri/src/commands.rs");
+  const routes = await read("../../../crates/codex-plus-core/src/routes.rs");
+  assert.match(routes, /"\/remote-control" => \{\s*if let Some\(handler\) = host_route\(path\) \{\s*handler\(payload\.clone\(\)\)\.await\s*\} else \{\s*let payload = payload\.clone\(\);\s*tokio::task::spawn_blocking\(move \|\| crate::remote_control::bridge_route\(&payload\)\)/);
+  assert.match(worker, /register_host_route\(\s*"\/remote-control",/);
+  assert.match(worker, /Route::Control => codex_plus_core::remote_control::bridge_route\(payload\)/);
+  assert.match(commands, /\.stdin\(worker_input\)\s*\.stdout\(worker_output\)/);
+  assert.match(commands, /crate::remote_control_worker::serve\(requests, replies\)/);
+  assert.match(commands, /crate::remote_control_worker::register_routes\(\)\s*\.and_then\(\|\(\)\| codex_plus_launcher::start_with_receipt\(launch_options\)\)/);
+});

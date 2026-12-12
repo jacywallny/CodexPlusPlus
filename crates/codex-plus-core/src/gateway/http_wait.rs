@@ -30,22 +30,23 @@ impl CodexReconnect {
     }
 }
 
-pub(super) fn route_deadline(settings: &BackendSettings) -> Instant {
-    Instant::now() + route_timeout(settings)
+pub(super) fn route_deadline(settings: &BackendSettings) -> Option<Instant> {
+    route_timeout(settings).map(|timeout| Instant::now() + timeout)
 }
 
-fn route_timeout(settings: &BackendSettings) -> Duration {
-    let inherited = crate::protocol_proxy::configured_stream_header_timeout(
+fn route_timeout(settings: &BackendSettings) -> Option<Duration> {
+    let inherited = crate::protocol_proxy::resolve_response_header_timeout(
         settings.upstream_stream_header_timeout_secs,
-    );
+        true,
+    )?;
     let seconds = settings
         .gateway_stream_header_budget_secs
         .unwrap_or(DEFAULT_ROUTE_SECS.max(inherited.as_secs()));
-    explicit_timeout(seconds)
+    Some(explicit_timeout(seconds))
 }
 
 fn explicit_timeout(seconds: u64) -> Duration {
-    Duration::from_secs(seconds.clamp(1, 3600))
+    Duration::from_secs(seconds.clamp(1, crate::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,12 +102,12 @@ pub(crate) struct HttpAttempt {
     provider: String,
     relay_id: String,
     model: RefCell<String>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     budget_scope: &'static str,
     queued: Duration,
     sends: Cell<u32>,
     forward_native_stream: bool,
-    continuation_timeout: Duration,
+    continuation_timeout: Option<Duration>,
     headers_seen: Cell<bool>,
     backup: bool,
     track_dispatch: bool,
@@ -119,7 +120,7 @@ tokio::task_local! {
 impl HttpAttempt {
     pub(super) fn new(
         settings: &BackendSettings,
-        route_deadline: Instant,
+        route_deadline: Option<Instant>,
         relay: &RelayProfile,
         model: &str,
         request_id: Option<&str>,
@@ -131,20 +132,25 @@ impl HttpAttempt {
             .gateway_provider_stream_header_timeout_secs
             .get(&relay.id)
             .copied();
-        let timeout = configured.map(explicit_timeout).unwrap_or_else(|| {
-            crate::protocol_proxy::configured_stream_header_timeout(
-                settings.upstream_stream_header_timeout_secs,
-            )
-        });
-        let provider_deadline = Instant::now() + timeout;
+        // 关闭模型响应头超时时保留网关断线保护与统计，暂停请求总预算和供应商覆盖。
+        let timeout = crate::protocol_proxy::resolve_response_header_timeout(
+            settings.upstream_stream_header_timeout_secs,
+            true,
+        )
+        .map(|default| configured.map(explicit_timeout).unwrap_or(default));
+        let provider_deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let deadline = match (route_deadline, provider_deadline) {
+            (Some(route), Some(provider)) => Some(route.min(provider)),
+            _ => route_deadline.or(provider_deadline),
+        };
         Self {
             request_id: request_id.map(str::to_owned),
             candidate,
             provider: super::accounts::mask_account_name(&relay.name),
             relay_id: relay.id.clone(),
             model: RefCell::new(model.to_owned()),
-            deadline: route_deadline.min(provider_deadline),
-            budget_scope: if route_deadline <= provider_deadline {
+            deadline,
+            budget_scope: if deadline == route_deadline {
                 ROUTE_BUDGET_SCOPE
             } else {
                 "供应商预算"
@@ -152,7 +158,7 @@ impl HttpAttempt {
             queued,
             sends: Cell::new(0),
             forward_native_stream,
-            continuation_timeout: timeout.min(route_timeout(settings)),
+            continuation_timeout: timeout.zip(route_timeout(settings)).map(|(provider, route)| provider.min(route)),
             headers_seen: Cell::new(false),
             backup: false,
             track_dispatch: settings.gateway_header_backup.enabled,
@@ -185,7 +191,7 @@ impl HttpAttempt {
         self.headers_seen.set(true);
     }
 
-    pub(crate) fn deadline(&self) -> Instant {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
@@ -193,7 +199,7 @@ impl HttpAttempt {
         self.forward_native_stream
     }
 
-    pub(crate) fn continuation_header_timeout(&self) -> Duration {
+    pub(crate) fn continuation_header_timeout(&self) -> Option<Duration> {
         self.continuation_timeout
     }
 
@@ -272,7 +278,7 @@ impl HttpAttempt {
                 "startedAtMs": send.started_at_ms,
                 "elapsedMs": send.elapsed_ms(),
                 "queueWaitMs": self.queued.as_millis() as u64,
-                "headerBudgetMs": self.deadline.saturating_duration_since(send.started).as_millis() as u64,
+                "headerBudgetMs": self.deadline.map(|end| end.saturating_duration_since(send.started).as_millis() as u64),
                 "phase": "response_headers",
                 "result": result,
                 "statusCode": status,
@@ -360,6 +366,28 @@ pub(crate) struct HttpSend {
 mod transport_tests {
     use super::{HeaderWaitError, transport_error_detail};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn disabled_global_timeout_pauses_route_and_provider_overrides_without_losing_them() {
+        let mut settings = super::BackendSettings::default();
+        let relay = super::RelayProfile::default();
+        settings.upstream_stream_header_timeout_secs = Some(7200);
+        assert_eq!(super::route_timeout(&settings).unwrap().as_secs(), 7200);
+        settings.gateway_stream_header_budget_secs = Some(10_000);
+        settings.gateway_provider_stream_header_timeout_secs.insert(relay.id.clone(), 9000);
+        let attempt = |settings: &super::BackendSettings| super::HttpAttempt::new(
+            settings, super::route_deadline(settings), &relay, "model", None, 1,
+            std::time::Duration::ZERO, false,
+        );
+        assert_eq!(attempt(&settings).continuation_header_timeout().unwrap().as_secs(), 9000);
+        settings.upstream_stream_header_timeout_secs = Some(0);
+        assert_eq!(super::route_deadline(&settings), None);
+        assert_eq!(attempt(&settings).deadline(), None);
+        assert_eq!(attempt(&settings).continuation_header_timeout(), None);
+        settings.upstream_stream_header_timeout_secs = None;
+        assert_eq!(super::route_timeout(&settings).unwrap().as_secs(), 10_000);
+        assert_eq!(attempt(&settings).continuation_header_timeout().unwrap().as_secs(), 9000);
+    }
 
     #[test]
     fn header_timeout_message_uses_readable_elapsed_time() {

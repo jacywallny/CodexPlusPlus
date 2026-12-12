@@ -7,8 +7,10 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata};
 use std::path::Path;
 
+mod legacy_summary;
 mod structured;
 
+const TOKEN_INDEX_DB: &str = "usage-token-index.sqlite";
 const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;
 const MAX_QUERY_SEARCH_BYTES: usize = 1024;
 
@@ -20,6 +22,75 @@ pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathB
         .unwrap_or_else(|| Path::new("."))
         .join("usage-history")
         .join(&id[..16])
+}
+
+/// 设置页只统计当前实例的用量数据库；不打开数据库，也不创建目录。
+pub fn storage_info(home: &Path, settings_path: &Path) -> anyhow::Result<Value> {
+    let directory = storage_dir(home, settings_path);
+    let index_bytes = database_bytes(&directory, TOKEN_INDEX_DB)?
+        + structured::archive_cache_bytes(&directory)?;
+    let bytes = index_bytes + protected_database_bytes(&directory)?;
+    Ok(json!({"status": "ok", "directory": directory, "bytes": bytes, "indexBytes": index_bytes}))
+}
+
+fn database_bytes(directory: &Path, database: &str) -> anyhow::Result<u64> {
+    let mut bytes = 0;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = directory.join(format!("{database}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+            Ok(_) => anyhow::bail!("用量库路径不是普通文件：{}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(bytes)
+}
+
+fn protected_database_bytes(directory: &Path) -> anyhow::Result<u64> {
+    Ok(database_bytes(directory, "usage-provider-cache.sqlite")?
+        + database_bytes(directory, "usage-summary.sqlite")?)
+}
+
+#[cfg(test)]
+#[test]
+fn storage_info_reports_only_current_usage_database_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let settings = temp.path().join("settings.json");
+    let directory = storage_dir(&home, &settings);
+    assert_eq!(
+        storage_info(&home, &settings).unwrap(),
+        json!({"status": "ok", "directory": directory, "bytes": 0, "indexBytes": 0})
+    );
+    assert!(!directory.exists());
+    fs::create_dir_all(&directory).unwrap();
+    let archives = directory.join("usage-token-archives-v1");
+    fs::create_dir(&archives).unwrap();
+    fs::write(archives.join("2026-01-01-2026-01-02-all.json"), [0; 128]).unwrap();
+    fs::write(archives.join("notes.json"), [0; 256]).unwrap();
+    for (name, size) in [
+        ("usage-summary.sqlite", 4096),
+        ("usage-summary.sqlite-wal", 32),
+        ("usage-provider-cache.sqlite", 2048),
+        ("usage-provider-cache.sqlite-shm", 64),
+        ("usage-provider-cache.sqlite-journal", 16),
+        (TOKEN_INDEX_DB, 8192),
+        ("usage-token-index.sqlite-wal", 1024),
+        ("usage-token-snapshot.sqlite", 512),
+        ("usage-index.sqlite", 8192),
+        ("unrelated.sqlite", 1000),
+    ] {
+        fs::write(directory.join(name), vec![0; size]).unwrap();
+    }
+    let reported = storage_info(&home, &settings).unwrap();
+    assert_eq!(reported["bytes"], 15600);
+    assert_eq!(reported["indexBytes"], 9344);
+    assert_eq!(
+        storage_info(&temp.path().join("other-home"), &settings).unwrap()["bytes"],
+        0
+    );
 }
 
 pub(crate) fn normalize_session_id(id: &str) -> Option<String> {
@@ -39,6 +110,20 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
     structured::query(&home, &options, query)
 }
 
+pub fn query_executions(codex_home: &Path, query: &Value) -> Value {
+    match fs::canonicalize(codex_home) {
+        Ok(home) => structured::query_executions(&home, query),
+        Err(error) => json!({"status":"unavailable","complete":false,"message":error.to_string()}),
+    }
+}
+
+pub fn query_execution_detail(codex_home: &Path, query: &Value) -> Value {
+    match fs::canonicalize(codex_home) {
+        Ok(home) => structured::query_execution_detail(&home, query),
+        Err(error) => json!({"status":"unavailable","message":error.to_string()}),
+    }
+}
+
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
 pub fn clear_history(codex_home: &Path) {
     if let Ok(home) = fs::canonicalize(codex_home) {
@@ -46,10 +131,9 @@ pub fn clear_history(codex_home: &Path) {
     }
 }
 
-/// 跟随用量记录开关管理证据采集，与用量页面的生命周期无关。
+/// 宿主启动和设置变更时同步证据采集，不依赖用量页面是否打开。
 pub fn sync_provider_capture(codex_home: &Path, settings_path: &Path) -> anyhow::Result<()> {
-    let home = fs::canonicalize(codex_home)?;
-    structured::sync_provider_capture(&home, settings_path)
+    structured::sync_provider_capture(&fs::canonicalize(codex_home)?, settings_path)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -63,6 +147,47 @@ pub(crate) struct Tokens {
     // 不参与序列化，保持既有事件 ID 和证据文件的签名不变。
     #[serde(skip)]
     cached_known: bool,
+}
+
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
+struct CacheAccounting {
+    input: u64,
+    read: u64,
+    write: u64,
+    output: u64,
+    total: u64,
+}
+
+impl CacheAccounting {
+    fn parse(value: &Value, raw: Tokens) -> Option<Self> {
+        Some(Self {
+            input: raw.input_tokens,
+            read: value["cached_input_tokens"].as_u64()?,
+            write: value["cache_write_input_tokens"].as_u64()?,
+            output: raw.output_tokens,
+            total: value["total_tokens"].as_u64()?,
+        })
+    }
+
+    fn checked_delta(self, before: Self) -> Option<Self> {
+        Some(Self {
+            input: self.input.checked_sub(before.input)?,
+            read: self.read.checked_sub(before.read)?,
+            write: self.write.checked_sub(before.write)?,
+            output: self.output.checked_sub(before.output)?,
+            total: self.total.checked_sub(before.total)?,
+        })
+    }
+
+    fn exact(self) -> bool {
+        self.read
+            .checked_add(self.write)
+            .zip(self.total.checked_sub(self.output))
+            .is_some_and(|(cache, input)| {
+                cache <= input
+                    && (Some(input) == self.input.checked_add(cache) || input == self.input)
+            })
+    }
 }
 
 impl Default for Tokens {
@@ -95,6 +220,45 @@ impl Tokens {
             .as_u64()
             .filter(|n| *n <= tokens.output_tokens);
         Some(tokens)
+    }
+
+    fn normalize_cache_input(
+        mut self,
+        value: Option<CacheAccounting>,
+        previous: Option<(CacheAccounting, Self)>,
+        last: Option<CacheAccounting>,
+    ) -> Self {
+        if let Some(value) = value
+            && let Some(cache) = value.read.checked_add(value.write)
+            && let Some(input) = value.total.checked_sub(value.output)
+            && let Some(omitted) = input.checked_sub(value.input)
+            && omitted > 0
+            && cache <= input
+            && omitted <= cache
+            && (omitted == cache
+                || previous.is_some_and(|(before, accounted)| {
+                    before.total.checked_sub(before.output) == Some(accounted.input_tokens)
+                        && ((value.input == before.input
+                            && value.output == before.output
+                            && value.total == before.total)
+                            || value
+                                .checked_delta(before)
+                                .is_some_and(CacheAccounting::exact))
+                })
+                || last.is_some_and(|last| {
+                    last.exact()
+                        && value
+                            .checked_delta(last)
+                            .is_some_and(CacheAccounting::exact)
+                }))
+        {
+            // 混合口径的累计值须由相邻差量，或完整末次用量及其剩余前缀，证明漏计缓存。
+            self.input_tokens = input;
+            self.total_tokens = value.total;
+            self.cached_input_tokens = value.read;
+            self.cached_known = true;
+        }
+        self
     }
 
     fn value(self) -> Value {
@@ -210,7 +374,7 @@ impl Tokens {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct UsageHistoryBoundary {
     pub(crate) parent: Option<String>,
     start: Option<u64>,
@@ -312,32 +476,35 @@ impl Query {
     }
 
     fn accepts(&self, record: &Record) -> bool {
+        self.accepts_fields(
+            &record.session_id,
+            &record.turn_id,
+            record.model.as_deref(),
+            record.date,
+        )
+    }
+
+    fn accepts_fields(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        model: Option<&str>,
+        date: Option<NaiveDate>,
+    ) -> bool {
         !self
             .session_id
             .as_ref()
-            .is_some_and(|id| id != &record.session_id)
-            && !self
-                .turn_id
-                .as_ref()
-                .is_some_and(|id| id != &record.turn_id)
-            && !self
-                .from
-                .is_some_and(|from| record.date.is_none_or(|d| d < from))
-            && !self.to.is_some_and(|to| record.date.is_none_or(|d| d > to))
-            && !self
-                .model
-                .as_ref()
-                .is_some_and(|m| record.model.as_ref() != Some(m))
+            .is_some_and(|id| id != session_id)
+            && !self.turn_id.as_ref().is_some_and(|id| id != turn_id)
+            && !self.from.is_some_and(|from| date.is_none_or(|d| d < from))
+            && !self.to.is_some_and(|to| date.is_none_or(|d| d > to))
+            && !self.model.as_deref().is_some_and(|name| model != Some(name))
             && (self.search.is_empty()
-                || record
-                    .model
-                    .as_deref()
+                || model
                     .unwrap_or("")
                     .to_lowercase()
                     .contains(&self.search)
-                || record
-                    .date
-                    .is_some_and(|d| d.to_string().contains(&self.search)))
+                || date.is_some_and(|d| d.to_string().contains(&self.search)))
     }
 }
 

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const REQUEST_LOG_FILE: &str = "request-log.jsonl";
 pub const FINAL_RESPONSE_EVIDENCE_V1: &str = "final-response-v1";
+pub const FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1: &str = "final-response-supplier-v1";
 /// 日志文件达到该大小后裁剪到约一半，避免无限增长。
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_LOG_BYTES: u64 = 1024 * 1024;
@@ -476,7 +477,7 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
     Ok(())
 }
 
-fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
+pub fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
     REQUEST_IO_LOCK.lock().map_err(|_| std::io::Error::other("request log lock poisoned"))
 }
 

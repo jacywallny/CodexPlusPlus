@@ -1471,6 +1471,8 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | --- | --- |
 | `/diagnostics/log` | 写一条诊断日志 |
 | `/thread-usage-history` | 读会话用量历史 |
+| `/usage/history` | 只读结构化用量，需开启「本机用量历史」。[查询字段及保留策略](docs/usage-history.md) |
+| `/usage/executions` | 同一开关下分页查询工具调用元数据，不提供工具输入、输出或图片 |
 | `/archived-thread` | 读归档会话 |
 | `/export-markdown` | 导出 Markdown |
 | `/user-scripts/list` | 读拓展清单 |

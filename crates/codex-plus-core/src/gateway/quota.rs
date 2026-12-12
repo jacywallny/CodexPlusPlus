@@ -4,7 +4,8 @@
 //!
 //! 两个来源：ChatGPT 后端每次响应都带的 `x-codex-*` 响应头，以及后台定期查询额度接口
 //! （ChatGPT `wham/usage`、Copilot `copilot_internal/user`、SuperGrok `billing`、套餐用量接口）。
-//! 只存在内存，重启后重新查；同一官方账号的不同供应商别名按身份作用域共享。
+//! 路由决策只用内存读数，重启后重新查。同一官方账号的不同供应商别名按身份作用域共享。
+//! 刷新时的历史采样只用于本机估算，不能作为放行请求的依据。
 //! 模型组「额度优先」按剩余额度排先后，供应商池在账号行上显示。
 
 use std::collections::HashMap;
@@ -652,6 +653,8 @@ where
     let result = fetch().await;
     if let Ok(Some(quota)) = &result {
         record_for_relay(relay, quota.clone());
+        #[cfg(not(test))]
+        super::quota_history::record_refresh(relay, quota).await;
     }
     *flight.outcome.lock().unwrap_or_else(|error| error.into_inner()) =
         Some((Instant::now(), result.as_ref().map(Clone::clone).map_err(|error| format!("{error:#}"))));

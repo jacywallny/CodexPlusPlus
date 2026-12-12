@@ -179,6 +179,16 @@
    * 值没变就不写属性，避免无谓的 DOM 变更触发扫描。
    */
   function syncCodexPlusBackendToggleButtons() {
+    document.querySelectorAll("[data-codex-plus-usage-policy]").forEach((input) => {
+      const saving = input.dataset.saving === "true";
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true || saving;
+      if (input.disabled !== disabled) input.disabled = disabled;
+      const unit = input.parentElement.querySelector("[data-codex-plus-usage-unit]");
+      if (unit && unit.disabled !== disabled) unit.disabled = disabled;
+      const stored = codexPlusBackendSettings[input.name];
+      const value = stored == null ? input.defaultValue : usagePolicyDisplay(stored, Number(input.dataset.usageScale));
+      if (!saving && document.activeElement !== input && input.value !== value) input.value = value;
+    });
     document.querySelectorAll(".codex-plus-toggle[data-codex-backend-setting]").forEach((button) => {
       const key = button.getAttribute("data-codex-backend-setting");
       const enabled = String(!!codexPlusBackendSettings[key]);
@@ -2174,6 +2184,9 @@
   // 没有设置项的内置拓展（清单顶层 builtins）经 /user-scripts/set-script-enabled 启停。
   // 这里不写任何一份设置文案：拿不到清单时只显示原因与重试，绝不退回写死的副本。
   let codexPlusSettingsCatalog = null;
+  const usageCapacityMinMiB = 64;
+  const usageCapacityMaxMiB = 65536;
+  let usageCapacityScale = null;
   // idle / loading / failed / ok。idle 与 loading 渲染相同的“正在读取”。
   let codexPlusSettingsCatalogStatus = { status: "idle", message: "" };
   let codexPlusSettingsCatalogRequest = null;
@@ -2577,10 +2590,13 @@
       if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || result.bytes < 0 || typeof result.directory !== "string") {
         throw new Error(result.message || "未取得用量库存储信息");
       }
-      size.textContent = result.bytes < 1024 ** 2
-        ? `${result.bytes.toLocaleString()} B`
-        : `${(result.bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
-      path.textContent = result.directory;
+      const scale = result.bytes >= 1024 ** 3 ? 1024 ** 3 : result.bytes >= 1024 ** 2 ? 1024 ** 2 : 1;
+      const unit = scale === 1 ? "B" : scale === 1024 ** 2 ? "MiB" : "GiB";
+      size.textContent = `${(result.bytes / scale).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+      path.textContent = result.directory
+        .replace(/^\/Users\/[^/]+(?=\/|$)/, "~")
+        .replace(/^\/home\/[^/]+(?=\/|$)/, "~")
+        .replace(/^(?:\\\\\?\\)?[a-z]:[\\/]Users[\\/][^\\/]+(?=[\\/]|$)/i, "~");
     } catch (error) {
       size.textContent = "读取失败";
       path.textContent = error.message;
@@ -2589,14 +2605,20 @@
     }
   }
 
+  function usagePolicyDisplay(value, scale) {
+    // 四位小数足以无损往返整数 MiB，避免单位切换改写设置。
+    return scale === 1 ? String(value) : String(Number((value / scale).toFixed(4)));
+  }
+
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
     const title = escapeHtml(item.title);
+    const catalogInputs = Array.isArray(item.codexInputs) ? item.codexInputs : [];
     let control = "";
     if (item.control === "bool") {
       const localKey = codexPlusLocalSettingKey(item.key);
       const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"` : `data-codex-backend-setting="${escapeHtml(item.key)}"`;
       const toggle = `<button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>`;
-      const inputs = (Array.isArray(item.codexInputs) ? item.codexInputs : []).map(renderCodexPlusSettingsCatalogInput).join("");
+      const inputs = catalogInputs.map(renderCodexPlusSettingsCatalogInput).join("");
       control = inputs ? `<div class="codex-plus-width-control">${inputs}${toggle}</div>` : toggle;
     }
     // 不认识的控件类型宁可不显示，也不显示一个点了不生效的行。
@@ -2613,7 +2635,26 @@
                     <div class="codex-plus-row-title">用量库占用 <span data-usage-storage-bytes>正在读取</span></div>
                     <div class="codex-plus-row-description">保存目录 <span data-usage-storage-directory></span></div>
                   </div>
-                </div>` : "";
+                </div>${catalogInputs.map(({ id, label, hint }) => {
+      const capacity = id === "usageHistoryStorageMiB";
+      if (!capacity && id !== "usageHistoryPreciseDays") return "";
+      const value = codexPlusBackendSettings[id] ?? (capacity ? 4096 : 60);
+      const scale = capacity ? usageCapacityScale ?? (value >= 1024 ? 1024 : 1) : 1;
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true ? " disabled" : "";
+      return `
+                <div class="codex-plus-row">
+                  <div>
+                    <label class="codex-plus-row-title" for="codex-plus-${id}">${escapeHtml(label)}</label>
+                    <div class="codex-plus-row-description" id="codex-plus-${id}-help">${escapeHtml(hint)}</div>
+                  </div>
+                  <div class="codex-plus-usage-policy">
+                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy data-usage-scale="${scale}" type="number" inputmode="${scale === 1 ? "numeric" : "decimal"}" required min="${capacity ? usageCapacityMinMiB / scale : 1}" max="${capacity ? usageCapacityMaxMiB / scale : 365}" step="${scale === 1 ? "1" : "any"}" value="${usagePolicyDisplay(value, scale)}" aria-describedby="codex-plus-${id}-help"${disabled}>
+                    ${capacity
+                      ? '<button type="button" class="codex-plus-action-button codex-plus-usage-unit" data-codex-plus-usage-unit title="切换容量单位（MiB / GiB）" aria-label="切换容量单位（MiB / GiB）"' + disabled + '>' + (scale === 1 ? "MiB" : "GiB") + '</button>'
+                      : '<span>天</span>'}
+                  </div>
+                </div>`;
+    }).join("")}` : "";
     const predictionRelay = item.key === "codexAppNativePredictions" ? `
                 <div class="codex-plus-row" data-codex-plus-setting-row="composerPredictionRelayId" data-codex-plus-builtin-param="true">
                   <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div><div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
@@ -2880,6 +2921,33 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
     }, true);
     overlay.addEventListener("change", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const policy = target?.closest("[data-codex-plus-usage-policy]");
+      if (policy) {
+        const key = policy.name;
+        if (policy.disabled || (key !== "usageHistoryStorageMiB" && key !== "usageHistoryPreciseDays")) return;
+        const scale = Number(policy.dataset.usageScale);
+        const previous = codexPlusBackendSettings[key] ?? Math.round(Number(policy.defaultValue) * scale);
+        if (!policy.reportValidity()) {
+          policy.value = usagePolicyDisplay(previous, scale);
+          return;
+        }
+        const value = Math.round(policy.valueAsNumber * scale);
+        if (previous === value) return;
+        policy.dataset.saving = "true";
+        syncCodexPlusBackendToggleButtons();
+        void postJson("/settings/set", { [key]: value }).then((saved) => {
+          if (saved[key] !== value) throw new Error(saved.message || "设置未保存");
+          codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
+          emitCodexPlusSettingsChanged(key, value, true);
+        }).catch((error) => {
+          policy.value = usagePolicyDisplay(previous, scale);
+          showToast(`保存用量设置失败：${error.message}`, { type: "error" });
+        }).finally(() => {
+          delete policy.dataset.saving;
+          syncCodexPlusBackendToggleButtons();
+        });
+        return;
+      }
       if (typeof handleCodexPlusExtensionConfigChange === "function" && handleCodexPlusExtensionConfigChange(target)) return;
       if (typeof handleCodexPlusServiceSettingsChange === "function" && handleCodexPlusServiceSettingsChange(target)) return;
       const widthInput = target?.closest("[data-codex-plus-conversation-view-width]");
@@ -2901,6 +2969,22 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
     }, true);
     overlay.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const usageUnit = target?.closest("[data-codex-plus-usage-unit]");
+      if (usageUnit) {
+        const policy = usageUnit.parentElement.querySelector("[data-codex-plus-usage-policy]");
+        if (!policy || policy.disabled || policy.name !== "usageHistoryStorageMiB") return;
+        const scale = Number(policy.dataset.usageScale);
+        const value = codexPlusBackendSettings[policy.name] ?? Math.round(Number(policy.defaultValue) * scale);
+        const next = usageCapacityScale = scale === 1 ? 1024 : 1;
+        policy.dataset.usageScale = String(next);
+        policy.min = String(usageCapacityMinMiB / next);
+        policy.max = String(usageCapacityMaxMiB / next);
+        policy.step = next === 1 ? "1" : "any";
+        policy.inputMode = next === 1 ? "numeric" : "decimal";
+        policy.defaultValue = policy.value = usagePolicyDisplay(value, next);
+        usageUnit.textContent = next === 1 ? "MiB" : "GiB";
+        return;
+      }
       // 拓展注册的菜单项。放在最前面是因为它的判定完全基于自己的 data 属性，
       // 与下面那些内置分支不会重叠；万一将来重叠，也应当由拓展优先拿到。
       if (handleCodexPlusExtensionMenuClick(target)) return;

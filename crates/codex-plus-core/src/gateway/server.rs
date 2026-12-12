@@ -1249,20 +1249,22 @@ async fn write_native(
     };
     if !response.is_stream {
         let body = upstream.bytes().await?;
-        request_log.record_usage_json(&body);
-        request_log.record_stream(None, anthropic_usage(&body), None);
+        request_log.entry.usage = anthropic_usage(&body);
         // 客户端要流式、上游没理会 stream:true 回了整段 JSON：拆成事件流再给，Claude Code 只认流。
         if wants_stream
             && let Ok(message) = serde_json::from_slice::<Value>(&body)
             && message.get("type").and_then(Value::as_str) == Some("message")
         {
+            request_log.entry.stream = true;
             write_stream_headers(stream).await?;
             stream.write_all(&anthropic_message_to_sse(&message)).await?;
             stream.shutdown().await?;
+            request_log.record_stream(None, None, None);
             return Ok(());
         }
         write_http_response(stream, "200 OK", &response.content_type, &body).await?;
         stream.shutdown().await?;
+        request_log.record_stream(None, None, None);
         return Ok(());
     }
     write_stream_headers(stream).await?;
@@ -1279,6 +1281,7 @@ async fn write_native(
                         request_log.mark_first_token_at(current_time_ms());
                     }
                     observer.push(&bytes);
+                    request_log.entry.usage = observer.usage();
                     stream.write_all(&bytes).await?;
                 }
             }

@@ -387,8 +387,19 @@ pub fn codex_version(codex_home: &Path) -> String {
 /// 版本选择：缓存版本、安装版本、内置基线三者按 semver 取最新，非法值忽略。
 /// 结果只保留 `X.Y.Z`（预发布版的 Codex CLI 请求官方目录时也这样发）。
 pub fn select_codex_version(cached: Option<&str>, installed: Option<&str>) -> String {
+    select_codex_version_with_baseline(
+        crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION,
+        cached,
+        installed,
+    )
+}
+
+fn select_codex_version_with_baseline(
+    builtin: &str,
+    cached: Option<&str>,
+    installed: Option<&str>,
+) -> String {
     use crate::codex_cli_version::CodexVersion;
-    let builtin = crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION;
     [Some(builtin), cached, installed]
         .into_iter()
         .flatten()
@@ -398,7 +409,7 @@ pub fn select_codex_version(cached: Option<&str>, installed: Option<&str>) -> St
         .unwrap_or_else(|| builtin.to_string())
 }
 
-/// Codex CLI 的 User-Agent：`codex_cli_rs/0.159.0 (Mac OS 26.0.0; arm64) Apple_Terminal/455`。
+/// Codex CLI 的 User-Agent：`codex_cli_rs/0.177.3 (Mac OS 26.0.0; arm64) Apple_Terminal/455`。
 pub fn codex_user_agent(version: &str) -> String {
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -844,7 +855,7 @@ mod tests {
         ] {
             assert_eq!(select_codex_version(Some(version), None), builtin, "{version}");
         }
-        for version in [builtin, "0.170.2", "1.0.0"] {
+        for version in [builtin, "0.181.2", "1.0.0"] {
             assert_eq!(select_codex_version(Some(version), None), version);
         }
         assert_eq!(select_codex_version(None, None), builtin);
@@ -862,25 +873,51 @@ mod tests {
 
     #[test]
     fn newer_installed_codex_beats_an_old_models_cache() {
-        // #3178：缓存停在 0.164.0，本机已装 0.169.1 → 用 0.169.1。
-        assert_eq!(select_codex_version(Some("0.164.0"), Some("0.169.1")), "0.169.1");
+        // #3178：缓存停在旧版本，本机已装更新版本 → 用安装版本。
+        assert_eq!(
+            select_codex_version_with_baseline("0.159.0", Some("0.164.0"), Some("0.169.1")),
+            "0.169.1"
+        );
         // Desktop 内置的预发布 CLI 也比旧缓存新；发出去只带 X.Y.Z。
         assert_eq!(
-            select_codex_version(Some("0.164.0"), Some("0.169.0-alpha.11.1")),
+            select_codex_version_with_baseline(
+                "0.159.0",
+                Some("0.164.0"),
+                Some("0.169.0-alpha.11.1")
+            ),
             "0.169.0"
         );
         // 缓存更新时仍用缓存；安装版本是同号预发布时不降级。
-        assert_eq!(select_codex_version(Some("0.170.2"), Some("0.169.1")), "0.170.2");
         assert_eq!(
-            select_codex_version(Some("0.169.0"), Some("0.169.0-alpha.11.1")),
-            "0.169.0"
+            select_codex_version(Some("0.181.2"), Some("0.180.1")),
+            "0.181.2"
+        );
+        assert_eq!(
+            select_codex_version(Some("0.180.0"), Some("0.180.0-alpha.11.1")),
+            "0.180.0"
         );
         // 安装版本低于基线或不合法时不起作用。
         let builtin = crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION;
         assert_eq!(select_codex_version(None, Some("0.100.0")), builtin);
         assert_eq!(select_codex_version(Some("0.124.0"), Some("garbage")), builtin);
-        // 没有缓存、只有安装版本。
-        assert_eq!(select_codex_version(None, Some("0.169.1")), "0.169.1");
+        // 没有缓存、只有比基线更新的安装版本。
+        assert_eq!(select_codex_version(None, Some("0.180.1")), "0.180.1");
+    }
+
+    #[test]
+    fn official_client_version_meets_gpt63_astra_minimum() {
+        // #3652：gpt-6.3-astra 官方目录要求 client_version >= 0.177.0；
+        // 本机缓存和安装版本停在旧版（如 0.176.1）或缺失时，内置基线也必须满足最低版本要求。
+        for selected in [
+            select_codex_version(None, None),
+            select_codex_version(Some("0.176.1"), Some("0.176.1")),
+        ] {
+            assert_ne!(
+                crate::codex_cli_version::compare(&selected, "0.177.0"),
+                Some(std::cmp::Ordering::Less),
+                "official client_version {selected} is below gpt-6.3-astra minimal_client_version 0.177.0"
+            );
+        }
     }
 
     #[test]

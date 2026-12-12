@@ -413,8 +413,10 @@
     const generation = codexPlusCommandHintsGeneration;
     if (matches.length) renderCodexPlusCommandHints(editor, matches, [], prefix);
     if (!editor.closest("[data-codex-composer-root], [data-codex-composer]")) return;
+    if (typeof codexPlusSettings === "function" && codexPlusSettings().slashSkillsBar === false) return;
     void loadCodexPlusSlashSkills().then((skills) => {
       pruneCodexPlusCommandHints();
+      if (typeof codexPlusSettings === "function" && codexPlusSettings().slashSkillsBar === false) return;
       if (generation !== codexPlusCommandHintsGeneration || !editor.isConnected
         || !editor.contains(document.activeElement) || (editor.innerText || "").trim() !== `/${prefix}`) return;
       const query = prefix.toLowerCase();

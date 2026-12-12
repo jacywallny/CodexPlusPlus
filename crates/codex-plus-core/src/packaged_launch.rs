@@ -1349,8 +1349,14 @@ pub fn fallback_direct_launch(
 
 fn direct_launch_command(executable: &Path, args: &[String], state_dir: &Path) -> Command {
     let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+    }
     command
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env(STATE_DIR_ENV, state_dir)
@@ -1372,11 +1378,6 @@ fn direct_launch_command(executable: &Path, args: &[String], state_dir: &Path) -
         .filter(|dir| !dir.as_os_str().is_empty())
     {
         command.current_dir(dir);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
     }
     command
 }

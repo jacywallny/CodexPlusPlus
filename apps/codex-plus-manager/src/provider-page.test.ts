@@ -60,7 +60,7 @@ describe("供应商编辑函数打包（42 分片）", () => {
     for (const patch of [
       { webSearchHistoryCompat: true }, { localCompactionPromptAtEnd: true }, { noAuth: true },
       { strictResponsesReasoning: true }, { autoReviewModel: "review" }, { pureApiImageGeneration: true },
-      { stripImageGenerationTool: true }, { stripResponsesImageDetail: true }, { imageCompress: true },
+      { stripImageGenerationTool: true }, { stripResponsesImageDetail: true }, { imageCompress: true }, { zstdRequestCompression: true },
       { modelMetadata: '{"a":{"codex_plus_reasoning_parameters":"omit"}}' },
       { modelMetadata: '{"a":{"codex_plus_reasoning_parameters":"passthrough"}}' },
       { modelRoutes: [{ model: "a", targetRelayId: "b", targetModel: "" }] },
@@ -70,7 +70,7 @@ describe("供应商编辑函数打包（42 分片）", () => {
       assert.ok(draft.configContents.includes('base_url = "http://127.0.0.1:57321/v1"'));
     }
     assert.equal(api.relayProviderView({ ...original, modelMetadata: "{", modelRoutes: [{ model: " ", targetRelayId: "b" }] }), "direct");
-    assert.equal(api.relayProviderView({ ...original, relayMode: "official", officialMixApiKey: false, imageCompress: true }), "direct");
+    assert.equal(api.relayProviderView({ ...original, relayMode: "official", officialMixApiKey: false, imageCompress: true, zstdRequestCompression: true }), "direct");
   });
 
   it("大图压缩为直连 Responses 启用本地代理，关闭后恢复直连", () => {

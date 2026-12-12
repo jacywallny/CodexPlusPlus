@@ -71,6 +71,8 @@ pub struct GatewayPoolEntry {
     /// 转发前移除 Responses 图片 `detail`（#2870）。
     pub strip_responses_image_detail: bool,
     pub image_compress: bool,
+    pub zstd_request_compression: bool,
+    pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
     pub multi_agent: String,
@@ -278,6 +280,8 @@ fn pool_entry(
         strip_image_generation_tool: relay.strip_image_generation_tool,
         strip_responses_image_detail: relay.strip_responses_image_detail,
         image_compress: relay.image_compress,
+        zstd_request_compression: relay.zstd_request_compression,
+        compaction_model: relay.compaction_model.clone(),
         disable_tool_search: relay.disable_tool_search,
         multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
@@ -504,14 +508,14 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         replay_before_headers: settings.gateway_replay_before_headers,
         stream_header_timeout_secs: settings
             .upstream_stream_header_timeout_secs
-            .map(|value| value.clamp(120, 3600)),
+            .map(codex_plus_core::settings::clamp_upstream_header_timeout_secs),
         stream_header_budget_secs: settings
             .gateway_stream_header_budget_secs
-            .map(|value| value.clamp(1, 3600)),
+            .map(|value| value.clamp(1, codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS)),
         provider_stream_header_timeout_secs: settings
             .gateway_provider_stream_header_timeout_secs
             .iter()
-            .map(|(id, value)| (id.clone(), (*value).clamp(1, 3600)))
+            .map(|(id, value)| (id.clone(), (*value).clamp(1, codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS)))
             .collect(),
         port,
         helper_running,
@@ -798,7 +802,8 @@ fn refresh_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
 
 fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     let saved = result?;
-    apply::refresh_enabled(&context()).context("模型组设置已保存，但 Agent 配置刷新失败")?;
+    apply::refresh_enabled_coalesced_wait(&context())
+        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
     Ok(saved)
 }
 
@@ -1203,8 +1208,9 @@ pub fn save_gateway_header_timeout(
     let result = (|| {
         let minimum = if scope == "default" { 120 } else { 1 };
         anyhow::ensure!(
-            seconds.is_none_or(|seconds| (minimum..=3600).contains(&seconds)),
-            "请输入 {minimum}–3600 秒，或留空恢复默认值"
+            seconds.is_none_or(|seconds| (scope == "default" && seconds == 0)
+                || (minimum..=codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)),
+            "请输入 {minimum}–86400 秒，或留空恢复默认值"
         );
         let store = SettingsStore::default();
         let patch = match scope.as_str() {
@@ -1381,7 +1387,7 @@ pub fn save_gateway_image_model(
             Ok(())
         })?;
         if agent == ToolId::Codex {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("生图模型已保存，但应用 Codex 配置失败")?;
         }
         Ok(())
@@ -1527,7 +1533,16 @@ pub fn save_gateway_favorites(models: Vec<String>) -> CommandResult<Option<Gatew
 
 /// 用内置预设或手填的地址、Key 新建网关供应商。
 #[tauri::command]
-pub fn create_gateway_provider(
+pub async fn create_gateway_provider(
+    input: ProviderInput,
+    source: String,
+    skip_agents: Option<Vec<String>>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || create_gateway_provider_blocking(input, source, skip_agents))
+        .await
+}
+
+fn create_gateway_provider_blocking(
     input: ProviderInput,
     source: String,
     skip_agents: Option<Vec<String>>,
@@ -2107,6 +2122,24 @@ async fn prefetch_changed_quotas(before: &GatewaySettings) {
 
 /// 手动刷新一个账号的额度。
 #[tauri::command]
+pub async fn load_gateway_quota_value(
+    id: String,
+) -> Result<codex_plus_core::gateway::quota_value::QuotaValueSummary, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .provider(&id)
+            .ok_or_else(|| anyhow::anyhow!("missing provider"))?;
+        codex_plus_core::gateway::quota_value::compute_for_provider(provider)
+    })
+    .await;
+    match result {
+        Ok(Ok(summary)) => Ok(summary),
+        _ => Err("quota_value_unavailable".to_string()),
+    }
+}
+
+#[tauri::command]
 pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPayload>> {
     let relay = GatewayStore::default()
         .load()
@@ -2276,6 +2309,8 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Re
         subscription_policy: None,
         strip_responses_image_detail: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -3704,7 +3739,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
             "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway())),
-            "create_gateway_provider" => to_value(create_gateway_provider(
+            "create_gateway_provider" => to_value(create_gateway_provider_blocking(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
                 arg(&args, "skipAgents")?,

@@ -302,6 +302,41 @@ export function ProviderFormDialog({
               {!subscriptionEditing ? (
                 <label className="pf-switch">
                   <input
+                    checked={draft.zstdRequestCompression === true}
+                    onChange={(event) => update({ zstdRequestCompression: event.currentTarget.checked })}
+                    type="checkbox"
+                  />
+                  <span>
+                    <strong>{t("上游 Zstd 请求体压缩")}</strong>
+                    <small>{t("仅在上游支持 Zstd 时开启。无损压缩 HTTP JSON 请求，若上游返回 415，将用未压缩的请求重试一次。")}</small>
+                  </span>
+                </label>
+              ) : null}
+              <div className="pf-field">
+                <span>{t("专属压缩模型")}</span>
+                <AppSelect
+                  ariaLabel={t("专属压缩模型")}
+                  onChange={(value) => update({ compactionModel: value })}
+                  options={[
+                    { value: "", label: t("沿用全局压缩模型（默认）") },
+                    { value: "self", label: t("跟随当前主模型（不切换）") },
+                    ...models.filter((model) => model !== "self" && model !== "off").map((model) => ({ value: model, label: model })),
+                  ]}
+                  placeholder={t("自定义模型")}
+                  size="sm"
+                  value={draft.compactionModel ?? ""}
+                />
+                <Input
+                  aria-label={t("自定义模型 ID")}
+                  value={draft.compactionModel ?? ""}
+                  onChange={(event) => update({ compactionModel: event.currentTarget.value })}
+                  placeholder={t("可填写模型名或供应商 ID/模型名")}
+                />
+                <small>{t("上下文压缩优先使用此模型。留空沿用全局设置，填 self 跟随当前主模型。")}</small>
+              </div>
+              {!subscriptionEditing ? (
+                <label className="pf-switch">
+                  <input
                     checked={draft.imageCompress === true}
                     onChange={(event) => update({ imageCompress: event.currentTarget.checked })}
                     type="checkbox"

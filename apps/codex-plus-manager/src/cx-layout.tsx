@@ -196,3 +196,7 @@ export function CxEmpty({ title, detail, children }: { title: ReactNode; detail?
     </div>
   );
 }
+
+export function CxLoading({ label }: { label?: string }) {
+  return <div aria-busy="true" className="cx-loading" role="status">{label ?? t("读取中…")}</div>;
+}

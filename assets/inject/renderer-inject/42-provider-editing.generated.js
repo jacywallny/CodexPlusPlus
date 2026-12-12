@@ -304,7 +304,7 @@ var codexPlusProviderEditing = (() => {
   function profileRequiresLocalProxy(profile) {
     if (profile.relayMode === "aggregate") return true;
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
+    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || profile.zstdRequestCompression === true || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
   }
   function requestCompatibilityEnabled(profile) {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
@@ -576,7 +576,7 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
       const baseUrlForConfig = profileRequiresLocalProxy(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
@@ -1663,6 +1663,8 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       imageCompress: profile.imageCompress === true,
+      zstdRequestCompression: profile.zstdRequestCompression === true,
+      compactionModel: profile.compactionModel?.trim() ?? "",
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
@@ -1707,6 +1709,7 @@ ${key} = ${value}`]);
     connectedAgents: () => connectedAgents,
     costText: () => costText,
     currencySymbol: () => currencySymbol,
+    currentQuotaValue: () => currentQuotaValue,
     defaultProviderAgents: () => defaultProviderAgents,
     disabledGroup: () => disabledGroup,
     dispatchStatus: () => dispatchStatus,
@@ -2640,6 +2643,10 @@ ${key} = ${value}`]);
     const observed = window.observedAtMs ?? quota.updatedAtMs;
     return observed <= nowMs && nowMs - observed <= maxAgeSeconds * 1e3 && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100 && (window.resetsAtMs === null || window.resetsAtMs > nowMs);
   }
+  function currentQuotaValue(quota, window, estimates, nowMs, maxAgeSeconds = 600) {
+    if (!quotaWindowFresh(quota, window, nowMs, maxAgeSeconds)) return void 0;
+    return estimates.find((value) => value.windowMinutes === window.windowMinutes && value.toMs === (window.observedAtMs ?? quota.updatedAtMs) && Number.isFinite(value.equivalentFullUsd) && value.equivalentFullUsd > 0 && Number.isFinite(value.remainingUsd) && value.remainingUsd >= 0);
+  }
   function subscriptionBlockReason(entry, nowMs = Date.now()) {
     if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
     const policy = normalizeSubscriptionPolicy(entry.subscriptionPolicy);
@@ -2893,7 +2900,7 @@ ${key} = ${value}`]);
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, disableToolSearch: false };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -2923,6 +2930,8 @@ ${key} = ${value}`]);
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       imageCompress: entry.imageCompress === true,
+      zstdRequestCompression: entry.zstdRequestCompression === true,
+      compactionModel: entry.compactionModel?.trim() ?? "",
       disableToolSearch: entry.disableToolSearch === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       customHeaders: providerHeaderRows(entry.customHeaders)
@@ -2943,6 +2952,8 @@ ${key} = ${value}`]);
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       imageCompress: draft.imageCompress === true,
+      zstdRequestCompression: draft.zstdRequestCompression === true,
+      compactionModel: draft.compactionModel?.trim() ?? "",
       disableToolSearch: draft.disableToolSearch === true,
       ...draft.multiAgent === void 0 ? {} : {
         multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : ""

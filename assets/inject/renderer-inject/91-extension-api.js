@@ -41,6 +41,8 @@
     "/diagnostics/log",
     "/thread-usage-history",
     "/usage/history",
+    // 沿用本机用量历史开关，只返回工具分类和执行元数据。
+    "/usage/executions",
     // Daily 固定 schema 的消费者封存；写入只影响其独立数据库。
     "/usage/archive",
     "/archived-thread",

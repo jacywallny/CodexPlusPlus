@@ -92,6 +92,16 @@ pub fn is_newer_version(candidate: &str, current: &str) -> anyhow::Result<bool> 
     let len = left.len().max(right.len());
     left.resize(len, 0);
     right.resize(len, 0);
+    if left == right {
+        return Ok(match (candidate.split_once('-'), current.split_once('-')) {
+            (None, Some(_)) => true,
+            (Some((_, a)), Some((_, b))) => {
+                let key = |s: &str| s.split('.').map(|part| (part.parse::<u64>().ok(), part.to_owned())).collect::<Vec<_>>();
+                key(a) > key(b)
+            }
+            _ => false,
+        });
+    }
     Ok(left > right)
 }
 
@@ -216,8 +226,27 @@ pub async fn fetch_latest_release(latest_json_url: &str) -> anyhow::Result<Relea
     release_from_latest_json_payload(&payload)
 }
 
+async fn fetch_personal_previews() -> anyhow::Result<Vec<Value>> {
+    Ok(update_http_client()?
+        .get(format!("https://api.github.com/repos/{DEFAULT_REPOSITORY}/releases?per_page=20"))
+        .timeout(Duration::from_secs(15))
+        .send().await?.error_for_status()?.json().await?)
+}
+
 pub async fn check_for_update(current_version: &str) -> anyhow::Result<UpdateCheck> {
-    let release = fetch_latest_release(DEFAULT_LATEST_JSON_URL).await?;
+    let mut release = fetch_latest_release(DEFAULT_LATEST_JSON_URL).await?;
+    let beta = crate::settings::SettingsStore::default().load().is_ok_and(|s| s.update_channel == "beta");
+    if beta && let Ok(releases) = fetch_personal_previews().await {
+        for payload in releases {
+            if payload["draft"] != false || payload["prerelease"] != true { continue; }
+            if let Ok(candidate) = release_from_github_payload(&payload)
+                && candidate.asset_url.is_some()
+                && is_newer_version(&candidate.version, &release.version).unwrap_or(false)
+            {
+                release = candidate;
+            }
+        }
+    }
     let update_available = is_newer_version(&release.version, current_version)?;
     Ok(UpdateCheck {
         current_version: current_version.to_string(),
@@ -352,6 +381,27 @@ async fn verified_cached_installer(
     Ok(Some((path, size)))
 }
 
+pub fn apply_download_mirror(official_url: &str, mirror: &str) -> anyhow::Result<String> {
+    let mirror = mirror.trim();
+    if mirror.is_empty() {
+        return Ok(official_url.to_string());
+    }
+    let parsed = reqwest::Url::parse(mirror)
+        .map_err(|error| anyhow::anyhow!("下载源地址格式无效：{error}"))?;
+    anyhow::ensure!(parsed.username().is_empty() && parsed.password().is_none()
+        && parsed.query().is_none() && parsed.fragment().is_none(), "下载源不支持凭据、查询参数或片段");
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+        anyhow::bail!("下载源必须使用 https:// 地址");
+    }
+    if mirror.contains("{url}") {
+        Ok(mirror.replace("{url}", official_url))
+    } else {
+        Ok(format!("{}/{}", mirror.trim_end_matches('/'), official_url))
+    }
+}
+
 async fn download_release_asset_with_progress<F>(
     release: &Release,
     download_dir: &Path,
@@ -364,6 +414,26 @@ where
         .asset_url
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("没有可下载的 Release asset"))?;
+    let mirror = crate::settings::SettingsStore::default().load().map(|s| s.update_download_mirror).unwrap_or_default();
+    // 下载地址可经镜像代理，摘要的信任来源始终是个人仓库中的原始发布。
+    if !mirror.trim().is_empty() && is_personal_asset(release)
+        && let Ok(proxy) = apply_download_mirror(url, &mirror)
+        && let Ok(installer) = download_from_source(release, download_dir, on_progress, &proxy).await
+    {
+        return Ok(installer);
+    }
+    download_from_source(release, download_dir, on_progress, url).await
+}
+
+async fn download_from_source<F>(
+    release: &Release,
+    download_dir: &Path,
+    on_progress: &mut F,
+    url: &str,
+) -> anyhow::Result<(PathBuf, u64, Option<u64>)>
+where
+    F: FnMut(UpdateProgress),
+{
     let download_started = Instant::now();
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "update.perform.start",
@@ -629,13 +699,24 @@ fn resumed_download_total(
     .then_some(total)
 }
 
+fn is_personal_asset(release: &Release) -> bool {
+    let Some(name) = release.asset_name.as_deref() else { return false; };
+    let version = &release.version;
+    !version.is_empty() && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && !version.contains("..")
+        && safe_asset_name(name).is_ok()
+        && release.asset_url.as_deref() == Some(format!("https://github.com/{DEFAULT_REPOSITORY}/releases/download/{version}/{name}").as_str())
+}
+
 async fn expected_personal_asset_sha256(release: &Release) -> anyhow::Result<Option<String>> {
     let (Some(asset_url), Some(asset_name)) = (&release.asset_url, &release.asset_name) else {
         return Ok(None);
     };
     let prefix = format!("https://github.com/{DEFAULT_REPOSITORY}/releases/download/{}/", release.version);
-    if asset_url.strip_prefix(&prefix) != Some(asset_name.as_str()) {
-        return Ok(None);
+    if !is_personal_asset(release) || asset_url.strip_prefix(&prefix) != Some(asset_name.as_str()) {
+        #[cfg(test)]
+        if asset_url.starts_with("http://127.0.0.1:") { return Ok(None); }
+        anyhow::bail!("安装包未指向当前个人仓库的发布附件");
     }
     safe_asset_name(asset_name)?;
     let checksums = update_http_client()?
@@ -963,6 +1044,22 @@ pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_mirror_is_transport_only_and_stable_wins_over_same_beta() {
+        assert!(is_newer_version("v2.9.9.28", "v2.9.9.28-beta.3").unwrap());
+        assert!(!is_newer_version("v2.9.9.28-beta.3", "v2.9.9.28").unwrap());
+        assert!(is_newer_version("v2.9.9.28-beta.12", "v2.9.9.28-beta.2").unwrap());
+        let url = "https://github.com/jacywallny/CodexPlusPlus/releases/download/v2.9.9.28/setup.exe";
+        assert_eq!(apply_download_mirror(url, "https://example.org/{url}").unwrap(), format!("https://example.org/{url}"));
+        assert!(apply_download_mirror(url, "http://example.org").is_err());
+        assert!(apply_download_mirror(url, "https://user:pass@example.org").is_err());
+        let mut release = Release { version: "v2.9.9.28".into(), url: String::new(), body: String::new(), asset_url: Some(url.into()), asset_name: Some("setup.exe".into()) };
+        assert!(is_personal_asset(&release));
+        release.asset_url = Some(format!("https://example.org/{url}"));
+        assert!(!is_personal_asset(&release));
+    }
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};

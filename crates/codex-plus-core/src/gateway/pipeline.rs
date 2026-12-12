@@ -147,14 +147,14 @@ async fn open_candidates(
         model: plan.source_model.clone(),
         ..RequestTrace::default()
     };
-    let header_deadline = (request.is_stream
+    let scoped_http = request.is_stream
         && plan.agent == crate::tools::ToolId::Codex
         && request.upstream_path == "/responses"
         && !crate::responses_websocket::active()
         && super::compaction_model::compaction_kind(&request.responses_body, request.upstream_path)
-            .is_none())
-    .then(|| http_wait::route_deadline(settings));
-    let codex_reconnect = request.allow_header_backup && header_deadline.is_some();
+            .is_none();
+    let header_deadline = scoped_http.then(|| http_wait::route_deadline(settings)).flatten();
+    let codex_reconnect = request.allow_header_backup && scoped_http;
     let conversation_seed = conversation_seed(&request);
     let health_routing = settings.gateway_stream_health_routing_enabled
         && plan.group_id.as_deref().is_some_and(|id| id.starts_with(super::route::AUTO_GROUP_PREFIX))
@@ -280,7 +280,7 @@ async fn open_candidates(
                 slot: Some(slot),
                 refund: crate::responses_websocket::active(),
             };
-            let mut stream_attempt = if header_deadline.is_some()
+            let mut stream_attempt = if scoped_http
                 && candidate.relay.protocol == RelayProtocol::Responses
             {
                 match stream_health::Attempt::acquire(
@@ -373,12 +373,12 @@ async fn open_candidates(
                     let dispatched = Box::pin(attempt_pipeline(
                         settings, candidate, &request, same_model_group && has_more, has_more,
                     ));
-                    match header_deadline {
-                        Some(deadline) => {
+                    match scoped_http {
+                        true => {
                             let attempt = HTTP_ATTEMPT.scope(
                                 HttpAttempt::new(
                                     settings,
-                                    deadline,
+                                    header_deadline,
                                     &candidate.relay,
                                     &candidate.upstream_model,
                                     request.live_request_id,
@@ -401,7 +401,7 @@ async fn open_candidates(
                                 result = attempt => result,
                             }
                         }
-                        None => dispatched.await,
+                        false => dispatched.await,
                     }
                 }
             };
@@ -722,7 +722,7 @@ async fn open_header_backup(
         queue_timeout: Duration::ZERO,
     };
     let busy = recorder.begin(&candidate);
-    let scope = HttpAttempt::new(settings, deadline, &candidate.relay, &candidate.upstream_model,
+    let scope = HttpAttempt::new(settings, Some(deadline), &candidate.relay, &candidate.upstream_model,
         request.live_request_id, original_trace.attempts + 1, Duration::ZERO, true).as_backup();
     let result = HTTP_ATTEMPT.scope(scope, async {
         let generation = tokio::time::timeout_at(deadline, async {
@@ -1321,28 +1321,37 @@ async fn attempt_native(
     };
     let client = crate::http_client::proxied_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
-    let mut builder = client
-        .post(&endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
-    builder = crate::relay_headers::apply_for_protocol(builder, relay);
-    let custom_beta = relay
-        .custom_headers
-        .iter()
-        .any(|header| header.key.trim().eq_ignore_ascii_case("anthropic-beta"));
-    if !custom_beta
-        && let Some(beta) = passthrough
-            .beta
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    {
-        builder = builder.header("anthropic-beta", beta);
-    }
-    if request.is_stream {
-        builder = builder
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .header(reqwest::header::CACHE_CONTROL, "no-cache");
-    }
-    builder = builder.json(&body);
+    let build_native_request = |use_zstd: bool| {
+        let mut builder = client
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        builder = crate::relay_headers::apply_for_protocol(builder, relay);
+        let custom_beta = relay
+            .custom_headers
+            .iter()
+            .any(|header| header.key.trim().eq_ignore_ascii_case("anthropic-beta"));
+        if !custom_beta
+            && let Some(beta) = passthrough
+                .beta
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            builder = builder.header("anthropic-beta", beta);
+        }
+        if request.is_stream {
+            builder = builder
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .header(reqwest::header::CACHE_CONTROL, "no-cache");
+        }
+        crate::protocol_proxy::attach_upstream_json_body(
+            builder,
+            &body,
+            use_zstd,
+            &relay.name,
+            &endpoint,
+        )
+    };
+    let (builder, compressed) = build_native_request(relay.compresses_zstd_request_body());
     let mut response = match crate::protocol_proxy::send_upstream_request_for_responses(
         builder,
         request.is_stream,
@@ -1353,6 +1362,28 @@ async fn attempt_native(
         Ok(response) => response,
         Err(error) => return Err(AttemptError::Transport(error)),
     };
+    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.zstd_fallback",
+            serde_json::json!({
+                "relayId": relay.id,
+                "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                "status": 415,
+            }),
+        );
+        drop(response);
+        let (fallback_builder, _) = build_native_request(false);
+        response = match crate::protocol_proxy::send_upstream_request_for_responses(
+            fallback_builder,
+            request.is_stream,
+        )
+        .await
+        .with_context(|| format!("供应商「{}」请求上游失败，endpoint: {endpoint}", relay.name))
+        {
+            Ok(response) => response,
+            Err(error) => return Err(AttemptError::Transport(error)),
+        };
+    }
     let status_code = response.status().as_u16();
     let content_type = response
         .headers()

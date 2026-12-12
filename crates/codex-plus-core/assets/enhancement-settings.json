@@ -288,6 +288,18 @@
       ]
     },
     {
+      "key": "codexAppSlashSkillsBar",
+      "group": "input",
+      "control": "bool",
+      "title": "斜杠触发 Skills 快捷条",
+      "description": "在输入框键入 / 时弹出已安装的 Skills 快捷条，点选后替换为 $skill。关闭后仅保留 Codex 原生斜杠菜单。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Slash-triggered Skills bar",
+      "descriptionEn": "Show a quick bar of installed Skills when typing / in the composer and insert $skill on click. Turn off to keep only Codex's native slash menu."
+    },
+    {
       "key": "codexAppForceChineseLocale",
       "builtin": "force-chinese-locale",
       "group": "appearance",
@@ -453,7 +465,23 @@
       "group": "ext-permissions",
       "control": "bool",
       "title": "本机用量历史",
-      "description": "允许拓展按需读取本机用量元数据。关闭时会清空已记录的用量历史。",
+      "description": "允许拓展按需读取本机用量与工具调用元数据，不开放工具原文。关闭后停止索引更新，保留原会话、索引和归档。",
+      "codexInputs": [
+        {
+          "id": "usageHistoryStorageMiB",
+          "label": "用量库容量",
+          "labelEn": "Usage DB capacity",
+          "hint": "64 MiB 至 64 GiB，默认 4 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收最早日期的明细。保留每日 Token 汇总、供应商证明及当天记录，必要时可超出容量。原会话不受影响。",
+          "hintEn": "64 MiB to 64 GiB, default 4 GiB. Evicts rebuildable archive caches first, then the oldest daily details. Preserves daily Token totals, supplier evidence and today's records, even if they require exceeding the target. Original sessions are not deleted."
+        },
+        {
+          "id": "usageHistoryPreciseDays",
+          "label": "用量明细保留天数",
+          "labelEn": "Days to keep usage details",
+          "hint": "默认保留最近 60 天（含今天），可设为 1–365 天。超期或空间不足时清理较早的明细，保留每日 Token 汇总。延长天数不会自动恢复已清理的明细。普通工具列表和搜索最多覆盖最近 7 天，Skill 和 MCP 的时间轴与用量明细一起保留。",
+          "hintEn": "Default 60 days including today (1–365 days). When details expire or space runs low, older details are removed but daily Token totals remain. Increasing this setting does not automatically restore removed details. The ordinary tool list and search cover up to 7 days. Skill and MCP timelines are kept alongside usage details."
+        }
+      ],
       "masterGated": false,
       "surfaces": [
         "codex"
@@ -522,6 +550,28 @@
       "title": "微信会话同步",
       "description": "微信里发起的会话及时出现在 Codex 桌面会话列表，并归到对应项目",
       "group": "chat"
+    }
+  ],
+  "dataSettings": [
+    {
+      "key": "sessionSourceRules",
+      "group": "chat",
+      "title": "会话来源分组规则",
+      "description": "按 Codex 原生 Source 或 Originator 精确匹配并命名会话分组；仅保存在 Codex++ 设置中，不修改原始会话元数据。",
+      "titleEn": "Session source grouping rules",
+      "descriptionEn": "Match and name session groups by exact native Codex Source or Originator values; stored only in Codex++ settings without modifying original session metadata.",
+      "surface": "manager",
+      "editor": "sessionSourceRules"
+    },
+    {
+      "key": "sessionRetentionPolicies",
+      "group": "chat",
+      "title": "会话自动清理",
+      "description": "按来源组分别设置本地 Codex 会话的保留条件，默认关闭。清理前创建可撤销备份。",
+      "titleEn": "Automatic session cleanup",
+      "descriptionEn": "Set retention conditions for each local Codex session source group. Disabled by default. A backup is created before cleanup.",
+      "surface": "manager",
+      "editor": "sessionRetentionPolicies"
     }
   ]
 }

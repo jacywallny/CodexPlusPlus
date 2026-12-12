@@ -48,7 +48,7 @@ pub(super) fn request_body(body: &Value) -> Option<Value> {
 pub(crate) struct Pending(Arc<Mutex<Option<Continuation>>>);
 
 impl Pending {
-    pub(super) fn new(builder: reqwest::RequestBuilder, body: Value, timeout: Duration) -> Self {
+    pub(super) fn new(builder: reqwest::RequestBuilder, body: Value, timeout: Option<Duration>) -> Self {
         Self(Arc::new(Mutex::new(Some(Continuation {
             builder,
             body,
@@ -70,7 +70,7 @@ impl Pending {
 pub(crate) struct Continuation {
     builder: reqwest::RequestBuilder,
     body: Value,
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -218,7 +218,10 @@ impl Continuation {
             "continuation rate limit reached"
         );
         *attempted = true;
-        let mut response = tokio::time::timeout(self.timeout, client.execute(request)).await??;
+        let mut response = match self.timeout {
+            Some(limit) => tokio::time::timeout(limit, client.execute(request)).await??,
+            None => client.execute(request).await?,
+        };
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK
                 && response

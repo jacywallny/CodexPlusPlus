@@ -108,6 +108,8 @@ export type GatewayPoolEntry = {
   /** 转发前移除 Responses 图片 `detail`（#2870）。旧版后端没有。 */
   stripResponsesImageDetail?: boolean;
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
+  compactionModel?: string;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
   multiAgent?: string;
@@ -1076,6 +1078,30 @@ export function quotaWindowFresh(quota: ProviderQuota, window: QuotaWindow, nowM
     && (window.resetsAtMs === null || window.resetsAtMs > nowMs);
 }
 
+export type QuotaValueEstimate = {
+  windowMinutes: number | null;
+  toMs: number;
+  deltaPercent: number;
+  observedCostUsd: number;
+  equivalentFullUsd: number;
+  remainingUsd: number;
+  requestCount: number;
+  unpricedRequests: number;
+  confidence: "high" | "medium" | "low";
+  basis: "interval" | "cycle";
+};
+
+/** 估值与界面上显示的额度必须属于同一窗口、同一采样点。 */
+export function currentQuotaValue(
+  quota: ProviderQuota, window: QuotaWindow, estimates: QuotaValueEstimate[], nowMs: number, maxAgeSeconds = 600,
+): QuotaValueEstimate | undefined {
+  if (!quotaWindowFresh(quota, window, nowMs, maxAgeSeconds)) return undefined;
+  return estimates.find(value => value.windowMinutes === window.windowMinutes
+    && value.toMs === (window.observedAtMs ?? quota.updatedAtMs)
+    && Number.isFinite(value.equivalentFullUsd) && value.equivalentFullUsd > 0
+    && Number.isFinite(value.remainingUsd) && value.remainingUsd >= 0);
+}
+
 /** 与后端相同的本地预检；后端返回值还包含同账号别名的更严格策略。 */
 export function subscriptionBlockReason(entry: GatewayPoolEntry, nowMs = Date.now()): string | null {
   if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
@@ -1438,6 +1464,8 @@ export type ProviderDraft = {
   /** 转发前移除 Responses 图片 `detail`：不认 OpenAI detail 扩展的上游用（#2870）。 */
   stripResponsesImageDetail?: boolean;
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
+  compactionModel?: string;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
   multiAgent?: string;
@@ -1445,7 +1473,7 @@ export type ProviderDraft = {
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, disableToolSearch: false };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -1478,6 +1506,8 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     imageCompress: entry.imageCompress === true,
+    zstdRequestCompression: entry.zstdRequestCompression === true,
+    compactionModel: entry.compactionModel?.trim() ?? "",
     disableToolSearch: entry.disableToolSearch === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
@@ -1500,6 +1530,8 @@ export function providerInput(draft: ProviderDraft) {
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     imageCompress: draft.imageCompress === true,
+    zstdRequestCompression: draft.zstdRequestCompression === true,
+    compactionModel: draft.compactionModel?.trim() ?? "",
     disableToolSearch: draft.disableToolSearch === true,
     ...(draft.multiAgent === undefined ? {} : {
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",

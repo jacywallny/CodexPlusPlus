@@ -11,6 +11,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
 
+use crate::session_retention::{
+    SessionRetentionPolicy, disable_enabled_policies_on_rule_change, remove_orphaned_rule_policies,
+    session_source_rules_match_digest, validate_session_retention_policies,
+};
+use crate::session_sources::{SessionSourceRule, validate_session_source_rules};
 use crate::tools::{ToolConfig, ToolId};
 
 type SettingsChangeListener = Box<dyn Fn() + Send + Sync>;
@@ -189,6 +194,22 @@ pub struct RelayProfile {
     /// 转发前压缩过大的内联图像。默认关闭。
     #[serde(default, skip_serializing_if = "is_false")]
     pub image_compress: bool,
+    /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
+    /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
+    #[serde(
+        rename = "zstdRequestCompression",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）：空串沿用本地服务全局压缩模型；`"self"` / `"off"` 表示强制跟随当前主模型；
+    /// 填具体模型名（可带 `<供应商 id>/` 前缀）则优先用该模型承接本供应商的上下文压缩请求。
+    #[serde(
+        rename = "compactionModel",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具：部分第三方 Responses 上游不认识
     /// 它，供应商测试能过但实际聊天整单 400（#2868 / #2871）。Kimi 官方自动处理。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -418,6 +439,8 @@ impl Default for RelayProfile {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -492,6 +515,14 @@ impl RelayProfile {
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
 
+    /// 是否在转发给上游前以 Zstd（Level 3）无损压缩 HTTP JSON 请求体（#3578）；
+    /// 默认关闭，仅对经本地代理/网关发往第三方上游的 HTTP 请求生效。
+    pub fn compresses_zstd_request_body(&self) -> bool {
+        self.zstd_request_compression
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
     pub fn has_model_routes(&self) -> bool {
         self.model_routes
             .iter()
@@ -562,6 +593,7 @@ impl RelayProfile {
             || self.enables_pure_api_image_generation()
             || self.strips_responses_image_detail()
             || self.compresses_large_images()
+            || self.compresses_zstd_request_body()
     }
 
     /// Anthropic 上游的认证字段，空值表示默认的 `x-api-key`。
@@ -1150,6 +1182,10 @@ pub struct BackendSettings {
         default = "default_session_index_repair_enabled"
     )]
     pub session_index_repair_enabled: bool,
+    #[serde(rename = "sessionSourceRules", default)]
+    pub session_source_rules: Vec<SessionSourceRule>,
+    #[serde(rename = "sessionRetentionPolicies", default)]
+    pub session_retention_policies: Vec<SessionRetentionPolicy>,
     /// 切换供应商/默认模型后，下次启动前把仍停在旧默认模型的会话迁到新默认（#2081）。
     /// 默认关闭；用户手动改过模型的会话不受影响。
     #[serde(rename = "threadModelFollowSwitchEnabled", default)]
@@ -1159,8 +1195,10 @@ pub struct BackendSettings {
     /// 打开后启动前把容器挪走、项目留在顶层，切回官方登录时再放回。默认关闭。
     #[serde(rename = "keepProjectsWithoutAccount", default)]
     pub keep_projects_without_account: bool,
-    /// 流式请求等上游响应头的上限（秒）。默认 120；首字时间经常超过 120s 的上游
-    /// （长推理模型、慢中转，#3130）可在 settings.json 调大，上限 3600，写小不生效。
+    /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
+    /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求，仍保留 5s 底层建连兜底）；
+    /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
     #[serde(rename = "gatewayProviderStreamHeaderTimeoutSecs", default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1203,6 +1241,10 @@ pub struct BackendSettings {
     /// 检查到新版本时在后台把安装包下好，但不安装；用户点「安装」才安装。默认开。
     #[serde(rename = "updateAutoDownload", default = "default_true")]
     pub update_auto_download: bool,
+    #[serde(rename = "updateChannel", default)]
+    pub update_channel: String,
+    #[serde(rename = "updateDownloadMirror", default)]
+    pub update_download_mirror: String,
     /// 用户在更新提示里选择「跳过此版本」的版本号（#1272）。只压制该版本及更低版本的自动提示，
     /// 出现更高版本时重新提示；手动检查不受影响。空串表示没有跳过。
     #[serde(rename = "updateSkippedVersion", default)]
@@ -1231,6 +1273,16 @@ pub struct BackendSettings {
     /// 本机用量历史默认关闭，仅显式开启后允许只读查询。
     #[serde(rename = "usageHistoryEnabled", default)]
     pub usage_history_enabled: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "default_usage_history_storage_mib"
+    )]
+    pub usage_history_storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "default_usage_history_precise_days"
+    )]
+    pub usage_history_precise_days: u64,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
@@ -1282,6 +1334,9 @@ pub struct BackendSettings {
     /// 只在带参数发送已有 prompt 时介入，默认开启。
     #[serde(rename = "codexAppPromptArgs", default = "default_true")]
     pub codex_app_prompt_args: bool,
+    /// 输入框键入 `/` 时是否弹出 Skills 快捷条（#3634），默认开启。
+    #[serde(rename = "codexAppSlashSkillsBar", default = "default_true")]
+    pub codex_app_slash_skills_bar: bool,
     // 默认关闭：撤下的那版会主动从 settings.json 删掉这个键，老用户升级后读不到，
     // 若默认开启等于替他们重新打开一个从没同意过的行为。要开请显式勾选。
     #[serde(rename = "codexAppForceChineseLocale", default)]
@@ -1615,6 +1670,8 @@ impl Default for BackendSettings {
             codex_api_only_local_app_server: false,
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
+            session_source_rules: Vec::new(),
+            session_retention_policies: Vec::new(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
             upstream_stream_header_timeout_secs: None,
@@ -1636,6 +1693,8 @@ impl Default for BackendSettings {
             enhancements_enabled: true,
             update_auto_check: true,
             update_auto_download: true,
+            update_channel: "stable".into(),
+            update_download_mirror: String::new(),
             update_skipped_version: String::new(),
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
@@ -1647,6 +1706,8 @@ impl Default for BackendSettings {
             codex_app_markdown_export: true,
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
+            usage_history_storage_mib: default_usage_history_storage_mib(),
+            usage_history_precise_days: default_usage_history_precise_days(),
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
             claude_app_voice_input: true,
@@ -1659,6 +1720,7 @@ impl Default for BackendSettings {
             computer_use_pip: true,
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
+            codex_app_slash_skills_bar: true,
             codex_app_force_chinese_locale: false,
             codex_app_typing_effect: default_typing_effect(),
             codex_app_thread_id_badge: false,
@@ -1823,6 +1885,8 @@ impl BackendSettings {
                 strip_image_generation_tool: false,
                 strip_responses_image_detail: false,
                 image_compress: false,
+                zstd_request_compression: false,
+                compaction_model: String::new(),
                 disable_tool_search: false,
                 pure_api_image_generation: false,
                 auto_review_model: String::new(),
@@ -1899,6 +1963,8 @@ impl BackendSettings {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -2325,6 +2391,18 @@ pub const MIN_HELPER_MAX_REQUEST_BODY_MIB: u32 = 32;
 /// 请求体上限上限：helper 会整段缓冲请求体，再高内存开销不可控。
 pub const MAX_HELPER_MAX_REQUEST_BODY_MIB: u32 = 512;
 
+pub const USAGE_HISTORY_MAX_PRECISE_DAYS: u64 = 365;
+pub const USAGE_HISTORY_MIN_STORAGE_MIB: u32 = 64;
+pub const USAGE_HISTORY_MAX_STORAGE_MIB: u32 = 65_536;
+
+pub const fn default_usage_history_precise_days() -> u64 {
+    60
+}
+
+pub const fn default_usage_history_storage_mib() -> u32 {
+    4096
+}
+
 pub fn default_helper_max_request_body_mib() -> u32 {
     DEFAULT_HELPER_MAX_REQUEST_BODY_MIB
 }
@@ -2334,6 +2412,23 @@ pub fn clamp_helper_max_request_body_mib(value: u32) -> u32 {
         MIN_HELPER_MAX_REQUEST_BODY_MIB,
         MAX_HELPER_MAX_REQUEST_BODY_MIB,
     )
+}
+
+/// 模型请求响应头自定义超时的正数下限（秒，与流式默认 120s 一致，防止误填过小值打断长推理）。
+pub const MIN_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 120;
+/// 模型请求响应头自定义超时的正数上限（秒，24 小时，避免 `Instant + Duration` 溢出；需要无限等待请显式设为 0）。
+pub const MAX_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 86_400;
+
+/// 归一化模型请求响应头超时配置：`0` 保留表示关闭超时，正数按 `120..=86400` 秒夹取。
+pub fn clamp_upstream_header_timeout_secs(secs: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else {
+        secs.clamp(
+            MIN_UPSTREAM_HEADER_TIMEOUT_SECS,
+            MAX_UPSTREAM_HEADER_TIMEOUT_SECS,
+        )
+    }
 }
 
 pub fn default_relay_profiles() -> Vec<RelayProfile> {
@@ -2474,6 +2569,104 @@ pub struct SettingsStore {
     path: PathBuf,
 }
 
+const RETENTION_POLICIES_KEY: &str = "sessionRetentionPolicies";
+// 后端回执绑定完整的已启用策略，前端可见的规则摘要不能单独授权。
+const RETENTION_APPROVAL_KEY: &str = "_sessionRetentionApproval";
+
+fn retention_approval(policies: &[SessionRetentionPolicy]) -> Option<String> {
+    let enabled: Vec<_> = policies.iter().filter(|policy| policy.enabled).collect();
+    (!enabled.is_empty()).then(|| {
+        let bytes = serde_json::to_vec(&enabled).expect("serialize approved retention scope");
+        format!("{:x}", Sha256::digest(bytes))
+    })
+}
+
+fn verify_retention_approval(settings: &mut BackendSettings, receipt: Option<&str>) {
+    if receipt.is_none()
+        || receipt != retention_approval(&settings.session_retention_policies).as_deref()
+        || validate_session_retention_policies(
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )
+        .is_err()
+    {
+        for policy in &mut settings.session_retention_policies {
+            policy.enabled = false;
+            policy.approved_rules_digest = None;
+        }
+    }
+}
+
+fn committed_retention_settings(raw: &Map<String, Value>) -> anyhow::Result<BackendSettings> {
+    let mut settings = serde_json::from_value(Value::Object(raw.clone()))?;
+    verify_retention_approval(
+        &mut settings,
+        raw.get(RETENTION_APPROVAL_KEY).and_then(Value::as_str),
+    );
+    Ok(settings)
+}
+
+fn write_retention_fields(
+    raw: &mut Map<String, Value>,
+    policies: &[SessionRetentionPolicy],
+) -> anyhow::Result<()> {
+    raw.insert(RETENTION_POLICIES_KEY.into(), serde_json::to_value(policies)?);
+    if let Some(approval) = retention_approval(policies) {
+        raw.insert(RETENTION_APPROVAL_KEY.into(), Value::String(approval));
+    } else {
+        raw.remove(RETENTION_APPROVAL_KEY);
+    }
+    Ok(())
+}
+
+fn sync_retention_rules(
+    policies: &mut Vec<SessionRetentionPolicy>,
+    previous_rules: &[SessionSourceRule],
+    next_rules: &[SessionSourceRule],
+) -> anyhow::Result<Vec<String>> {
+    let disabled = disable_enabled_policies_on_rule_change(policies, previous_rules, next_rules);
+    if !disabled.is_empty() {
+        remove_orphaned_rule_policies(policies, next_rules);
+    }
+    validate_session_retention_policies(policies, next_rules)?;
+    Ok(disabled)
+}
+
+fn generic_retention_policies(
+    raw: &Map<String, Value>,
+    requested: &[SessionRetentionPolicy],
+    next_rules: &[SessionSourceRule],
+) -> anyhow::Result<Vec<SessionRetentionPolicy>> {
+    let previous = committed_retention_settings(raw)?;
+    let mut policies = previous.session_retention_policies;
+    validate_session_retention_policies(requested, &previous.session_source_rules)?;
+    for policy in requested {
+        let committed = policies
+            .iter_mut()
+            .find(|old| old.group_key == policy.group_key);
+        if let Some(committed) = committed {
+            let mut disabled = committed.clone();
+            disabled.enabled = false;
+            disabled.approved_rules_digest = None;
+            let mut requested = policy.clone();
+            if !requested.enabled
+                && requested.approved_rules_digest == committed.approved_rules_digest
+            {
+                requested.approved_rules_digest = None;
+            }
+            anyhow::ensure!(
+                requested == *committed || requested == disabled,
+                "retention_policy_authorization_required"
+            );
+            *committed = requested;
+        } else {
+            anyhow::bail!("retention_policy_authorization_required");
+        }
+    }
+    sync_retention_rules(&mut policies, &previous.session_source_rules, next_rules)?;
+    Ok(policies)
+}
+
 struct SettingsFileLock(File);
 
 impl Drop for SettingsFileLock {
@@ -2604,13 +2797,119 @@ impl SettingsStore {
         operation()
     }
 
+    /// 读取同一已提交快照的版本和设置；回调不可再次获取设置锁。
+    pub fn with_revision_lock<T>(
+        &self,
+        f: impl FnOnce(&str, &BackendSettings) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _lock = self.write_lock()?;
+        let contents = self.read_contents()?;
+        let revision = settings_revision(contents.as_deref().map(str::as_bytes));
+        let mut settings = match contents {
+            Some(contents) => self.parse_contents(&contents)?,
+            None => BackendSettings::default(),
+        };
+        settings.settings_revision.clone_from(&revision);
+        f(&revision, &settings)
+    }
+
+    pub fn save_session_retention_policy(
+        &self,
+        mut policy: SessionRetentionPolicy,
+        expected_revision: Option<&str>,
+    ) -> anyhow::Result<(Vec<SessionRetentionPolicy>, String)> {
+        anyhow::ensure!(
+            !policy.enabled || expected_revision.is_some_and(|revision| !revision.is_empty()),
+            "settings_revision_conflict：启用自动清理需要确认当前设置版本"
+        );
+        let settings = self.update_retention_settings(expected_revision, |settings| {
+            policy.approved_rules_digest = policy
+                .enabled
+                .then(|| session_source_rules_match_digest(&settings.session_source_rules));
+            if let Some(previous) = settings
+                .session_retention_policies
+                .iter_mut()
+                .find(|previous| previous.group_key == policy.group_key)
+            {
+                *previous = policy;
+            } else {
+                settings.session_retention_policies.push(policy);
+            }
+            Ok(())
+        })?;
+        Ok((settings.session_retention_policies, settings.settings_revision))
+    }
+
+    pub fn save_session_source_rules_and_sync_retention(
+        &self,
+        rules: Vec<SessionSourceRule>,
+        expected_revision: Option<&str>,
+    ) -> anyhow::Result<(BackendSettings, Vec<String>)> {
+        validate_session_source_rules(&rules)?;
+        let mut disabled = Vec::new();
+        let settings = self.update_retention_settings(expected_revision, |settings| {
+            disabled = sync_retention_rules(
+                &mut settings.session_retention_policies,
+                &settings.session_source_rules,
+                &rules,
+            )?;
+            settings.session_source_rules = rules;
+            Ok(())
+        })?;
+        Ok((settings, disabled))
+    }
+
+    fn update_retention_settings(
+        &self,
+        expected_revision: Option<&str>,
+        edit: impl FnOnce(&mut BackendSettings) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BackendSettings> {
+        let _lock = self.write_lock()?;
+        if let Some(expected) = expected_revision {
+            anyhow::ensure!(self.revision()? == expected, "settings_revision_conflict");
+        }
+        let mut raw = self.load_raw_object()?;
+        let mut settings = committed_retention_settings(&raw)?;
+        let previous_rules = settings.session_source_rules.clone();
+        edit(&mut settings)?;
+        validate_session_source_rules(&settings.session_source_rules)?;
+        validate_session_retention_policies(
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )?;
+        if previous_rules != settings.session_source_rules {
+            raw.insert(
+                "sessionSourceRules".into(),
+                serde_json::to_value(&settings.session_source_rules)?,
+            );
+        }
+        write_retention_fields(&mut raw, &settings.session_retention_policies)?;
+        raw.remove("revision");
+        let bytes = serialize_settings_bounded(&raw)?;
+        atomic_write(&self.path, &bytes)?;
+        settings.settings_revision = settings_revision(Some(&bytes));
+        Ok(settings)
+    }
+
     fn parse_contents(&self, contents: &str) -> anyhow::Result<BackendSettings> {
-        serde_json::from_str(contents).with_context(|| {
+        let mut settings: BackendSettings = serde_json::from_str(contents).with_context(|| {
             format!(
                 "settings {} 解析失败，拒绝退回默认设置以免覆盖用户配置",
                 self.path.display()
             )
-        })
+        })?;
+        if !settings.session_retention_policies.is_empty() {
+            #[derive(Deserialize)]
+            struct Receipt<'a> {
+                #[serde(rename = "_sessionRetentionApproval")]
+                approval: Option<&'a str>,
+            }
+            let receipt = serde_json::from_str::<Receipt<'_>>(contents)
+                .ok()
+                .and_then(|value| value.approval);
+            verify_retention_approval(&mut settings, receipt);
+        }
+        Ok(settings)
     }
 
     pub(crate) fn usage_history_enabled(&self) -> anyhow::Result<bool> {
@@ -2711,6 +3010,12 @@ impl SettingsStore {
         // 旧文件超限、不可读或 JSON 损坏时拒绝写入，不能把读取失败当成空配置。
         let raw = self.load_raw_object()?;
         validate_profile_updates(settings, &raw)?;
+        validate_session_source_rules(&settings.session_source_rules)?;
+        let policies = generic_retention_policies(
+            &raw,
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )?;
         let existing_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)
@@ -2736,6 +3041,7 @@ impl SettingsStore {
         next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
         preserve_unknown_settings_fields(&mut next, &raw)?;
+        write_retention_fields(&mut next, &policies)?;
         next.remove("revision");
         update_weixin_outbound_revision(&mut next, &raw);
         serialize_settings_bounded(&Value::Object(next))
@@ -2813,7 +3119,19 @@ impl SettingsStore {
         }
         merge_known_setting_fields(&mut raw, &payload);
         serialize_settings_bounded(&raw)?;
-        let candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        validate_session_source_rules(&candidate.session_source_rules)?;
+        anyhow::ensure!(
+            !payload.contains_key(RETENTION_APPROVAL_KEY),
+            "retention_policy_authorization_required"
+        );
+        let requested = payload
+            .get(RETENTION_POLICIES_KEY)
+            .map(|value| serde_json::from_value::<Vec<SessionRetentionPolicy>>(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        candidate.session_retention_policies =
+            generic_retention_policies(&original_raw, &requested, &candidate.session_source_rules)?;
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
         let mut settings = normalize_settings_config_sections(
             candidate,
@@ -2838,6 +3156,7 @@ impl SettingsStore {
                 .unwrap_or_else(|_| Value::Object(Map::new())),
         );
         preserve_unknown_settings_fields(&mut raw, &original_raw)?;
+        write_retention_fields(&mut raw, &settings.session_retention_policies)?;
         let new_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)
@@ -3022,6 +3341,9 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     {
         target.insert("sessionIndexRepairEnabled".to_string(), Value::Bool(value));
     }
+    if let Some(value) = source.get("sessionSourceRules") {
+        target.insert("sessionSourceRules".to_string(), value.clone());
+    }
     if let Some(value) = source
         .get("threadModelFollowSwitchEnabled")
         .and_then(Value::as_bool)
@@ -3048,6 +3370,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     // Codex++ 更新提醒偏好（#1272）：「跳过此版本」由管理器单独写入，必须在白名单里。
     merge_bool_setting(target, source, "updateAutoCheck");
     merge_bool_setting(target, source, "updateAutoDownload");
+    if let Some(channel) = source.get("updateChannel").and_then(Value::as_str) {
+        target.insert("updateChannel".into(), Value::String(if channel == "beta" { "beta" } else { "stable" }.into()));
+    }
+    if let Some(mirror) = source.get("updateDownloadMirror").and_then(Value::as_str) {
+        let mirror = mirror.trim();
+        if mirror.is_empty() || crate::update::apply_download_mirror("https://github.com/", mirror).is_ok() {
+            target.insert("updateDownloadMirror".into(), Value::String(mirror.to_owned()));
+        }
+    }
     if let Some(value) = source.get("updateSkippedVersion").and_then(Value::as_str) {
         target.insert(
             "updateSkippedVersion".to_string(),
@@ -3066,16 +3397,24 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     {
         target.insert("gatewayHeaderBackup".to_owned(), value.clone());
     }
-    for (key, minimum) in [
-        ("upstreamStreamHeaderTimeoutSecs", 120),
-        ("gatewayStreamHeaderBudgetSecs", 1),
-    ] {
-        if let Some(value) = source.get(key)
-            && (value.is_null()
-                || value.as_u64().is_some_and(|seconds| (minimum..=3600).contains(&seconds)))
-        {
-            target.insert(key.to_owned(), value.clone());
+    if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
+        if value.is_null() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::Null,
+            );
+        } else if let Some(secs) = value.as_u64() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::from(clamp_upstream_header_timeout_secs(secs)),
+            );
         }
+    }
+    if let Some(value) = source.get("gatewayStreamHeaderBudgetSecs")
+        && (value.is_null()
+            || value.as_u64().is_some_and(|seconds| (1..=MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)))
+    {
+        target.insert("gatewayStreamHeaderBudgetSecs".to_owned(), value.clone());
     }
     if let Some(value) = source.get("gatewayProviderStreamHeaderTimeoutSecs")
         && value.as_object().is_some_and(|providers| providers.values().all(Value::is_u64))
@@ -3155,9 +3494,21 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppMarkdownExport");
     merge_bool_setting(target, source, "codexAppUsageStatusLine");
     merge_bool_setting(target, source, "usageHistoryEnabled");
+    if let Some(value) = source.get("usageHistoryStorageMiB").and_then(Value::as_u64)
+        && (u64::from(USAGE_HISTORY_MIN_STORAGE_MIB)..=u64::from(USAGE_HISTORY_MAX_STORAGE_MIB))
+            .contains(&value)
+    {
+        target.insert("usageHistoryStorageMiB".to_owned(), Value::from(value));
+    }
+    if let Some(value) = source.get("usageHistoryPreciseDays").and_then(Value::as_u64)
+        && (1..=USAGE_HISTORY_MAX_PRECISE_DAYS).contains(&value)
+    {
+        target.insert("usageHistoryPreciseDays".to_owned(), Value::from(value));
+    }
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
+    merge_bool_setting(target, source, "codexAppSlashSkillsBar");
     merge_bool_setting(target, source, "codexAppForceChineseLocale");
     if let Some(value @ ("off" | "rainbow" | "fireworks" | "stars")) =
         source.get("codexAppTypingEffect").and_then(Value::as_str)
@@ -3741,6 +4092,8 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
     "imageCompress",
+    "zstdRequestCompression",
+    "compactionModel",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",
@@ -3864,6 +4217,10 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
+        USAGE_HISTORY_MIN_STORAGE_MIB,
+        USAGE_HISTORY_MAX_STORAGE_MIB,
+    );
     settings.dictation.normalize();
     settings.claude_app_bash_timeout.normalize();
     settings.agent_pet.normalize();
@@ -4001,6 +4358,9 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
+    settings.upstream_stream_header_timeout_secs = settings
+        .upstream_stream_header_timeout_secs
+        .map(clamp_upstream_header_timeout_secs);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
@@ -4200,6 +4560,39 @@ fn temp_path_for(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usage_history_policy_round_trips_without_changing_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"usageHistoryEnabled":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let defaults = store.load().unwrap();
+        assert_eq!(defaults.usage_history_storage_mib, 4096);
+        assert_eq!(defaults.usage_history_precise_days, 60);
+        store
+            .update(json!({"usageHistoryStorageMiB": 3072, "usageHistoryPreciseDays": 90}))
+            .unwrap();
+        store
+            .update(json!({"usageHistoryStorageMiB": 63, "usageHistoryPreciseDays": 366}))
+            .unwrap();
+        store.update(json!({"usageHistoryStorageMiB": 65_537})).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.usage_history_storage_mib, 3072);
+        assert_eq!(saved.usage_history_precise_days, 90);
+        assert!(saved.usage_history_enabled);
+        assert!(store.load_raw_object().unwrap().get("usageExecutionDetailEnabled").is_none());
+        for value in [USAGE_HISTORY_MIN_STORAGE_MIB, USAGE_HISTORY_MAX_STORAGE_MIB] {
+            let updated = store.update(json!({"usageHistoryStorageMiB": value})).unwrap();
+            assert_eq!(updated.usage_history_storage_mib, value);
+        }
+        let mut full = store.load().unwrap();
+        full.usage_history_storage_mib = 1;
+        store.save(&full).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
+        assert_eq!(saved.usage_history_precise_days, 90);
+    }
 
     #[test]
     fn settings_weixin_outbound_revision_ignores_defaults_and_unrelated_saves() {
@@ -5455,8 +5848,8 @@ experimental_bearer_token = "sk-existing""#
 
         let invalid = store.update(json!({
             "gatewayTextContinuationEnabled": 1,
-            "upstreamStreamHeaderTimeoutSecs": 119,
-            "gatewayStreamHeaderBudgetSecs": 3601,
+            "upstreamStreamHeaderTimeoutSecs": -1,
+            "gatewayStreamHeaderBudgetSecs": 86_401,
             "gatewayProviderStreamHeaderTimeoutSecs": { "provider-a": -1 },
         })).unwrap();
         assert!(invalid.gateway_text_continuation_enabled);

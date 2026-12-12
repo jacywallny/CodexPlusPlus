@@ -553,7 +553,7 @@ impl JiajiaBridge {
     /// 上次专注 / 新开时用的项目，再退回微信连接配置的工作目录（都得是本机存在的目录）。
     fn default_project(&self, peer: &str) -> Option<String> {
         let last = self.inner().state.last_projects.get(peer).cloned();
-        let configured = self.settings.work_dir().filter(|dir| !dir.is_empty()).unwrap_or_else(|| self.work_dir.clone());
+        let configured = self.settings.work_dir().unwrap_or_else(|| self.work_dir.clone());
         [last, Some(configured)].into_iter().flatten().find(|dir| !dir.is_empty() && Path::new(dir).is_dir())
     }
 

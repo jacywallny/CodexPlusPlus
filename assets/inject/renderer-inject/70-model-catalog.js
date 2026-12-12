@@ -364,12 +364,12 @@
   }
 
   function usesDeclaredReasoningEfforts(modelName) {
-    return /(?:^|\/)gpt-6\.2-(?:astra|sol)$/i.test(codexServiceTierModelFromValue(modelName));
+    return /(?:^|\/)gpt-6\.(?:2-(?:astra|sol)|3-astra)$/i.test(codexServiceTierModelFromValue(modelName));
   }
 
   function modelReasoningEfforts(modelName) {
     const supported = codexPlusModelMetadata(modelName)?.supportedReasoningEfforts;
-    // GPT-6.2 的滑杆和 app-server 校验使用同一份目录档位。
+    // GPT-6.2 / 6.3 Astra 的滑杆和 app-server 校验使用同一份目录档位。
     if (Array.isArray(supported) && usesDeclaredReasoningEfforts(modelName)) {
       return supported.map((entry) => ({ ...entry }));
     }
@@ -1203,12 +1203,11 @@
       return codexThreadModelRequestState(String(params.method), params.params, result);
     }
     const requestMethod = String(method || "");
+    // thread/fork 的 params.threadId 是父会话 ID，新分叉会话 ID 只在 result 里（#3615）。
     const threadId = String(
-      params?.threadId
-      || params?.conversationId
-      || result?.thread?.id
-      || result?.threadId
-      || ""
+      requestMethod === "thread/fork"
+        ? (result?.thread?.id || result?.threadId || "")
+        : (params?.threadId || params?.conversationId || result?.thread?.id || result?.threadId || "")
     ).trim();
     const model = String(params?.collaborationMode?.settings?.model
       || params?.model || result?.model || result?.thread?.model || "").trim();
@@ -1268,6 +1267,8 @@
       return nested === params.params ? params : { ...params, params: nested };
     }
     if (["thread/start", "thread/fork"].includes(method)) {
+      // 原生继承分支禁止同时传 config；其父会话已持有上下文快照。
+      if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       if (!codexPerModelContextEnabled()) return params;
       const context = await codexThreadRuntimeContext(params);
       return context ? { ...params, config: { ...params.config, ...context.config } } : params;
@@ -1323,13 +1324,21 @@
       sendCodexPlusDiagnostic("thread_model_context_cold_resumed", { threadId: cold.threadId, model: cold.model });
       return;
     }
-    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
-        || !params?.config?.model_context_window) return;
+    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)) return;
+    const contexts = window.__codexPlusThreadContexts ||= new Map();
+    if (method === "thread/fork" && params?.experimentalPredictionMode === true) {
+      const parentId = String(params?.threadId || params?.conversationId || "").trim();
+      const inherited = parentId ? contexts.get(parentId) : undefined;
+      if (!inherited) return;
+      contexts.set(state.threadId, inherited);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
+    }
+    if (!params?.config?.model_context_window) return;
     const config = {
       model_context_window: params.config.model_context_window,
       model_auto_compact_token_limit: params.config.model_auto_compact_token_limit,
     };
-    const contexts = window.__codexPlusThreadContexts ||= new Map();
     contexts.set(state.threadId, codexThreadContextSignature(config));
     if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
   }

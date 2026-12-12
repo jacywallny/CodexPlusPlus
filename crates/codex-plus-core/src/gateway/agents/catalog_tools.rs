@@ -293,7 +293,7 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
             efforts.insert(level.to_string(), json!(level));
         }
     }
-    if !has("max") && has("ultra") {
+    if !has("max") && (has("ultra") || has("persistent")) {
         efforts.insert("max".to_string(), json!("max"));
     }
     let thinking = efforts.keys().any(|level| level != "off");
@@ -2340,7 +2340,7 @@ mod tests {
             Some(json!({ "max": "max" }))
         );
         // 写出去的写法必须都是网关认得的，不能凭空造词
-        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] {
             let Some(efforts) = dsh_reasoning_efforts(&levels(&[level])) else {
                 continue;
             };

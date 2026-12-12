@@ -11,6 +11,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t, tf } from "./i18n";
 import {
+  UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS,
+  UPSTREAM_HEADER_TIMEOUT_MIN_SECS,
+  UPSTREAM_HEADER_TIMEOUT_MAX_SECS,
+  isUpstreamHeaderTimeoutDisabled,
+  normalizeUpstreamHeaderTimeoutSecs,
+  toggleUpstreamHeaderTimeoutDisabled,
+} from "./upstream-header-timeout";
+import {
   glanceAgents,
   agentName,
   appendGroupMembers,
@@ -1148,7 +1156,9 @@ function HeaderTimeoutInput({ title, scope, providerId, value, fallback, minimum
   const [draft, setDraft] = useState<string | null>(null);
   const text = draft ?? saved;
   const seconds = text === "" ? null : Number(text);
-  const invalid = seconds !== null && (!/^\d+$/.test(text) || seconds < minimum || seconds > 3600);
+  const invalid = seconds !== null && (!/^\d+$/.test(text)
+    || (seconds < minimum && !(scope === "default" && seconds === 0))
+    || seconds > UPSTREAM_HEADER_TIMEOUT_MAX_SECS);
   const canSave = !invalid && seconds !== value && busy === null;
   return (
     <form className="flex items-center gap-2" onSubmit={async (event) => {
@@ -1166,7 +1176,7 @@ function HeaderTimeoutInput({ title, scope, providerId, value, fallback, minimum
         inputMode="numeric"
         onChange={(event) => setDraft(event.currentTarget.value)}
         placeholder={String(fallback)}
-        title={tf("{0}–3600 秒，留空使用 {1} 秒", [minimum, fallback])}
+        title={tf("{0}–{1} 秒，留空使用 {2} 秒", [minimum, UPSTREAM_HEADER_TIMEOUT_MAX_SECS, fallback])}
         value={text}
       />
       <button className="cx-secondary" disabled={!canSave} type="submit">{t("保存")}</button>
@@ -1237,9 +1247,10 @@ function GatewayHeaderBackupSettings({ payload, busy, run }: { payload: GatewayP
 function GatewayStreamSettings({ payload, busy, run }: { payload: GatewayPayload; busy: string | null; run: Run }) {
   const [selected, setSelected] = useState("");
   const provider = payload.pool.find((entry) => entry.id === selected) ?? payload.pool[0];
-  const defaultOverride = payload.streamHeaderTimeoutSecs ?? null;
+  const defaultOverride = normalizeUpstreamHeaderTimeoutSecs(payload.streamHeaderTimeoutSecs);
+  const disabled = isUpstreamHeaderTimeoutDisabled(defaultOverride);
   const budgetOverride = payload.streamHeaderBudgetSecs ?? null;
-  const defaultSeconds = defaultOverride ?? 120;
+  const defaultSeconds = defaultOverride ?? UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS;
   const budgetDefault = Math.max(240, defaultSeconds);
   const providerSeconds = provider ? payload.providerStreamHeaderTimeoutSecs?.[provider.id] ?? null : null;
   const continuationEnabled = payload.textContinuationEnabled === true;
@@ -1247,30 +1258,42 @@ function GatewayStreamSettings({ payload, busy, run }: { payload: GatewayPayload
   return (
     <CxSection title={t("流式响应")}>
       <CxCard>
-        <CxRow title={t("默认响应头等待（秒）")} detail={t("供应商未单独配置时使用。")}>
-          <HeaderTimeoutInput title={t("默认响应头等待（秒）")} scope="default" value={defaultOverride} fallback={120} minimum={120} busy={busy} run={run} />
+        <CxRow title={t("关闭模型响应头超时")} detail={t("不限时等待响应头，暂停总预算、供应商超时和超时备用。连接超时仍为 5 秒。重新开启计时后恢复默认等待时间。")}>
+          <Switch
+            label={t("关闭模型响应头超时")}
+            on={disabled}
+            pending={busy !== null}
+            onToggle={() => void run("header-timeout:default", "save_gateway_header_timeout", {
+              scope: "default", seconds: toggleUpstreamHeaderTimeoutDisabled(defaultOverride),
+            }, t("保存响应头预算"), true)}
+          />
         </CxRow>
-        <CxRow title={t("响应头总预算（秒）")} detail={t("同一请求的所有供应商尝试共用。")}>
-          <HeaderTimeoutInput title={t("响应头总预算（秒）")} scope="budget" value={budgetOverride} fallback={budgetDefault} minimum={1} busy={busy} run={run} />
-        </CxRow>
-        {provider && <CxRow
-          title={t("供应商响应头等待（秒）")}
-          detail={tf("当前上限 {0} 秒，且受请求剩余总预算限制。", [Math.min(providerSeconds ?? defaultSeconds, budgetOverride ?? budgetDefault)])}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <AppSelect
-              className="cx-set-select"
-              disabled={busy !== null}
-              label={t("供应商")}
-              onChange={setSelected}
-              options={payload.pool.map((entry) => ({ value: entry.id, label: entry.name }))}
-              size="sm"
-              value={provider.id}
-            />
-            <HeaderTimeoutInput key={provider.id} title={t("供应商响应头等待（秒）")} scope="provider" providerId={provider.id} value={providerSeconds} fallback={defaultSeconds} minimum={1} busy={busy} run={run} />
-          </div>
-        </CxRow>}
-        <GatewayHeaderBackupSettings payload={payload} busy={busy} run={run} />
+        {!disabled && <>
+          <CxRow title={t("默认响应头等待（秒）")} detail={t("流式和非流式请求可设 120–86400 秒，填 0 关闭超时。留空默认流式 120 秒，非流式 600 秒。")}>
+            <HeaderTimeoutInput title={t("默认响应头等待（秒）")} scope="default" value={defaultOverride} fallback={UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS} minimum={UPSTREAM_HEADER_TIMEOUT_MIN_SECS} busy={busy} run={run} />
+          </CxRow>
+          <CxRow title={t("响应头总预算（秒）")} detail={t("同一请求的所有供应商尝试共用。")}>
+            <HeaderTimeoutInput title={t("响应头总预算（秒）")} scope="budget" value={budgetOverride} fallback={budgetDefault} minimum={1} busy={busy} run={run} />
+          </CxRow>
+          {provider && <CxRow
+            title={t("供应商响应头等待（秒）")}
+            detail={tf("当前上限 {0} 秒，且受请求剩余总预算限制。", [Math.min(providerSeconds ?? defaultSeconds, budgetOverride ?? budgetDefault)])}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <AppSelect
+                className="cx-set-select"
+                disabled={busy !== null}
+                label={t("供应商")}
+                onChange={setSelected}
+                options={payload.pool.map((entry) => ({ value: entry.id, label: entry.name }))}
+                size="sm"
+                value={provider.id}
+              />
+              <HeaderTimeoutInput key={provider.id} title={t("供应商响应头等待（秒）")} scope="provider" providerId={provider.id} value={providerSeconds} fallback={defaultSeconds} minimum={1} busy={busy} run={run} />
+            </div>
+          </CxRow>}
+          <GatewayHeaderBackupSettings payload={payload} busy={busy} run={run} />
+        </>}
         <CxRow
           title={t("允许响应头前断连后重发")}
           detail={t("Codex HTTP 对话在收到响应头前断连时，允许原生重连并重发。上游可能已接收原请求，重发可能产生额外用量。")}
