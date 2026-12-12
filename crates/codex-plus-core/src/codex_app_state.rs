@@ -21,18 +21,64 @@ const ACCOUNT_SCOPE_MERGE_SKIP_KEYS: &[&str] = &["queued-follow-ups"];
 const WORKSPACE_PATH_ARRAY_KEYS: &[&str] = &["electron-saved-workspace-roots", "project-order"];
 
 const ACTIVE_WORKSPACE_ROOTS_KEY: &str = "active-workspace-roots";
+const RENDERER_OWNER_KEY: &str = "electron-renderer-content-owner";
+const GLOBAL_STATE_DB: &str = ".codex-global-state.sqlite";
 
-/// An automatic inspection is only meaningful when Desktop has one active
-/// workspace. Several active roots require the caller to let the user choose.
+/// 根据当前账号的项目选择确定用于配置检查的本地目录。
 pub fn single_active_workspace_root(home: &Path) -> Option<PathBuf> {
-    let state = fs::read(home.join(GLOBAL_STATE_FILE)).ok()?;
-    let state: Value = serde_json::from_slice(&state).ok()?;
-    let roots = state[ACTIVE_WORKSPACE_ROOTS_KEY].as_array()?;
-    if roots.len() != 1 {
-        return None;
+    let database = home.join(GLOBAL_STATE_DB);
+    let state: Map<String, Value> = match database.try_exists().ok()? {
+        true => read_workspace_preferences(&database).ok()?,
+        false => serde_json::from_slice(&fs::read(home.join(GLOBAL_STATE_FILE)).ok()?).ok()?,
+    };
+    let owner = state.get(RENDERER_OWNER_KEY).and_then(Value::as_str).filter(|owner| !owner.is_empty());
+    let preference = |key: &str| match owner {
+        Some(owner) => state.get(&format!("electron-owner-value:{key}:{owner}")),
+        None => state.get(key),
+    };
+    let root = match preference("selected-project") {
+        Some(selection) => {
+            if selection["type"].as_str()? != "local" {
+                return None;
+            }
+            let id = selection["projectId"].as_str()?;
+            let project = state.get("local-projects")?.get(id)?;
+            // 项目检查使用项目列表中的主目录。旧 active-workspace-roots
+            // 可能仍指向上个工作区或此项目的某个附加目录。
+            project["rootPaths"].as_array()?.first()?.as_str()?
+        }
+        None => match preference(ACTIVE_WORKSPACE_ROOTS_KEY)?.as_array()?.as_slice() {
+            [root] => root.as_str()?,
+            _ => return None,
+        },
+    };
+    let root = Path::new(root);
+    (root.is_absolute() && root.is_dir()).then(|| root.to_path_buf())
+}
+
+fn read_workspace_preferences(database: &Path) -> anyhow::Result<Map<String, Value>> {
+    let db = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_millis(150))?;
+    let mut query = db.prepare(
+        "WITH owner AS (
+             SELECT json_extract(value, '$') AS id FROM settings WHERE scope = 'global' AND key = ?1
+         )
+         SELECT key, value FROM settings
+         WHERE scope = 'global' AND (
+             key IN (?1, 'local-projects', 'selected-project', 'active-workspace-roots')
+             OR key = (SELECT 'electron-owner-value:selected-project:' || id FROM owner)
+             OR key = (SELECT 'electron-owner-value:active-workspace-roots:' || id FROM owner)
+         )",
+    )?;
+    let rows = query.query_map([RENDERER_OWNER_KEY], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut state = Map::new();
+    for row in rows {
+        let (key, value) = row?;
+        state.insert(key, serde_json::from_str(&value)?);
     }
-    let path = PathBuf::from(roots[0].as_str()?);
-    (path.is_absolute() && path.is_dir()).then_some(path)
+    Ok(state)
 }
 
 const WORKSPACE_PATH_MAP_KEYS: &[&str] = &["electron-workspace-root-labels"];
@@ -52,7 +98,7 @@ const SAFE_TOP_LEVEL_KEYS: &[&str] = &[
 ];
 
 /// 新版 Codex（26.10xx+）的项目列表/会话归属键：结构由 Codex 拥有，
-/// Codex++ 不解析、不归一，但快照和 merge 时要原样带过——
+/// 快照和 merge 时原样带过——
 /// 否则半截状态（Codex 写入中途被读到）再 merge 写回，
 /// 这些键就永远从 state 里消失，对应 #2876 / #2707 的「项目消失」。
 const PASS_THROUGH_STATE_KEYS: &[&str] = &[

@@ -87,9 +87,12 @@ export function useCodexMcpInspection(revision: number, providerId: string, enab
 export function McpProjectContext({ inspection }: { inspection: ReturnType<typeof useCodexMcpInspection> }) {
   const { cwd, current, select, pick, pickerError, report } = inspection;
   const project = report?.projectRoot || report?.cwd || cwd;
+  const trust = report && t(trustLabels[report.trust] ?? "信任状态未确认");
+  const detail = !current ? t("正在读取生效配置…") : project && trust
+    ? (cwd === null ? `${t("跟随当前项目")} · ${trust}` : trust)
+    : report && t("当前仅显示全局 MCP。请手动选目录，或在 Codex 中选定项目后刷新。");
   return <div className="cx-mcp-context">
-    <CxBanner icon={<Folder size={16} />} title={project || t("未选择项目")}
-      detail={!current ? t("正在读取生效配置…") : report ? t(trustLabels[report.trust] ?? "信任状态未确认") : undefined}>
+    <CxBanner icon={<Folder size={16} />} title={project || t(current ? "未识别到当前项目" : "跟随当前项目")} detail={detail}>
       <button type="button" className="cx-secondary" onClick={() => void pick()}>{t(project ? "切换项目" : "选择项目")}</button>
       {cwd !== null && <button type="button" className="cx-secondary" onClick={() => select(null)}>{t("跟随当前项目")}</button>}
     </CxBanner>

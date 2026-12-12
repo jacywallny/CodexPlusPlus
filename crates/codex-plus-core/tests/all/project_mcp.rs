@@ -1,5 +1,6 @@
 use std::fs;
 
+use codex_plus_core::codex_app_state::single_active_workspace_root;
 use codex_plus_core::project_mcp::from_config_read;
 use codex_plus_core::relay_config::apply_relay_profile_to_home_with_switch_rules;
 use codex_plus_core::settings::{RelayMode, RelayProfile};
@@ -151,11 +152,85 @@ fn active_workspace_detection_defers_ambiguous_selection() {
     let state = temp.path().join(".codex-global-state.json");
     fs::write(&state, json!({"active-workspace-roots":[workspace]}).to_string()).unwrap();
     assert_eq!(
-        codex_plus_core::codex_app_state::single_active_workspace_root(temp.path()),
+        single_active_workspace_root(temp.path()),
         Some(workspace.clone())
     );
     fs::write(&state, json!({"active-workspace-roots":[workspace,temp.path()]}).to_string()).unwrap();
-    assert_eq!(codex_plus_core::codex_app_state::single_active_workspace_root(temp.path()), None);
+    assert_eq!(single_active_workspace_root(temp.path()), None);
+}
+
+#[test]
+fn follow_uses_the_current_accounts_selected_local_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let pmut = temp.path().join("PMUT_Research");
+    let other = temp.path().join("other");
+    fs::create_dir(&pmut).unwrap();
+    fs::create_dir(&other).unwrap();
+    let state_file = temp.path().join(".codex-global-state.json");
+    let mut state = json!({
+        "electron-renderer-content-owner": "current",
+        "electron-owner-value:selected-project:current": {"type":"local","projectId":"pmut"},
+        "electron-owner-value:selected-project:other": {"type":"local","projectId":"other"},
+        "active-workspace-roots": [other],
+        "local-projects": {
+            "pmut": {"id":"pmut","rootPaths":[pmut]},
+            "other": {"id":"other","rootPaths":[other]},
+        },
+    });
+    let read = |state: &serde_json::Value| {
+        fs::write(&state_file, state.to_string()).unwrap();
+        single_active_workspace_root(temp.path())
+    };
+    assert_eq!(read(&state), Some(pmut.clone()));
+
+    // The selected project's primary directory wins over a stale active root.
+    state["local-projects"]["pmut"]["rootPaths"] = json!([pmut, other]);
+    state["electron-owner-value:active-workspace-roots:current"] = json!([other]);
+    assert_eq!(read(&state), Some(pmut.clone()));
+    state["local-projects"]["pmut"]["rootPaths"] = json!([temp.path().join("missing"), other]);
+    assert_eq!(read(&state), None);
+
+    state["electron-owner-value:selected-project:current"] = json!({"type":"remote","projectId":"pmut"});
+    assert_eq!(read(&state), None);
+    state["electron-owner-value:selected-project:current"] = serde_json::Value::Null;
+    assert_eq!(read(&state), None);
+    state.as_object_mut().unwrap().remove("electron-owner-value:selected-project:current");
+    assert_eq!(read(&state), Some(other));
+    state.as_object_mut().unwrap().remove("electron-owner-value:active-workspace-roots:current");
+    assert_eq!(read(&state), None);
+}
+
+#[test]
+fn follow_reads_live_sqlite_preferences_instead_of_stale_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let pmut = temp.path().join("PMUT_Research");
+    let old = temp.path().join("old");
+    fs::create_dir(&pmut).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(temp.path().join(".codex-global-state.json"), json!({
+        "active-workspace-roots": [old],
+    }).to_string()).unwrap();
+    let db = rusqlite::Connection::open(temp.path().join(".codex-global-state.sqlite")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE settings (
+           scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+           PRIMARY KEY (scope, key)
+         ) WITHOUT ROWID;",
+    ).unwrap();
+    let selection_key = "electron-owner-value:selected-project:current";
+    for (scope, key, value) in [
+        ("global", "electron-renderer-content-owner", json!("current")),
+        ("global", selection_key, json!({"type":"local","projectId":"pmut"})),
+        ("global", "electron-owner-value:active-workspace-roots:current", json!([old])),
+        ("global", "local-projects", json!({"pmut":{"rootPaths":[pmut, old]}})),
+        ("other", selection_key, json!(null)),
+    ] {
+        db.execute("INSERT INTO settings VALUES (?1, ?2, ?3)", (scope, key, value.to_string())).unwrap();
+    }
+    assert_eq!(single_active_workspace_root(temp.path()), Some(pmut));
+    db.execute("UPDATE settings SET value = 'null' WHERE scope = 'global' AND key = ?1", [selection_key]).unwrap();
+    assert_eq!(single_active_workspace_root(temp.path()), None);
 }
 
 fn provider() -> RelayProfile {
