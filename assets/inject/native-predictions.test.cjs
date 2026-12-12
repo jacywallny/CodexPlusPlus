@@ -701,6 +701,53 @@ async function runIndependentPredictionsTests() {
   assert.equal(calls.length, 2);
 }
 
+async function runLiveClientTests() {
+  const { api, window, context, sent } = harness({ respond: false });
+  api.runtime.update({ ...enabled, nativePredictionsLocalApiConfigured: false, nativePredictionsIndependentRelayId: "test" });
+  api.observePreference(true);
+  api.gate(false, "local", "availability");
+  const requests = [], calls = [];
+  window.__codexSessionDeleteBridge = async (route, payload) => {
+    if (route !== "/composer-predictions/generate") return;
+    calls.push(JSON.parse(JSON.stringify(payload)));
+    return { status: "ok", text: '{"suggestion":"复核"}' };
+  };
+  const run = api.transform(rspackFixtures[2], "fixture.js", "initialize-app-host-services", "rspack");
+  assert.ok(run.ok);
+  const live = vm.runInContext(`(${run.patchedSource})`, context)(null, null, {
+    appServices: {}, flag: () => false, remote: () => false, callback() {},
+  });
+  const predict = async (turnId, provider = "openai", hostId = "local") => {
+    const client = {
+      hostId,
+      async getCachedConversationMetadata() { return { latestTurnId: turnId }; },
+      async sendRequest(method, params, options) {
+        requests.push(JSON.parse(JSON.stringify({ method, params, options })));
+        if (method === "thread/read") return { thread: { id: "thread", modelProvider: provider } };
+        return { data: [{ id: turnId === "stale" ? "old" : turnId, status: "completed", items: [
+          { type: "userMessage", content: [{ type: "text", text: "问题" }] },
+          { type: "agentMessage", phase: "commentary", text: "不传" },
+          { type: "agentMessage", phase: "final_answer", text: "回答" },
+        ] }] };
+      },
+    };
+    return live(null, client, { hostId: "local", conversationId: "thread", turnId }, () => true);
+  };
+  assert.equal((await predict("ok")).text, "复核");
+  assert.deepEqual(requests.map(x => x.method), ["thread/read", "thread/turns/list"]);
+  assert.deepEqual(requests[0].params, { threadId: "thread", includeTurns: false });
+  assert.deepEqual(requests[1].params, { threadId: "thread", limit: 1, sortDirection: "desc", itemsView: "full" });
+  assert.equal(await predict("foreign", "openai", "ssh"), null);
+  assert.equal(requests.length, 2);
+  assert.equal(await predict("stale"), null);
+  assert.equal(await predict("custom", "custom"), null);
+  const canceled = predict("cancel");
+  api.observePreference(false);
+  assert.equal(await canceled, null);
+  assert.deepEqual(calls, [{ relayId: "test", user: "问题", assistant: "回答" }]);
+  assert.equal(sent.length, 0, "有原生客户端时不可再发旧协议消息");
+}
+
 async function runNativePredictionsTests() {
   runRewriterTests();
   await runGateTests();
@@ -708,6 +755,7 @@ async function runNativePredictionsTests() {
   await runSplitSettingsTests();
   await runSamplingTests();
   await runIndependentPredictionsTests();
+  await runLiveClientTests();
   await runPatchedCallSiteTests();
   await runChannelTests();
   const real = await runRealBundleCheck();

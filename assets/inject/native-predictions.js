@@ -155,7 +155,7 @@
           { group: "recheck", text: (g) => gateText(g.recheck, `${g.event}.hostId`, "live") },
           {
             group: "call",
-            text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current})??${g.call})`,
+            text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current},${g.client})??${g.call})`,
           },
         ],
       },
@@ -241,7 +241,7 @@
         { group: "missing", text: (g) => `(${g.missing}&&!(${relax(`${g.event}.hostId`)}))` },
         { group: "gate", text: (g) => gateText(g.gate, `${g.event}.hostId`, "live") },
         { group: "recheck", text: (g) => gateText(g.recheck, `${g.event}.hostId`, "live") },
-        { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current})??${g.call})` },
+        { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current},${g.client})??${g.call})` },
       ],
     }],
     // 26.1209 将设置项拆为可被多个分块注册的同一目录模块，以及唯一的面板开关。
@@ -718,7 +718,26 @@
     return user && assistant ? { user, assistant } : null;
   }
 
-  function startIndependentSample(target, relayId, isCurrent) {
+  // 新版 Electron 的请求和回包通过当前宿主的客户端传送，旧版可回退到页面消息。
+  // 客户端只在本次 live 回合使用，切换宿主或账号后不得复用。
+  async function readCompletedTurn(threadId, client) {
+    if (typeof client?.sendRequest !== "function") {
+      const [metadata, turns] = await Promise.all([
+        request("thread/read", { threadId, includeTurns: false }, { timeoutMs: 4_000 }),
+        request("thread/turns/list", { threadId, limit: 1, itemsView: "full" }, { timeoutMs: 4_000 }),
+      ]);
+      return [metadata?.result?.thread, turns?.result?.data?.[0]];
+    }
+    if (typeof client.hostId === "string" && client.hostId !== "local") return [];
+    const options = { priority: "background", source: "thread_hydration", timeoutMs: 4_000 };
+    const [metadata, turns] = await Promise.all([
+      client.sendRequest("thread/read", { threadId, includeTurns: false }, options),
+      client.sendRequest("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "full" }, options),
+    ]);
+    return [metadata?.thread, turns?.data?.[0]];
+  }
+
+  function startIndependentSample(target, relayId, isCurrent, client) {
     const entry = sampleEntry(target, nextId("independent-prediction"), true);
     const started = Date.now();
     const requestedAt = new Date(started).toISOString();
@@ -726,16 +745,16 @@
     void (async () => {
       try {
         const threadId = target.threadId;
-        const [metadata, turns] = await Promise.all([
-          request("thread/read", { threadId, includeTurns: false }, { timeoutMs: 4_000 }),
-          request("thread/turns/list", { threadId, limit: 1, itemsView: "full" }, { timeoutMs: 4_000 }),
-        ]);
-        const thread = metadata?.result?.thread;
+        const [thread, turn] = await readCompletedTurn(threadId, client);
+        if (!thread || !turn) {
+          diagnostic("independent_prediction_skipped", { reason: "turn-unavailable" });
+          return;
+        }
         if (thread?.id !== threadId || thread.modelProvider !== "openai") return;
-        const context = completedTurnText(turns?.result?.data?.[0], target);
+        const context = completedTurnText(turn, target);
         const status = runtime.status();
         const bridge = root.__codexSessionDeleteBridge;
-        if (!context || entry.done || !status.enabled || status.independentRelayId !== relayId
+        if (!context || entry.done || state.preference !== true || !status.enabled || status.independentRelayId !== relayId
           || (isCurrent && !isCurrent()) || typeof bridge !== "function") return;
         diagnostic("independent_prediction_started");
         const result = await bridge("/composer-predictions/generate", { relayId, ...context });
@@ -813,7 +832,7 @@
   }
 
   // 返回 undefined 表示交还原调用；返回 Promise 表示由本功能接管。
-  function requestPrediction(service, target, callback, signal, isCurrent) {
+  function requestPrediction(service, target, callback, signal, isCurrent, client) {
     const status = runtime.status();
     // Replaced call sites may have no native service in a local API session.
     if (!status.enabled) return service ? undefined : Promise.resolve(null);
@@ -830,7 +849,7 @@
         return entry?.independent ? attach(entry, signal) : Promise.resolve(null);
       }
       if (target.generationTrigger !== "live") return Promise.resolve(null);
-      return sample(target, signal, () => startIndependentSample(target, relayId, isCurrent));
+      return sample(target, signal, () => startIndependentSample(target, relayId, isCurrent, client));
     }
     // 远端 / SSH / 云端对话保持原有行为。
     if (target.hostId !== "local" || !status.localApiConfigured || status.unsupported) {
