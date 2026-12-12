@@ -51,3 +51,13 @@ L-Edit 用 `ledit` 和 `ledit_mcp` 所在源码目录，项目桥只提供只读
 隔离 Windows 实测全局按钮直接启停、全局启用时一键弹出原生目录选择器、取消选择保留原配置、全局迁入项目、在项目间迁移和一键切回全局。回读核对保留源参数及无关 TOML 配置。正式安装和正在运行的 Codex 保留原状态。
 
 [Windows x64 Release](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.26) · [全量构建](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48924714804) · [发布运行](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48926692978)
+
+## 当前项目跟随修复
+
+2026-12-12 12:41（Asia/Shanghai）记录。JACYWALLN 的 Windows 账号 `18127` 切到 PMUT 会话后，实时状态库中的当前账号选择对应一个有 8 个目录的项目，主目录是 `D:\PMUT_Research`，旧 JSON 仍指向 `D:\codex_cli`。即使读取 SQLite，旧 `active-workspace-roots` 字段仍指向 `D:\codex_cli`，因此以当前账号选中的本地项目为准。用真实目录调用原生 `config/read`，返回 6 项已启用 MCP，项目层的 `drawio` 和 `analog-canvas` 均启用。
+
+在本机用隔离实例复现 v2.9.9.26 点跟随后只剩 4 个全局 MCP。修复源码 `7d2269f90b7d225cfa4b9b6cd29c2184cc93f595` 已推送 `feat/personal-project-mcp`。Windows 构建 `48931191021` 的暂存产物 `16598661657` 已校验来源与摘要，验收 EXE SHA-256 为 `b445fbcadc424cc3501409866aabe76145805d078e7265d78a18a1b89d1a7b28`。
+
+候选版隔离点击验收通过。使用与目标机器相同的状态结构，点「跟随当前项目」后显示 4 个全局 MCP 和 2 个项目 MCP。顶部「切换项目」打开原生目录选择器并切换到手动指定目录。行内「项目」一键打开目录选择器，取消后原配置保留。全局按钮实测由亮转暗再点亮，隔离全局 TOML 写入 `enabled = false` 后恢复为 `true`，两个项目 TOML 回读一致。实时状态明确无项目时提示当前只显示全局 MCP，恢复项目选择后刷新可重新显示项目项。真实账号通过原生配置接口核验，界面和开关回归在隔离实例完成。
+
+2026-12-12 12:55（Asia/Shanghai）复核。Windows 全量验证、打包与分发均成功，四个项目跟随与范围切换相关 Rust 用例通过。安装器产物 `16598861880`，便携产物 `16598791940`。当前为候选构建，版本资源沿用 v2.9.9.26。正式发布和在用户电脑覆盖安装属于后续步骤。
