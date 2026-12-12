@@ -61,3 +61,15 @@ L-Edit 用 `ledit` 和 `ledit_mcp` 所在源码目录，项目桥只提供只读
 候选版隔离点击验收通过。使用与目标机器相同的状态结构，点「跟随当前项目」后显示 4 个全局 MCP 和 2 个项目 MCP。顶部「切换项目」打开原生目录选择器并切换到手动指定目录。行内「项目」一键打开目录选择器，取消后原配置保留。全局按钮实测由亮转暗再点亮，隔离全局 TOML 写入 `enabled = false` 后恢复为 `true`，两个项目 TOML 回读一致。实时状态明确无项目时提示当前只显示全局 MCP，恢复项目选择后刷新可重新显示项目项。真实账号通过原生配置接口核验，界面和开关回归在隔离实例完成。
 
 2026-12-12 12:55（Asia/Shanghai）复核。Windows 全量验证、打包与分发均成功，四个项目跟随与范围切换相关 Rust 用例通过。安装器产物 `16598861880`，便携产物 `16598791940`。当前为候选构建，版本资源沿用 v2.9.9.26。正式发布和在用户电脑覆盖安装属于后续步骤。
+
+## Windows v2.9.9.27 正式发布
+
+2026-12-12（Asia/Shanghai）按用户授权准备个人 fork Windows x64 Release。发布源码 `04c105f7a7090d7bda415a7098f85bccef6e8efd` 与已验收修复的功能代码一致，仅补版本、更新说明和验收记录。Windows 全量构建 `48933595815` 产出 `2.9.9+27`，暂存产物 `16599182886`。已核对版本资源及 EXE SHA-256 `7b6d035d3511b185dfe7d54bef5ad1995bc077a83734be29e7a21504d2ec6f6c`。
+
+用正式版本 EXE 再次通过隔离 Windows 点击验收，包括跟随后恢复 2 个项目 MCP、保留 4 个全局 MCP、手动目录选择、行内项目选择器取消、全局启停、无法跟随时提示及刷新恢复。两个项目 TOML 的内容一致。Windows 全量测试通过后，以同一次构建运行编号启动发布工作流 `48935690330`。
+
+2026-12-12 13:22:43（Asia/Shanghai）正式发布并标为 Latest。个人 fork `main` 与 `v2.9.9.27` 指向发布源码。公开安装包 SHA-256 为 `053ec1f08025754ce600bdaedd8aa572f42934e5da09547c37a2b0f3a62042e3`，便携 ZIP SHA-256 为 `6567e68027a48d47e4a2a02e3275e74bf79720e698178698bea952b935445252`。实际下载后校验 GitHub 资源摘要、`SHA256SUMS.txt`、`build-info.json`，便携 ZIP 内 EXE 与隔离实测 EXE 摘要一致。
+
+稳定更新源已返回 `v2.9.9.27`，隔离运行 v2.9.9.26 的更新检查实际选中了 `CodexPlusPlus-2.9.9.27-windows-x64-setup.exe`。本次授权范围为发布，安装留待用户更新。
+
+[Windows x64 Release](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.27) · [全量构建](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48933595815) · [发布运行](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48935690330)
