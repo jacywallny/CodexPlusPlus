@@ -57,7 +57,11 @@ fn rspack_prediction_assets(app_asar: &Path) -> anyhow::Result<Vec<String>> {
         }
         let contents = read_asar_entry(&mut file, data_start, entry, SOURCE_LIMIT as u64)?;
         let Ok(source) = std::str::from_utf8(&contents) else { continue };
-        if source.contains("4290031608") || source.contains("requestUserMessagePrediction") {
+        // 设置面板开关可以独立成块，不一定与配置读取或预测调用在同一个文件。
+        if source.contains("4290031608")
+            || source.contains("requestUserMessagePrediction")
+            || (source.contains("globallyEnabled:") && source.contains("\"panel\""))
+        {
             candidates.push(format!("app://-/assets/async/{name}"));
         }
     }
@@ -889,8 +893,7 @@ mod tests {
         let app_asar = resources.path().join("app.asar");
         let webview_asar = resources.path().join("webview.asar");
 
-        let write_archive = |path: &Path, name: &str| -> anyhow::Result<()> {
-            let source = b"requestUserMessagePrediction";
+        let write_archive = |path: &Path, name: &str, source: &[u8]| -> anyhow::Result<()> {
             let mut node = json!({"size": source.len(), "offset": "0"});
             for component in [name, "async", "assets", "webview"] {
                 node = json!({"files": {(component): node}});
@@ -909,12 +912,14 @@ mod tests {
             Ok(())
         };
 
-        write_archive(&app_asar, "123.abc.js")?;
+        write_archive(&app_asar, "123.abc.js", b"requestUserMessagePrediction")?;
         assert_eq!(
             rspack_prediction_assets(&app_asar)?,
             ["app://-/assets/async/123.abc.js"]
         );
-        write_archive(&webview_asar, "456.def.js")?;
+        write_archive(&webview_asar, "456.def.js", b"globallyEnabled:v")?;
+        assert!(rspack_prediction_assets(&app_asar)?.is_empty());
+        write_archive(&webview_asar, "456.def.js", br#"get(r.item,"panel");fn({globallyEnabled:v})"#)?;
         assert_eq!(
             rspack_prediction_assets(&app_asar)?,
             ["app://-/assets/async/456.def.js"]

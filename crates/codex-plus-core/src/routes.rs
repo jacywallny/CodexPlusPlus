@@ -1858,10 +1858,21 @@ async fn stepwise_generate_value(
     payload: Value,
 ) -> anyhow::Result<Value> {
     let settings = result?;
+    let retry_budget = payload.get("retryBudgetMs").and_then(Value::as_u64);
     let request = payload.get("request").cloned().unwrap_or(payload);
     let request =
         serde_json::from_value::<crate::stepwise::StepwiseRequest>(request).unwrap_or_default();
-    crate::stepwise::generate(request, &settings).await
+    let generation = crate::stepwise::generate(request, &settings);
+    if let Some(remaining_ms) = retry_budget {
+        // 同一轮重试只使用剩余时间，包括自动协议探测，不改变用户配置。
+        let budget = remaining_ms.min(settings.codex_app_stepwise_timeout_ms);
+        return tokio::time::timeout(std::time::Duration::from_millis(budget), generation)
+            .await
+            .unwrap_or_else(|_| {
+                Ok(json!({"status": "failed", "error": "下一步建议重试超时", "items": []}))
+            });
+    }
+    generation.await
 }
 
 async fn stepwise_test_value(

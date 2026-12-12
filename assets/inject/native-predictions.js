@@ -191,6 +191,9 @@
   // Rspack uses numeric chunks and wraps imports in module factory calls.
   const rspackCall = `\\(0,${id}\\.${id}\\)`;
   const rspackFlag = `"4290031608"`;
+  // 压缩器会对调等式两边，后续版本也可能排除更多回合状态。只识别当前事件的比较，原样保留所有限制。
+  const literalStatus = '"[a-zA-Z][a-zA-Z_]{0,40}"';
+  const turnStatusGuard = `(?:${literalStatus}===\\k<event>\\.status|\\k<event>\\.status===${literalStatus})\\|\\|`;
   const relax = (host) => `${handle}?.runtime?.relax?.(${host})===true`;
   const rspackStructures = {
     "app-initial": [{
@@ -225,7 +228,7 @@
       pattern: [
         `async function\\((?<scope>${id}),(?<client>${id}),(?<event>${id}),(?<current>${id})\\)\\{`,
         `let (?<service>${id})=${id}\\.appServices\\?\\.cumberbatch;`,
-        `if\\(!\\((?<missing>null==\\k<service>)\\|\\|null!=\\k<event>\\.automationKind\\|\\|${rspackCall}\\(\\k<event>\\.hostId\\)\\)`,
+        `if\\(!\\((?<missing>null==\\k<service>)\\|\\|(?:${turnStatusGuard}){0,4}null!=\\k<event>\\.automationKind\\|\\|(?:${turnStatusGuard}){0,4}${rspackCall}\\(\\k<event>\\.hostId\\)\\)`,
         `&&\\k<current>\\(\\)&&(?<gate>(?<check>${rspackCall})\\(\\k<scope>,${rspackFlag}\\))\\)try\\{`,
         `[^]{0,360}?getCachedConversationMetadata\\(\\k<event>\\.conversationId\\)[^]{0,40}?`,
         `if\\(!\\k<current>\\(\\)\\|\\|!(?<recheck>\\k<check>\\(\\k<scope>,${rspackFlag}\\))\\|\\|`,
@@ -240,6 +243,36 @@
         { group: "recheck", text: (g) => gateText(g.recheck, `${g.event}.hostId`, "live") },
         { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current})??${g.call})` },
       ],
+    }],
+    // 26.1209 将设置项拆为可被多个分块注册的同一目录模块，以及唯一的面板开关。
+    "settings-catalog": [{
+      kind: "settings-catalog",
+      pattern: [
+        `(?:^|[,{])(?<catalogId>${id})\\(${id},${id},${id}\\)\\{[^{}]{0,80}?\\.d\\(${id},\\{${id}:\\(\\)=>${id}\\}\\);`,
+        `[^]{0,420}?"settings\\.general\\.messagePredictions\\.label"[^]{0,1200}?`,
+        `(?<row>${id})=\\{section:"general-settings",id:"general-show-predictions",[^]{0,620}?`,
+        `queryKey:\\["cumberbatch-availability",${id},${id}\\],queryFn:async\\(\\{signal:${id}\\}\\)=>\\{(?<remoteStart>)`,
+        `(?:var ${id};)?return null!=(?<service>${id}\\.appServices\\.cumberbatch)\\?\\k<service>\\.isEnabledByRemoteConfig\\(\\):`,
+        `[^]{0,900}?\\((?<mode>${id}),\\{get:(?<get>${id})\\}\\)=>\\{if\\(!`,
+        `(?<gate>\\k<get>\\("search"===\\k<mode>\\?${id}\\.${id}:${id}\\.${id},${rspackFlag}\\))\\)return null;`,
+        `let\\{data:(?<data>${id}),isError:(?<error>${id})\\}=\\k<get>\\(${id}\\);return!0!==\\k<data>\\|\\|\\k<error>\\?null:\\k<row>\\}`,
+      ].join(""),
+      distinct: ["row", "mode", "get", "data", "error"],
+      edits: [
+        { group: "gate", text: (g) => gateText(g.gate, `"local"`, "settings") },
+        { group: "remoteStart", text: () => `if(${relax(`"local"`)})return true;` },
+      ],
+    }],
+    "settings-toggle": [{
+      kind: "settings-toggle",
+      pattern: [
+        `(?<catalog>${id})=${id}\\("(?<catalogId>${id})"\\);function ${id}\\(\\)\\{[^]{0,350}?`,
+        `let (?<pref>${id})=${id}\\.enabled,(?<checked>${id})=${rspackCall}\\(\\k<pref>\\),${id}=${rspackCall}\\(\\k<catalog>\\.${id},"panel"\\);`,
+        `[^]{0,240}?checked:\\k<checked>,onChange:(?<value>${id})=>\\{${rspackCall}\\((?<scope>${id}),\\k<pref>,\\k<value>\\),`,
+        `${rspackCall}\\(\\{scope:\\k<scope>,globallyEnabled:\\k<value>\\}\\)(?<notify>)\\}`,
+      ].join(""),
+      distinct: ["catalog", "pref", "checked", "scope", "value"],
+      edits: [{ group: "notify", text: (g) => `,${handle}?.observePreference?.(${g.value})` }],
     }],
     "general-settings": [{
       kind: "settings-row",
@@ -273,6 +306,7 @@
       diagnostics.matched++;
       if (matches.length > 1) return failed("ambiguous-structure");
       const [match] = matches;
+      if (match.groups.catalogId) diagnostics.catalogId = match.groups.catalogId;
       const names = (definition.distinct ?? []).map((name) => match.groups[name]);
       if (new Set(names).size !== names.length) return failed("shadowed-bindings");
       for (const edit of definition.edits) {
@@ -312,15 +346,29 @@
     }));
     if (sources.some(({ source }) => typeof source !== "string")) return failed("rspack-prediction-asset-unreadable");
     const byUrl = new Map();
-    for (const { name } of targets) {
-      const matches = sources.map(({ url, source }) => ({
+    const catalogs = sources.filter(({ source }) => source.includes('"general-show-predictions"'));
+    const names = targets.flatMap(({ name }) => name === "general-settings" && catalogs.length
+      ? ["settings-catalog", "settings-toggle"] : [name]);
+    let catalogId;
+    for (const name of names) {
+      const isCatalog = name === "settings-catalog";
+      const candidates = isCatalog ? catalogs : name === "settings-toggle"
+        ? sources.filter(({ source }) => source.includes("globallyEnabled:")) : sources;
+      const matches = candidates.map(({ url, source }) => ({
         url, source, plan: plan(source, url, name, "rspack"),
       })).filter(({ plan }) => plan.diagnostics.matched > 0);
-      if (matches.length !== 1 || !matches[0].plan.ok) return failed(`rspack-prediction-${name}-unmatched`);
-      const [{ url, source, plan: match }] = matches;
-      const entry = byUrl.get(url) ?? { url, source, edits: [] };
-      entry.edits.push(...match.replacements);
-      byUrl.set(url, entry);
+      if (matches.length !== (isCatalog ? catalogs.length : 1) || matches.some(item => !item.plan.ok)) {
+        return failed(`rspack-prediction-${name}-unmatched`);
+      }
+      for (const { url, source, plan: match } of matches) {
+        if (isCatalog || name === "settings-toggle") {
+          catalogId ??= match.diagnostics.catalogId;
+          if (catalogId !== match.diagnostics.catalogId) return failed("rspack-prediction-settings-conflict");
+        }
+        const entry = byUrl.get(url) ?? { url, source, edits: [] };
+        entry.edits.push(...match.replacements);
+        byUrl.set(url, entry);
+      }
     }
     const modules = [];
     for (const { url, source, edits } of byUrl.values()) {

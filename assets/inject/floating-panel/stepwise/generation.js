@@ -37,17 +37,28 @@
     state.promptContext = requestContext;
     renderFloat();
 
+    const request = {
+      lastUserMessage: userText,
+      lastAssistantMessage: assistantText,
+      threadTitle: document.title || "",
+      pageUrl: location.href,
+    };
+    const initialSettings = state.settingsFingerprint;
+    const deadline = Date.now() + Math.min(BRIDGE_TIMEOUT_MS, state.settings?.timeoutMs ?? BRIDGE_TIMEOUT_MS);
     bridgeCall(
-      "/stepwise/generate",
-      {
-        request: {
-        lastUserMessage: userText,
-        lastAssistantMessage: assistantText,
-        threadTitle: document.title || "",
-        pageUrl: location.href,
-      },
-      }
+      "/stepwise/generate", { request }
     )
+      .then(async (payload) => {
+        // 只重试上游明确拒绝的过载请求。超时、断连等结果不明的请求不能重发。
+        if (payload?.status !== "failed" || payload.disabled
+          || !/^下一步建议上游 503：.*\boverloaded\b/is.test(payload.error)
+          || !requestOwned() || !requestCurrent() || deadline - Date.now() < 2000) return payload;
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        const retryBudgetMs = deadline - Date.now();
+        if (retryBudgetMs < 1000 || !requestOwned() || !requestCurrent()
+          || initialSettings !== state.settingsFingerprint || request.pageUrl !== location.href) return payload;
+        return bridgeCall("/stepwise/generate", { request, retryBudgetMs }, retryBudgetMs);
+      })
       .then((payload) => {
         if (!requestOwned() || !requestCurrent()) return;
         const prompts = payload?.disabled || payload?.error ? [] : payloadPrompts(payload);

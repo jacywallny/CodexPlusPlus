@@ -79,6 +79,71 @@ async function runRspackTests() {
   assert.equal((await api.prepareRspackAssets(urls, fetchText)).ok, false);
 }
 
+async function runSplitSettingsTests() {
+  const { api, context, samples } = harness();
+  const live = rspackFixtures[2].replace("null!=c.automationKind", '"failed"===c.status||null!=c.automationKind');
+  const catalog = `const mods={MyId(x,y,z){z.d(y,{item:()=>f});let label="settings.general.messagePredictions.label",row={section:"general-settings",id:"general-show-predictions",label},q={queryKey:["cumberbatch-availability",x,y],queryFn:async({signal:s})=>{return null!=z.appServices.cumberbatch?z.appServices.cumberbatch.isEnabledByRemoteConfig():false}},f=(m,{get:g})=>{if(!g("search"===m?z.a:z.b,"4290031608"))return null;let{data:d,isError:e}=g(q);return!0!==d||e?null:row};return{f,q}}};`;
+  const toggle = `var B=load("MyId");function panel(){let i=p.enabled,o=(0,L.read)(i),c=(0,L.panel)(B.item,"panel");return{checked:o,onChange:v=>{(0,L.save)(scope,i,v),(0,L.changed)({scope:scope,globallyEnabled:v})}}}`;
+  const sources = [...rspackFixtures.slice(0, 2), live, catalog, catalog + toggle, catalog.replaceAll("row", "entry")];
+  const urls = sources.map((_, i) => `app://-/assets/async/${i + 1}.123abc.js`);
+  const prepare = (files) => api.prepareRspackAssets(urls, async url => files[urls.indexOf(url)]);
+  const result = await prepare(sources);
+  assert.ok(result.ok, result.reason);
+  assert.equal(result.modules.length, 6);
+  // 开关移到独立分块、目录副本数变化、状态比较移位或反向，均无须按版本写死。
+  const relocated = sources.with(3, toggle).with(4, catalog).with(2,
+    live.replace('"failed"===c.status||null!=c.automationKind', 'null!=c.automationKind||c.status==="failed"||"interrupted"===c.status'));
+  const moved = await prepare(relocated);
+  assert.equal(moved.ok, true, moved.reason);
+  assert.ok(moved.modules.some(m => m.patchedSource.includes('c.status==="failed"||"interrupted"===c.status')));
+  const code = i => result.modules.find(item => item.url === urls[i]).patchedSource;
+  for (const i of [3, 4, 5]) {
+    const run = vm.runInContext(`(load=>{${code(i)}return mods.MyId})`, context);
+    const { f, q } = run(() => ({}))(null, null, { d() {}, appServices: {} });
+    assert.equal(await q.queryFn({}), true);
+    const get = arg => arg === q ? { data: true, isError: false } : false;
+    assert.equal(f("search", { get }).id, "general-show-predictions");
+    assert.equal(f("panel", { get }).id, "general-show-predictions");
+    api.runtime.update({});
+    assert.equal(await q.queryFn({}), false);
+    assert.equal(f("panel", { get }), null);
+    api.runtime.update(enabled);
+  }
+  const changes = [];
+  const control = vm.runInContext(`((load,L,p,scope)=>{${code(4)}return panel()})`, context)(
+    () => ({}), { read: () => true, panel() {}, save: (_, __, value) => changes.push(value), changed() {} }, {}, {});
+  control.onChange(true);
+  assert.equal(api.state.preference, true);
+  api.gate(false, "local", "availability");
+  const runLive = vm.runInContext(`(${code(2)})`, context)(null, null, {
+    appServices: {}, flag: () => false, remote: () => false, callback() {},
+  });
+  const event = { hostId: "local", conversationId: "t", turnId: "a" };
+  let reads = 0;
+  const client = { async getCachedConversationMetadata() { reads++; return { latestTurnId: "a" }; } };
+  await runLive(null, client, { ...event, status: "failed" }, () => true);
+  await runLive(null, client, { ...event, automationKind: "scheduled" }, () => true);
+  assert.equal(reads, 0);
+  const pending = runLive(null, client, { ...event, status: "completed" }, () => true);
+  await flush();
+  assert.equal(samples().length, 1);
+  control.onChange(false);
+  assert.equal(api.state.preference, false);
+  assert.deepEqual(changes, [true, false]);
+  api.runtime.update({});
+  await pending;
+  // 任一目录副本残缺、模块不一致、开关重复或缺失，都不得只应用部分改写。
+  for (const [i, replacement] of [
+    [3, catalog.replace("isEnabledByRemoteConfig", "other")], [3, catalog.replace("MyId", "Different")],
+    [4, catalog + toggle.replace("MyId", "Other")], [5, catalog + toggle], [4, catalog],
+    [2, live.replace("c.status", "z.status")],
+  ]) {
+    const failed = await prepare(sources.with(i, replacement));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.modules.length, 0);
+  }
+}
+
 function harness({ provider = "custom-relay", respond = true } = {}) {
   const listeners = [];
   const sent = [];
@@ -640,6 +705,7 @@ async function runNativePredictionsTests() {
   runRewriterTests();
   await runGateTests();
   await runRspackTests();
+  await runSplitSettingsTests();
   await runSamplingTests();
   await runIndependentPredictionsTests();
   await runPatchedCallSiteTests();
