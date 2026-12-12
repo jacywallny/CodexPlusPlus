@@ -41,3 +41,11 @@ L-Edit 用 `ledit` 和 `ledit_mcp` 所在源码目录，项目桥只提供只读
 隔离 Windows 实例通过正常点击验证了全局与项目互锁、停用后解锁、取消确认、同名冲突拦截及双向迁移。回读确认保留参数与无关 TOML 项。本机正式安装和活动 Codex 保持原版本，未验证旧会话里已启动 MCP 的即时停止。
 
 [Windows x64 Release](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.25) · [全量构建](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48827600288) · [发布运行](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48831205609)
+
+## Windows v2.9.9.26 发布验收
+
+2026-12-12 11:45:32（Asia/Shanghai）正式发布。源码 `2c788e97df7d66af45541cc8d7647f0eb806e2ce`，全量构建 `48924714804`，发布运行 `48926692978`。已核对安装包与便携包摘要、更新元数据和隔离实测 EXE 摘要 `e9d1588f9d9bda2e4851f92d30d094f468fd14917222f17fef30e75ee5788f8d`。
+
+隔离 Windows 实测全局按钮直接启停、全局启用时一键弹出原生目录选择器、取消选择保留原配置、全局迁入项目、在项目间迁移和一键切回全局。回读核对保留源参数及无关 TOML 配置。正式安装和正在运行的 Codex 保留原状态。
+
+[Windows x64 Release](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.26) · [全量构建](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48924714804) · [发布运行](https://github.com/jacywallny/CodexPlusPlus/actions/runs/48926692978)
