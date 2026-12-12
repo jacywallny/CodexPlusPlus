@@ -359,17 +359,6 @@
   gap: 5px;
 }
 
-:root .shell .cx-mcp-scope[aria-pressed="true"] {
-  background: hsl(var(--accent));
-  border-color: hsl(var(--input));
-  color: hsl(var(--foreground));
-}
-
-:root .shell .cx-mcp-power:not(:disabled) {
-  border-color: hsl(var(--input));
-  color: hsl(var(--foreground));
-}
-
 .cx-mcp-context .cx-banner { margin: 0; }
 
 .cx-mcp-diagnostics details > summary {

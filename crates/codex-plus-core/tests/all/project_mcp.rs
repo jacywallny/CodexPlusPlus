@@ -6,7 +6,7 @@ use codex_plus_core::settings::{RelayMode, RelayProfile};
 use serde_json::json;
 
 #[test]
-fn scope_change_requires_stop_and_moves_the_real_definition_both_ways() {
+fn scope_buttons_toggle_global_and_move_enabled_definitions_between_projects() {
     use codex_plus_core::project_mcp::{McpScopeChange, change_scope};
     use codex_plus_core::settings::SettingsStore;
 
@@ -25,39 +25,43 @@ fn scope_change_requires_stop_and_moves_the_real_definition_both_ways() {
     settings.relay_context_config_contents = body.into();
     store.save(&settings).unwrap();
 
-    let report = from_config_read(&json!({ "config": {}, "layers": [
-        { "name": { "type": "project", "dotCodexFolder": project.join(".codex") }, "config": {} }
-    ] }), Some(project.clone()), "").unwrap();
-    let change = |from: &str, to: &str, enabled: bool| {
+    let other = temp.path().join("other");
+    fs::create_dir_all(other.join(".codex")).unwrap();
+    let other_config = other.join(".codex/config.toml");
+    let inspect = |cwd: &std::path::Path| from_config_read(&json!({ "config": {}, "layers": [
+        { "name": { "type": "project", "dotCodexFolder": cwd.join(".codex") }, "config": {} }
+    ] }), Some(cwd.to_path_buf()), "").unwrap();
+    let change = |from: &str, to: &str, enabled: bool, cwd: &std::path::Path, target: Option<&std::path::Path>| {
         let request: McpScopeChange = serde_json::from_value(json!({
-            "id": "fixture", "cwd": project, "from": from, "to": to, "enabled": enabled,
+            "id": "fixture", "cwd": cwd, "from": from, "to": to, "enabled": enabled,
+            "destination": target.map(|path| json!({"cwd": path, "root": path})),
         })).unwrap();
-        change_scope(&home, &store, &request, &report)
+        change_scope(&home, &store, &request, &inspect(cwd), target.map(inspect).as_ref())
     };
-    assert!(change("global", "project", true).is_err());
-    assert_eq!(fs::read_to_string(&global).unwrap(), format!("# global\n{body}"));
-    change("global", "global", false).unwrap();
-    let disabled = fs::read_to_string(&global).unwrap();
+    change("global", "global", false, &project, None).unwrap();
+    assert!(fs::read_to_string(&global).unwrap().contains("enabled = false"));
+    change("global", "global", true, &project, None).unwrap();
+    let enabled = fs::read_to_string(&global).unwrap();
     fs::write(&local, "[mcp_servers.fixture]\ncommand = 'other'\n").unwrap();
-    assert!(change("global", "project", true).is_err());
-    assert_eq!(fs::read_to_string(&global).unwrap(), disabled);
+    assert!(change("global", "project", true, &other, Some(&project)).is_err());
+    assert_eq!(fs::read_to_string(&global).unwrap(), enabled);
     assert!(fs::read_to_string(&local).unwrap().contains("other"));
 
     fs::write(&local, "# project\n[features]\nfixture = true\n").unwrap();
-    change("global", "project", true).unwrap();
+    change("global", "project", true, &other, Some(&project)).unwrap();
     assert!(!fs::read_to_string(&global).unwrap().contains("command"));
     assert!(!store.load().unwrap().relay_context_config_contents.contains("[mcp_servers.fixture]"));
     let local_config: toml::Value = fs::read_to_string(&local).unwrap().parse().unwrap();
     assert_eq!(local_config["mcp_servers"]["fixture"]["env"]["KEEP"].as_str(), Some("untouched"));
     assert_eq!(local_config["features"]["fixture"].as_bool(), Some(true));
-    assert!(change("project", "global", true).is_err());
-
-    change("project", "project", false).unwrap();
-    change("project", "global", true).unwrap();
+    change("project", "project", true, &project, Some(&other)).unwrap();
+    assert!(!fs::read_to_string(&local).unwrap().contains("command"));
+    assert!(fs::read_to_string(&other_config).unwrap().contains("dummy-value"));
+    change("project", "global", true, &other, None).unwrap();
     let restored: toml::Value = fs::read_to_string(&global).unwrap().parse().unwrap();
     assert_eq!(restored["mcp_servers"]["fixture"]["enabled"].as_bool(), Some(true));
     assert_eq!(restored["mcp_servers"]["fixture"]["args"][0].as_str(), Some("dummy-value"));
-    assert!(!fs::read_to_string(&local).unwrap().contains("command"));
+    assert!(!fs::read_to_string(&other_config).unwrap().contains("command"));
 }
 
 #[test]

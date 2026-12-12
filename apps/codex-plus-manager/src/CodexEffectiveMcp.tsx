@@ -21,7 +21,10 @@ export type ProjectMcpDeclaration = {
   config: Record<string, unknown>;
 };
 export type McpScope = "global" | "project";
-export type McpScopeChange = { id: string; cwd: string | null; from: McpScope; to: McpScope; enabled: boolean };
+export type McpScopeChange = {
+  id: string; cwd: string | null; from: McpScope; to: McpScope; enabled: boolean;
+  destination?: { cwd: string; root: string };
+};
 
 type Report = {
   cwd?: string;
@@ -35,6 +38,9 @@ type Report = {
 };
 
 const savedProjectKey = "codex-plus:mcp-inspection-directory";
+export async function inspectMcpProject(cwd: string | null) {
+  return invoke<{ status: string; message: string; report?: Report }>("inspect_effective_mcp", { cwd });
+}
 const sourceLabels: Record<string, string> = {
   global: "全局", project: "项目", provider: "供应商模板", plugin: "插件", system: "系统", runtime: "运行时",
 };
@@ -55,7 +61,7 @@ export function useCodexMcpInspection(revision: number, providerId: string, enab
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    invoke<{ status: string; message: string; report?: Report }>("inspect_effective_mcp", { cwd })
+    inspectMcpProject(cwd)
       .then((reply) => { if (active) setResult({ cwd, revision, providerId, report: reply.report, error: reply.status === "ok" ? undefined : reply.message }); })
       .catch(() => { if (active) setResult({ cwd, revision, providerId, error: t("无法读取 Codex 生效 MCP") }); });
     return () => { active = false; };

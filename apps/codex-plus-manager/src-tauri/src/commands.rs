@@ -10196,9 +10196,18 @@ pub async fn change_codex_mcp_scope(
     let Ok(settings) = store.load() else {
         return failed("无法读取当前供应商设置", json!({}));
     };
-    let report = match project_mcp::inspect(&home, request.cwd.clone(), &settings.active_relay_profile().config_contents).await {
+    let provider = settings.active_relay_profile();
+    let report = match project_mcp::inspect(&home, request.cwd.clone(), &provider.config_contents).await {
         Ok(report) => report,
         Err(error) => return failed(&error.to_string(), json!({})),
+    };
+    let destination = match request.destination.as_ref() {
+        Some(selection) if request.cwd.as_ref() == Some(&selection.cwd) => Some(report.clone()),
+        Some(selection) => match project_mcp::inspect(&home, Some(selection.cwd.clone()), &provider.config_contents).await {
+            Ok(report) => Some(report),
+            Err(error) => return failed(&error.to_string(), json!({})),
+        },
+        None => None,
     };
     let Ok(_guard) = relay_switch_mutex().lock() else {
         return failed("无法获取配置写入锁", json!({}));
@@ -10206,7 +10215,7 @@ pub async fn change_codex_mcp_scope(
     if !store.load().is_ok_and(|latest| latest.settings_revision == settings_revision) {
         return failed("管理器设置已更改，请重载后重试", json!({}));
     }
-    match project_mcp::change_scope(&home, &store, &request, &report) {
+    match project_mcp::change_scope(&home, &store, &request, &report, destination.as_ref()) {
         Ok((common, revision)) => ok("已保存 MCP 配置", json!({
             "relayContextConfigContents": common, "settingsRevision": revision,
         })),

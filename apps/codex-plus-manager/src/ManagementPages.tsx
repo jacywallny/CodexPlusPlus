@@ -4,7 +4,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, Copy, Download, Edit3, ExternalLink, Folder, Globe2, History, MoreHorizontal, Play, Plus, RefreshCw, Search, Server, Square, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, Copy, Download, Edit3, ExternalLink, Folder, Globe2, History, MoreHorizontal, Plus, RefreshCw, Search, Server, Trash2, X } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
 import { t, tf } from "./i18n";
 import { CxAddRow, CxBadge, CxBanner, CxCard, CxEmpty, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AppSelect } from "./AppSelect";
@@ -14,7 +15,7 @@ import { AgentGlyph } from "./HubOverview";
 import { MCP_AGENTS, editedEnabledState, mcpCount, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { visibleManagementAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
-import { CodexEffectiveMcp, McpProjectContext, useCodexMcpInspection, type McpScope, type McpScopeChange } from "./CodexEffectiveMcp";
+import { CodexEffectiveMcp, McpProjectContext, inspectMcpProject, useCodexMcpInspection, type McpScope, type McpScopeChange } from "./CodexEffectiveMcp";
 import "./ManagementPages.css";
 
 type Result = { status: string; message: string };
@@ -125,31 +126,19 @@ export function AgentToggle({ name, enabled, disabled, onToggle, agent, title, h
   return <button className="cx-agent-toggle" type="button" aria-pressed={statusUnknown ? undefined : enabled} aria-label={`${name} · ${agentLabel(agent)}：${statusUnknown ? t("状态未知") : enabled ? t("已启用") : t("已停用")}`} title={hint ? `${agentLabel(agent)}：${hint}` : title ? `${agentLabel(agent)} · ${title}` : agentLabel(agent)} disabled={disabled} onClick={(event) => { event.stopPropagation(); onToggle(); }}><AgentGlyph agent={agent} /><span>{agentLabel(agent)}</span></button>;
 }
 
-function McpScopeButtons({ name, selected, enabled, busy, conflict, projectBlocked, from, projectPath, onSelect, onToggle }: {
-  name: string; selected: McpScope; enabled: boolean; busy: boolean; conflict: boolean;
-  projectBlocked: boolean; from: McpScope; projectPath?: string;
-  onSelect: (scope: McpScope) => void; onToggle: () => void;
+function McpScopeButtons({ name, globalOn, projectOn, busy, onGlobal, onProject }: {
+  name: string; globalOn: boolean; projectOn: boolean; busy: boolean;
+  onGlobal: () => void; onProject: () => void;
 }) {
-  const scopeButton = (scope: McpScope, label: string, icon: ReactNode) => {
-    const locked = enabled && scope !== from;
-    const unavailable = scope === "project" && projectBlocked;
-    const hint = conflict ? t("同名配置需先处理") : locked ? t("请先停用当前范围")
-      : unavailable ? t("请选择已信任的项目") : scope === "project" ? projectPath : label;
-    return <span title={hint}>
-      <button className="cx-agent-toggle cx-mcp-scope" type="button" aria-pressed={selected === scope} aria-label={`${name} · ${label}`}
-        disabled={busy || conflict || locked || unavailable} onClick={() => onSelect(scope)}>{icon}<span>{label}</span></button>
-    </span>;
-  };
-  const action = t(enabled ? "停用" : "启用");
   return <div className="cx-mcp-scope-actions" role="group" aria-label={`${name} · ${t("MCP 作用范围")}`}>
-    {scopeButton("global", t("全局"), <Globe2 aria-hidden="true" />)}
-    {scopeButton("project", t("项目"), <Folder aria-hidden="true" />)}
-    <span title={conflict ? t("同名配置需先处理") : from === "project" && projectBlocked ? t("请选择已信任的项目") : action}>
-      <button className="cx-agent-toggle cx-mcp-power" type="button" aria-label={`${name} · ${action}`}
-        disabled={busy || conflict || ((from === "project" || selected === "project") && projectBlocked)} onClick={onToggle}>
-        {enabled ? <Square aria-hidden="true" /> : <Play aria-hidden="true" />}<span>{action}</span>
-      </button>
-    </span>
+    <button className="cx-agent-toggle" type="button" aria-pressed={globalOn} aria-label={`${name} · ${t("全局")}`}
+      title={t(globalOn ? "停用全局 MCP" : "启用全局 MCP")} disabled={busy} onClick={onGlobal}>
+      <Globe2 aria-hidden="true" /><span>{t("全局")}</span>
+    </button>
+    <button className="cx-agent-toggle" type="button" aria-pressed={projectOn} aria-label={`${name} · ${t("项目")}`}
+      title={t("选择 MCP 项目目录")} disabled={busy} onClick={onProject}>
+      <Folder aria-hidden="true" /><span>{t("项目")}</span>
+    </button>
   </div>;
 }
 async function copyValue(text: string, notify: Notify) {
@@ -176,8 +165,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScop
   const [agentConfigs, setAgentConfigs] = useState<Partial<Record<"claude" | "grok", AgentMcpConfig>>>({});
   const [busy, setBusy] = useState(false); const lock = useRef(false);
   const [mcpRevision, setMcpRevision] = useState(0);
-  const [scopeDraft, setScopeDraft] = useState<Record<string, McpScope>>({});
-  const [scopeMove, setScopeMove] = useState<{ change: McpScopeChange; projectPath: string } | null>(null);
+  const [scopeMove, setScopeMove] = useState<{ change: McpScopeChange; source: string; target: string } | null>(null);
   // 只管理 Codex 时只有 Codex 一列（只用增强功能时是 Codex、Claude Code 两列），隐藏的 Agent 不读配置，
   // 编辑、删除都不会碰它们的文件。
   const focus = useAgentFocus();
@@ -188,7 +176,6 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScop
   const inspection = useCodexMcpInspection(mcpRevision, providerId, showCodexScope);
   const report = inspection.report;
   const projectPath = report?.projectRoot;
-  useEffect(() => { setScopeDraft({}); }, [inspection.cwd, projectPath, providerId]);
   const declarations = showCodexScope ? report?.projectEntries ?? [] : [];
   const projects = new Map<string, typeof declarations>();
   for (const declaration of declarations) {
@@ -259,7 +246,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScop
   const applyScope = (change: McpScopeChange) => void write(async () => {
     if (!await onScopeChange(change)) return false;
     setScopeMove(null);
-    setScopeDraft((old) => ({ ...old, [change.id]: change.to }));
+    if (change.destination) inspection.select(change.destination.cwd);
     return true;
   });
   const projectOn = (id: string) => projects.get(id)?.some((entry) => entry.active && entry.enabled) ?? false;
@@ -273,16 +260,26 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScop
     const global = row.byAgent.codex;
     const scoped = showCodexScope && Boolean(global || project);
     const from: McpScope = global ? "global" : "project";
-    const isEnabled = global ? global.enabled : projectOn(row.id);
-    const target = isEnabled ? from : scopeDraft[row.id] ?? from;
     const conflict = local.length > 1 || Boolean(global && project);
-    const trusted = report?.trust === "trusted" && Boolean(projectPath);
-    const projectBlocked = !trusted || (project !== undefined && !project.active);
-    const toggleScope = () => {
-      const change = { id: row.id, cwd: report?.cwd ?? null, from, to: target, enabled: !isEnabled };
-      if (from === target) applyScope(change);
-      else if (projectPath) setScopeMove({ change, projectPath });
+    const cwd = report?.cwd ?? inspection.cwd ?? null;
+    const source = from === "global" ? t("全局") : projectPath ?? t("项目");
+    const toggleGlobal = () => {
+      const change: McpScopeChange = { id: row.id, cwd, from, to: "global", enabled: !global?.enabled };
+      applyScope(change);
     };
+    const chooseProject = () => void write(async () => {
+      const path = await open({ directory: true, multiple: false, defaultPath: projectPath, title: t("选择 MCP 项目目录") });
+      if (typeof path !== "string") return false;
+      const result = await inspectMcpProject(path);
+      const target = result.report?.projectRoot;
+      if (result.status !== "ok" || result.report?.trust !== "trusted" || !target) {
+        await notify("MCP", result.status === "ok" ? t("请选择已信任的项目") : result.message, "failed");
+        return false;
+      }
+      const change: McpScopeChange = { id: row.id, cwd, from, to: "project", enabled: true, destination: { cwd: path, root: target } };
+      setScopeMove({ change, source, target });
+      return false;
+    });
     const canEdit = !project;
     return <CxRow
       key={`${kind}-${row.id}`}
@@ -294,16 +291,15 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScop
       onClick={busy || !canEdit ? undefined : () => setEditor({ row })}
     >
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
-        {scoped && <McpScopeButtons name={row.id} selected={target} enabled={isEnabled} busy={busy || !report}
-          conflict={conflict} projectBlocked={projectBlocked} from={from} projectPath={projectPath}
-          onSelect={(scope) => setScopeDraft((old) => ({ ...old, [row.id]: scope }))} onToggle={toggleScope} />}
+        {scoped && <McpScopeButtons name={row.id} globalOn={global?.enabled ?? false} projectOn={projectOn(row.id)} busy={busy}
+          onGlobal={toggleGlobal} onProject={chooseProject} />}
         {agents.filter((agent) => !(scoped && agent === "codex") && (canEdit || row.byAgent[agent])).map((agent) => <AgentToggle agent={agent} disabled={busy} enabled={mcpOn(row, agent)} key={agent} name={row.id} title={agentConfigs[agent as "claude" | "grok"]?.configPath} onToggle={() => toggle(row, agent)} />)}
       </div>
       <Menu>{canEdit ? <><MenuItem onClick={() => setEditor({ row })}>{t("编辑")}</MenuItem><MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem><MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem></>
-        : <MenuItem onClick={() => {
+        : <>{!global && projectOn(row.id) && <MenuItem disabled={busy} onClick={() => applyScope({ id: row.id, cwd, from: "project", to: "project", enabled: false })}>{t("停用项目 MCP")}</MenuItem>}<MenuItem onClick={() => {
           const details = document.querySelector<HTMLDetailsElement>(".cx-mcp-diagnostics details");
           if (details) { details.open = true; details.scrollIntoView({ block: "nearest" }); }
-        }}>{t("配置来源与生效详情")}</MenuItem>}</Menu>
+        }}>{t("配置来源与生效详情")}</MenuItem></>}</Menu>
     </CxRow>;
   };
   return <div className="mg-page cx-page"><PageHeader icon={<Server size={20} strokeWidth={1.5} />} title={kind === "mcp" ? "MCP" : t("插件配置")} actions={<>
@@ -322,10 +318,9 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, onScop
     {showCodexScope && <CodexEffectiveMcp inspection={inspection} query={query} />}
     {scopeMove && <ManagementDrawer title={t("切换 MCP 作用范围")} onClose={() => { if (!busy) setScopeMove(null); }} footer={<>
       <Action onClick={() => setScopeMove(null)} disabled={busy}>{t("取消")}</Action>
-      <Action primary onClick={() => applyScope(scopeMove.change)} disabled={busy || projectPath !== scopeMove.projectPath || report?.cwd !== scopeMove.change.cwd}>{t("启用")}</Action>
+      <Action primary onClick={() => applyScope(scopeMove.change)} disabled={busy}>{t("启用")}</Action>
     </>}><p>{tf("将 {0} 从 {1} 移到 {2} 并启用？", [scopeMove.change.id,
-      scopeMove.change.from === "global" ? t("全局") : scopeMove.projectPath,
-      scopeMove.change.to === "global" ? t("全局") : scopeMove.projectPath,
+      scopeMove.source, scopeMove.target,
     ])}</p></ManagementDrawer>}
     {editor && <McpEditor
       entry={editor.row ? { kind, id: editor.row.id, title: editor.row.id, tomlBody: editor.row.body, enabled: true } : undefined}

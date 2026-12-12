@@ -22,6 +22,13 @@ pub struct McpScopeChange {
     from: Scope,
     to: Scope,
     enabled: bool,
+    pub destination: Option<McpProjectDestination>,
+}
+
+#[derive(Deserialize)]
+pub struct McpProjectDestination {
+    pub cwd: PathBuf,
+    root: PathBuf,
 }
 
 struct Config {
@@ -123,72 +130,85 @@ pub fn change_scope(
     store: &SettingsStore,
     request: &McpScopeChange,
     report: &EffectiveMcp,
+    destination: Option<&EffectiveMcp>,
 ) -> anyhow::Result<(String, String)> {
     let id = request.id.as_str();
     ensure!(!id.trim().is_empty(), "MCP 名称不能为空");
     ensure!(request.cwd == report.cwd, "项目已更改，请刷新后重试");
-    let uses_project = request.from == Scope::Project || request.to == Scope::Project;
-    let moving = request.from != request.to;
-    ensure!(!uses_project || (report.trust == "trusted" && report.project_root.is_some()), "请先在 Codex 中信任目标项目");
-    ensure!(!report.entries.iter().any(|entry| entry.id == id && entry.sources.iter().any(|origin| origin.source == "system" || origin.source == "runtime")),
-        "该 MCP 包含系统或运行时配置，不能在此切换");
+    if let Some(selection) = &request.destination {
+        let target = destination.context("找不到目标项目")?;
+        ensure!(request.to == Scope::Project && target.cwd.as_ref() == Some(&selection.cwd)
+            && target.project_root.as_ref() == Some(&selection.root), "目标项目已更改，请重新选择目录");
+    }
+    let target = destination.unwrap_or(report);
+    for (must_be_trusted, config) in [(request.from == Scope::Project, report), (request.to == Scope::Project, target)] {
+        ensure!(!must_be_trusted || (config.trust == "trusted" && config.project_root.is_some()), "请先在 Codex 中信任项目");
+        ensure!(!config.entries.iter().any(|entry| entry.id == id && entry.sources.iter().any(|origin| origin.source == "system" || origin.source == "runtime")),
+            "该 MCP 包含系统或运行时配置，不能在此切换");
+    }
 
-    let mut global = Config::read(home.join("config.toml"))?;
+    let global = Config::read(home.join("config.toml"))?;
     let mut settings = store.load()?;
     let mut common = parse(&settings.relay_context_config_contents)?;
-    let mut projects = project_configs(report)?;
-    let project_matches: Vec<_> = projects.iter().enumerate()
-        .filter(|(_, config)| entry(&config.doc, id).is_some()).map(|(index, _)| index).collect();
+    let projects = project_configs(report)?;
+    let matching: Vec<_> = projects.iter().filter(|config| entry(&config.doc, id).is_some()).collect();
     let managed = entry(&common, id).is_some();
     let global_live = entry(&global.doc, id).is_some();
     let global_entry = entry(&global.doc, id).or_else(|| entry(&common, id));
-    ensure!(project_matches.len() <= 1 && !(global_entry.is_some() && !project_matches.is_empty()),
+    ensure!(matching.len() <= 1 && !(global_entry.is_some() && !matching.is_empty()),
         "检测到同名 MCP 配置，请先处理冲突");
-
-    let project_index = project_matches.first().copied().or_else(|| projects.len().checked_sub(1));
-    let project_config = project_index.map(|index| &projects[index]);
+    let source_project = matching.first().copied();
     let original = match request.from {
         Scope::Global => global_entry,
-        Scope::Project => project_config.and_then(|config| entry(&config.doc, id)),
+        Scope::Project => source_project.and_then(|config| entry(&config.doc, id)),
     }.context("配置已更改，请刷新后重试")?;
+    let targets = if destination.is_some() { project_configs(target)? } else { Vec::new() };
+    let target_stack = if destination.is_some() { &targets } else { &projects };
+    let source_path = match request.from {
+        Scope::Global => global.path.clone(),
+        Scope::Project => source_project.context("找不到源项目配置")?.path.clone(),
+    };
+    let scoped_path = match request.to {
+        Scope::Global => global.path.clone(),
+        Scope::Project => {
+            ensure!(target_stack.iter().all(|config| config.path == source_path || entry(&config.doc, id).is_none()),
+                "目标项目已有同名 MCP，已保留原配置");
+            target_stack.iter().find(|config| config.path == source_path).or_else(|| target_stack.last())
+                .context("找不到项目配置目录")?.path.clone()
+        }
+    };
+    let moving = source_path != scoped_path;
+    ensure!(!moving || request.enabled, "迁移时必须启用目标范围");
     let mut definition = original.clone();
     let table = definition.as_table_like_mut().context("MCP 条目必须是 TOML 表")?;
-    let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
-    ensure!(!moving || (!enabled && request.enabled), "请先停用当前范围的 MCP，再启用目标范围");
     ensure!(table.get("command").and_then(Item::as_str).is_some_and(|text| !text.trim().is_empty())
         || table.get("url").and_then(Item::as_str).is_some_and(|text| !text.trim().is_empty()),
         "该 MCP 配置缺少连接方式，不能切换");
     table.insert("enabled", value(request.enabled));
 
-    if uses_project {
-        let project = project_config.context("找不到项目配置目录")?;
-        let global_path = global.path.canonicalize().ok();
-        ensure!(global_path.as_ref() != Some(&project.path), "项目配置与全局配置指向同一文件");
+    let global_path = global.path.canonicalize().ok();
+    ensure!(projects.iter().chain(&targets).all(|config| global_path.as_ref() != Some(&config.path)),
+        "项目配置与全局配置指向同一文件");
+    let mut configs = std::collections::BTreeMap::new();
+    for config in std::iter::once(global).chain(projects).chain(targets) {
+        if let Some(existing) = configs.insert(config.path.clone(), config) {
+            ensure!(existing.before == configs[&existing.path].before, "配置已更改，请刷新后重试");
+        }
     }
-
-    let write_global = request.to == Scope::Global || (moving && global_live);
-    if write_global {
-        replace(&mut global.doc, id, (request.to == Scope::Global).then(|| definition.clone()));
+    let remove_source = moving && (request.from == Scope::Project || global_live);
+    if remove_source {
+        replace(&mut configs.get_mut(&source_path).context("找不到源配置")?.doc, id, None);
     }
-    if uses_project {
-        let project = &mut projects[project_index.context("找不到项目配置目录")?];
-        replace(&mut project.doc, id, (request.to == Scope::Project).then(|| definition.clone()));
-    }
+    replace(&mut configs.get_mut(&scoped_path).context("找不到目标配置")?.doc, id, Some(definition.clone()));
     if managed {
         replace(&mut common, id, (request.to == Scope::Global).then_some(definition));
     }
 
     let before_common = settings.relay_context_config_contents.clone();
     let publish = || -> anyhow::Result<()> {
-        global.unchanged()?;
-        for config in &projects { config.unchanged()?; }
-        let project = project_index.map(|index| &projects[index]);
-        let write_project = if uses_project { project } else { None };
-        // Remove the disabled source first. A failed second write restores it.
-        let (first, second) = match request.to {
-            Scope::Global => (write_project, write_global.then_some(&global)),
-            Scope::Project => (write_global.then_some(&global), write_project),
-        };
+        for config in configs.values() { config.unchanged()?; }
+        // Remove the source before enabling the destination. Restore it if the second write fails.
+        let first = remove_source.then(|| &configs[&source_path]);
         let recovery = if moving {
             // Keep the original outside the project in case the manager exits mid-migration.
             let directory = home.join("backups").join("mcp-scope").join(uuid::Uuid::new_v4().to_string());
@@ -202,14 +222,12 @@ pub fn change_scope(
             Some(directory)
         } else { None };
         if let Some(config) = first { config.write()?; }
-        if let Some(config) = second {
-            if let Err(error) = config.write() {
-                if let Some(source) = first {
-                    let path = recovery.as_deref().unwrap_or(home);
-                    source.restore().with_context(|| format!("MCP 迁移中断，源配置备份位于 {}", path.display()))?;
-                }
-                return Err(error);
+        if let Err(error) = configs[&scoped_path].write() {
+            if let Some(source) = first {
+                let path = recovery.as_deref().unwrap_or(home);
+                source.restore().with_context(|| format!("MCP 迁移中断，源配置备份位于 {}", path.display()))?;
             }
+            return Err(error);
         }
         Ok(())
     };
