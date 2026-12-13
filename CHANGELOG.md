@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2.9.9.29 - 2026-12-14
+
+- 本地服务新增 Gemini 原生协议和 NaNLab AGY 预设。添加供应商时可选择 Antigravity Desktop / CLI，也可单独给 Codex 使用。
+- 预设将 11 个档位合并为 Neon、Carbon、Hydrogen 三个模型，默认 Neon Medium。每个模型可单独设置思考档位，客户端本次选择优先，网关按档位发送完整模型 ID。已有预设会合并显示。
+- 在 Antigravity Desktop 的模型菜单中悬停可选择 Thinking effort。Neon 和 Hydrogen 支持 Low、Medium、High、Extra，Carbon 支持前三档。Extra 对应 xhigh。
+- 已用本地模拟渠道验证 Antigravity Desktop 2.40.0 的全部 11 种组合及 Codex app-server 接入。实际可用模型与额度取决于上游。官方账号切换仍由原客户端或插件管理。
+
 ## 2.9.9.28 - 2026-12-12
 
 个人版 Windows x64 选择性移植官方 [v2.9.12](https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v2.9.12)，保留个人仓库更新源、项目 MCP 和独立预测设置。
