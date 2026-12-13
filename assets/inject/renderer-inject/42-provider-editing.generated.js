@@ -1698,6 +1698,8 @@ ${key} = ${value}`]);
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
+    agyLevels: () => agyLevels,
+    agyName: () => agyName,
     appendGroupMembers: () => appendGroupMembers,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
@@ -1705,6 +1707,7 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
+    collapseAgyModels: () => collapseAgyModels,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -2796,20 +2799,8 @@ ${key} = ${value}`]);
       name: "NaNLab AGY",
       baseUrl: "https://sub.nanlabapi.top/antigravity",
       protocol: "geminiNative",
-      model: "gemini-4-neon-medium",
-      modelList: [
-        "gemini-4-neon-medium",
-        "gemini-4-carbon-medium",
-        "gemini-4-neon-low",
-        "gemini-4-neon-high",
-        "gemini-4-neon-xhigh",
-        "gemini-4-carbon-low",
-        "gemini-4-carbon-high",
-        "gemini-4-hydrogen-medium",
-        "gemini-4-hydrogen-low",
-        "gemini-4-hydrogen-high",
-        "gemini-4-hydrogen-xhigh"
-      ],
+      model: "gemini-4-neon",
+      modelList: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
       section: "relay"
     },
     {
@@ -2924,6 +2915,37 @@ ${key} = ${value}`]);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
   var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
+  var AGY_FAMILIES = /* @__PURE__ */ new Map([
+    ["gemini-4-neon", "Gemini 4 Neon"],
+    ["gemini-4-carbon", "Gemini 4 Carbon"],
+    ["gemini-4-hydrogen", "Gemini 4 Hydrogen"]
+  ]);
+  function agyLevels(model) {
+    if (!AGY_FAMILIES.has(model)) return [];
+    return model === "gemini-4-carbon" ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"];
+  }
+  function agyName(model) {
+    return AGY_FAMILIES.get(model) ?? model;
+  }
+  function collapseAgyModels(models) {
+    return [...new Set(models.map((model) => {
+      const index = model.lastIndexOf("-");
+      const base = model.slice(0, index);
+      return agyLevels(base).includes(model.slice(index + 1)) ? base : model;
+    }))];
+  }
+  function agyDefaults(models, metadata = "") {
+    let saved = {};
+    try {
+      saved = JSON.parse(metadata || "{}") ?? {};
+    } catch {
+    }
+    return Object.fromEntries(collapseAgyModels(models).filter((m) => AGY_FAMILIES.has(m)).map((model) => {
+      const old = models[0]?.startsWith(model + "-") ? models[0].slice(model.length + 1) : "";
+      const level = saved[model]?.default_reasoning_level ?? old;
+      return [model, agyLevels(model).includes(level) ? level : "medium"];
+    }));
+  }
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -2933,17 +2955,21 @@ ${key} = ${value}`]);
       protocol: preset.protocol,
       model: preset.model,
       modelList: preset.modelList.join("\n"),
+      ...preset.key === "nanlab-agy" ? { agyEfforts: agyDefaults(preset.modelList) } : {},
       ...NO_PRICE
     };
   }
   function providerDraftFromEntry(entry) {
+    const agy = entry.protocol === "geminiNative" && (entry.source === "preset:nanlab-agy" || entry.modelMetadata?.includes('"codex_plus_agy"') || entry.baseUrl.replace(/\/+$/, "") === "https://sub.nanlabapi.top/antigravity");
+    const models = agy ? collapseAgyModels(entry.models) : entry.models;
     return {
+      ...agy ? { agyEfforts: agyDefaults(entry.models, entry.modelMetadata) } : {},
       name: entry.name,
       baseUrl: entry.baseUrl,
       keys: "",
       protocol: entry.protocol,
-      model: entry.models[0] ?? "",
-      modelList: entry.models.join("\n"),
+      model: models[0] ?? "",
+      modelList: models.join("\n"),
       priceCurrency: entry.price?.currency || "CNY",
       priceInput: entry.price ? String(entry.price.input) : "",
       priceCached: entry.price ? String(entry.price.cachedInput) : "",
@@ -2961,7 +2987,10 @@ ${key} = ${value}`]);
     };
   }
   function providerInput(draft) {
+    const agy = draft.protocol === "geminiNative" && draft.agyEfforts;
+    const models = splitModels(draft.modelList);
     return {
+      ...agy ? { agyEfforts: Object.fromEntries(models.filter((model) => agyLevels(model).length).map((model) => [model, agyLevels(model).includes(agy[model]) ? agy[model] : "medium"])) } : {},
       name: draft.name.trim(),
       baseUrl: draft.baseUrl.trim(),
       protocol: draft.protocol,

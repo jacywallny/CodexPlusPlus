@@ -62,6 +62,7 @@ fn fixture(port: u16) -> Fixture {
 
 fn deepseek_input() -> ProviderInput {
     ProviderInput {
+        agy_efforts: Default::default(),
         name: "DeepSeek".into(),
         base_url: "https://api.deepseek.test/v1".into(),
         protocol: RelayProtocol::ChatCompletions,

@@ -785,6 +785,7 @@ mod tests {
         create_provider(
             &ctx.gateway,
             &ProviderInput {
+                agy_efforts: Default::default(),
                 name: "Test".into(),
                 base_url: "https://api.example.test/v1".into(),
                 protocol: RelayProtocol::Responses,

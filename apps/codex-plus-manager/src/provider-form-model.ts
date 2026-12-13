@@ -1,5 +1,5 @@
 /** 「添加 / 编辑供应商」弹窗的草稿操作：模型列表与默认模型、多个 Key、自动价格。 */
-import { splitModels, type ProviderDraft, type ProviderPrice } from "./gateway-model.ts";
+import { collapseAgyModels, splitModels, type ProviderDraft, type ProviderPrice } from "./gateway-model.ts";
 
 /** 公开价格表的一次匹配（每百万 token，美元），与后端 PriceMatch 对应。 */
 export type PriceMatch = {
@@ -26,7 +26,8 @@ export function defaultModel(draft: ProviderDraft): string {
 
 /** 换一份模型列表；原来的默认模型还在就保留，不在就清空（等于用第一个）。 */
 export function withModels(draft: ProviderDraft, models: string[]): ProviderDraft {
-  const unique = [...new Set(models.map((model) => model.trim()).filter(Boolean))];
+  const trimmed = models.map((model) => model.trim()).filter(Boolean);
+  const unique = draft.agyEfforts && draft.protocol === "geminiNative" ? collapseAgyModels(trimmed) : [...new Set(trimmed)];
   const keep = unique.includes(draft.model.trim()) ? draft.model.trim() : "";
   return { ...draft, modelList: unique.join("\n"), model: keep };
 }

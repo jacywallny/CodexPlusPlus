@@ -3265,6 +3265,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         }
     }
     let mut profile = build_relay(&ProviderInput {
+        agy_efforts: Default::default(),
         name: provider.name.clone(),
         base_url,
         protocol: RelayProtocol::AnthropicMessages,
@@ -3327,6 +3328,7 @@ pub fn copy_grok_profile(
         .filter_map(|(slug, window)| window.map(|window| (slug, window.to_string())))
         .collect();
     let mut relay = build_relay(&ProviderInput {
+        agy_efforts: Default::default(),
         name: source.name.clone(),
         base_url,
         protocol: source.protocol,
@@ -3653,6 +3655,8 @@ pub fn copy_codex_provider(
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInput {
+    #[serde(default)]
+    pub agy_efforts: BTreeMap<String, String>,
     pub name: String,
     pub base_url: String,
     pub protocol: RelayProtocol,
@@ -3786,6 +3790,7 @@ fn build_relay(
         relay.active_api_key_id = "key-1".to_string();
     }
     crate::relay_config::normalize_relay_profile_for_storage(&mut relay)?;
+    crate::gemini_native::configure(&mut relay, &input.agy_efforts)?;
     Ok(relay)
 }
 
@@ -4019,6 +4024,7 @@ fn update_provider_in(
     relay.anthropic_auth_header = provider.relay.anthropic_auth_header.clone();
     // 按模型的思考等级等模型资料也保留（在供应商池详情里单独编辑）。
     relay.model_metadata = provider.relay.model_metadata.clone();
+    crate::gemini_native::configure(&mut relay, &input.agy_efforts)?;
     // 没传「移除托管生图工具」时沿用原来的选择。
     if input.strip_image_generation_tool.is_none() {
         relay.strip_image_generation_tool = provider.relay.strip_image_generation_tool;
@@ -5232,6 +5238,7 @@ mod tests {
         create_provider(
             &store,
             &ProviderInput {
+                agy_efforts: Default::default(),
                 name: "Relay".into(),
                 base_url: "https://relay.test/v1".into(),
                 protocol: RelayProtocol::Responses,
@@ -5284,6 +5291,7 @@ mod tests {
         create_provider(
             &store,
             &ProviderInput {
+                agy_efforts: Default::default(),
                 name: "Relay".into(),
                 base_url: "https://relay.test/v1".into(),
                 protocol: RelayProtocol::Responses,

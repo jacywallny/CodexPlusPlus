@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  agyLevels,
+  collapseAgyModels,
   compactionNote,
   parseCompactionNote,
   ownPickerSection,
@@ -486,18 +488,26 @@ test("冷却剩余时间显示", () => {
   assert.equal(formatRemaining(3_900_000), "1h5m");
 });
 
-test("NaNLab AGY 使用 Gemini 原生协议，提交全部十一档且不预填密钥", () => {
+test("NaNLab AGY 只提交三个系列和独立档位，兼容旧版十一项", () => {
   const preset = gatewayPresets().find((p) => p.key === "nanlab-agy")!;
   const draft = providerDraftFromPreset(preset);
   assert.equal(draft.keys, "");
   const input = providerInput({ ...draft, keys: "test-key" });
   assert.equal(input.protocol, "geminiNative");
   assert.equal(input.baseUrl, "https://sub.nanlabapi.top/antigravity");
-  assert.equal(input.model, "gemini-4-neon-medium");
+  assert.equal(input.model, "gemini-4-neon");
   const ids = input.modelList.split("\n");
-  assert.equal(new Set(ids).size, 11);
-  assert.ok(ids.includes("gemini-4-neon-xhigh"));
-  assert.ok(!ids.includes("gemini-4-carbon-xhigh"));
+  assert.deepEqual(ids, ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]);
+  assert.deepEqual(ids.map(m => agyLevels(m).length), [4, 3, 4]);
+  assert.deepEqual(Object.values(input.agyEfforts!), ["medium", "medium", "medium"]);
+  const old = ids.flatMap(m => agyLevels(m).map(e => m + "-" + e));
+  assert.deepEqual(collapseAgyModels([...old, ids[1], "other-high"]), [...ids, "other-high"]);
+  const edit = providerDraftFromEntry({ ...payload().pool[0], protocol: "geminiNative", source: "preset:nanlab-agy", models: old });
+  assert.equal(edit.modelList, input.modelList);
+  assert.equal(edit.agyEfforts?.[ids[0]], "low");
+  assert.deepEqual(providerInput({...edit, agyEfforts: { [ids[0]]: "xhigh", [ids[1]]: "xhigh" }}).agyEfforts,
+    { [ids[0]]: "xhigh", [ids[1]]: "medium", [ids[2]]: "medium" });
+  assert.equal(providerInput({...draft, protocol: "responses"}).agyEfforts, undefined);
 });
 
 test("内置预设：厂商在前、中转其次、本机最后；来源或地址相同的标记为已添加", () => {

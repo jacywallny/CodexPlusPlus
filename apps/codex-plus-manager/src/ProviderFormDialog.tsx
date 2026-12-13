@@ -9,6 +9,9 @@ import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
 import { t, tf } from "./i18n";
 import {
+  agyLevels,
+  agyName,
+  collapseAgyModels,
   maskAccountName,
   presetHost,
   providerDraftFromEntry,
@@ -93,6 +96,7 @@ export function ProviderFormDialog({
     : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
   const models = draftModels(draft);
+  const agy = draft.protocol === "geminiNative" ? draft.agyEfforts : undefined;
   const chosenModel = defaultModel(draft);
   const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
@@ -129,7 +133,7 @@ export function ProviderFormDialog({
         // 弹窗里正在编辑的请求头（#3075）：有的中转不带指定头连模型列表都不给。
         customHeaders: subscriptionEditing ? null : providerHeaderInputs(draft.customHeaders ?? []),
       });
-      const fetched = result.models ?? [];
+      const fetched = agy ? collapseAgyModels(result.models ?? []) : result.models ?? [];
       if (result.status !== "ok" || !fetched.length) {
         setFetchNote({ tone: "error", text: result.message });
       } else {
@@ -196,8 +200,8 @@ export function ProviderFormDialog({
             <label className="pf-field">
               <span>{t("地址")}</span>
               <Input className="pf-mono" onChange={(event) => update({ baseUrl: event.currentTarget.value })} placeholder={draft.protocol === "geminiNative" ? "https://generativelanguage.googleapis.com" : "https://api.example.com/v1"} value={draft.baseUrl} />
-              {draft.protocol === "geminiNative" ? <small className="pf-hint">{preset?.key === "nanlab-agy"
-                ? t("请使用 Antigravity 分组密钥。保留模型 ID 的档位后缀，默认使用 Neon Medium。")
+              {draft.protocol === "geminiNative" ? <small className="pf-hint">{agy
+                ? t("请使用 Antigravity 分组密钥。发送请求时自动匹配完整模型 ID。")
                 : t("Gemini 原生协议。填根地址或 /v1beta 地址，网关会自动拼接模型和请求方法。")}</small> : null}
             </label>
             <div className="pf-field">
@@ -261,13 +265,24 @@ export function ProviderFormDialog({
                 setPicker={setPicker}
               />
             ) : null}
-            <div className="pf-chips">
+            <div className="pf-chips" data-agy={Boolean(agy)}>
               {models.map((model) => (
-                <span className="pf-chip" data-default={model === chosenModel} key={model}>
+                <span className="pf-chip" data-family={agy && agyLevels(model).length ? model : undefined} data-default={model === chosenModel} key={model}>
                   <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => update({ model })} title={model === chosenModel ? t("默认模型") : t("设为默认模型")} type="button">
                     <Star />
                   </button>
-                  <span>{model}</span>
+                  <span title={model}>{agy ? agyName(model) : model}</span>
+                  {agy && agyLevels(model).length > 0 ? (
+                    <span className="pf-seg" role="radiogroup" aria-label={tf("{0} 思考档位", [agyName(model)])}>
+                      {agyLevels(model).map((level) => {
+                        const active = (agy[model] ?? "medium") === level;
+                        return <button key={level} type="button" role="radio" aria-checked={active} data-active={active}
+                          onClick={() => update({ agyEfforts: { ...agy, [model]: level } })}>
+                          {level === "xhigh" ? "XHigh" : level[0].toUpperCase() + level.slice(1)}
+                        </button>;
+                      })}
+                    </span>
+                  ) : null}
                   <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => setDraft((previous) => removeModel(previous, model))} type="button"><X /></button>
                 </span>
               ))}
@@ -287,7 +302,7 @@ export function ProviderFormDialog({
                 value={modelInput}
               />
             </div>
-            <p className="pf-hint">{t("星标是默认模型；Agent 请求这些模型名时会路由到这个供应商。")}</p>
+            <p className="pf-hint">{agy ? t("星标选择默认模型。右侧设置默认思考档位，单次对话的选择优先。") : t("星标是默认模型；Agent 请求这些模型名时会路由到这个供应商。")}</p>
             {/* 编辑时：加完模型顺手设上下文窗口（#2785），复用详情里的窗口弹窗，按这里正在编辑的模型列表列出。 */}
             {windowsEntry && onEditWindows ? (
               <div className="pf-windows-entry">

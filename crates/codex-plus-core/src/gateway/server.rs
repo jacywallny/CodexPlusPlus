@@ -817,11 +817,26 @@ async fn handle_gemini(
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::gateway::gemini_inbound::GeminiAction;
+    let mut adjusted_body = None;
     let model = if agent.as_str() == "agy" {
-        crate::gateway::agents::agy::route_id(&model)
+        if let Some((base, effort)) = crate::gateway::agents::agy::split_choice(&model) {
+            // 菜单明确选择的档位优先于客户端自动填充的 thinkingLevel。
+            if let Ok(Value::Object(mut request)) = serde_json::from_slice::<Value>(body) {
+                let mut config = request.remove("generationConfig")
+                    .or_else(|| request.remove("generation_config"))
+                    .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                config.insert("thinkingConfig".into(), json!({"thinkingLevel":effort, "includeThoughts":true}));
+                request.insert("generationConfig".into(), Value::Object(config));
+                adjusted_body = Some(serde_json::to_vec(&request)?);
+            }
+            base
+        } else {
+            crate::gateway::agents::agy::route_id(&model)
+        }
     } else {
         model
     };
+    let body = adjusted_body.as_deref().unwrap_or(body);
     let dialect = Dialect::Gemini {
         model: model.clone(),
         stream: matches!(action, GeminiAction::StreamGenerate),

@@ -43,14 +43,18 @@ pub fn wiring(
         .filter(|model| !model.is_empty() && !route::is_disabled_group_model(gateway, model))
         .map(str::to_string)
         .unwrap_or_else(|| default_model.clone());
-    Wiring {
+    let mut wiring = Wiring {
         agent: id.to_string(),
         root: gateway_base_url(port, &ToolId::Unknown(id.to_string())),
         token: binding.token.clone(),
         default_model,
         small_model,
         models,
+    };
+    if id == "agy" {
+        super::agy::project(&mut wiring, gateway, binding);
     }
+    wiring
 }
 
 /// 把 Agent 的配置指向网关。已经接着时再写一遍（模型列表变了），改到的键追加进原有存档。

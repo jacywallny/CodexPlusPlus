@@ -70,6 +70,7 @@ fn gateway_per_model_windows_win_over_common_config_top_level_limits() {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
+            agy_efforts: Default::default(),
             name: "系统默认".into(),
             base_url: "https://relay.example.test/v1".into(),
             protocol: RelayProtocol::Responses,

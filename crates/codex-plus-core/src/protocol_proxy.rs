@@ -7141,6 +7141,14 @@ async fn upstream_request_parts(
     {
         stabilize_chat_prompt_prefix(&mut body);
     }
+    // 普通 Chat 兼容转换可能降低 xhigh。AGY 需要客户端的原始档位来选择上游 ID。
+    if relay.protocol == RelayProtocol::GeminiNative
+        && crate::gemini_native::default_effort(relay, body["model"].as_str().unwrap_or_default()).is_some()
+    {
+        if let Some(effort) = requested_effort.as_ref() {
+            body["reasoning_effort"] = effort.clone();
+        }
+    }
     if reasoning_mode == "omit" {
         strip_reasoning_parameters(&mut body);
     } else if request_conversion
@@ -7281,7 +7289,8 @@ async fn upstream_request_parts(
             RelayProtocol::Responses => responses_url(endpoint_base),
             RelayProtocol::ChatCompletions => chat_completions_url(endpoint_base),
             RelayProtocol::GeminiNative => crate::gemini_native::endpoint(
-                endpoint_base, body["model"].as_str().unwrap_or_default(),
+                endpoint_base, &crate::gemini_native::wire_model(relay,
+                    body["model"].as_str().unwrap_or_default(), body["reasoning_effort"].as_str()),
                 body["stream"].as_bool().unwrap_or(false),
             )?,
             RelayProtocol::AnthropicMessages => {
@@ -7476,8 +7485,9 @@ async fn send_responses_upstream_request(
     let native_endpoint;
     let model = upstream_body["model"].as_str().unwrap_or_default();
     let (endpoint, upstream_body) = if gemini {
-        native_endpoint = crate::gemini_native::endpoint(&relay.base_url, model, is_stream)?;
-        native_body = crate::gemini_native::request(upstream_body, model);
+        let wire = crate::gemini_native::wire_model(relay, model, upstream_body["reasoning_effort"].as_str());
+        native_endpoint = crate::gemini_native::endpoint(&relay.base_url, &wire, is_stream)?;
+        native_body = crate::gemini_native::request(upstream_body, &wire);
         (native_endpoint.as_str(), &native_body)
     } else {
         (endpoint, upstream_body)

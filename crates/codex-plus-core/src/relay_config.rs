@@ -1500,6 +1500,8 @@ pub async fn test_relay_profile(
     let client = crate::http_client::relay_client_for_request(
         user_agent, profile, base_url, profile.protocol != RelayProtocol::GeminiNative,
     )?;
+    let wire_model = crate::gemini_native::wire_model(profile, model.trim(), None);
+    let model = wire_model.as_str();
     let endpoint = match profile.protocol {
         RelayProtocol::GeminiNative => crate::gemini_native::endpoint(base_url, model.trim(), false)?,
         RelayProtocol::Responses => crate::protocol_proxy::responses_url(base_url),

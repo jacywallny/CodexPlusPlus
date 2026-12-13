@@ -259,6 +259,8 @@ impl GatewayProvider {
             .or_else(|| {
                 if self.relay.protocol == crate::settings::RelayProtocol::GeminiNative {
                     crate::gemini_native::tier(slug).map(|(_, _, window, _)| window)
+                        .or_else(|| crate::gemini_native::default_effort(&self.relay, slug)
+                            .and_then(|_| crate::gemini_native::family(slug).map(|v| v.2)))
                 } else {
                     None
                 }
@@ -1229,6 +1231,28 @@ fn read_store(path: &Path) -> anyhow::Result<GatewaySettings> {
         let mut normalized = provider.relay.clone();
         if crate::relay_config::normalize_relay_profile_for_storage(&mut normalized).is_ok() {
             provider.relay = normalized;
+        }
+        if provider.source == "preset:nanlab-agy" && provider.relay.protocol == crate::settings::RelayProtocol::GeminiNative {
+            let previous = crate::gateway::route::relay_models(&provider.relay);
+            let mut relay = provider.relay.clone();
+            if crate::gemini_native::collapse_preset(&mut relay).is_ok() {
+                provider.relay = relay;
+                // 旧绑定可含供应商前缀。只迁移该预设以前确实提供过的档位。
+                let prefix = format!("{}/", provider.relay.id);
+                for binding in settings.bindings.values_mut() {
+                    let old = binding.model.strip_prefix(&prefix).unwrap_or(&binding.model);
+                    if crate::gemini_native::tier(old).is_none() || !previous.iter().any(|s| s == old) {
+                        continue;
+                    }
+                    if let Some(selection) = binding.default_model_selection.as_mut() {
+                        if selection.provider_id != provider.relay.id { continue; }
+                        if selection.upstream_model == old {
+                            selection.upstream_model = old.rsplit_once('-').unwrap().0.to_string();
+                        }
+                    }
+                    binding.model = binding.model.rsplit_once('-').unwrap().0.to_string();
+                }
+            }
         }
         // 导入或手写 `[1M]` 带进上游配置的窗口，收进网关自己的按模型窗口。
         provider.adopt_relay_windows();

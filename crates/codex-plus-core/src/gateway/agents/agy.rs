@@ -20,6 +20,39 @@ pub const SPEC: AgentSpec = AgentSpec {
     hint: "接入前请先关闭 CC Switch 的 Antigravity 路由。接入或断开后完全退出并重新启动 Antigravity，CLI 请新开进程。",
 };
 
+/// AGY 按 @effort- 标记合并菜单。只在生成该客户端配置时展开，供应商和会话仍用系列 ID。
+pub(super) fn project(
+    wiring: &mut Wiring,
+    gateway: &crate::gateway::store::GatewaySettings,
+    binding: &crate::gateway::store::AgentBinding,
+) {
+    for entry in std::mem::take(&mut wiring.models) {
+        let base = entry.id.rsplit('/').next().unwrap_or_default();
+        if let Some((_, levels, _, _)) = crate::gemini_native::family(base)
+            && let Some(default) = crate::gateway::route::model_entry_members(gateway, binding, &entry.id)
+                .iter().find_map(|(relay, model)| crate::gemini_native::default_effort(relay, model))
+        {
+            if wiring.default_model == entry.id {
+                wiring.default_model = format!("{}@effort-{default}", entry.id);
+            }
+            for level in levels {
+                let mut item = entry.clone();
+                item.id = format!("{}@effort-{level}", entry.id);
+                wiring.models.push(item);
+            }
+        } else {
+            wiring.models.push(entry);
+        }
+    }
+}
+
+pub(crate) fn split_choice(id: &str) -> Option<(String, String)> {
+    let decoded = id.replace("%40effort-", "@effort-");
+    let (model, effort) = decoded.rsplit_once("@effort-")?;
+    let (_, levels, _, _) = crate::gemini_native::family(model.rsplit('/').next()?)?;
+    levels.contains(&effort).then(|| (model.to_owned(), effort.to_owned()))
+}
+
 fn tier(id: &str) -> Option<(&'static str, &'static str, u64, u64)> {
     crate::gemini_native::tier(id.rsplit('/').next()?)
 }
@@ -52,7 +85,10 @@ fn write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<(
         if let Some(window) = entry.context_window {
             item["maxTokens"] = json!(window);
         }
-        if let Some((family, level, window, limit)) = tier(&entry.id) {
+        let choice = split_choice(&entry.id);
+        let details = choice.as_ref().and_then(|(model, effort)| tier(&format!("{model}-{effort}")))
+            .or_else(|| tier(&entry.id));
+        if let Some((family, level, window, limit)) = details {
             let label = match level {
                 "LOW" => "Low", "MEDIUM" => "Medium", "HIGH" => "High", _ => "XHigh",
             };
@@ -103,5 +139,7 @@ mod tests {
         assert_eq!(item["supportsImages"], true);
         assert_eq!(route_id(item["modelId"].as_str().unwrap()), model);
         assert_eq!(route_id("other@effort-low"), "other@effort-low");
+        assert_eq!(split_choice("lab/gemini-4-neon%40effort-xhigh"), Some(("lab/gemini-4-neon".into(), "xhigh".into())));
+        assert!(split_choice("gemini-4-carbon@effort-xhigh").is_none());
     }
 }

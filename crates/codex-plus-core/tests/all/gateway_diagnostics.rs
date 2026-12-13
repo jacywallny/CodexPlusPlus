@@ -41,6 +41,7 @@ fn fixture() -> Fixture {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
+            agy_efforts: Default::default(),
             name: "Relay".into(),
             base_url: "https://relay.test/v1".into(),
             protocol: RelayProtocol::Responses,

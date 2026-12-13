@@ -48,6 +48,7 @@ fn fixture(port: u16) -> Fixture {
 
 fn deepseek_input() -> ProviderInput {
     ProviderInput {
+        agy_efforts: Default::default(),
         name: "DeepSeek".into(),
         base_url: "https://api.deepseek.test/v1".into(),
         protocol: RelayProtocol::ChatCompletions,
@@ -75,6 +76,7 @@ fn deepseek_input() -> ProviderInput {
 fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
     let Fixture { ctx, .. } = fixture(29523);
     let kimi = ProviderInput {
+        agy_efforts: Default::default(),
         name: "Kimi".into(),
         base_url: "https://api.moonshot.cn/v1".into(),
         protocol: RelayProtocol::Responses,
@@ -1647,6 +1649,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
+            agy_efforts: Default::default(),
             name: "ChatGPT Pro · 2649340134@qq.com".into(),
             base_url: "https://relay.test/v1".into(),
             protocol: RelayProtocol::Responses,
@@ -1853,6 +1856,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
         create_provider(
             &ctx.gateway,
             &ProviderInput {
+                agy_efforts: Default::default(),
                 name: name.into(),
                 base_url: format!("https://{}.test/v1", name.replace(' ', "-").to_lowercase()),
                 protocol: RelayProtocol::Responses,
@@ -4897,6 +4901,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
+            agy_efforts: Default::default(),
             name: "Relay".into(),
             base_url: "https://relay.test/v1".into(),
             protocol: RelayProtocol::Responses,

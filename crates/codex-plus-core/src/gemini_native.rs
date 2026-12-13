@@ -28,15 +28,101 @@ pub(crate) fn endpoint(base: &str, model: &str, stream: bool) -> anyhow::Result<
     Ok(format!("{}/{model}:{method}", models_url(base)))
 }
 
+/// 后台仅为启用了 AGY 档位的供应商补后缀。其他 Gemini 站点的裸名原样发送。
+pub(crate) fn family(id: &str) -> Option<(&'static str, &'static [&'static str], u64, u64)> {
+    const LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
+    Some(match id {
+        "gemini-4-neon" => ("Neon", LEVELS, 524288, 65536),
+        "gemini-4-carbon" => ("Carbon", &LEVELS[..3], 1048576, 32768),
+        "gemini-4-hydrogen" => ("Hydrogen", LEVELS, 1048576, 65536),
+        _ => return None,
+    })
+}
+
+fn populate(fields: &mut Value, model: &str, default: &str) -> anyhow::Result<()> {
+    let (name, levels, _, _) = family(model).context("无效的 AGY 模型")?;
+    ensure!(levels.contains(&default), "{model} 不支持 {default} 思考档位");
+    fields["codex_plus_agy"] = json!(true);
+    fields["display_name"] = json!(format!("Gemini 4 {name}"));
+    fields["default_reasoning_level"] = json!(default);
+    fields["supported_reasoning_levels"] = json!(levels.iter().map(|level| {
+        json!({"effort":level, "description":level})
+    }).collect::<Vec<_>>());
+    Ok(())
+}
+
+use crate::settings::{RelayProfile, RelayProtocol};
+
+pub(crate) fn configure(
+    relay: &mut RelayProfile,
+    efforts: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    if relay.protocol != RelayProtocol::GeminiNative || efforts.is_empty() {
+        return Ok(());
+    }
+    let mut map = crate::relay_config::parse_model_metadata_map(&relay.model_metadata)?;
+    for (model, effort) in efforts {
+        populate(map.entry(model.clone()).or_insert_with(|| json!({})), model, effort)?;
+    }
+    relay.model_metadata = serde_json::to_string(&map)?;
+    Ok(())
+}
+
+pub(crate) fn default_effort(relay: &RelayProfile, model: &str) -> Option<String> {
+    let (_, levels, _, _) = family(model)?;
+    if relay.protocol != RelayProtocol::GeminiNative { return None; }
+    let map = crate::relay_config::parse_model_metadata_map(&relay.model_metadata).ok()?;
+    let fields = map.get(model)?;
+    if fields["codex_plus_agy"] != true { return None; }
+    Some(fields["default_reasoning_level"].as_str()
+        .filter(|level| levels.contains(level)).unwrap_or("medium").to_owned())
+}
+
+/// 仅在上游边界解析档位，目录、会话和组内路由始终用同一个系列名。
+pub(crate) fn wire_model(relay: &RelayProfile, model: &str, effort: Option<&str>) -> String {
+    let Some(default) = default_effort(relay, model) else { return model.to_owned() };
+    let level = match effort.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "extra" | "extra_high" | "xhigh" | "max" | "persistent" => {
+            if model == "gemini-4-carbon" { "high" } else { "xhigh" }
+        }
+        _ => default.as_str(),
+    };
+    format!("{model}-{level}")
+}
+
+pub(crate) fn collapse_preset(relay: &mut RelayProfile) -> anyhow::Result<()> {
+    if relay.protocol != RelayProtocol::GeminiNative { return Ok(()); }
+    let models = crate::gateway::route::relay_models(relay);
+    let mut list = Vec::new();
+    let mut defaults = std::collections::BTreeMap::new();
+    for model in &models {
+        let mut slug = model.as_str();
+        let mut level = "medium";
+        if tier(slug).is_some() && let Some((base, suffix)) = slug.rsplit_once('-') {
+            slug = base;
+            level = suffix;
+        }
+        if family(slug).is_some() && default_effort(relay, slug).is_none() {
+            defaults.entry(slug.to_owned()).or_insert_with(|| level.to_string());
+        }
+        if !list.contains(&slug) { list.push(slug); }
+    }
+    if list.iter().copied().ne(models.iter().map(String::as_str)) {
+        relay.model_list = list.join("\n");
+        if let Some(first) = list.first() {
+            crate::relay_config::set_relay_profile_model(relay, first)?;
+        }
+    }
+    configure(relay, &defaults)
+}
+
 /// 已分档的 AGY ID 本身决定强度，不能被客户端通用的 reasoning.effort 覆盖。
 pub(crate) fn tier(model: &str) -> Option<(&'static str, &'static str, u64, u64)> {
     let (family, level) = model.rsplit_once('-')?;
-    let (name, window, limit) = match family {
-        "gemini-4-neon" => ("Neon", 524288, 65536),
-        "gemini-4-carbon" => ("Carbon", 1048576, 32768),
-        "gemini-4-hydrogen" => ("Hydrogen", 1048576, 65536),
-        _ => return None,
-    };
+    let (name, _, window, limit) = self::family(family)?;
     let level = match level {
         "low" => "LOW",
         "medium" => "MEDIUM",
@@ -53,6 +139,12 @@ pub(crate) fn apply_catalog_tiers(
     metadata: &mut serde_json::Map<String, Value>,
 ) {
     for entry in entries {
+        if let Some((_, _, window, _)) = family(&entry.slug)
+            && metadata.get(&entry.slug).is_some_and(|m| m["codex_plus_agy"] == true)
+        {
+            entry.suffix_window.get_or_insert(window);
+            continue;
+        }
         let Some((_, level, window, _)) = tier(&entry.slug) else {
             continue;
         };
@@ -155,7 +247,40 @@ pub(crate) async fn normalize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::RelayProtocol;
+
+    #[test]
+    fn agy_legacy_catalog_and_wire_efforts() {
+        let mut relay = crate::provider_import::pool_relay_profile(
+            "test", "https://relay.invalid/antigravity", "fixture", RelayProtocol::GeminiNative,
+            "gemini-4-neon-high", "gemini-4-neon-high\ngemini-4-neon-medium\ngemini-4-carbon-medium\ngemini-4-hydrogen-medium", &[],
+        ).unwrap();
+        let neon = "gemini-4-neon";
+        assert_eq!(wire_model(&relay, neon, Some("high")), neon);
+        collapse_preset(&mut relay).unwrap();
+        let snapshot = relay.clone();
+        collapse_preset(&mut relay).unwrap();
+        assert_eq!(relay, snapshot);
+        assert_eq!(crate::gateway::route::relay_models(&relay).len(), 3);
+        assert_eq!(crate::relay_config::relay_profile_model(&relay), neon);
+        assert_eq!(wire_model(&relay, neon, None), "gemini-4-neon-high");
+        let catalog = crate::aggregate_catalog::build_member_catalog(&relay).unwrap();
+        let entries = catalog["models"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        let mut count = 0;
+        for entry in entries {
+            let slug = entry["slug"].as_str().unwrap();
+            for level in entry["supported_reasoning_levels"].as_array().unwrap() {
+                let effort = level["effort"].as_str().unwrap();
+                let full = wire_model(&relay, slug, Some(effort));
+                assert_eq!(full, format!("{slug}-{effort}"));
+                assert!(tier(&full).is_some());
+                count += 1;
+            }
+        }
+        assert_eq!(count, 11);
+        assert_eq!(wire_model(&relay, "gemini-4-carbon", Some("xhigh")), "gemini-4-carbon-high");
+        assert_eq!(wire_model(&relay, "gemini-4-neon-low", Some("high")), "gemini-4-neon-low");
+    }
 
     #[test]
     fn gemini_native_tiers_images_and_keys() {

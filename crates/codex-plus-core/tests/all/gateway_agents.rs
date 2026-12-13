@@ -36,6 +36,7 @@ fn fixture() -> Fixture {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
+            agy_efforts: Default::default(),
             name: "DeepSeek".into(),
             base_url: "https://api.deepseek.test/v1".into(),
             protocol: RelayProtocol::ChatCompletions,

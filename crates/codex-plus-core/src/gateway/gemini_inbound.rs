@@ -422,7 +422,7 @@ fn reasoning_effort(thinking: &Value) -> Option<String> {
     {
         let level = level.trim().to_ascii_lowercase();
         return Some(match level.as_str() {
-            "minimal" | "low" | "medium" | "high" => level,
+            "minimal" | "low" | "medium" | "high" | "xhigh" => level,
             _ => "medium".to_string(),
         });
     }

@@ -2297,6 +2297,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Re
         None => Vec::new(),
     };
     let input = ProviderInput {
+        agy_efforts: Default::default(),
         name: entry.name.clone(),
         base_url: base_url.to_string(),
         protocol: codex_plus_core::settings::RelayProtocol::ChatCompletions,

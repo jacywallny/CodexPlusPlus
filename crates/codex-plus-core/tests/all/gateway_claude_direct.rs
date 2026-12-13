@@ -17,6 +17,7 @@ struct Fixture {
 
 fn input(name: &str, base_url: &str, protocol: RelayProtocol, key: &str, models: &str) -> ProviderInput {
     ProviderInput {
+        agy_efforts: Default::default(),
         name: name.into(),
         base_url: base_url.into(),
         protocol,

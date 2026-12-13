@@ -70,6 +70,7 @@ pub(crate) async fn generate(settings: &BackendSettings, payload: &Value) -> any
     let user = bounded_text(payload, "user", 2_000)?;
     let assistant = bounded_text(payload, "assistant", 4_000)?;
     let model = crate::relay_config::relay_profile_test_model(profile);
+    let model = crate::gemini_native::wire_model(profile, &model, None);
     let base = crate::relay_config::relay_profile_base_url(profile);
     let url = match profile.protocol {
         RelayProtocol::GeminiNative => crate::gemini_native::endpoint(&base, &model, false)?,

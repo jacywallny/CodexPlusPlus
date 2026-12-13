@@ -318,6 +318,37 @@
   color: hsl(var(--foreground));
 }
 
+.pf-chips[data-agy="true"] {
+  max-height: 224px;
+}
+
+.pf-chip[data-family] {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 36px;
+  height: auto;
+  flex-wrap: wrap;
+  font: inherit;
+  font-size: 12px;
+  padding: 4px;
+  gap: 4px;
+}
+
+.pf-chip[data-family] .pf-seg {
+  margin-inline-start: auto;
+  padding: 2px;
+}
+
+.pf-chip[data-family] .pf-seg button {
+  padding: 0 7px;
+}
+
+@media (max-width: 510px) {
+  .pf-chip[data-family] .pf-seg { order: 3; width: 100%; }
+  .pf-chip[data-family] .pf-seg button { flex: 1; padding: 0 3px; }
+  .pf-chip[data-family] .pf-chip-remove { margin-inline-start: auto; }
+}
+
 .pf-chip-input {
   flex: 1;
   min-width: 140px;
