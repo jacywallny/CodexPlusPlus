@@ -14486,7 +14486,7 @@ ${key} = ${value}`]);
     return "official";
   }
   function normalizeRelayProtocol(value) {
-    if (value === "chatCompletions" || value === "anthropicMessages") return value;
+    if (value === "chatCompletions" || value === "anthropicMessages" || value === "geminiNative") return value;
     return "responses";
   }
   function normalizeAnthropicAuthHeader(value) {
@@ -15267,6 +15267,8 @@ ${key} = ${value}`]);
     switch (protocol) {
       case "chatCompletions":
         return "Chat";
+      case "geminiNative":
+        return "Gemini";
       case "anthropicMessages":
         return "Anthropic";
       default:
@@ -15730,6 +15732,27 @@ ${key} = ${value}`]);
     return rows.sort((left, right) => Number(right.providers.length > 1) - Number(left.providers.length > 1));
   }
   var GATEWAY_EXTRA_PRESETS = [
+    {
+      key: "nanlab-agy",
+      name: "NaNLab AGY",
+      baseUrl: "https://sub.nanlabapi.top/antigravity",
+      protocol: "geminiNative",
+      model: "gemini-4-neon-medium",
+      modelList: [
+        "gemini-4-neon-medium",
+        "gemini-4-carbon-medium",
+        "gemini-4-neon-low",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh"
+      ],
+      section: "relay"
+    },
     {
       key: "anthropic",
       name: "Anthropic",
@@ -17042,7 +17065,7 @@ ${key} = ${value}`]);
     return true;
   }
 
-  const codexPlusProviderProtocolOptions = [["responses", "Responses"], ["chatCompletions", "Chat Completions"], ["anthropicMessages", "Anthropic Messages"]];
+  const codexPlusProviderProtocolOptions = [["responses", "Responses"], ["chatCompletions", "Chat Completions"], ["anthropicMessages", "Anthropic Messages"], ["geminiNative", "Gemini 原生"]];
 
   /** 上下文窗口的显示名：1000000 → 1M，272000 → 272K。 */
   function codexPlusProviderWindowLabel(value) {
