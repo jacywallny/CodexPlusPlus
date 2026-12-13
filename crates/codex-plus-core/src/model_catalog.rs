@@ -1140,7 +1140,12 @@ async fn fetch_models_payload_from_source(
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
     let anthropic = source.protocol == Some(RelayProtocol::AnthropicMessages);
-    let mut endpoint = models_endpoint(&source.base_url);
+    let gemini = source.protocol == Some(RelayProtocol::GeminiNative);
+    let mut endpoint = if gemini {
+        crate::gemini_native::models_url(&source.base_url)
+    } else {
+        models_endpoint(&source.base_url)
+    };
     if anthropic && !endpoint.is_empty() {
         // Anthropic 的 /v1/models 默认一页 20 条，一次取满（上限 1000）。
         endpoint.push(if endpoint.contains('?') { '&' } else { '?' });
@@ -1167,7 +1172,11 @@ async fn fetch_models_payload_from_source(
     // 与协议代理、供应商测试共用 relay_headers：显式 Authorization 优先于 API Key。
     let has_header = |name: &str| source.headers.iter().any(|header| header.key.trim().eq_ignore_ascii_case(name));
     let official_anthropic = anthropic && endpoint.contains("anthropic.com");
-    if !source.api_key.is_empty() && !crate::relay_headers::has_authorization(&source.headers) && !official_anthropic {
+    if gemini {
+        if !source.api_key.is_empty() && !has_header("x-goog-api-key") && !has_header("authorization") {
+            request = request.header("x-goog-api-key", &source.api_key);
+        }
+    } else if !source.api_key.is_empty() && !crate::relay_headers::has_authorization(&source.headers) && !official_anthropic {
         request = request.bearer_auth(&source.api_key);
     }
     if anthropic {
@@ -1228,6 +1237,12 @@ fn interpret_models_response(
     // code∉{0,200} / error 非空，标准 OpenAI 响应三者都没有。
     if let Some(message) = business_error_message(&payload) {
         return failed_source(safe_source, message);
+    }
+    if protocol == Some(RelayProtocol::GeminiNative)
+        && let Some(models) = payload.get_mut("models").and_then(Value::as_array_mut)
+    {
+        models.retain(|model| model["supportedGenerationMethods"].as_array()
+            .is_none_or(|methods| methods.iter().any(|v| v == "generateContent" || v == "streamGenerateContent")));
     }
     filter_model_entries(&mut payload, protocol);
     let models = unique_strings(parse_model_payload(&payload));
@@ -1342,8 +1357,14 @@ pub async fn fetch_relay_profile_model_ids(
         return fetch_official_login_model_ids(profile).await;
     }
     let source = relay_profile_model_source(profile)?;
-    let endpoint = models_endpoint(&source.base_url);
-    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
+    let endpoint = if profile.protocol == RelayProtocol::GeminiNative {
+        crate::gemini_native::models_url(&source.base_url)
+    } else {
+        models_endpoint(&source.base_url)
+    };
+    let client = crate::http_client::relay_client_for_request(
+        &profile.user_agent, profile, &source.base_url, profile.protocol != RelayProtocol::GeminiNative,
+    )?;
     let (models, status) = fetch_models_from_source(&client, &source).await;
     if models.is_empty() {
         let message = status
@@ -1363,7 +1384,9 @@ pub async fn fetch_relay_profile_models_payload(profile: &RelayProfile) -> anyho
         anyhow::bail!("官方登录供应商的模型目录由官方提供，不需要从上游同步");
     }
     let source = relay_profile_model_source(profile)?;
-    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, profile)?;
+    let client = crate::http_client::relay_client_for_request(
+        &profile.user_agent, profile, &source.base_url, profile.protocol != RelayProtocol::GeminiNative,
+    )?;
     let (models, status, payload) =
         fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
     match payload {
@@ -1573,6 +1596,7 @@ fn model_entry_is_usable(object: &Map<String, Value>, protocol: Option<RelayProt
                 || match protocol {
                     Some(RelayProtocol::Responses) => matches("responses"),
                     Some(RelayProtocol::ChatCompletions) => matches("chat/completions"),
+                    Some(RelayProtocol::GeminiNative) => path.ends_with("generatecontent"),
                     Some(RelayProtocol::AnthropicMessages) => matches("messages"),
                     None => matches("responses") || matches("chat/completions") || matches("messages"),
                 }

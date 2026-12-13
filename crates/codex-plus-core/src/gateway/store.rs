@@ -256,6 +256,13 @@ impl GatewayProvider {
             .map(|(_, window)| *window)
             .or(self.context_window)
             .filter(|window| *window > 0)
+            .or_else(|| {
+                if self.relay.protocol == crate::settings::RelayProtocol::GeminiNative {
+                    crate::gemini_native::tier(slug).map(|(_, _, window, _)| window)
+                } else {
+                    None
+                }
+            })
     }
 
     /// 某个上游模型的自动压缩百分比：单独写的优先（忽略大小写和 `[1M]` 后缀），其次是这家的默认值；

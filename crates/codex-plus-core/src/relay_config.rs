@@ -1497,8 +1497,11 @@ pub async fn test_relay_profile(
         crate::anthropic_bridge::CLAUDE_CODE_USER_AGENT
     } else if !profile.user_agent.trim().is_empty() { profile.user_agent.trim() }
     else { "CodexPlusPlus/RelayTest" };
-    let client = crate::http_client::proxied_client_for_relay(user_agent, &profile)?;
+    let client = crate::http_client::relay_client_for_request(
+        user_agent, profile, base_url, profile.protocol != RelayProtocol::GeminiNative,
+    )?;
     let endpoint = match profile.protocol {
+        RelayProtocol::GeminiNative => crate::gemini_native::endpoint(base_url, model.trim(), false)?,
         RelayProtocol::Responses => crate::protocol_proxy::responses_url(base_url),
         RelayProtocol::ChatCompletions => crate::protocol_proxy::chat_completions_url(base_url),
         RelayProtocol::AnthropicMessages => {
@@ -1521,9 +1524,10 @@ pub async fn test_relay_profile(
     // 用户容易遗漏这个前缀，导致 /responses 或 /chat/completions 404。
     let complete_endpoint = ["/responses", "/chat/completions", "/messages"].iter()
         .any(|suffix| base_url.trim_end_matches('#').to_ascii_lowercase().ends_with(suffix));
-    if http_status == 404 && !base_url.ends_with("/v1") && !base_url.ends_with('#') && !complete_endpoint {
+    if profile.protocol != RelayProtocol::GeminiNative && http_status == 404 && !base_url.ends_with("/v1") && !base_url.ends_with('#') && !complete_endpoint {
         let v1_url = format!("{base_url}/v1");
         let v1_endpoint = match profile.protocol {
+            RelayProtocol::GeminiNative => unreachable!(),
             RelayProtocol::Responses => crate::protocol_proxy::responses_url(&v1_url),
             RelayProtocol::ChatCompletions => crate::protocol_proxy::chat_completions_url(&v1_url),
             RelayProtocol::AnthropicMessages => {
@@ -1568,6 +1572,10 @@ pub fn validate_relay_test_response(protocol: RelayProtocol, status: u16, text: 
     let Ok(value) = serde_json::from_str::<Value>(text) else { return failed(); };
     if value.get("error").is_some_and(|v| !v.is_null()) { return failed(); }
     let state = match protocol {
+        RelayProtocol::GeminiNative => match value.pointer("/candidates/0/finishReason").and_then(Value::as_str) {
+            Some("STOP" | "MAX_TOKENS") => "completed",
+            _ => return failed(),
+        },
         RelayProtocol::Responses => {
             if value.get("output").and_then(Value::as_array).is_none() { return failed(); }
             // 测试请求自己把输出限制在 16 token，推理模型因此截断属正常，不算告警（#2638）
@@ -1627,6 +1635,9 @@ fn relay_profile_test_payload(protocol: RelayProtocol, model: &str) -> Value {
             "input": "hi",
             "max_output_tokens": 16
         }),
+        RelayProtocol::GeminiNative => crate::gemini_native::request(&serde_json::json!({
+            "messages": [{"role":"user","content":"Reply only with OK."}], "max_tokens": 256
+        }), model),
         RelayProtocol::ChatCompletions => serde_json::json!({
             "model": model,
             "messages": [
@@ -1648,7 +1659,7 @@ fn codex_base_url_for_protocol(base_url: &str, protocol: RelayProtocol, proxy_po
     match protocol {
         RelayProtocol::Responses => base_url.to_string(),
         // 需要协议转换的上游一律让 Codex 连本机代理，由代理决定真实上游协议。
-        RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages => {
+        RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages | RelayProtocol::GeminiNative => {
             crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
         }
     }

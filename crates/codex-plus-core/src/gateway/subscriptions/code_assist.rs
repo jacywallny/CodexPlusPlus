@@ -1237,6 +1237,10 @@ impl Decoder {
         self.sse.is_finished() || self.failed
     }
 
+    pub(crate) fn has_finish_reason(&self) -> bool {
+        self.finish.is_some()
+    }
+
     /// 还没输出就失败时的 (状态码, 信息)。
     pub fn take_early_error(&mut self) -> Option<(u16, String)> {
         self.early_error.take()

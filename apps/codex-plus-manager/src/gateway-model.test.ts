@@ -486,6 +486,20 @@ test("冷却剩余时间显示", () => {
   assert.equal(formatRemaining(3_900_000), "1h5m");
 });
 
+test("NaNLab AGY 使用 Gemini 原生协议，提交全部十一档且不预填密钥", () => {
+  const preset = gatewayPresets().find((p) => p.key === "nanlab-agy")!;
+  const draft = providerDraftFromPreset(preset);
+  assert.equal(draft.keys, "");
+  const input = providerInput({ ...draft, keys: "test-key" });
+  assert.equal(input.protocol, "geminiNative");
+  assert.equal(input.baseUrl, "https://sub.nanlabapi.top/antigravity");
+  assert.equal(input.model, "gemini-4-neon-medium");
+  const ids = input.modelList.split("\n");
+  assert.equal(new Set(ids).size, 11);
+  assert.ok(ids.includes("gemini-4-neon-xhigh"));
+  assert.ok(!ids.includes("gemini-4-carbon-xhigh"));
+});
+
 test("内置预设：厂商在前、中转其次、本机最后；来源或地址相同的标记为已添加", () => {
   const presets = gatewayPresets();
   const sections = presets.map((preset) => preset.section);

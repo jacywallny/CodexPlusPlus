@@ -846,7 +846,7 @@ export type RelayContextSelection = {
   plugins: string[];
 };
 
-export type RelayProtocol = "responses" | "chatCompletions" | "anthropicMessages";
+export type RelayProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "geminiNative";
 type StepwiseProtocol = "auto" | "chat_completions" | "responses" | "anthropic_messages";
 type StepwiseGenerationMode = "auto" | "manual";
 export type RelayMode = "official" | "mixedApi" | "pureApi" | "aggregate";
@@ -13344,6 +13344,7 @@ function RelayProfileEditor({
                           { value: "responses", label: "Responses API" },
                           { value: "chatCompletions", label: "Chat Completions" },
                           { value: "anthropicMessages", label: "Anthropic Messages" },
+                          { value: "geminiNative", label: "Gemini 原生" },
                         ]}
                       />
                     </Field>
@@ -18686,6 +18687,7 @@ function inputToCodexExtraArgs(value: string) {
 /// 列表标签用的短协议名：卡片空间小，「转 Responses」留在编辑页里说明。
 function relayProtocolShortLabel(protocol: RelayProtocol): string {
   if (protocol === "chatCompletions") return "Chat Completions";
+  if (protocol === "geminiNative") return "Gemini";
   if (protocol === "anthropicMessages") return "Anthropic";
   return "Responses";
 }
@@ -18699,6 +18701,7 @@ function relayProfileTagTone(profile: RelayProfile): string {
 
 function relayProtocolLabel(protocol: RelayProtocol): string {
   if (protocol === "chatCompletions") return t("Chat Completions 转 Responses");
+  if (protocol === "geminiNative") return t("Gemini 原生转 Responses");
   if (protocol === "anthropicMessages") return t("Anthropic Messages 转 Responses");
   return "Responses API";
 }

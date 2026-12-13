@@ -72,6 +72,7 @@ pub(crate) async fn generate(settings: &BackendSettings, payload: &Value) -> any
     let model = crate::relay_config::relay_profile_test_model(profile);
     let base = crate::relay_config::relay_profile_base_url(profile);
     let url = match profile.protocol {
+        RelayProtocol::GeminiNative => crate::gemini_native::endpoint(&base, &model, false)?,
         RelayProtocol::Responses => crate::protocol_proxy::responses_url(&base),
         RelayProtocol::ChatCompletions => crate::protocol_proxy::chat_completions_url(&base),
         RelayProtocol::AnthropicMessages => crate::anthropic_bridge::anthropic_messages_url(&base),
@@ -116,6 +117,9 @@ fn prediction_body(protocol: RelayProtocol, model: &str, user: &str, assistant: 
             "model": model, "instructions": INSTRUCTIONS, "input": turn,
             "max_output_tokens": 256, "stream": false, "store": false,
         }),
+        RelayProtocol::GeminiNative => crate::gemini_native::request(
+            &prediction_body(RelayProtocol::ChatCompletions, model, user, assistant), model,
+        ),
         RelayProtocol::ChatCompletions => json!({
             "model": model, "messages": [
                 { "role": "system", "content": INSTRUCTIONS },
@@ -131,6 +135,12 @@ fn prediction_body(protocol: RelayProtocol, model: &str, user: &str, assistant: 
 }
 
 fn prediction_text(protocol: RelayProtocol, bytes: &[u8]) -> String {
+    if protocol == RelayProtocol::GeminiNative {
+        let reply = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+        return reply["candidates"][0]["content"]["parts"].as_array().into_iter().flatten()
+            .filter(|part| part["thought"] != true)
+            .filter_map(|part| part["text"].as_str()).collect();
+    }
     if protocol == RelayProtocol::AnthropicMessages {
         let reply = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
         return reply["content"].as_array().into_iter().flatten()

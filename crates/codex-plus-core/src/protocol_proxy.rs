@@ -4831,7 +4831,11 @@ async fn open_responses_proxy_request_once(
         }
         request_trace.relay_id = relay.id.clone();
         request_trace.relay_name = relay.name.clone();
-        request_trace.wire_api = upstream_wire_api_label(wire_api).to_string();
+        request_trace.wire_api = if relay.protocol == RelayProtocol::GeminiNative {
+            "geminiNative".to_string()
+        } else {
+            upstream_wire_api_label(wire_api).to_string()
+        };
         // Codex 托管的网关供应商：这一跳的上游就是本机网关，它自己按候选控制超时。
         let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
         // 别家签发的加密内容（#2777）：只在发往真实上游时处理（网关那一跳由网关自己处理）；
@@ -7122,7 +7126,7 @@ async fn upstream_request_parts(
     let mut body = match relay.protocol {
         _ if !request_conversion => request_json,
         RelayProtocol::Responses => request_json,
-        RelayProtocol::ChatCompletions => responses_to_chat_completions_for_relay(request_json, relay)?,
+        RelayProtocol::ChatCompletions | RelayProtocol::GeminiNative => responses_to_chat_completions_for_relay(request_json, relay)?,
         // Responses → Chat → Anthropic：第一跳复用上面同一份实现，第二跳在桥接模块里。
         RelayProtocol::AnthropicMessages => {
             crate::anthropic_bridge::responses_to_anthropic_messages(
@@ -7259,7 +7263,7 @@ async fn upstream_request_parts(
 
     let wire_api = match relay.protocol {
         RelayProtocol::Responses => UpstreamWireApi::Responses,
-        RelayProtocol::ChatCompletions => UpstreamWireApi::ChatCompletions,
+        RelayProtocol::ChatCompletions | RelayProtocol::GeminiNative => UpstreamWireApi::ChatCompletions,
         RelayProtocol::AnthropicMessages => UpstreamWireApi::AnthropicMessages,
     };
     // 官方登录成员没有用户填写的 base_url，固定发往 chatgpt.com 后端。
@@ -7276,6 +7280,10 @@ async fn upstream_request_parts(
             }
             RelayProtocol::Responses => responses_url(endpoint_base),
             RelayProtocol::ChatCompletions => chat_completions_url(endpoint_base),
+            RelayProtocol::GeminiNative => crate::gemini_native::endpoint(
+                endpoint_base, body["model"].as_str().unwrap_or_default(),
+                body["stream"].as_bool().unwrap_or(false),
+            )?,
             RelayProtocol::AnthropicMessages => {
                 crate::anthropic_bridge::anthropic_messages_url(endpoint_base)
             }
@@ -7462,6 +7470,18 @@ async fn send_responses_upstream_request(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     header_timeout: Option<Duration>,
 ) -> anyhow::Result<reqwest::Response> {
+    // 在最后一跳才把 Chat 中间格式转为 Gemini，路由、图片处理与备用请求检查仍能读到模型。
+    let gemini = relay.protocol == crate::settings::RelayProtocol::GeminiNative;
+    let native_body;
+    let native_endpoint;
+    let model = upstream_body["model"].as_str().unwrap_or_default();
+    let (endpoint, upstream_body) = if gemini {
+        native_endpoint = crate::gemini_native::endpoint(&relay.base_url, model, is_stream)?;
+        native_body = crate::gemini_native::request(upstream_body, model);
+        (native_endpoint.as_str(), &native_body)
+    } else {
+        (endpoint, upstream_body)
+    };
     // 超时备用只允许一次发送，直接用未压缩请求，避免在 415 后需要第二次发送。
     let want_zstd = relay.compresses_zstd_request_body()
         && !crate::gateway::http_wait::HTTP_ATTEMPT
@@ -7472,7 +7492,7 @@ async fn send_responses_upstream_request(
         original_user_agent, beta_features, session_headers, official_credential,
         want_zstd,
     )?;
-    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    let mut response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
     // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
     if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
@@ -7490,7 +7510,10 @@ async fn send_responses_upstream_request(
             original_user_agent, beta_features, session_headers, official_credential,
             false,
         )?;
-        return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
+        response = send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await?;
+    }
+    if gemini {
+        return crate::gemini_native::normalize(response, model, is_stream).await;
     }
     Ok(response)
 }
@@ -7534,7 +7557,8 @@ fn build_responses_upstream_request_with_zstd(
     } else {
         effective_user_agent(&relay.user_agent, original_user_agent)
     };
-    let follow_redirects = crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|_| ()).is_err();
+    let follow_redirects = relay.protocol != crate::settings::RelayProtocol::GeminiNative
+        && crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|_| ()).is_err();
     let (mut builder, compressed) = upstream_request_builder_with_zstd(
         crate::http_client::relay_client_for_request(&user_agent, relay, endpoint, follow_redirects)?,
         endpoint,

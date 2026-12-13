@@ -608,6 +608,7 @@ pub fn pool_relay_profile(
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
+        RelayProtocol::GeminiNative => "gemini",
     };
     let request = normalize_request(ProviderImportRequest {
         name: name.to_string(),
@@ -659,6 +660,7 @@ fn normalize_request(mut request: ProviderImportRequest) -> anyhow::Result<Provi
 
 fn relay_protocol(value: &str) -> RelayProtocol {
     match value.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "gemininative" | "genai" => RelayProtocol::GeminiNative,
         "chat" | "chat_completions" | "chat-completions" => RelayProtocol::ChatCompletions,
         "anthropic" | "anthropic_messages" | "anthropic-messages" | "messages" => {
             RelayProtocol::AnthropicMessages

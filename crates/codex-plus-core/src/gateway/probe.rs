@@ -242,7 +242,9 @@ async fn run(
         }
         Ok((mut response, class)) => {
             result.http_status = Some(response.status_code);
-            result.wire_api = wire_label(response.wire_api).to_string();
+            if candidate.relay.protocol != RelayProtocol::GeminiNative {
+                result.wire_api = wire_label(response.wire_api).to_string();
+            }
             if class.is_some() || !response.is_success() {
                 let body = response.read_body().await.unwrap_or_default();
                 let category = failure_category(response.status_code, class.as_ref(), &body);
@@ -632,7 +634,7 @@ async fn attempt_level(
         }
     };
     let http_status = response.status_code;
-    let wire_api = wire_label(response.wire_api);
+    let wire_api = if candidate.relay.protocol == RelayProtocol::GeminiNative { "gemini" } else { wire_label(response.wire_api) };
     if class.is_some() || !response.is_success() {
         let body = response.read_body().await.unwrap_or_default();
         let category = failure_category(http_status, class.as_ref(), &body);
@@ -801,6 +803,7 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
+        RelayProtocol::GeminiNative => "gemini",
     }
 }
 

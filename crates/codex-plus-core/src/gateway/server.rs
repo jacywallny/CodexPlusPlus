@@ -817,6 +817,11 @@ async fn handle_gemini(
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::gateway::gemini_inbound::GeminiAction;
+    let model = if agent.as_str() == "agy" {
+        crate::gateway::agents::agy::route_id(&model)
+    } else {
+        model
+    };
     let dialect = Dialect::Gemini {
         model: model.clone(),
         stream: matches!(action, GeminiAction::StreamGenerate),

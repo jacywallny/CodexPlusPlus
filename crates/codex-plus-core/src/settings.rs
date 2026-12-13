@@ -576,7 +576,7 @@ impl RelayProfile {
     pub fn requires_protocol_proxy_conversion(&self) -> bool {
         matches!(
             self.protocol,
-            RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages
+            RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages | RelayProtocol::GeminiNative
         )
     }
 
@@ -650,6 +650,8 @@ pub enum RelayProtocol {
     ChatCompletions,
     /// Anthropic Messages（`/v1/messages`）：由本地协议代理转成 Responses 供 Codex 使用。
     AnthropicMessages,
+    /// Gemini Developer API 的 generateContent / streamGenerateContent。
+    GeminiNative,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]

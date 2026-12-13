@@ -139,6 +139,15 @@ pub fn apply_with_api_key(
     relay: &RelayProfile,
     api_key: &str,
 ) -> RequestBuilder {
+    if relay.protocol == crate::settings::RelayProtocol::GeminiNative {
+        let custom = has_authorization(&relay.custom_headers) || relay.custom_headers.iter()
+            .any(|h| h.key.trim().eq_ignore_ascii_case("x-goog-api-key"));
+        let mut request = builder;
+        if !relay.uses_no_auth() && !custom && !api_key.trim().is_empty() {
+            request = request.header("x-goog-api-key", api_key.trim());
+        }
+        return apply_headers(request, &relay.custom_headers);
+    }
     if relay.protocol != crate::settings::RelayProtocol::AnthropicMessages {
         let builder = if relay.uses_no_auth() || has_authorization(&relay.custom_headers) {
             builder

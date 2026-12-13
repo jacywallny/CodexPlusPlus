@@ -48,6 +48,7 @@ const PROTOCOLS: Array<{ id: GatewayProtocol; label: string }> = [
   { id: "chatCompletions", label: "Chat" },
   { id: "responses", label: "Responses" },
   { id: "anthropicMessages", label: "Anthropic" },
+  { id: "geminiNative", label: "Gemini" },
 ];
 
 export function ProviderFormDialog({
@@ -143,7 +144,7 @@ export function ProviderFormDialog({
   };
 
   const title = form.mode === "edit" ? tf("编辑 {0}", [maskAccountName(form.entry.name)]) : preset ? tf("添加 {0}", [preset.name]) : t("添加自定义供应商");
-  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : preset?.apiKeyUrl ? tf("在 {0} 获取 Key", [presetHost(preset.apiKeyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic 兼容接口");
+  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : preset?.apiKeyUrl ? tf("在 {0} 获取 Key", [presetHost(preset.apiKeyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("OpenAI / Anthropic / Gemini 原生接口");
   // 编辑时已保存的 Key 只列打码后的样子，增删、替换在供应商池详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
   const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
@@ -194,7 +195,10 @@ export function ProviderFormDialog({
             {!subscriptionEditing ? <>
             <label className="pf-field">
               <span>{t("地址")}</span>
-              <Input className="pf-mono" onChange={(event) => update({ baseUrl: event.currentTarget.value })} placeholder="https://api.example.com/v1" value={draft.baseUrl} />
+              <Input className="pf-mono" onChange={(event) => update({ baseUrl: event.currentTarget.value })} placeholder={draft.protocol === "geminiNative" ? "https://generativelanguage.googleapis.com" : "https://api.example.com/v1"} value={draft.baseUrl} />
+              {draft.protocol === "geminiNative" ? <small className="pf-hint">{preset?.key === "nanlab-agy"
+                ? t("请使用 Antigravity 分组密钥。保留模型 ID 的档位后缀，默认使用 Neon Medium。")
+                : t("Gemini 原生协议。填根地址或 /v1beta 地址，网关会自动拼接模型和请求方法。")}</small> : null}
             </label>
             <div className="pf-field">
               <span>{t("API Key")} <small>{keyHint}</small></span>

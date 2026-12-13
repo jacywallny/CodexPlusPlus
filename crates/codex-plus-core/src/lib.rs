@@ -55,6 +55,7 @@ pub mod dream_skin_runtime;
 pub mod env_conflicts;
 pub mod foreign_reasoning;
 pub mod gateway;
+pub(crate) mod gemini_native;
 pub mod grok_config;
 pub mod global_dictation;
 pub mod history_turn_recovery;

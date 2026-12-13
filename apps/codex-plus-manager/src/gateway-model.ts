@@ -76,7 +76,7 @@ export type GatewayPoolEntry = {
   id: string;
   name: string;
   baseUrl: string;
-  protocol: "responses" | "chatCompletions" | "anthropicMessages";
+  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "geminiNative";
   official: boolean;
   models: string[];
   keyCount: number;
@@ -644,6 +644,8 @@ export function protocolLabel(protocol: GatewayPoolEntry["protocol"]): string {
   switch (protocol) {
     case "chatCompletions":
       return "Chat";
+    case "geminiNative":
+      return "Gemini";
     case "anthropicMessages":
       return "Anthropic";
     default:
@@ -1311,6 +1313,21 @@ export type GatewayPreset = {
 
 /** 应用里通用预设之外、网关额外提供的几个：Anthropic 原生协议、xAI 和本机服务。 */
 const GATEWAY_EXTRA_PRESETS: GatewayPreset[] = [
+  {
+    key: "nanlab-agy",
+    name: "NaNLab AGY",
+    baseUrl: "https://sub.nanlabapi.top/antigravity",
+    protocol: "geminiNative",
+    model: "gemini-4-neon-medium",
+    modelList: [
+      "gemini-4-neon-medium", "gemini-4-carbon-medium",
+      "gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+      "gemini-4-carbon-low", "gemini-4-carbon-high",
+      "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+      "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+    ],
+    section: "relay",
+  },
   {
     key: "anthropic",
     name: "Anthropic",

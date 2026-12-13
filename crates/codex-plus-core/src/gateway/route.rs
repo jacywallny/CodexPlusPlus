@@ -612,6 +612,11 @@ pub fn model_entry_auto_compact(
 /// 某家某个模型支持的思考档位（由低到高）：用户在模型资料里写的优先，其次内置模型资料。
 /// 没有资料时为空。与 Codex 模型目录、管理器的「思考等级」读同一份资料。
 pub fn model_reasoning_levels(relay: &RelayProfile, model: &str) -> Vec<String> {
+    if relay.protocol == crate::settings::RelayProtocol::GeminiNative
+        && let Some((_, level, _, _)) = crate::gemini_native::tier(model)
+    {
+        return vec![level.to_ascii_lowercase()];
+    }
     let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
     let user = crate::relay_config::parse_model_metadata_map(&relay.model_metadata)
         .ok()
