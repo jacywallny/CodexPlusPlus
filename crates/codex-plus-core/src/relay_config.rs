@@ -5006,7 +5006,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     let model_auto_compact =
         parse_model_string_map(&profile.model_auto_compact, "model_auto_compact")?;
     validate_model_auto_compact(&model_auto_compact)?;
-    let model_metadata = parse_model_metadata_map(&profile.model_metadata)?;
+    let mut model_metadata = parse_model_metadata_map(&profile.model_metadata)?;
     // 供应商级 Multi-Agent 显式选择（#2683）：只认 v1/v2，其余值一律按 Auto 落回现有行为。
     // 在所有 catalog 分支（含外部目录早退）之前计算：显式 v1 的闸门压下动作对
     // 外部目录路径同样生效，否则用户手写目录里的 v1 声明也会被 [features] 闸门
@@ -5015,12 +5015,15 @@ fn apply_model_catalog_to_config_with_live_policy(
         "v1" | "v2" if !model_list.trim().is_empty() => Some(profile.multi_agent.trim()),
         _ => None,
     };
-    let entries = crate::model_suffix::collect_catalog_entries(
+    let mut entries = crate::model_suffix::collect_catalog_entries(
         &model_list,
         &model_windows,
         &model_auto_compact,
         &profile.model,
     );
+    if profile.protocol == RelayProtocol::GeminiNative {
+        crate::gemini_native::apply_catalog_tiers(&mut entries, &mut model_metadata);
+    }
     let entry_slugs: HashSet<String> = entries.iter().map(|entry| entry.slug.clone()).collect();
     let has_metadata_overrides = model_metadata_has_entries(&model_metadata, &entry_slugs);
     let has_per_model_overrides = has_metadata_overrides

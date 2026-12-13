@@ -47,6 +47,25 @@ pub(crate) fn tier(model: &str) -> Option<(&'static str, &'static str, u64, u64)
     Some((name, level, window, limit))
 }
 
+/// 同步直连和网关目录。档位是模型 ID 的一部分，通用模板的其他档位不能生效。
+pub(crate) fn apply_catalog_tiers(
+    entries: &mut [crate::model_suffix::ModelCatalogEntry],
+    metadata: &mut serde_json::Map<String, Value>,
+) {
+    for entry in entries {
+        let Some((_, level, window, _)) = tier(&entry.slug) else {
+            continue;
+        };
+        entry.suffix_window.get_or_insert(window);
+        let fields = metadata.entry(entry.slug.to_ascii_lowercase()).or_insert_with(|| json!({}));
+        let effort = level.to_ascii_lowercase();
+        fields["default_reasoning_level"] = json!(effort);
+        fields["supported_reasoning_levels"] = json!([{
+            "effort": effort, "description": entry.slug
+        }]);
+    }
+}
+
 pub(crate) fn request(chat: &Value, model: &str) -> Value {
     let mut body = code_assist::build_request(chat, code_assist::Flavor::GeminiCli, model);
     if let Some((_, level, _, limit)) = tier(model) {
@@ -172,6 +191,12 @@ mod tests {
             "test", base, "test-only", RelayProtocol::GeminiNative, model, model, &[],
         ).unwrap();
         assert!(relay.requires_protocol_proxy_conversion());
+        let catalog = crate::aggregate_catalog::build_member_catalog(&relay).unwrap();
+        let entry = &catalog["models"][0];
+        assert_eq!(entry["context_window"], 524288);
+        assert_eq!(entry["default_reasoning_level"], "medium");
+        assert_eq!(entry["supported_reasoning_levels"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["supported_reasoning_levels"][0]["effort"], "medium");
         assert_eq!(serde_json::to_value(relay.protocol).unwrap(), "geminiNative");
         let req = crate::relay_headers::apply_for_protocol(reqwest::Client::new().post(url), &relay)
             .build().unwrap();

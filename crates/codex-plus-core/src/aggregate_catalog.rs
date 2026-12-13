@@ -889,11 +889,15 @@ fn official_fast_defaults() -> &'static Map<String, Value> {
 }
 
 pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Value> {
-    let entries = profile_catalog_entries(profile)?;
+    let mut entries = profile_catalog_entries(profile)?;
     if entries.is_empty() {
         return Ok(json!({ "models": [] }));
     }
     let fallback = parse_window_token(&profile.context_window);
+    let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
+    if profile.protocol == crate::settings::RelayProtocol::GeminiNative {
+        crate::gemini_native::apply_catalog_tiers(&mut entries, &mut metadata);
+    }
     // 透传供应商级 Multi-Agent 协议选择（#3486）：旧聚合路径（build_aggregate_catalog）会在
     // 外层统一钉 v1，而共享网关单供应商条目需要保留成员的 v1/v2 选择（模型级覆盖仍优先）。
     let provider_multi_agent = match profile.multi_agent.trim() {
@@ -908,7 +912,6 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
         false,
         provider_multi_agent,
     );
-    let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
     // 官方池成员同步的是模型 ID，不一定有同版本的本机目录。只补已知型号的
     // 官方 Fast 档位，不把同家族旧模板的能力移给未知型号或第三方供应商。
     if crate::official_login::member_uses_official_login_transport(profile) {
