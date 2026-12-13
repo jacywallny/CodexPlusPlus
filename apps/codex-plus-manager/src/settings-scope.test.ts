@@ -77,7 +77,7 @@ test("标题：设置模式用分类名，Agent 自己的页面和其余页面�
 
 test("只用增强功能：隐藏供应商页面，配置保存成功后才提交模式", () => {
   const helpers = text.slice(text.indexOf("const multiAgentRoutes"), text.indexOf("function agentFocusDescription"));
-  assert.match(helpers, /const providerRoutes = new Set<Route>\(\["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders"\]\);/);
+  assert.match(helpers, /const providerRoutes = new Set<Route>\(\["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders", "agyProviders"\]\);/);
   assert.match(helpers, /providersHidden\(focus\) && providerRoutes\.has\(routeId\)/);
   // 侧栏、页签、命令面板都按同一条规则过滤。
   // 聚合网关整组按模式过滤，一项都不剩时连标题一起隐藏。

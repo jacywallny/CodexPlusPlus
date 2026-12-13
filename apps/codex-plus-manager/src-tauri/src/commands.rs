@@ -1137,7 +1137,7 @@ pub struct ToolsPayload {
 #[tauri::command]
 pub fn list_tools() -> CommandResult<ToolsPayload> {
     let settings = SettingsStore::default().load().unwrap_or_default();
-    let tools = codex_plus_core::tools::tool_specs()
+    let mut tools: Vec<ToolEntry> = codex_plus_core::tools::tool_specs()
         .into_iter()
         .map(|spec| {
             let (active_relay_name, relay_count) = tool_provider_summary(&settings, &spec.id);
@@ -1153,6 +1153,20 @@ pub fn list_tools() -> CommandResult<ToolsPayload> {
         })
         .collect();
 
+    // 与 Claude 入口并列，供应商数据仍归本地网关。显示入口本身不会改 AGY 配置。
+    if let Some(spec) = codex_plus_core::gateway::agents::spec("agy") {
+        let env = codex_plus_core::gateway::agents::AgentEnv::current();
+        let gateway = codex_plus_core::gateway::store::GatewayStore::default().load().unwrap_or_default();
+        tools.push(ToolEntry {
+            id: spec.id.to_owned(),
+            name: "Antigravity".to_owned(),
+            home_dir: (spec.config_path)(&env).display().to_string(),
+            switchable: true,
+            active: settings.active_tool.as_str() == spec.id,
+            active_relay_name: None,
+            relay_count: gateway.providers.len(),
+        });
+    }
     let payload = ToolsPayload {
         tools,
         active_tool: settings.active_tool.as_str().to_string(),

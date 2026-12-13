@@ -3547,10 +3547,11 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         target.insert("managerAgentFocus".to_string(), Value::String(value.to_string()));
     }
     if let Some(hidden) = source.get("hiddenSidebarAgents").and_then(Value::as_array) {
-        let mut valid: Vec<_> = ["codex", "claude", "claude-desktop"].into_iter()
+        let agents = ["codex", "claude", "claude-desktop", "agy"];
+        let mut valid: Vec<_> = agents.into_iter()
             .filter(|id| hidden.iter().any(|value| value.as_str() == Some(*id)))
             .collect();
-        if valid.len() == 3 {
+        if valid.len() == agents.len() {
             valid.retain(|id| *id != "codex");
         }
         target.insert("hiddenSidebarAgents".into(), serde_json::json!(valid));

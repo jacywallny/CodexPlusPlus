@@ -218,7 +218,7 @@ fn listed_agents(gateway: &GatewaySettings) -> Vec<ToolId> {
     let mut agents = GATEWAY_AGENTS.to_vec();
     for spec in codex_plus_core::gateway::agents::all() {
         let connected = gateway.bindings.get(spec.id).is_some_and(|binding| binding.enabled);
-        if connected || codex_plus_core::gateway::agents::installed(spec, &env) {
+        if spec.id == "agy" || connected || codex_plus_core::gateway::agents::installed(spec, &env) {
             agents.push(ToolId::Unknown(spec.id.to_string()));
         }
     }

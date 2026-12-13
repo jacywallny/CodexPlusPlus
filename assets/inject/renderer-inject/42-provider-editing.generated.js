@@ -2363,8 +2363,8 @@ ${key} = ${value}`]);
     return `${hours}h${minutes % 60 ? `${minutes % 60}m` : ""}`;
   }
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
-  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
-  var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex", agy: "Antigravity" };
+  var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok", "agy"];
   function glanceAgents(agents) {
     return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
   }

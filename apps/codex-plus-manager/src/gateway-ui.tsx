@@ -93,6 +93,7 @@ const AGENT_BRANDS: Record<string, string> = {
   codebuddy: "codebuddy-color",
   openclaw: "openclaw-color",
   "claude-desktop": "claude-color",
+  agy: "antigravity-color",
   "gemini-cli": "geminicli-color",
   zed: "zed",
   // VS Code 蓝、Insiders 绿，两版官方图标（#2970）。

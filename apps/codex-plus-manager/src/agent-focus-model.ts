@@ -81,7 +81,7 @@ export function singleAgent(focus: AgentFocus): string | null {
   return focus === "codex" ? "codex" : null;
 }
 
-export const sidebarAgentIds = ["codex", "claude", "claude-desktop"] as const;
+export const sidebarAgentIds = ["codex", "claude", "claude-desktop", "agy"] as const;
 
 export function normalizeHiddenSidebarAgents(input?: readonly string[]): string[] {
   const hidden = sidebarAgentIds.filter((id) => input?.includes(id));

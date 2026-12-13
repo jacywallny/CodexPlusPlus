@@ -1514,7 +1514,7 @@ type ToolId = string;
 /** Codex++ 自己的 logo：与应用图标（src-tauri/icons/icon.png）同一张图。 */
 const APP_LOGO_URL = new URL("./assets/codex-plus-logo.png", import.meta.url).href;
 
-type Route = "claudeExtensions" | "claudeProviders" | "claudeDesktopProviders" | "home" | "overview" | "relay" | "multiLaunch" | "claude" | "claudePatch" | "relayEnvironment" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "pluginMarket" | "recommendations" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "maintenance" | "about" | "settings" | "agentSettings" | "extension";
+type Route = "agyProviders" | "claudeExtensions" | "claudeProviders" | "claudeDesktopProviders" | "home" | "overview" | "relay" | "multiLaunch" | "claude" | "claudePatch" | "relayEnvironment" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "pluginMarket" | "recommendations" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "maintenance" | "about" | "settings" | "agentSettings" | "extension";
 type Theme = "dark" | "light";
 
 const MANAGER_NAVIGATION_EVENT = "manager-navigation-requested";
@@ -1538,6 +1538,7 @@ const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string
   { id: "relay", get label() { return t("连接与供应商"); }, icon: Cable, tool: "codex" },
   { id: "claudeExtensions", get label() { return t("万物皆拓展"); }, icon: Blocks, tool: "claude-desktop" },
   { id: "claudeProviders", get label() { return t("供应商"); }, icon: Cable, tool: "claude" },
+  { id: "agyProviders", get label() { return t("供应商"); }, icon: Cable, tool: "agy" },
   { id: "claudeDesktopProviders", get label() { return t("供应商"); }, icon: Cable, tool: "claude-desktop" },
   { id: "multiLaunch", get label() { return t("多开"); }, icon: Layers3, tool: "codex" },
   // 增强针对的是 Claude Desktop（汉化、Cowork 时限等），名字写明，免得和 Claude Code 命令行的概览混在一起（#2913）。
@@ -1591,7 +1592,7 @@ const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string
  */
 const navigationSections: Array<{ id: string; routes: Route[] }> = [
   // 「连接与供应商」紧跟概览：直连模式的老用户每天在这里切供应商，想改用网关也从这里开始。
-  { id: "providers", routes: ["relay", "claudeProviders", "claudeDesktopProviders"] },
+  { id: "providers", routes: ["relay", "claudeProviders", "claudeDesktopProviders", "agyProviders"] },
   { id: "enhance", routes: ["claude", "claudePatch", "claudeExtensions", "enhance", "dreamSkin", "pluginMarket", "userScripts", "weixin", "remoteControl", "multiLaunch"] },
   // Codex 设置（含安装维护）在齿轮的设置模式里，不再占 Agent 的页签。
 ];
@@ -1625,7 +1626,7 @@ const multiAgentRoutes = new Set<Route>(["agentCollaboration", "computerUse"]);
  * 和供应商有关的页面：只用增强功能（供应商交给别的工具）时全部隐藏。
  * 网关一整组、用量与请求日志、旧版供应商配置 / 代理设置，以及按供应商多开。
  */
-const providerRoutes = new Set<Route>(["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders"]);
+const providerRoutes = new Set<Route>(["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders", "agyProviders"]);
 /** 当前使用模式下这一页是否显示：侧栏、页签、命令面板都按它过滤，停在隐藏页面上时自动离开。 */
 const routeVisible = (focus: AgentFocus, routeId: Route) =>
   !(singleAgent(focus) && multiAgentRoutes.has(routeId)) && !(providersHidden(focus) && providerRoutes.has(routeId));
@@ -1655,6 +1656,7 @@ const agentHomeRoute: Record<string, Route> = {
   codex: "relay",
   claude: "claudeProviders",
   "claude-desktop": "claudeDesktopProviders",
+  agy: "agyProviders",
   grok: "gateway",
 };
 /**
@@ -5725,6 +5727,7 @@ export function App() {
               ))}
             </nav>
           ) : null}
+          {route === "agyProviders" ? <AgentProviders key={route} agent="agy" notify={actions.showMessage} /> : null}
           {route === "claudeProviders" || route === "claudeDesktopProviders" ? (
             <AgentProviders key={route} agent={route === "claudeProviders" ? "claude" : "claude-desktop"} notify={actions.showMessage} />
           ) : null}
@@ -11730,7 +11733,7 @@ function GlobalSettingsScreen({
         <CxSection title={t("显示的 Agent")}>
           <CxCard>
             {sidebarAgentIds.map((id) => {
-              const label = id === "codex" ? "Codex" : id === "claude" ? "Claude Code" : "Claude Desktop";
+              const label = id === "codex" ? "Codex" : id === "claude" ? "Claude Code" : id === "agy" ? "Antigravity" : "Claude Desktop";
               const visible = !hidden.includes(id);
               return (
                 <CxRow key={id} title={label}>
@@ -18059,6 +18062,7 @@ function routeSubtitle(route: Route, soloAgent: string | null = null) {
     claudeExtensions: t("Claude Desktop 拓展"),
     claudeProviders: t("Claude Code 的连接方式、供应商与默认模型"),
     claudeDesktopProviders: t("Claude Desktop 的供应商与默认模型"),
+    agyProviders: t("Antigravity 桌面版和 CLI 的网关接入、供应商与默认模型"),
     home: t("查看 Agent 状态与常用操作"),
     overview: t("检查问题、启动与快速修复"),
     relay: t("管理 API 供应商、协议、Key 与配置文件"),

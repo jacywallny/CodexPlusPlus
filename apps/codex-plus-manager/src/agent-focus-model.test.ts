@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   AGENT_FOCUS_VERSION,
   agentVisible,
+  normalizeHiddenSidebarAgents,
+  sidebarAgentIds,
   commitAgentFocusSelection,
   parseAgentFocus,
   providersHidden,
@@ -12,6 +14,15 @@ import {
   visibleAgents,
   visibleManagementAgents,
 } from "./agent-focus-model.ts";
+
+test("Antigravity 侧栏入口可单独关闭，遵循使用模式", () => {
+  assert.ok(sidebarAgentIds.includes("agy"));
+  assert.deepEqual(normalizeHiddenSidebarAgents(["agy"]), ["agy"]);
+  assert.equal(agentVisible("all", "agy"), true);
+  assert.equal(agentVisible("codex", "agy"), false);
+  assert.equal(agentVisible("enhance", "agy"), false);
+  assert.deepEqual(normalizeHiddenSidebarAgents(sidebarAgentIds), ["claude", "claude-desktop", "agy"]);
+});
 
 test("管理页遵循显隐，Claude 会话合并两个入口，单 Agent 仍可访问", () => {
   const agents = ["codex", "claude", "grok"];
