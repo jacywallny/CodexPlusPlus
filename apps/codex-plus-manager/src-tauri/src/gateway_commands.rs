@@ -2686,6 +2686,66 @@ mod tests {
     use super::parse_version;
 
     #[test]
+    fn login_guard_blocks_manager_delete_before_returning_a_lent_login() {
+        use serde_json::json;
+        use std::fs;
+
+        // 单独进程验证管理器实际使用的默认路径、选号提交和删除命令，不修改测试宿主环境。
+        const CHILD: &str = "CODEX_PLUS_TEST_MANAGER_LOGIN_GUARD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gateway_commands::tests::login_guard_blocks_manager_delete_before_returning_a_lent_login", "--nocapture"])
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("USERPROFILE", root.path())
+                .env("CODEX_HOME", root.path().join("codex"))
+                .env("CODEX_PLUS_STATE_DIR", root.path().join("state"))
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("manager login guard checked"));
+            return;
+        }
+        let state = std::path::PathBuf::from(std::env::var_os("CODEX_PLUS_STATE_DIR").unwrap());
+        let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert_eq!(state, root.join("state"));
+        assert_eq!(home, root.join("codex"));
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&home).unwrap();
+        let auth = json!({
+            "auth_mode":"chatgpt", "codex_plus_gateway":true, "codex_plus_lent_to_codex":true,
+            "tokens":{"account_id":"fixture","access_token":"fixture-access","refresh_token":"fixture-refresh"}
+        }).to_string();
+        let paths = [
+            state.join("gateway.json"),
+            state.join("settings.json"),
+            home.join("auth.json"),
+            home.join("config.toml"),
+        ];
+        fs::write(&paths[0], json!({
+            "version":4, "localLoginDiscovery":false, "providers":[{
+                "enabled":false, "source":"login:chatgpt",
+                "relay":{"id":"saved","name":"Fixture","relayMode":"official","authContents":auth}
+            }]
+        }).to_string()).unwrap();
+        fs::write(&paths[3], "model_provider = \"openai\"\n").unwrap();
+        codex_plus_core::native_auth::set_native_auth_selection(Some("saved")).unwrap();
+        let login = super::native_auth_state().unwrap();
+        assert_eq!(login.actual_account_ref.as_deref(), Some("saved"));
+        assert!(login.drift.is_none());
+        let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
+        let before = snapshot();
+        let result = super::delete_gateway_provider("saved".to_string());
+        assert_eq!(result.status, "failed");
+        assert!(result.message.contains("Codex 登录"));
+        assert_eq!(snapshot(), before);
+        codex_plus_core::native_auth::set_native_auth_selection(None).unwrap();
+        super::GatewayStore::default().check_provider_removal("saved").unwrap();
+        println!("manager login guard checked");
+    }
+
+    #[test]
     fn default_model_view_uses_the_extension_routing_snapshot() {
         use codex_plus_core::gateway::store::{AgentBinding, GatewaySettings};
         use codex_plus_core::user_scripts::UserScriptManager;
