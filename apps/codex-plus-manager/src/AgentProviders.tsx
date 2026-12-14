@@ -76,7 +76,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       ) : null}
       {agy && client && payload ? <>
         <div className="gw-card">
-          {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("原生登录无需网关。恢复后重启 AGY，在 AGY 内切换 Google 账号。下方的订阅仅供网关调用。")}>
+          {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("原生登录无需网关。恢复后重启 AGY，即可管理 Google 账号。")}>
             {client.agyDirectState === "provider" ? <button type="button" className="cx-secondary" disabled={busy !== null}
               onClick={() => void selectAgyDirect(run, null)}>{t("恢复原生登录")}</button>
               : client.agyDirectState === "native" ? <span>{t("原生模式")}</span> : null}

@@ -1,8 +1,20 @@
-# AGY native account companion preview
+# Built-in AGY native accounts · Windows preview
+
+Codex++ now includes the account UI and lifecycle in `crates/codex-plus-core/src/gateway/agents/agy/native/`. No Prism installation, ASAR change, injected script, mailbox or Codex++ gateway is needed. Do not install the old companion alongside this build. The files in this tools directory document the earlier prototype and are not loaded at runtime. The protocol and account lifecycle reference [Antigravity Context Viewer Prism 0.9.5](https://github.com/jacywallny/antigravity-context-viewer-prism/tree/v0.9.5), see [MIT notice](PRISM-LICENSE).
+
+In Antigravity → Connections and providers → Direct, restore native sign-in and restart AGY if a third-party provider is selected. Sign in to a personal account in AGY. Use Add Google account for each desired account, including the current one if you plan to switch back. Authorization is separate from gateway subscriptions, uses the system browser with consent and PKCE, and is stored with Windows user encryption. Removing an entry forgets that authorization locally. It does not sign out of AGY or revoke Google access.
+
+Switching requires your explicit confirmation. Save drafts first. Codex++ checks for one desktop window and idle activity and requests a normal close. It cannot inspect every unsaved editor or composer. The account is shared with CLI and IDE clients. The app verifies a new session and matching identity after restart. If startup fails with the app closed, the original login is restored only when no other login has replaced it. If verification fails while AGY is open, inspect AGY, then refresh. No forced shutdown or fallback token file is used.
+
+For offline validation use the Windows CI native tests with mock OAuth, local RPC fixtures and an in-memory desktop login store. Setting `CODEX_PLUS_AGY_USER_DATA_DIR` disables real native account actions. Changing HOME alone does not isolate Windows sign-in. Use a separate Windows user or VM for authorized integration trials. A real Google account test is still outstanding.
+
+## Historical two-package prototype (commit 0f69b6504 only)
+
+
 
 This Windows preview integrates with the user's optional Antigravity Context Viewer (Prism edition) 0.9.5. Codex++ handles a local selection only. The plugin owns its own authorized Google accounts, confirmation dialog, restart, sign-in and verification. No gateway or Codex++ subscription token is involved. It does not import the manager's gateway accounts. Use the plugin's own account manager to add accounts.
 
-## Isolated testing
+### Historical tests
 
 - Use the Windows amd64 release of the plugin at https://github.com/jacywallny/antigravity-context-viewer-prism/releases/tag/v0.9.5. Verify SHA-256 86210f39641976f2b2637a77316df4bd896a3fcce940e89fde768899f39f478d before extracting.
 - Run `node tools/agy-native/prepare-companion.cjs <extracted-plugin> <new-staging-directory>`. It verifies the expected plugin entry points and writes a separate plugin copy. It does not install into AGY. Use only a disposable AGY/profile copy and the plugin's isolated install workflow for validation. A separate HOME on Windows does not isolate Credential Manager. Use injected test doubles for credentials and never switch a real account in a simulation.

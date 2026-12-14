@@ -1,0 +1,97 @@
+//! Windows 桌面原生账号。与网关订阅和旧的 Prism 邮箱完全分开。
+use crate::gateway::apply::ApplyContext;
+use serde::Serialize;
+use anyhow::{bail, ensure};
+#[cfg(windows)]
+mod cred;
+#[cfg(windows)]
+mod engine;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+mod oauth;
+#[cfg(windows)]
+mod store;
+
+#[derive(Serialize)]
+pub struct NativeAccount {
+    id: String,
+    label: String,
+    saved: bool,
+    available: bool,
+}
+
+#[derive(Serialize)]
+pub struct NativeStatus {
+    state: &'static str,
+    session: String,
+    active: String,
+    accounts: Vec<NativeAccount>,
+    models: Vec<String>,
+}
+
+fn valid(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// 同一个管理器中，登录、移除、切号和读取列表不能交错。取消登录不排队。
+static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: Option<&str>)
+    -> anyhow::Result<NativeStatus>
+{
+    let _guard = ACTION.try_lock().map_err(|_| anyhow::anyhow!("账号操作正在进行中"))?;
+    #[cfg(windows)]
+    return engine::accounts(ctx, session, target).await;
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, session, target);
+        bail!("原生账号切换当前仅支持 Windows 桌面版")
+    }
+}
+
+pub async fn manage(ctx: &ApplyContext, action: &str, id: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if action == "cancel" {
+            ensure!(oauth::cancel_login(None), "授权回调已完成，请等待核验");
+            return Ok(());
+        }
+        let _guard = ACTION.try_lock().map_err(|_| anyhow::anyhow!("账号操作正在进行中"))?;
+        engine::check_mode(ctx)?;
+        engine::live_allowed()?;
+        let vault = store::NativeAccountVault::from_apply_context(ctx);
+        match (action, id) {
+            ("remove", Some(target)) if valid(target) => {
+                ensure!(vault.remove_by_id(target)?, "账号已不存在");
+                Ok(())
+            }
+            ("login", None) => {
+                let http = engine::client()?;
+                let pending = oauth::begin_login().await?;
+                if crate::windows_open_url(&pending.open_url).is_err() {
+                    oauth::cancel_login(Some(&pending.login_id));
+                    bail!("未能打开 Google 授权页面");
+                }
+                let (email, cred) = oauth::finish_login(&http, &pending.login_id).await?;
+                engine::check_mode(ctx)?;
+                vault.upsert(&email, &cred, store::AccountSource::OauthLogin,
+                    crate::gateway::subscriptions::oauth::now_ms())?;
+                Ok(())
+            }
+            _ => bail!("原生账号操作无效"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, action, id);
+        bail!("原生账号管理当前仅支持 Windows 桌面版")
+    }
+}
+
+#[test]
+fn agy_native_rejects_invalid_target() {
+    assert!(!valid("../bad"));
+    assert!(!valid("alice@example.invalid"));
+    assert!(valid(&"a".repeat(32)));
+}

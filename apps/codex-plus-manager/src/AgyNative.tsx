@@ -2,93 +2,135 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
 import { CxRow } from "./cx-layout";
+import { appConfirm } from "./app-dialog";
 
 type Snapshot = {
   session: string;
-  state: "ready" | "busy" | "cancelled" | "pending" | "failed" | "stale" | "unavailable";
+  state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated";
   active: string;
-  accounts: { id: string; label: string; available: boolean }[];
+  accounts: { id: string; label: string; available: boolean; saved: boolean }[];
   models: string[];
 };
 
+function statusText(state?: Snapshot["state"]) {
+  switch (state) {
+    case "busy": return t("请先结束生成、保存草稿并关闭多余窗口。");
+    case "offline": return t("请先启动 AGY 并登录个人账号，然后重新检测。");
+    case "unsupported": return t("未确认 AGY 个人登录。请核对账号和连接方式。");
+    case "unknown": return t("无法确认 AGY 桌面状态，已暂停切换。");
+    case "isolated": return t("隔离模式已禁用真实账号操作。");
+    default: return t("仅切换已单独授权的 Google 账号。下方的网关订阅不参与切换。");
+  }
+}
+
 const query = (session: string | null = null, target: string | null = null) =>
   invoke<Snapshot>("agy_native_accounts", { session, target });
+const manage = (action: "login" | "remove" | "cancel", id: string | null = null) =>
+  invoke<void>("agy_native_manage", { action, id });
 
 export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: string | null) => void }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [note, setNote] = useState("");
-  const [reading, setReading] = useState(false);
+  const [pending, setPending] = useState("");
   const generation = useRef(0);
-  const load = async () => {
+  const working = useRef(false);
+  const waiting = useRef(false);
+
+  async function run(action: "refresh" | "login" | "remove" | "switch", id?: string) {
+    if (working.current || (busy && action !== "refresh")) return;
     const seq = ++generation.current;
-    setReading(true);
+    working.current = true;
+    setPending(action);
+    if (action !== "refresh") setBusy("agy-native");
+    setNote("");
     try {
-      const info = await query();
-      if (seq !== generation.current) return;
-      setSnapshot(info);
-      setNote(info.state === "ready" ? "" : info.state === "busy" || info.state === "pending"
-        ? t("AGY 正在处理任务或核验账号，请稍后刷新。") : t("请在 AGY 中完成原生登录并刷新。"));
-    } catch {
-      if (seq === generation.current) {
-        setSnapshot(null);
-        setNote(t("未连接原生账号组件。请启动装有配套组件的 AGY，或直接在 AGY 中登录。"));
+      if (action === "login") {
+        waiting.current = true;
+        await manage("login");
+        waiting.current = false;
+        setNote(t("已保存授权。AGY 当前登录未改变。"));
+      } else if (action === "remove" && id) {
+        await manage("remove", id);
+        setNote(t("已移除本机保存的授权。"));
       }
-    } finally {
-      if (seq === generation.current) setReading(false);
-    }
-  };
-  useEffect(() => {
-    void load();
-    return () => { generation.current++; };
-  }, []);
-  const switchTo = async (target: string) => {
-    if (busy || reading || snapshot?.state !== "ready" || snapshot.active === target) return;
-    const seq = ++generation.current;
-    setBusy("agy-native");
-    setNote(t("请在 AGY 确认切换并重启。"));
-    try {
-      const result = await query(snapshot.session, target);
       if (seq !== generation.current) return;
-      if (result.state !== "pending") {
-        setNote(result.state === "busy" ? t("请先结束生成、保存草稿并关闭多余窗口。")
-          : result.state === "cancelled" ? t("已取消切换") : t("账号状态已变化或切换失败，请刷新核对。"));
-        if (result.state !== "cancelled") setSnapshot(null);
-        return;
-      }
-      setNote(t("正在等待 AGY 重启并核验登录账号…"));
-      setSnapshot(null);
-      const deadline = Date.now() + 125000;
-      while (Date.now() < deadline && seq === generation.current) {
-        await new Promise((resolve) => setTimeout(resolve, 1600));
-        if (seq !== generation.current) return;
-        const next = await query().catch(() => null);
-        if (seq !== generation.current) return;
-        if (!next || next.session === snapshot.session || next.state === "pending" || next.state === "unavailable") continue;
-        if (next.state === "ready" && next.active === target) {
-          setSnapshot(next);
-          setNote(t("已核验 AGY 当前登录账号"));
-          return;
+      const next = action === "switch" && id && snapshot ? await query(snapshot.session, id) : await query();
+      if (seq !== generation.current) return;
+      if (action === "switch") {
+        if (!id || next.active !== id || !next.session || next.session === snapshot?.session) {
+          throw t("未核实目标账号，请在 AGY 检查登录状态。");
         }
-        if (next.state === "failed") break;
+        setNote(t("已核验 AGY 当前登录账号"));
       }
-      setNote(t("未核实目标账号，请在 AGY 检查登录状态。"));
-    } catch {
-      setSnapshot(null);
-      setNote(t("未核实目标账号，请在 AGY 检查登录状态。"));
+      setSnapshot(next);
+    } catch (error) {
+      if (seq !== generation.current) return;
+      const cancelled = action === "login" && !waiting.current;
+      setNote(cancelled ? t("已取消登录") : String(error));
+      if (action === "switch" || action === "refresh") setSnapshot(null);
     } finally {
-      setBusy(null);
+      if (seq === generation.current) {
+        working.current = false;
+        waiting.current = false;
+        setPending("");
+        if (action !== "refresh") setBusy(null);
+      }
     }
-  };
+  }
+
+  useEffect(() => {
+    void run("refresh");
+    return () => {
+      generation.current++;
+      if (waiting.current) void manage("cancel").catch(() => {});
+      working.current = false;
+      waiting.current = false;
+    };
+  }, []);
+
+  async function confirm(action: "login" | "remove" | "switch", account?: Snapshot["accounts"][number]) {
+    if (working.current || busy) return;
+    const seq = generation.current;
+    const text = action === "login"
+      ? t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于原生切换。")
+      : action === "remove"
+        ? t("仅移除 Codex++ 保存的原生授权。不会退出 AGY，也不会撤销 Google 端授权。")
+        : t("请先保存对话和规则草稿，并暂停 CLI 和 IDE 中的任务。AGY 将正常关闭后重新启动，共享登录也会改变。若保持当前窗口，请取消。");
+    const button = action === "login" ? t("打开 Google 授权") : action === "remove"
+      ? t("移除授权") : t("已保存草稿，切换并重启");
+    if (!await appConfirm(text, { title: account ? account.label : t("添加 Google 账号"),
+      confirmText: button, danger: action === "remove" })) return;
+    if (seq === generation.current) await run(action, account?.id);
+  }
+
+  const disabled = busy || !!pending;
+  const isolated = snapshot?.state === "isolated";
+  const progress = pending === "login" ? t("等待浏览器授权…") : pending === "switch"
+    ? t("正在核验账号并重启 AGY，请勿手动启动。") : pending ? t("读取中…") : "";
+  const detail = progress || [note, !note || snapshot?.state !== "ready" ? statusText(snapshot?.state) : ""].filter(Boolean).join(" ");
   return <>
-    <CxRow title={t("原生账号")} detail={<span role="status">{reading ? t("读取中…") : note || t("账号由 Prism 管理。切换后将重启 AGY，不经过网关。")}</span>}>
-      <button type="button" className="cx-secondary" disabled={busy || reading} onClick={() => void load()}>{t("重新检测")}</button>
+    <CxRow title={t("原生账号")} detail={<span role="status">{detail}</span>}>
+      {pending === "login" ? <button type="button" className="cx-secondary" onClick={() => {
+        waiting.current = false;
+        void manage("cancel").catch(() => { waiting.current = true; });
+      }}>{t("取消登录")}</button> : <>
+        <button type="button" className="cx-secondary" disabled={disabled} onClick={() => void run("refresh")}>{t("重新检测")}</button>
+        <button type="button" className="cx-secondary" disabled={disabled || !snapshot || isolated} onClick={() => void confirm("login")}>
+          {t("添加 Google 账号")}
+        </button>
+      </>}
     </CxRow>
-    {snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}>
-      {a.id === snapshot.active ? <span>{t("使用中")}</span> :
-        <button type="button" className="cx-secondary" disabled={busy || reading || !a.available || snapshot.state !== "ready"}
-          onClick={() => void switchTo(a.id)}>{a.available ? t("切换并重启") : t("请在 Prism 重新授权")}</button>}
+    {pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
+      detail={!a.saved ? t("仅在 AGY 登录，尚未单独授权") : !a.available ? t("请重新授权") : undefined}>
+      {a.id === snapshot.active ? <span>{t("使用中")}</span> : a.available ?
+        <button type="button" className="cx-secondary" disabled={disabled || snapshot.state !== "ready"}
+          onClick={() => void confirm("switch", a)}>{t("切换并重启")}</button> : null}
+      {(!a.saved || !a.available) && <button type="button" className="cx-secondary" disabled={disabled || isolated}
+        onClick={() => void confirm("login")}>{t("授权账号")}</button>}
+      {a.saved && <button type="button" className="cx-secondary" disabled={disabled || isolated}
+        onClick={() => void confirm("remove", a)}>{t("移除授权")}</button>}
     </CxRow>)}
-    {snapshot?.active && snapshot.state === "ready" ? <div className="cx-row">
+    {pending !== "switch" && snapshot?.active ? <div className="cx-row">
       <div><strong>{t("AGY 原生模型")}</strong>
         <div className="gw-detail-value gw-chip-row">{snapshot.models.length ? snapshot.models.map((m) => <code className="gw-chip" key={m}>{m}</code>)
           : t("当前桌面未返回模型菜单")}</div>
