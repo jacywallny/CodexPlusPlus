@@ -5,6 +5,7 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "请确认中转支持 AGY 的 Bearer 认证和模型格式。需要转换时请选择网关。": "Check that your relay accepts AGY Bearer authentication and model IDs. Use gateway mode for conversion.",
   "AGY 双账号与中转": "AGY accounts and relay",
   "两个官方账号 + 一个中转": "Two AGY accounts and one relay",
   "按顺序为三家选模型。保存到共享网关后，可在下方设为 AGY 默认模型。": "Select one model per provider. Save the shared group, then set it as the AGY default below.",

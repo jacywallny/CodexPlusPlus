@@ -1,6 +1,7 @@
 //! Windows 桌面端。只操作同一登录会话、同一数据目录的主进程，不结束 CLI 或子进程。
 use crate::windows_integration::{self as win, VerifiedStopProcess};
 use anyhow::{Context, ensure};
+use std::os::windows::process::CommandExt;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
 
 fn installation() -> anyhow::Result<PathBuf> {
@@ -77,6 +78,7 @@ pub fn desktop(expected: Option<&str>) -> anyhow::Result<String> {
     }
     ensure!(running(&exe, scope)?.is_none(), "AGY 已自行启动");
     let mut cmd = Command::new(&exe);
+    cmd.creation_flags(crate::windows_create_no_window());
     if let Some(dir) = scope { cmd.arg(format!("--user-data-dir={}", dir.display())); }
     cmd.current_dir(exe.parent().context("安装目录无效")?)
         .env_remove("WEBVIEW2_USER_DATA_FOLDER").stdin(Stdio::null()).stdout(Stdio::null())

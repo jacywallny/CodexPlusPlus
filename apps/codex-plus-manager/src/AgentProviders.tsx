@@ -76,7 +76,6 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
         </div>
       ) : null}
       {agy && client && payload ? <>
-        <AgyLaunch busy={busy !== null} notify={notify} />
         <div className="gw-card">
           {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("在 AGY 中退出并用另一个 Google 账号登录。已授权的订阅账号可在网关模式选择。")}>
             {client.agyDirectState === "provider" ? <button type="button" className="cx-secondary" disabled={busy !== null}
@@ -138,6 +137,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       ) : payload ? (
         <ProvidersView agentScope={agent} listedIds={listedIds} busy={busy} notify={notify} payload={payload} run={run} />
       ) : <p role="status">{t("正在读取供应商")}</p>}
+      {agy && client && payload ? <AgyLaunch busy={busy !== null} notify={notify} /> : null}
     </div>
   );
 }
