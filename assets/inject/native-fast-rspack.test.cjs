@@ -126,6 +126,19 @@ test("Rspack cold-start discovery waits for lazy factories without invoking them
   assert.equal(rspack.planFactories(found).ok, true);
 });
 
+test("Rspack throttled retries leave time for independent predictions when Fast is incomplete", async (t) => {
+  const source = `export const __webpack_require__={m:{${fixtures().slice(0, 2).map(f => f.source).join(",")}}};`;
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  t.mock.method(globalThis, "setTimeout", callback => {
+    elapsed += 1_000;
+    queueMicrotask(callback);
+  });
+  const found = await rspack.readFactories("data:text/javascript," + encodeURIComponent(source), 50);
+  assert.equal(elapsed, 5_000);
+  assert.equal(rspack.planFactories(found).diagnostics.reason, "incomplete-gates");
+});
+
 test("Rspack rejects invalid, shadowed and already patched factories", () => {
   assert.equal(rspack.planFactories([...fixtures(), fixtures()[0]]).ok, false);
   assert.equal(rspack.planFactories([{ key: "UI", source: "Other(e,t){}" }]).ok, false);

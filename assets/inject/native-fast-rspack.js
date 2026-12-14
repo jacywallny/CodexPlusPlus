@@ -108,6 +108,9 @@
     const namespace = await import(url);
     const modules = namespace.__webpack_require__?.m;
     if (!modules || typeof modules !== "object") throw new Error("rspack-modules-unavailable");
+    // 后台窗口的 100ms 定时器可能被节流到一秒。按实际耗时限制冷启动等待，
+    // 避免缺少 Fast 结构时拖过整次模块准备期限，连已匹配的灰字也无法加载。
+    const deadline = performance.now() + 5_000;
     for (let attempt = 0; ; attempt++) {
       const factories = Object.entries(modules).flatMap(([key, factory]) => {
         if (typeof factory !== "function") return [];
@@ -119,7 +122,7 @@
       // 冷启动时入口已经执行，界面分块仍可能在加载；短暂等待，不执行工厂或触发额外请求。
       if (features.picker && !planPickerFactory(factories)) return factories;
       const planned = features.fast ? planFactories(factories.filter(factory => relevant(factory.source))) : null;
-      if (attempt + 1 >= attempts
+      if (attempt + 1 >= attempts || performance.now() >= deadline
         || !planned || planned.ok || !["incomplete-gates", "invalid-factories"].includes(planned.diagnostics.reason)) return factories;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
