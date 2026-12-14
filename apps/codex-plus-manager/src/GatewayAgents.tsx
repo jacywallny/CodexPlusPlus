@@ -7,6 +7,7 @@ import { t, tf } from "./i18n";
 import { appConfirm } from "./app-dialog";
 import { modelSlugFromRowName } from "./model-metadata";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
+import { AgyConnection } from "./AgyConnection";
 import { agentDiagnosticPresentation, canReconnectAgent, diagnosticErrorLabel, diagnosticEvidenceLabel } from "./gateway-agent-safety";
 import {
   agentModels,
@@ -179,6 +180,7 @@ export function AgentConnectDialog({
 }
 
 export function AgentRow({
+  connectionPage = false,
   agent,
   payload,
   busy,
@@ -194,6 +196,7 @@ export function AgentRow({
   payload: GatewayPayload | null;
   busy: string | null;
   codexRun?: CodexRunControls;
+  connectionPage?: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
   onManage: () => void;
@@ -316,11 +319,14 @@ export function AgentRow({
     ? "opus · sonnet · haiku"
     : "";
 
+  const agyPage = connectionPage && agent.agent === "agy";
   return (
     <div className="gw-agent" data-expanded={expanded}>
+      {agyPage ? <AgyConnection client={agent} payload={payload} busy={busy !== null} toggle={toggle} /> : null}
       {/* 已接入时整行点击展开详情，模型下拉和开关各管各的。 */}
       <div
         className="gw-agent-row cx-row"
+        style={agyPage && !connected && !pickerOpen ? { display: "none" } : undefined}
         data-clickable={connected}
         onClick={(event) => {
           if (!connected || !event.currentTarget.contains(event.target as HTMLElement) || (event.target as HTMLElement).closest("button, a, input")) return;
@@ -420,7 +426,7 @@ export function AgentRow({
             </button>
           ) : null}
           {binding ? <ResetModelSelections agent={agent} busy={busy !== null} run={run} /> : null}
-          <Switch pending={busy !== null} label={tf("{0} 接入 Codex++", [agent.name])} on={connected} onToggle={toggle} />
+          {!agyPage ? <Switch pending={busy !== null} label={tf("{0} 接入 Codex++", [agent.name])} on={connected} onToggle={toggle} /> : null}
           <button
             aria-expanded={expanded}
             aria-label={isClaude ? t("档位") : t("详情")}

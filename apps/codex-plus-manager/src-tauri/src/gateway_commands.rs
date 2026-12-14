@@ -106,6 +106,7 @@ pub struct GatewayAgentView {
     /// 开启网关时改写的配置文件，界面上展示给用户。
     pub config_path: String,
     pub direct_pool_provider: Option<String>,
+    pub agy_direct_state: Option<String>,
     /// 通用 Agent：在 Agent 里怎么切模型、接入后要不要重启等提示。
     pub hint: String,
     pub enabled: bool,
@@ -406,13 +407,18 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             let (default_model, default_selection_status, default_model_differs) = binding
                 .map(|binding| default_model_view(&gateway, &runtime_gateway, binding))
                 .unwrap_or_default();
+            let agy = (agent.as_str() == "agy" && !enabled)
+                .then(|| codex_plus_core::gateway::agents::agy::direct_state(&drift_ctx));
             GatewayAgentView {
                 agent: agent.as_str().to_string(),
                 name: codex_plus_core::tools::tool_display_name(agent).to_string(),
                 version: agent_version(agent),
                 config_path: agent_config_path(agent),
-                direct_pool_provider: (*agent == ToolId::Claude && !enabled)
-                    .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx)).flatten(),
+                agy_direct_state: agy.as_ref().map(|(state, _)| state.to_string()),
+                direct_pool_provider: agy.and_then(|(_, id)| id).or_else(|| {
+                    (*agent == ToolId::Claude && !enabled)
+                        .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx)).flatten()
+                }),
                 hint: codex_plus_core::gateway::agents::spec(agent.as_str())
                     .map(|spec| spec.hint.to_string())
                     .unwrap_or_default(),
@@ -1254,6 +1260,29 @@ pub fn save_gateway_local_login_discovery(enabled: bool) -> CommandResult<Option
         Ok(())
     });
     respond("网关选项已保存。", "保存网关选项失败", result)
+}
+
+/// 用户确认后直连单个 Gemini 供应商，或恢复 AGY 原生登录。
+#[tauri::command]
+pub fn select_agy_direct(id: Option<String>) -> CommandResult<Option<GatewayPayload>> {
+    respond("已保存直连配置。请重启 AGY，CLI 请新开进程。", "切换 AGY 失败",
+        codex_plus_core::gateway::agents::agy::select_direct(&context(), id.as_deref()))
+}
+
+#[tauri::command]
+pub async fn agy_desktop(expected: Option<String>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            codex_plus_core::gateway::agents::agy::desktop::desktop(expected.as_deref())
+                .map_err(|error| error.to_string())
+        }).await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected;
+        Err("当前只支持 Windows 桌面版".into())
+    }
 }
 
 /// 只更新本地网关的 AGY 标题规则，下一个请求直接读取，无需重写任何客户端配置。

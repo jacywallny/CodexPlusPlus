@@ -1538,7 +1538,7 @@ const routes: Array<{ id: Route; label: string; icon: LucideIcon; badge?: string
   { id: "relay", get label() { return t("连接与供应商"); }, icon: Cable, tool: "codex" },
   { id: "claudeExtensions", get label() { return t("万物皆拓展"); }, icon: Blocks, tool: "claude-desktop" },
   { id: "claudeProviders", get label() { return t("供应商"); }, icon: Cable, tool: "claude" },
-  { id: "agyProviders", get label() { return t("供应商"); }, icon: Cable, tool: "agy" },
+  { id: "agyProviders", get label() { return t("连接与供应商"); }, icon: Cable, tool: "agy" },
   { id: "claudeDesktopProviders", get label() { return t("供应商"); }, icon: Cable, tool: "claude-desktop" },
   { id: "multiLaunch", get label() { return t("多开"); }, icon: Layers3, tool: "codex" },
   // 增强针对的是 Claude Desktop（汉化、Cowork 时限等），名字写明，免得和 Claude Code 命令行的概览混在一起（#2913）。
@@ -18062,7 +18062,7 @@ function routeSubtitle(route: Route, soloAgent: string | null = null) {
     claudeExtensions: t("Claude Desktop 拓展"),
     claudeProviders: t("Claude Code 的连接方式、供应商与默认模型"),
     claudeDesktopProviders: t("Claude Desktop 的供应商与默认模型"),
-    agyProviders: t("Antigravity 桌面版和 CLI 的网关接入、供应商与默认模型"),
+    agyProviders: t("Antigravity 的原生登录、直连供应商与网关聚合"),
     home: t("查看 Agent 状态与常用操作"),
     overview: t("检查问题、启动与快速修复"),
     relay: t("管理 API 供应商、协议、Key 与配置文件"),

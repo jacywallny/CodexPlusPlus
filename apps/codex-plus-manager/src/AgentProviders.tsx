@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AgentRow } from "./GatewayAgents";
+import { AgyLaunch, selectAgyDirect } from "./AgyConnection";
+import { maskAccountName, pickerSections, type GatewayPoolEntry } from "./gateway-model";
 import { ProvidersView } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { makeRun, Switch, type Notify } from "./gateway-ui";
@@ -24,6 +26,21 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
   const client = payload?.agents.find((item) => item.agent === agent);
   const code = agent === "claude";
   const connected = client?.enabled === true;
+  const agy = agent === "agy";
+  const agyDirect = agy && !connected;
+  const agyAccounts = payload?.pool.filter((p) => p.account === "sub:antigravity") ?? [];
+  const previousAgy = payload?.gateway.bindings.agy;
+  const accountChoice = (entry: GatewayPoolEntry) => {
+    const items = pickerSections(payload, "", () => "", previousAgy?.poolExclude, undefined, "provider:" + entry.id)[0]?.items ?? [];
+    const preferred = previousAgy?.defaultModelSelection?.upstreamModel ?? previousAgy?.model.split("/").pop();
+    return items.find((item) => item.defaultModelSelection?.upstreamModel === preferred) ?? items[0];
+  };
+  const useAgyAccount = async (entry: GatewayPoolEntry) => {
+    const item = accountChoice(entry);
+    if (!item?.providerModel || !connected) return;
+    const draft = { ...draftFromBinding(previousAgy), model: item.providerModel };
+    await run("agy-account", "save_gateway_binding", { agent, binding: bindingFromDraft(draft, previousAgy, item) }, t("设置 AGY 网关默认账号"));
+  };
   const [direct, setDirect] = useState(false);
   useEffect(() => { setDirect(code && client !== undefined && !connected); }, [code, client?.agent, connected]);
   const [pendingProvider, setPendingProvider] = useState<string | null>(null);
@@ -43,10 +60,10 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
   return (
     <div className="cx-page gw-page" data-provider-agent={agent}>
       {showConnection && client ? (
-        <div className="gw-card">
-          <AgentRow agent={client} busy={busy} expanded={expanded} notify={notify}
+        <div className={agy ? "gw-card cx-codex-connection" : "gw-card"}>
+          <AgentRow agent={client} connectionPage={agy} busy={busy} expanded={expanded} notify={notify}
             onManage={() => setExpanded(false)} onToggleExpand={() => setExpanded(!expanded)} payload={payload} run={run} />
-          {agent === "agy" && payload && typeof payload.gateway.agyLocalTitle === "boolean" ? (
+          {agy && connected && payload && typeof payload.gateway.agyLocalTitle === "boolean" ? (
             <CxRow title={t("本地生成会话标题")} detail={t("仅在接入网关时生效。按首条消息提取标题，最多 24 字。无法识别的请求照常转发。")}>
               <Switch
                 label={t("本地生成会话标题")}
@@ -58,6 +75,26 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
           ) : null}
         </div>
       ) : null}
+      {agy && client && payload ? <>
+        <AgyLaunch busy={busy !== null} notify={notify} />
+        <div className="gw-card">
+          {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("在 AGY 中退出并用另一个 Google 账号登录。已授权的订阅账号可在网关模式选择。")}>
+            {client.agyDirectState === "provider" ? <button type="button" className="cx-secondary" disabled={busy !== null}
+              onClick={() => void selectAgyDirect(run, null)}>{t("恢复原生登录")}</button>
+              : client.agyDirectState === "native" ? <span>{t("原生模式")}</span> : null}
+          </CxRow> : <>
+            <CxRow title={t("Antigravity 订阅账号")} detail={t("选择新会话的默认账号和模型。不会切换 AGY 自身的 Google 登录。")} />
+            {agyAccounts.map((entry) => {
+              const choice = accountChoice(entry);
+              const current = previousAgy?.defaultModelSelection?.providerId === entry.id && !previousAgy.defaultModelSelection.providerRemoved;
+              return <CxRow key={entry.id} title={maskAccountName(entry.name)} detail={choice?.label ?? t("请先启用账号并将其加入 AGY 供应商池")}>
+                <button type="button" className="cx-secondary" disabled={busy !== null || current || !choice || !!entry.subscriptionBlockReason}
+                  title={entry.subscriptionBlockReason ?? undefined} onClick={() => void useAgyAccount(entry)}>{current ? t("默认账号") : t("设为默认")}</button>
+              </CxRow>;
+            })}
+          </>}
+        </div>
+      </> : null}
       {code && client ? (
         <div className="mg-segmented cx-connection-switch" role="radiogroup" aria-label={t("连接方式")}>
           <button type="button" role="radio" aria-checked={!direct} data-active={!direct} onClick={() => setDirect(false)}>{t("聚合")}</button>
@@ -66,11 +103,22 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       ) : null}
       {pendingProvider && client ? <AgentDisconnectDialog agent={client} busy={busy !== null}
         onApply={(token) => useDirect(pendingProvider, token)} onClose={() => setPendingProvider(null)} /> : null}
-      {payload && !direct ? <nav role="tablist" aria-label={t("供应商")} className="tp-tabs cx-pills">
+      {payload && !direct && !agyDirect ? <nav role="tablist" aria-label={t("供应商")} className="tp-tabs cx-pills">
         {(["providers", "groups"] as const).map((id) => <button key={id} role="tab" type="button" aria-selected={tab === id}
           className={tab === id ? "active" : ""} onClick={() => setTab(id)}>{id === "providers" ? t("供应商") : t("模型组")}</button>)}
       </nav> : null}
-      {payload && !direct && tab === "groups" ? (
+      {payload && agyDirect ? (
+        <ProvidersView agentScope="agy" busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
+          const current = client?.directPoolProvider === entry.id;
+          const supported = entry.protocol === "geminiNative" && !entry.account && !entry.proxy && !entry.customHeaders?.length;
+          return supported ? <button type="button" className="cx-secondary"
+            disabled={busy !== null || !client || client.agyDirectState === "external" || entry.enabled === false}
+            title={current ? t("重新写入最新的地址、Key 和模型") : undefined}
+            onClick={() => void selectAgyDirect(run, entry.id, maskAccountName(entry.name))}>
+            {current ? t("重新应用") : entry.enabled === false ? t("已停用") : t("使用")}
+          </button> : <span>{t("需网关")}</span>;
+        }} />
+      ) : payload && !direct && tab === "groups" ? (
         <div className="gw-card">{payload.groups.length ? payload.groups.map((group) => {
           const selected = connected && payload.gateway.bindings[agent]?.model === groupModelId(group.id);
           return <div className="cx-row" key={group.id}><strong>{group.name}</strong>

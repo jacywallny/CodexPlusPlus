@@ -1,8 +1,13 @@
-//! AGY Desktop / CLI 共用 Enterprise Gateway。只把本机网关令牌交给 AGY。
+//! AGY Desktop / CLI 共用 Enterprise Gateway。网关模式仅写本机令牌，直连须明确选择供应商。
 //! 参考 CC Switch v4.0.53 的网关字段和菜单档位约定，存档和还原沿用 AgentStash。
 use super::{AgentEnv, AgentSpec, AgentWire, FileSet, Wiring};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+
+mod direct;
+pub use direct::{direct_state, select_direct};
+#[cfg(windows)]
+pub mod desktop;
 
 fn path(env: &AgentEnv) -> PathBuf {
     env.home.join(".gemini/config/config.json")
@@ -76,12 +81,17 @@ pub(crate) fn route_id(id: &str) -> String {
 }
 
 fn write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    write_config(env, wiring, set, false)
+}
+
+fn write_config(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet, direct: bool) -> anyhow::Result<()> {
+    let model_id = |id: &str| if direct { id.to_owned() } else { menu_id(id) };
     let config = set.json(&path(env))?;
     config.insert("gateway".into(), json!({
         "enabled": true, "url": wiring.root, "wireProtocol": "genai", "apiKey": wiring.token,
     }));
     let models: Vec<Value> = wiring.models.iter().map(|entry| {
-        let mut item = json!({"modelId": menu_id(&entry.id), "displayName": entry.display_name});
+        let mut item = json!({"modelId": model_id(&entry.id), "displayName": entry.display_name});
         if let Some(window) = entry.context_window {
             item["maxTokens"] = json!(window);
         }
@@ -102,7 +112,7 @@ fn write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<(
         item
     }).collect();
     config.insert("models".into(), json!({
-        "defaultModelId": menu_id(&wiring.default_model), "list": models,
+        "defaultModelId": model_id(&wiring.default_model), "list": models,
     }));
     Ok(())
 }

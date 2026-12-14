@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 import { appConfirm } from "./app-dialog";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
 import { t, tf } from "./i18n";
+import { TopbarActions } from "./TopbarActions";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -233,13 +234,25 @@ export function ProvidersView({
 
   return (
     <>
+      {agentScope === "agy" ? <TopbarActions>
+        {pendingImports ? <button className="cx-secondary" disabled={busy !== null} onClick={() => setAdding("import")} type="button">{t("导入供应商")}</button> : null}
+        <button className="cx-primary" disabled={busy !== null} onClick={openCatalog} type="button">
+          <Plus className="h-4 w-4" />{t("添加供应商")}
+        </button>
+      </TopbarActions> : null}
       <div className="gw-provider-search-row">
         {/* 只有按供应商的列表：每个模型由哪几家提供，在「路由」的自动组里看。 */}
         <label className="gw-sheet-search">
           <Search className="h-4 w-4" />
           <input onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商")} value={query} />
         </label>
-        {pool.length ? (
+        {agentScope === "agy" && subscriptionOf(payload, "sub:antigravity") ? (
+          <button className="cx-secondary" disabled={busy !== null || loginPending !== null} type="button"
+            title={t("账号仅供网关使用，不会更改 AGY 桌面登录")}
+            onClick={() => void login("sub:antigravity", payload?.agents.filter((a) => a.agent !== "agy").map((a) => a.agent as GatewayAgentId))}>
+            {t("添加 AGY 订阅账号")}
+          </button>
+        ) : agentScope !== "agy" && pool.length ? (
           <button className="gw-primary-button" onClick={openCatalog} type="button">
             <Plus className="h-4 w-4" />
             {t("添加供应商")}
