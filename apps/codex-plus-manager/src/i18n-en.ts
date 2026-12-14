@@ -5,6 +5,11 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "仅切换已单独授权的 Google 账号。供应商池中的网关订阅不参与切换。": "Switch between separately authorized Google accounts. Gateway subscriptions in the provider pool are managed separately.",
+  "AGY 未报告有效的登录状态。请核对登录并重新检测。": "AGY did not confirm a valid sign-in. Check your session and try again.",
+  "AGY 未返回有效的账号邮箱，已暂停切换。": "AGY did not return a valid account email. Switching is paused.",
+  "AGY 未返回登录方式，当前套餐信息不足以确认个人账号。": "AGY did not report the sign-in mode. The tier does not confirm a personal account.",
+  "检测到组织账号或身份信息冲突，已暂停切换。": "An organization account or conflicting identity information was detected. Switching is paused.",
   "请先结束生成、保存草稿并关闭多余窗口。": "Finish generation, save drafts and close extra windows first.",
   "请先启动 AGY 并登录个人账号，然后重新检测。": "Start AGY, sign in with a personal account, then check again.",
   "未确认 AGY 个人登录。请核对账号和连接方式。": "Personal sign-in could not be verified. Check the account and connection.",

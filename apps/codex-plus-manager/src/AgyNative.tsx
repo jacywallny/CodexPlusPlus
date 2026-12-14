@@ -6,7 +6,8 @@ import { appConfirm } from "./app-dialog";
 
 type Snapshot = {
   session: string;
-  state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated";
+  state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated"
+    | "invalidAuth" | "missingEmail" | "unconfirmedTier" | "identityConflict";
   active: string;
   login_slot?: "Unified" | "Classic";
   accounts: { id: string; label: string; slot?: string; available: boolean; saved: boolean }[];
@@ -17,10 +18,14 @@ function statusText(state?: Snapshot["state"]) {
   switch (state) {
     case "busy": return t("请先结束生成、保存草稿并关闭多余窗口。");
     case "offline": return t("请先启动 AGY 并登录个人账号，然后重新检测。");
+    case "invalidAuth": return t("AGY 未报告有效的登录状态。请核对登录并重新检测。");
+    case "missingEmail": return t("AGY 未返回有效的账号邮箱，已暂停切换。");
+    case "unconfirmedTier": return t("AGY 未返回登录方式，当前套餐信息不足以确认个人账号。");
+    case "identityConflict": return t("检测到组织账号或身份信息冲突，已暂停切换。");
     case "unsupported": return t("未确认 AGY 个人登录。请核对账号和连接方式。");
     case "unknown": return t("无法确认 AGY 桌面状态，已暂停切换。");
     case "isolated": return t("隔离模式已禁用真实账号操作。");
-    default: return t("仅切换已单独授权的 Google 账号。下方的网关订阅不参与切换。");
+    default: return t("仅切换已单独授权的 Google 账号。供应商池中的网关订阅不参与切换。");
   }
 }
 

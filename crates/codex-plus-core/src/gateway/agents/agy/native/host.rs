@@ -45,8 +45,7 @@ pub struct DiscoveredHub {
 pub struct LiveHostSnapshot {
     pub hub_pid: u32,
     pub http_port: u16,
-    pub not_consumer: bool,
-    pub email: Option<String>,
+    pub(super) personal_email: Result<String, LoginIssue>,
     pub models: Vec<String>,
     pub busy: bool,
 }
@@ -181,8 +180,7 @@ pub async fn probe_base_url(
 ) -> anyhow::Result<LiveHostSnapshot> {
     let user_resp = rpc_post(http, base_url, "GetUserStatus", csrf_token).await?;
     let auth_resp = rpc_post(http, base_url, "GetAuthStatus", csrf_token).await?;
-    let not_consumer = not_personal(&auth_resp);
-    let email = extract_user_email(&user_resp);
+    let personal_email = personal_email(&auth_resp, &user_resp);
     let models = extract_native_models(&user_resp);
     let busy = match rpc_post(http, base_url, "GetAllCascadeTrajectories", csrf_token).await {
         Ok(value) => has_active_trajectory(&value),
@@ -192,8 +190,7 @@ pub async fn probe_base_url(
     Ok(LiveHostSnapshot {
         hub_pid,
         http_port,
-        not_consumer,
-        email,
+        personal_email,
         models,
         busy,
     })
@@ -230,14 +227,133 @@ async fn rpc_post(
     serde_json::from_slice(&body).with_context(|| format!("解析 AGY 本地接口 {method} 响应失败"))
 }
 
-fn not_personal(auth_status: &Value) -> bool {
-    let mode = auth_status
-        .pointer("/authResult/authMode")
-        .or_else(|| auth_status.get("authMode"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    !matches!(mode.to_ascii_lowercase().as_str(),
-        "auth_mode_personal_consumer" | "auth_mode_consumer" | "consumer")
+/// 只把确认过的个人邮箱传给切号流程。失败时只保留原因，不把宿主原始响应交给界面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginIssue {
+    InvalidAuth,
+    MissingEmail,
+    Unsupported,
+    UnconfirmedTier,
+    Conflict,
+}
+
+impl LoginIssue {
+    pub(super) fn state(self) -> &'static str {
+        match self {
+            Self::InvalidAuth => "invalidAuth",
+            Self::MissingEmail => "missingEmail",
+            Self::Unsupported => "unsupported",
+            Self::UnconfirmedTier => "unconfirmedTier",
+            Self::Conflict => "identityConflict",
+        }
+    }
+}
+
+impl LiveHostSnapshot {
+    pub(super) fn email(&self) -> Option<&str> {
+        self.personal_email.as_deref().ok()
+    }
+}
+
+fn has_managed_identity(v: &Value) -> bool {
+    ["organizationId", "organization", "organizationName", "orgId", "teamId", "teamName", "organizationIds", "organizationDomain",
+     "enterpriseId", "workspaceId", "managedDomain", "isEnterprise", "isManaged",
+     "isOrganization", "isTeam", "isWorkspace", "isEnterpriseUser", "isManagedUser",
+     "isTeamMember", "isOrgUser", "isEnterpriseManaged", "isApiKey", "apiKey", "gatewayUrl", "isGateway"].iter().any(|key| {
+        v.get(*key).is_some_and(|field| !field.is_null() && field.as_bool() != Some(false)
+            && !field.as_array().is_some_and(Vec::is_empty)
+            && field.as_str().is_none_or(|s| !s.trim().is_empty()))
+    })
+}
+
+// 2.40 的个人 Pro 也返回 TEAMS_TIER_PRO。它与 planName 只能用于排除矛盾，不能证明身份。
+fn unified_personal_tier(user: &Value) -> Result<(), LoginIssue> {
+    let tier = &user["userTier"];
+    let expected = match tier.get("id").and_then(Value::as_str) {
+        Some("g1-pro-tier") => "Google AI Pro",
+        Some("g1-ultra-tier") => "Google AI Ultra",
+        _ => return Err(LoginIssue::UnconfirmedTier),
+    };
+    if tier.get("name").is_some_and(|name| name != expected) {
+        return Err(LoginIssue::Conflict);
+    }
+    let plan = &user["planStatus"];
+    let info = &plan["planInfo"];
+    if user.get("planStatus").is_some_and(|p| !p.is_object())
+        || plan.get("planInfo").is_some_and(|p| !p.is_object())
+        || info.get("planName").is_some_and(|name| name != "Pro" && name != expected)
+        || info.get("teamsTier").is_some_and(|tier| tier != "TEAMS_TIER_PRO")
+    {
+        return Err(LoginIssue::Conflict);
+    }
+    Ok(())
+}
+
+pub(super) fn personal_email(auth: &Value, status: &Value) -> Result<String, LoginIssue> {
+    use LoginIssue::*;
+    let result = auth.get("authResult").unwrap_or(auth);
+    let user = status.get("userStatus").unwrap_or(status);
+    if !result.is_object() || !user.is_object() {
+        return Err(InvalidAuth);
+    }
+    let plan = &user["planStatus"];
+    let info = &plan["planInfo"];
+    let sources = [auth, result, status, user, plan, info, &user["userTier"]];
+    if sources.iter().any(|v| has_managed_identity(v)) {
+        return Err(Conflict);
+    }
+    for field in ["teamsTier", "planName", "name", "id"] {
+        let obj = if matches!(field, "name" | "id") { &user["userTier"] } else { info };
+        if let Some(text) = obj.get(field).and_then(Value::as_str) {
+            let text = text.to_ascii_lowercase();
+            if ["enterprise", "workspace", "organization", "business", "gateway", "api_key", "api-key"]
+                .iter().any(|word| text.contains(*word)) || text == "teams_tier_teams" || text == "team" {
+                return Err(Conflict);
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (auth.get("unified"), result.get("unified"))
+        && a != b
+    {
+        return Err(Conflict);
+    }
+    let explicit = auth.get("authMode").is_some() || result.get("authMode").is_some();
+    for v in sources {
+        if v.get("hasValidAuth").is_some_and(|flag| flag.as_bool() != Some(true)) {
+            return Err(InvalidAuth);
+        }
+        if let Some(mode) = v.get("authMode") {
+            let mode = mode.as_str().ok_or(Unsupported)?.to_ascii_lowercase();
+            if !matches!(mode.as_str(), "auth_mode_personal_consumer" | "auth_mode_consumer" | "consumer") {
+                return Err(Unsupported);
+            }
+        }
+    }
+    let email = extract_user_email(status).ok_or(MissingEmail)?;
+    let (local, domain) = email.split_once('@').ok_or(MissingEmail)?;
+    if local.chars().any(|c| !c.is_alphanumeric() && !".!#$%&'*+-/=?^_\x60{|}~".contains(c))
+        || local.starts_with('.') || local.ends_with('.') || local.contains("..")
+        || !domain.contains('.') || domain.split('.').any(|part|
+            part.is_empty() || part.starts_with('-') || part.ends_with('-'))
+    {
+        return Err(MissingEmail);
+    }
+    for source in [auth, result, status] {
+        if source.get("email").is_some_and(|v| v.as_str().map(normalize_email).as_ref() != Some(&email)) {
+            return Err(Conflict);
+        }
+    }
+    if !explicit {
+        // 只有两个 RPC 均返回完整嵌套结构，才允许缺省 authMode 的 Unified 兼容路径。
+        if auth.pointer("/authResult/hasValidAuth") != Some(&Value::Bool(true))
+            || result["unified"] != true || status.pointer("/userStatus/email").is_none()
+            || [auth, status, user].iter().any(|v| v.get("unified").is_some_and(|flag| flag.as_bool() != Some(true)))
+        {
+            return Err(InvalidAuth);
+        }
+        unified_personal_tier(user)?;
+    }
+    Ok(email)
 }
 
 pub fn extract_user_email(user_status_resp: &Value) -> Option<String> {
@@ -373,10 +489,116 @@ mod tests {
         );
     }
 
+    fn unified_pro() -> (Value, Value) {
+        (
+            json!({"authResult":{"hasValidAuth": true, "unified": true, "grantedScopes": []}}),
+            json!({"userStatus":{
+                "email":"alice@example.invalid",
+                "userTier":{"id":"g1-pro-tier", "name":"Google AI Pro"},
+                "planStatus":{"planInfo":{"teamsTier":"TEAMS_TIER_PRO", "planName":"Pro"}},
+                "cascadeModelConfigData":{"clientModelConfigs":[{"label":"Gemini 4 Neon"}]}
+            }}),
+        )
+    }
+
+    #[test]
+    fn agy_unified_240_pro_and_explicit_classic_are_personal() {
+        let (auth, user) = unified_pro();
+        assert_eq!(personal_email(&auth, &user).as_deref(), Ok("alice@example.invalid"));
+        let mut ultra = user.clone();
+        ultra["userStatus"]["userTier"] = json!({"id":"g1-ultra-tier","name":"Google AI Ultra"});
+        assert!(personal_email(&auth, &ultra).is_ok());
+        for mode in ["AUTH_MODE_PERSONAL_CONSUMER", "auth_mode_consumer", "consumer"] {
+            let classic = json!({"authResult":{"authMode":mode,"unified":false,"hasValidAuth":true}});
+            let minimal = json!({"userStatus":{"email":"ALICE@example.invalid"}});
+            assert_eq!(personal_email(&classic, &minimal).as_deref(), Ok("alice@example.invalid"));
+            assert!(personal_email(&json!({"authMode":mode}), &minimal).is_ok());
+        }
+    }
+
+    #[test]
+    fn agy_explicit_nonpersonal_modes_and_invalid_auth_never_fall_back() {
+        let (auth, user) = unified_pro();
+        for mode in ["AUTH_MODE_ENTERPRISE", "AUTH_MODE_ENTERPRISE_GATEWAY", "AUTH_MODE_API_KEY",
+                     "gateway", "unknown", ""] {
+            let mut bad = auth.clone();
+            bad["authResult"]["authMode"] = json!(mode);
+            assert!(personal_email(&bad, &user).is_err());
+            bad["authResult"]["authMode"] = json!("consumer");
+            bad["authMode"] = json!(mode);
+            assert!(personal_email(&bad, &user).is_err());
+        }
+        for bad in [
+            json!({"authResult":{"authMode":null,"unified":true,"hasValidAuth":true}}),
+            json!({"authResult":{"authMode":"consumer","hasValidAuth":false}}),
+            json!({"authResult":{"hasValidAuth":false,"unified":true}}),
+            json!({"authResult":{"hasValidAuth":"true","unified":true}}),
+            json!({"authResult":{"hasValidAuth":true,"unified":false}}),
+            json!({"authResult":{"hasValidAuth":true}}),
+            json!({"authResult":{"unified":true}}),
+            json!({"authResult":{"unified":true,"hasValidAuth":true},"unified":false}),
+            json!({}),
+        ] {
+            assert!(personal_email(&bad, &user).is_err());
+        }
+    }
+
+    #[test]
+    fn agy_unified_requires_identity_and_consistent_personal_tier() {
+        let (auth, user) = unified_pro();
+        for email in [json!(""), json!(null), json!("invalid"), json!("x@.."), json!("<x>@example.invalid"), json!("a@b@c.net")] {
+            let mut bad = user.clone();
+            bad["userStatus"]["email"] = email;
+            assert_eq!(personal_email(&auth, &bad), Err(LoginIssue::MissingEmail));
+        }
+        for (pointer, value) in [
+            ("/userStatus/userTier/id", json!("unknown")),
+            ("/userStatus/userTier/name", json!("Google AI Ultra")),
+            ("/userStatus/planStatus/planInfo/teamsTier", json!("TEAMS_TIER_ENTERPRISE")),
+            ("/userStatus/planStatus/planInfo/planName", json!("Business")),
+            ("/userStatus/planStatus", json!({"organizationId":"fixture"})),
+            ("/userStatus/userTier", json!({"name":"Google AI Pro"})),
+            ("/userStatus/userTier", json!(null)),
+        ] {
+            let mut bad = user.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(personal_email(&auth, &bad).is_err(), "{pointer}");
+        }
+        for key in ["organizationId", "teamId", "isManaged", "isEnterprise", "isWorkspace"] {
+            let mut bad = user.clone();
+            bad["userStatus"][key] = json!(true);
+            assert_eq!(personal_email(&auth, &bad), Err(LoginIssue::Conflict));
+        }
+        let mut mismatch = auth.clone();
+        mismatch["authResult"]["email"] = json!("other@example.invalid");
+        assert_eq!(personal_email(&mismatch, &user), Err(LoginIssue::Conflict));
+        let mut missing = user.clone();
+        missing["userStatus"].as_object_mut().unwrap().remove("email");
+        assert_eq!(personal_email(&auth, &missing), Err(LoginIssue::MissingEmail));
+        let email_only = json!({"userStatus":{"email":"alice@example.invalid"}});
+        assert_eq!(personal_email(&auth, &email_only), Err(LoginIssue::UnconfirmedTier));
+    }
+
+    #[tokio::test]
+    async fn agy_unified_240_loopback_reads_both_statuses_without_auth_mode() {
+        let (auth, user) = unified_pro();
+        let server = MockServer::start().await;
+        for (rpc, response) in [("GetAuthStatus", auth), ("GetUserStatus", user),
+            ("GetAllCascadeTrajectories", json!({"trajectorySummaries":{}}))] {
+            Mock::given(method("POST"))
+                .and(path(format!("/exa.language_server_pb.LanguageServerService/{rpc}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1).mount(&server).await;
+        }
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let snap = probe_base_url(&http, &server.uri(), 42, server.address().port(), "fixture").await.unwrap();
+        assert_eq!(snap.email(), Some("alice@example.invalid"));
+        assert!(!snap.busy);
+        assert_eq!(snap.models, ["Gemini 4 Neon"]);
+    }
+
     #[test]
     fn trajectory_status_detects_running_and_idle() {
-        assert!(not_personal(&json!({})));
-        assert!(not_personal(&json!({"authMode":"AUTH_MODE_ENTERPRISE_GATEWAY"})));
         assert!(has_active_trajectory(&json!({})));
         let idle = json!({
             "trajectorySummaries": {
@@ -459,9 +681,9 @@ mod tests {
         let snap = probe_base_url(&http, &server.uri(), 4242, server.address().port(), "csrf-123")
             .await
             .unwrap();
-        assert_eq!(snap.email.as_deref(), Some("bob@example.invalid"));
+        assert_eq!(snap.email(), Some("bob@example.invalid"));
         assert_eq!(snap.models, vec!["Gemini 4 Neon"]);
-        assert!(!snap.not_consumer);
+        assert!(snap.personal_email.is_ok());
         assert!(snap.busy);
     }
 }

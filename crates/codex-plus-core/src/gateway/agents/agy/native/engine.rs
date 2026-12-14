@@ -39,10 +39,10 @@ struct Session {
 impl Session {
     fn fingerprint(&self) -> String {
         account_id(&format!("{}:{}:{}", self.desktop, self.live.hub_pid,
-            self.live.email.as_deref().unwrap_or_default()))
+            self.live.email().unwrap_or_default()))
     }
     fn ready(&self) -> bool {
-        self.windows == 1 && !self.live.busy && !self.live.not_consumer && self.live.email.is_some()
+        self.windows == 1 && !self.live.busy && self.live.personal_email.is_ok()
     }
 }
 
@@ -101,17 +101,19 @@ fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Re
     let mut models = vec![];
     let mut state = "offline";
     if let Some(s) = session {
-        state = "unsupported";
-        if !s.live.not_consumer && let Some(email) = &s.live.email {
-            active = account_id(email);
-            models = s.live.models.clone();
-            if !accounts.iter().any(|a| a.id == active) {
-                accounts.push(NativeAccount {
-                    slot: "", id: active.clone(), label: mask_email(email), saved: false, available: false,
-                });
+        match &s.live.personal_email {
+            Ok(email) => {
+                active = account_id(email);
+                models = s.live.models.clone();
+                if !accounts.iter().any(|a| a.id == active) {
+                    accounts.push(NativeAccount {
+                        slot: "", id: active.clone(), label: mask_email(email), saved: false, available: false,
+                    });
+                }
+                accounts.sort_by_key(|a| a.id != active);
+                state = if s.ready() { "ready" } else { "busy" };
             }
-            accounts.sort_by_key(|a| a.id != active);
-            state = if s.ready() { "ready" } else { "busy" };
+            Err(issue) => state = issue.state(),
         }
     }
     Ok(NativeStatus {
@@ -159,7 +161,7 @@ async fn checked_session(desktop: &dyn Desktop, expected: &str, target: &str) ->
     let s = desktop.observe().await?.context("请先启动 AGY 并登录个人账号")?;
     ensure!(s.fingerprint() == expected, "AGY 会话已变化，请重新检测");
     ensure!(s.ready(), "请先结束生成、保存草稿并关闭多余窗口");
-    ensure!(s.live.email.as_deref().map(account_id).as_deref() != Some(target), "目标已是当前账号");
+    ensure!(s.live.email().map(account_id).as_deref() != Some(target), "目标已是当前账号");
     Ok(s)
 }
 
@@ -178,7 +180,7 @@ async fn switch(
     let active = before.active();
     let original = store.read_system_raw(active).context("无法确认当前登录，未重启 AGY")?;
     let previous = if active == slot { original.clone() } else { store.read_system_raw(slot)? };
-    let current_email = current.live.email.as_deref().context("无法核实当前账号")?;
+    let current_email = current.live.email().context("无法核实当前账号")?;
     if let Some(raw) = original.as_deref() {
         let live: serde_json::Value = serde_json::from_str(raw).context("当前槽位格式异常，请在 AGY 核对登录")?;
         let owner = payload_email(&live);
@@ -260,9 +262,8 @@ async fn switch(
         let Ok(Ok(Some(next))) = tokio::time::timeout_at(deadline, desktop.observe()).await else { continue };
         if next.desktop != identity || next.desktop == current.desktop
             || next.live.hub_pid == current.live.hub_pid { continue; }
-        ensure!(!next.live.not_consumer && next.live.email.is_some(),
-                "新窗口未报告个人登录，切换未核实。请在 AGY 检查账号");
-        if next.live.email.as_deref().map(account_id).as_deref() == Some(target) {
+        let verified = next.live.email().context("新窗口未报告个人登录，切换未核实。请在 AGY 检查账号")?;
+        if account_id(verified) == target {
             // 仅凭用户在登录页重新登录后的邮箱相同，不足以认定本次切换成功。
             ensure!(store.selection()?.active() == slot, "重启后的活动登录槽位不符，请在 AGY 核对");
             let stored = store.read_system_raw(slot)?.context("重启后未找到目标槽位")?;
@@ -271,7 +272,7 @@ async fn switch(
                 && (slot != Slot::Unified || (live["unified"] == true
                     && live["writer_id"].as_str() == Some(cred.metadata.writer_id.as_str()))),
                 "重启后登录来源已变化，请重新检测");
-            let _ = vault.mark_used(next.live.email.as_deref().unwrap_or_default(), now_ms());
+            let _ = vault.mark_used(verified, now_ms());
             return snapshot(vault, Some(&next));
         }
     }
@@ -333,6 +334,7 @@ mod tests {
         reject: AtomicBool,
         wrong_user: AtomicBool,
         wrong_host: AtomicBool,
+        unconfirmed_restart: AtomicBool,
         fail_launch: AtomicBool,
         changed: AtomicBool,
     }
@@ -345,7 +347,8 @@ mod tests {
                 login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
                 multiple: false.into(), reject: false.into(), wrong_user: false.into(),
-                wrong_host: false.into(), fail_launch: false.into(), changed: false.into(),
+                wrong_host: false.into(), unconfirmed_restart: false.into(),
+                fail_launch: false.into(), changed: false.into(),
             }
         }
     }
@@ -393,9 +396,14 @@ mod tests {
             Ok(Some(Session {
                 desktop: pid.to_string(), windows: if self.multiple.load(SeqCst) { 2 } else { 1 },
                 live: LiveHostSnapshot {
-                    hub_pid: pid + 100, http_port: 2222, not_consumer: false,
-                    email: if pid > 100 && self.login_page.load(SeqCst) { None }
-                        else { Some(if is_b { B } else { A }.to_string()) },
+                    hub_pid: pid + 100, http_port: 2222,
+                    personal_email: if pid > 100 && self.login_page.load(SeqCst) {
+                        Err(super::super::host::LoginIssue::MissingEmail)
+                    } else if pid > 100 && self.unconfirmed_restart.load(SeqCst) {
+                        Err(super::super::host::LoginIssue::UnconfirmedTier)
+                    } else {
+                        Ok(if is_b { B } else { A }.to_string())
+                    },
                     models: vec![if is_b { "Carbon" } else { "Neon" }.to_string()],
                     busy: self.busy.load(SeqCst),
                 },
@@ -518,6 +526,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agy_unified_pro_enables_saved_classic_accounts_only_when_ready() {
+        use super::super::host::personal_email;
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        let f = Fixture::default();
+        let mut s = f.observe().await.unwrap().unwrap();
+        let auth = json!({"authResult":{"unified":true, "hasValidAuth":true, "grantedScopes":[]}});
+        let mut user = json!({"userStatus":{
+            "email":"current@example.invalid", "userTier":{"id":"g1-pro-tier", "name":"Google AI Pro"},
+            "planStatus":{"planInfo":{"teamsTier":"TEAMS_TIER_PRO","planName":"Pro"}}
+        }});
+        s.live.personal_email = personal_email(&auth, &user);
+        let view = snapshot(&vault, Some(&s)).unwrap();
+        assert_eq!(view.state, "ready");
+        assert_eq!(view.accounts.iter().filter(|a| a.saved && a.available && a.slot == "Classic").count(), 2);
+        assert!(!serde_json::to_string(&view).unwrap().contains("current@example.invalid"));
+        s.live.busy = true;
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "busy");
+        s.live.busy = false;
+        s.windows = 2;
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "busy");
+        s.windows = 1;
+        user["userStatus"]["userTier"] = json!({"name":"Google AI Pro"});
+        s.live.personal_email = personal_email(&auth, &user);
+        assert!(!s.ready());
+        let blocked = snapshot(&vault, Some(&s)).unwrap();
+        assert_eq!(blocked.state, "unconfirmedTier");
+        assert!(blocked.active.is_empty() && blocked.models.is_empty());
+        assert_eq!(f.stops.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn agy_native_preflight_never_writes_on_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = seed(&tmp, now_ms() + 3600000);
@@ -539,9 +580,10 @@ mod tests {
     async fn agy_native_rollback_preserves_external_login_and_rejects_wrong_host() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = seed(&tmp, now_ms() + 3600000);
-        for case in ["launch", "external", "identity", "page", "manual"] {
+        for case in ["launch", "external", "identity", "page", "manual", "unconfirmed"] {
             let f = Fixture::default();
             f.login_page.store(case == "page", SeqCst);
+            f.unconfirmed_restart.store(case == "unconfirmed", SeqCst);
             f.rewritten.store(case == "manual", SeqCst);
             f.fail_launch.store(case == "launch", SeqCst);
             f.wrong_host.store(case == "identity", SeqCst);
