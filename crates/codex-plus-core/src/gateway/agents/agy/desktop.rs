@@ -22,6 +22,15 @@ impl RunningDesktop {
 }
 
 fn installation() -> anyhow::Result<PathBuf> {
+    registered_installation().map(|(path, _)| path)
+}
+
+/// 跟随实际选中的安装，不能拿另一份已卸载或未选中的 AGY 的版本。
+pub(crate) fn installed_version() -> Option<String> {
+    registered_installation().ok()?.1
+}
+
+fn registered_installation() -> anyhow::Result<(PathBuf, Option<String>)> {
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\121a0be4-63bd-531e-acf8-fc3924c7e984";
     let mut paths = Vec::new();
     for entries in [
@@ -31,9 +40,11 @@ fn installation() -> anyhow::Result<PathBuf> {
     .into_iter()
     .flatten()
     {
+        let version = entries.iter().find(|(name, _)| name.eq_ignore_ascii_case("DisplayVersion"))
+            .and_then(|(_, value)| value.clone());
         for (name, value) in entries {
             if name.eq_ignore_ascii_case("DisplayIcon") && let Some(icon) = value {
-                paths.push(PathBuf::from(icon.trim_end_matches(",0").trim_matches('"')));
+                paths.push((PathBuf::from(icon.trim_end_matches(",0").trim_matches('"')), version.clone()));
             }
         }
     }
@@ -42,12 +53,12 @@ fn installation() -> anyhow::Result<PathBuf> {
         ("ProgramFiles", r"Antigravity\Antigravity.exe"),
     ] {
         if let Some(root) = std::env::var_os(var) {
-            paths.push(PathBuf::from(root).join(suffix));
+            paths.push((PathBuf::from(root).join(suffix), None));
         }
     }
     paths
         .into_iter()
-        .find(|p| {
+        .find(|(p, _)| {
             p.is_absolute()
                 && p.is_file()
                 && p.file_name()

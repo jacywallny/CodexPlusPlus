@@ -149,9 +149,15 @@ async fn live_models(
     http: &reqwest::Client,
     credentials: &GoogleCredentials,
 ) -> anyhow::Result<Vec<String>> {
+    live_models_at(http, credentials, ANTIGRAVITY.base).await
+}
+
+async fn live_models_at(
+    http: &reqwest::Client, credentials: &GoogleCredentials, base: &str,
+) -> anyhow::Result<Vec<String>> {
     let reply = ANTIGRAVITY.call(
         http,
-        ANTIGRAVITY.base,
+        base,
         "fetchAvailableModels",
         &credentials.access_token,
         &serde_json::json!({ "project": credentials.project_id }),
@@ -260,6 +266,29 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn agy_live_models_sends_current_client_header_and_keeps_gemini_four() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path}};
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1internal:fetchAvailableModels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models":{"gemini-4-neon-medium":{"displayName":"Gemini 4 Neon Medium"}}
+            }))).expect(1).mount(&server).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let credentials = GoogleCredentials {
+            project_id: "demo".into(), access_token: "synthetic".into(), ..Default::default()
+        };
+        let models = live_models_at(&client, &credentials, &server.uri()).await.unwrap();
+        assert_eq!(models, ["gemini-4-neon-medium"]);
+        let received = server.received_requests().await.unwrap();
+        let ua = received[0].headers.get("user-agent").unwrap().to_str().unwrap();
+        assert_eq!(ua, ANTIGRAVITY.user_agent(""));
+        let version = ua.strip_prefix("antigravity/hub/").unwrap().split_whitespace().next().unwrap();
+        use crate::codex_cli_version::CodexVersion;
+        assert!(CodexVersion::parse(version).unwrap() >= CodexVersion::parse("2.40.0").unwrap());
+        assert_eq!(received[0].body_json::<Value>().unwrap(), json!({"project":"demo"}));
+    }
+
     #[test]
     fn available_models_are_filtered_and_ranked() {
         let value = json!({
@@ -326,6 +355,24 @@ mod verification_tests {
     use crate::gateway::{apply, quota, store::GatewayStore};
     use crate::settings::RelayProfile;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn agy_verification_response_preserves_403_without_echoing_private_details() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"message": "Verify your account to continue.", "details": [
+                {"reason": "VALIDATION_REQUIRED", "metadata": {"validation_url": "https://example.invalid/private"}}
+            ]}
+        }))).expect(1).mount(&server).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = http.post(server.uri()).send().await.unwrap();
+        let error = crate::gateway::subscriptions::chat::upstream_failure(response, "Antigravity").await;
+        let err = error.downcast_ref::<crate::gateway::subscriptions::SubscriptionError>().unwrap();
+        assert_eq!(err.status, 403);
+        assert_eq!(error.to_string(), VERIFY_MESSAGE);
+        assert!(!err.message.contains("private"));
+    }
 
     #[test]
     fn agy_verify_403_is_not_a_generic_failure_and_stops_only_that_login() {

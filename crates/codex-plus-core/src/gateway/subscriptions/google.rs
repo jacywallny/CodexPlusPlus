@@ -87,10 +87,25 @@ pub static ANTIGRAVITY: GoogleApp = GoogleApp {
 
 /// 冒充的 Gemini CLI 版本。
 const GEMINI_CLI_VERSION: &str = "0.61.0";
-/// 冒充的 Antigravity 版本。
-// Keep in sync with the supported AGY desktop. The version also selects
-// the model catalog: 2.9.1 omits the Gemini 4 families on a paid Pro account.
+/// 目录兼容基线。2.9.1 请求未返回 Gemini 4。参考上游 PR #3707 的版本下限。
 const ANTIGRAVITY_VERSION: &str = "2.40.0";
+
+fn agy_catalog_version(installed: Option<&str>) -> String {
+    use crate::codex_cli_version::CodexVersion;
+    let baseline = CodexVersion::parse(ANTIGRAVITY_VERSION).expect("valid AGY baseline");
+    installed.and_then(CodexVersion::parse)
+        .filter(|version| version > &baseline)
+        .map(|version| version.whole())
+        .unwrap_or_else(|| ANTIGRAVITY_VERSION.to_owned())
+}
+
+fn antigravity_version() -> String {
+    #[cfg(windows)]
+    let detected = crate::gateway::agents::agy::desktop::installed_version();
+    #[cfg(not(windows))]
+    let detected: Option<String> = None;
+    agy_catalog_version(detected.as_deref())
+}
 
 /// 存在 gateway.json 里的凭据。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +183,7 @@ impl GoogleApp {
                     "aarch64" => "arm64",
                     other => other,
                 };
-                format!("antigravity/hub/{ANTIGRAVITY_VERSION} {os}/{arch}")
+                format!("antigravity/hub/{} {os}/{arch}", antigravity_version())
             }
         }
     }
@@ -567,15 +582,19 @@ impl GoogleApp {
         if tier.id.is_empty() || tier.id == "legacy-tier" {
             tier.id = "free-tier".to_string();
         }
+        // 在同一次请求中固定版本，避免安装程序恰好更新时头和正文不一致。
+        let agent = self.user_agent("");
+        let version = agent.strip_prefix("antigravity/hub/")
+            .and_then(|v| v.split_whitespace().next()).unwrap_or(ANTIGRAVITY_VERSION);
         let request = json!({
             "tier_id": tier.id,
             "metadata": {
                 "ide_type": "ANTIGRAVITY",
-                "ide_version": ANTIGRAVITY_VERSION,
+                "ide_version": version,
                 "ide_name": "antigravity",
             },
         });
-        let user_agent = format!("{} google-api-nodejs-client/10.3.0", self.user_agent(""));
+        let user_agent = format!("{agent} google-api-nodejs-client/10.3.0");
         let headers = [
             ("user-agent", user_agent.as_str()),
             ("x-goog-api-client", "gl-node/22.21.1"),
@@ -1091,7 +1110,15 @@ mod tests {
                 .user_agent("gemini-2.5-flash")
                 .contains("/gemini-2.5-flash (")
         );
-        assert!(ANTIGRAVITY.user_agent("").starts_with("antigravity/hub/2.40.0 "));
+        assert!(ANTIGRAVITY.user_agent("").starts_with(&format!("antigravity/hub/{} ", antigravity_version())));
+    }
+
+    #[test]
+    fn agy_catalog_never_downgrades_and_tracks_installed_versions() {
+        for value in [None, Some("2.9.1"), Some("2.39.9"), Some("2.40.0"), Some("3.1"), Some("invalid")] {
+            assert_eq!(agy_catalog_version(value), "2.40.0");
+        }
+        assert_eq!(agy_catalog_version(Some("2.100.1+win")), "2.100.1");
     }
 
     #[test]

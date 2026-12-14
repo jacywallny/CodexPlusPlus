@@ -869,6 +869,7 @@ function PoolRow({
           {!enabled ? (agentScope ? t("全局已关闭") : t("已关闭")) : verification ? t("需验证账号") : status.state === "idle" && entry.account && entry.plan ? entry.plan
             : status.state === "idle" && billing.probe?.rate ? <RelayBillingPoolLabel probe={billing.probe} />
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
+            : status.text === "{0} 个 Key" && entry.account === "sub:antigravity" ? t("已登录")
             : status.text === "{0} 个 Key" ? entry.keyCount <= 1 ? t("可用") : <KeyCount count={entry.keyCount} />
             : <MemberStatusLabel status={status} />}
           {enabled && billing.probe ? <RelayBillingPoolBadge failure={billing.failure} loading={billing.loading} onRefresh={billing.refresh} probe={billing.probe} /> : null}
