@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AgentRow } from "./GatewayAgents";
 import { AgyLaunch, AgyMix, selectAgyDirect } from "./AgyConnection";
-import { maskAccountName, pickerSections, type GatewayPoolEntry } from "./gateway-model";
+import { maskAccountName, type GatewayPoolEntry } from "./gateway-model";
+import { agyAccountChoice } from "./agy-mix";
 import { ProvidersView } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { makeRun, Switch, type Notify } from "./gateway-ui";
@@ -30,13 +31,8 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
   const agyDirect = agy && !connected;
   const agyAccounts = payload?.pool.filter((p) => p.account === "sub:antigravity") ?? [];
   const previousAgy = payload?.gateway.bindings.agy;
-  const accountChoice = (entry: GatewayPoolEntry) => {
-    const items = pickerSections(payload, "", () => "", previousAgy?.poolExclude, undefined, "provider:" + entry.id)[0]?.items ?? [];
-    const preferred = previousAgy?.defaultModelSelection?.upstreamModel ?? previousAgy?.model.split("/").pop();
-    return items.find((item) => item.defaultModelSelection?.upstreamModel === preferred) ?? items[0];
-  };
   const useAgyAccount = async (entry: GatewayPoolEntry) => {
-    const item = accountChoice(entry);
+    const item = agyAccountChoice(payload, entry);
     if (!item?.providerModel || !connected) return;
     const draft = { ...draftFromBinding(previousAgy), model: item.providerModel };
     await run("agy-account", "save_gateway_binding", { agent, binding: bindingFromDraft(draft, previousAgy, item) }, t("设置 AGY 网关默认账号"));
@@ -84,7 +80,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
           </CxRow> : <>
             <CxRow title={t("Antigravity 订阅账号")} detail={t("选择新会话的默认账号和模型。不会切换 AGY 自身的 Google 登录。")} />
             {agyAccounts.map((entry) => {
-              const choice = accountChoice(entry);
+              const choice = agyAccountChoice(payload, entry);
               const current = previousAgy?.defaultModelSelection?.providerId === entry.id && !previousAgy.defaultModelSelection.providerRemoved;
               return <CxRow key={entry.id} title={maskAccountName(entry.name)} detail={choice?.label ?? t("请先启用账号并将其加入 AGY 供应商池")}>
                 <button type="button" className="cx-secondary" disabled={busy !== null || current || !choice || !!entry.subscriptionBlockReason}

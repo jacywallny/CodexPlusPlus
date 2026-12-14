@@ -60,10 +60,23 @@ import {
   type GatewayAgentView,
   type GatewayPayload,
 } from "./gateway-model.ts";
-import { agyMixOptions, agyMixMembers } from "./agy-mix.ts";
+import { agyAccountChoice, agyMixOptions, agyMixMembers } from "./agy-mix.ts";
 
 const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+
+test("AGY 两个同名模型的订阅排在中转之后，点击哪个账号就固定哪个账号", () => {
+  const p = payload();
+  const a = { ...p.pool[1], id: "first", account: "sub:antigravity", models: ["same", "other"] };
+  const b = { ...a, id: "second" };
+  p.pool = [p.pool[0], a, b];
+  assert.equal(agyAccountChoice(p, a)?.providerModel, "first/same");
+  assert.equal(agyAccountChoice(p, b)?.providerModel, "second/same");
+  p.gateway.bindings.agy = { ...blankBinding(), model: "first/other", poolExclude: ["first"] };
+  assert.equal(agyAccountChoice(p, a), undefined);
+  assert.equal(agyAccountChoice(p, b)?.providerModel, "second/other");
+  assert.equal(agyAccountChoice(p, p.pool[0]), undefined);
+});
 
 test("AGY 混合组保留两个不同账号和中转的限定名称，拒绝失效成员", () => {
   const p = payload();

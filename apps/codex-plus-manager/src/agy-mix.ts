@@ -1,4 +1,15 @@
-import { agentPoolProviders, maskAccountName, type GatewayPayload, type GatewayPoolEntry, type GroupMember } from "./gateway-model.ts";
+import { agentPoolProviders, maskAccountName, pickerSections, type GatewayPayload, type GatewayPoolEntry, type GroupMember } from "./gateway-model.ts";
+
+/** 选择器返回所有分区，始终按账号 ID 查找，不依赖供应商排序。 */
+export function agyAccountChoice(payload: GatewayPayload | null, entry: GatewayPoolEntry) {
+  if (!payload || entry.account !== "sub:antigravity" || entry.subscriptionBlockReason) return undefined;
+  const binding = payload.gateway.bindings.agy;
+  const items = pickerSections(payload, "", () => "", binding?.poolExclude)
+    .find((section) => section.key === "provider:" + entry.id)?.items
+    .filter((item) => item.defaultModelSelection?.providerId === entry.id);
+  const preferred = binding?.defaultModelSelection?.upstreamModel ?? binding?.model.split("/").pop();
+  return items?.find((item) => item.defaultModelSelection?.upstreamModel === preferred) ?? items?.[0];
+}
 
 /** 绑定到具体供应商，不能把不同账号的同名模型合并成自动组。 */
 export function agyMixOptions(payload: GatewayPayload) {
