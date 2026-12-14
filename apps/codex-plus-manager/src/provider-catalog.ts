@@ -1,9 +1,25 @@
+import { PRESETS } from "./presets.ts";
 import { gatewayPresets, presetAdded, providerDraftFromPreset, type GatewayPayload, type GatewayPreset, type ProviderDraft } from "./gateway-model.ts";
 
 /** 共用模板目录。协议只决定如何调用上游，AGY 网关可以转换其他协议。 */
 export type ProviderCatalogPool = "codex" | "agy" | undefined;
 export function catalogPresets(pool: ProviderCatalogPool, now = new Date()) {
-  return gatewayPresets(now).filter((preset) => pool !== "codex" || preset.protocol !== "geminiNative");
+  const gateway = gatewayPresets(now);
+  if (pool !== "agy") return gateway.filter((preset) => pool !== "codex" || preset.protocol !== "geminiNative");
+  // Codex 直连和网关的目录不同。合并两个入口的可见模板，不带入推广排序和推广链接。
+  const visible = gateway.filter((preset) => preset.section !== "sponsor");
+  const present = new Set(visible.map((preset) => preset.key));
+  for (const preset of PRESETS) {
+    if (present.has(preset.id)) continue;
+    present.add(preset.id);
+    visible.push({
+      key: preset.id, name: preset.name, baseUrl: preset.baseUrl,
+      protocol: preset.protocol, model: preset.model,
+      modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
+      section: preset.category === "official" || preset.category === "cn_official" ? "vendor" : "relay",
+    });
+  }
+  return visible;
 }
 
 export function catalogSource(pool: ProviderCatalogPool, preset: GatewayPreset | null) {

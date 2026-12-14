@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { PRESETS } from "./presets.ts";
 import * as catalogModel from "./provider-catalog.ts";
 import * as model from "./gateway-model.ts";
 import { providerForAgent } from "./gateway-scope.ts";
@@ -83,4 +84,25 @@ test("AGY 目录包含 Codex 可见的全部按钮，标记不跨池，搜索可
   assert.deepEqual([...catalog("agy", "可直连").keys()], ["nanlab-agy"]);
   const gateway = catalog("agy", "需网关");
   assert.ok(!gateway.has("nanlab-agy") && gateway.has("ollama") && gateway.has("login:chatgpt"));
+});
+
+test("AGY 的实际按钮覆盖 Codex 直连页模板，不受赞助到期时间影响", () => {
+  const buttons = catalog("agy");
+  for (const now of [new Date(2026, 11, 14), new Date(2031, 0, 1)]) {
+    const agy = catalogModel.catalogPresets("agy", now);
+    assert.equal(new Set(agy.map((p) => p.key)).size, agy.length);
+    for (const p of PRESETS) {
+      assert.ok(buttons.has(p.id), p.id);
+      const item = agy.find((v) => v.key === p.id)!;
+      assert.notEqual(item.section, "sponsor");
+      assert.equal(item.protocol, p.protocol);
+      assert.equal(item.model, p.model);
+      assert.equal(item.baseUrl, p.baseUrl);
+      assert.equal(buttons.get(p.id)!.props.onClick(), p.protocol);
+    }
+    for (const id of ["jojocode-max", "runapi", "apikeyfun", "cccccc-api", "tokenmy"]) {
+      assert.equal(agy.find((v) => v.key === id)?.section, "relay");
+      assert.equal(agy.find((v) => v.key === id)?.apiKeyUrl, undefined);
+    }
+  }
 });
