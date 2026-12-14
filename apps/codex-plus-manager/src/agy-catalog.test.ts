@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import ts from "typescript";
+import * as model from "./gateway-model.ts";
+import { providerForAgent } from "./gateway-scope.ts";
+
+test("AGY 沿用 Codex 每一个模板的协议、地址和模型，独立保存", () => {
+  const codex = model.catalogPresets("codex");
+  const agy = model.catalogPresets("agy");
+  for (const preset of codex) {
+    const match = agy.find((item) => item.key === preset.key);
+    assert.ok(match);
+    const input = model.providerInput(model.catalogDraft("agy", match));
+    assert.equal(input.protocol, preset.protocol);
+    assert.equal(input.baseUrl, preset.baseUrl);
+    assert.equal(input.model, preset.model);
+    assert.equal(model.catalogSource("agy", match), "agy:preset:" + preset.key);
+    assert.equal(model.catalogSource("codex", preset), "preset:" + preset.key);
+  }
+  const nanlab = agy.find((p) => p.key === "nanlab-agy");
+  assert.ok(nanlab);
+  assert.equal(model.catalogSource("agy", nanlab), "preset:nanlab-agy");
+  assert.ok(model.providerInput(model.catalogDraft("agy", nanlab)).agyEfforts);
+  assert.equal(model.catalogSource("agy", null), "agy:custom");
+  assert.equal(model.catalogDraft("agy", null).protocol, "geminiNative");
+  assert.equal(model.catalogDraft("codex", null).protocol, "chatCompletions");
+});
+
+// 渲染实际目录，防止仅共用了模型数据，界面仍过滤了非 Gemini 或订阅。
+const source = ts.transpileModule(readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8")
+  + "\nexport { ProviderCatalog };", {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+type Node = { type: string; props: Record<string, any>; key?: string };
+function catalog(pool: string, query = "") {
+  const jsx = (type: string, props: Node["props"], key?: string) => ({ type, props, key });
+  const passthrough = (x: unknown) => x;
+  const modules: Record<string, unknown> = {
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "react-dom": { createPortal: passthrough },
+    react: { useMemo: (f: () => unknown) => f(), useState: (v: unknown) => [v === "" ? query : v, () => {}] },
+    "./i18n": { t: passthrough },
+    "./gateway-model": model,
+    "./gateway-scope": { providerForAgent },
+    "./use-escape-layer": { useEscapeLayer: () => {} },
+  };
+  const exports: Record<string, any> = {};
+  vm.runInNewContext(source, { exports, require: (key: string) => modules[key] ?? {}, document: { body: {} } });
+  const root = exports.ProviderCatalog({
+    pool, busy: null, onPreset: (p: model.GatewayPreset) => p.protocol, onLogin: passthrough,
+    payload: {
+      pool: [{ source: "preset:openai", poolOwner: "codex", baseUrl: "" }],
+      subscriptions: [{ id: "antigravity", name: "Antigravity" }, { id: "other", name: "Other" }],
+    },
+  });
+  const buttons = new Map<string, Node>();
+  function visit(node: Node | Node[] | undefined): void {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!node?.props) return;
+    if (node.key && node.props.className === "gw-catalog-item") buttons.set(node.key, node);
+    visit(node.props.children);
+  }
+  visit(root);
+  return buttons;
+}
+
+test("AGY 目录包含 Codex 可见的全部按钮，标记不跨池，搜索可区分直连和网关", () => {
+  const codex = catalog("codex");
+  const agy = catalog("agy");
+  for (const key of codex.keys()) assert.ok(agy.has(key), key);
+  for (const key of ["openai", "anthropic", "ollama", "lm-studio", "custom", "login:copilot", "login:sub:other"]) {
+    assert.ok(codex.has(key), key);
+  }
+  assert.ok(codex.get("openai")!.props.children[2]);
+  assert.ok(!agy.get("openai")!.props.children[2]);
+  assert.equal(agy.get("login:sub:antigravity")!.props.onClick(), "sub:antigravity");
+  assert.equal(agy.get("anthropic")!.props.onClick(), "anthropicMessages");
+  assert.equal(agy.get("openai")!.props.onClick(), "responses");
+  assert.deepEqual([...catalog("agy", "可直连").keys()], ["nanlab-agy"]);
+  const gateway = catalog("agy", "需网关");
+  assert.ok(!gateway.has("nanlab-agy") && gateway.has("ollama") && gateway.has("login:chatgpt"));
+});

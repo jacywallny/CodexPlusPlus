@@ -6,6 +6,10 @@ use std::borrow::Cow;
 
 impl GatewayProvider {
     pub fn pool_owner(&self) -> Option<&'static str> {
+        // 仅 AGY 目录中新建的独立登录使用此来源，同一服务在其他池的旧登录保持不变。
+        if self.source.starts_with("agy:login:") {
+            return Some("agy");
+        }
         match super::accounts::relay_account_kind(&self.relay).as_deref() {
             Some("sub:antigravity") => return Some("agy"),
             Some("chatgpt-api") => return Some("codex"),
@@ -32,6 +36,9 @@ impl GatewayProvider {
     }
 
     pub fn available_to(&self, agent: &str) -> bool {
+        if self.source.starts_with("agy:") {
+            return agent == "agy";
+        }
         match agent {
             "agy" => self.pool_owner() == Some("agy"),
             "codex" => self.pool_owner() != Some("agy"),
@@ -45,6 +52,67 @@ impl GatewayProvider {
             Some(owner) => owner == agent,
             None => agent != "agy",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{apply::add_provider, store::GatewayStore};
+    use crate::settings::RelayProfile;
+
+    #[test]
+    fn agy_catalog_keeps_each_protocol_in_its_own_pool() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        for (source, protocol) in [
+            ("preset:openai", RelayProtocol::Responses),
+            ("agy:preset:openai", RelayProtocol::Responses),
+            ("agy:preset:anthropic", RelayProtocol::AnthropicMessages),
+            ("agy:custom", RelayProtocol::ChatCompletions),
+            ("preset:nanlab-agy", RelayProtocol::GeminiNative),
+        ] {
+            let relay = RelayProfile {
+                name: "shared".into(),
+                protocol,
+                ..Default::default()
+            };
+            add_provider(&store, relay, source, None).unwrap();
+        }
+        let settings = store.load().unwrap();
+        assert_eq!(settings.providers.len(), 5);
+        assert_ne!(settings.providers[0].relay.id, settings.providers[1].relay.id);
+        for (index, provider) in settings.providers.iter().enumerate() {
+            let agy = index != 0;
+            assert_eq!(provider.available_to("agy"), agy);
+            assert_eq!(provider.gateway_access("codex"), !agy);
+            assert!(!provider.gateway_access("claude"));
+        }
+        let scoped = settings.scoped_to(&ToolId::parse("agy"));
+        assert_eq!(scoped.providers.iter().filter(|p| p.enabled).count(), 4);
+        assert!(settings.providers.iter().all(|p| p.enabled));
+    }
+
+    #[test]
+    fn agy_catalog_login_is_separate_from_existing_codex_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let relay = RelayProfile {
+            name: "private-identity".into(),
+            auth_contents: r#"{"codex_plus_account":"chatgpt-api"}"#.into(),
+            ..Default::default()
+        };
+        add_provider(&store, relay.clone(), "login:chatgpt-api", None).unwrap();
+        let (settings, id) = add_provider(
+            &store, relay, "agy:login:chatgpt-api", Some(&["codex".into()]),
+        ).unwrap();
+        assert!(!id.contains("private"));
+        assert!(settings.bindings["codex"].pool_exclude.contains(&id));
+        let old = &settings.providers[0];
+        let new = &settings.providers[1];
+        assert!(old.gateway_access("codex") && !old.gateway_access("agy"));
+        assert!(new.gateway_access("agy") && !new.gateway_access("codex"));
+        assert!(!new.available_to("claude"));
     }
 }
 

@@ -3433,6 +3433,7 @@ mod login_tests {
 #[tauri::command]
 pub async fn login_gateway_chatgpt(
     skip_agents: Option<Vec<String>>,
+    agy_pool: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -3447,7 +3448,8 @@ pub async fn login_gateway_chatgpt(
                 .providers
                 .iter_mut()
                 .find(|provider| {
-                    provider.source != "native:external"
+                    (provider.pool_owner() == Some("agy")) == agy_pool.unwrap_or(false)
+                    && provider.source != "native:external"
                     && !codex_plus_core::official_login::is_native_owned_login(&provider.relay)
                     && accounts::same_chatgpt_login(
                         &provider.relay.auth_contents,
@@ -3469,7 +3471,8 @@ pub async fn login_gateway_chatgpt(
             .unwrap_or_default();
         relay = accounts::chatgpt_relay(&account, &models);
         let name = relay.name.clone();
-        apply::add_provider(&store, relay, "login:chatgpt", skip_agents.as_deref())?;
+        let source = if agy_pool.unwrap_or(false) { "agy:login:chatgpt" } else { "login:chatgpt" };
+        apply::add_provider(&store, relay, source, skip_agents.as_deref())?;
         Ok(if models.is_empty() {
             format!("已添加「{name}」。没读到模型列表，请在供应商里编辑补上。")
         } else {
@@ -3486,7 +3489,9 @@ fn add_account_provider(
     kind: &str,
     identity_field: &str,
     skip_agents: Option<&[String]>,
+    agy_pool: Option<bool>,
 ) -> anyhow::Result<String> {
+    let agy = kind == "sub:antigravity" || agy_pool.unwrap_or(false);
     use codex_plus_core::gateway::accounts::ACCOUNT_KIND_FIELD;
     let identity = |contents: &str| {
         serde_json::from_str::<serde_json::Value>(contents)
@@ -3510,7 +3515,8 @@ fn add_account_provider(
                 .providers
                 .iter_mut()
                 .find(|provider| {
-                    identity(&provider.relay.auth_contents).as_deref() == Some(id.as_str())
+                    (provider.pool_owner() == Some("agy")) == agy
+                        && identity(&provider.relay.auth_contents).as_deref() == Some(id.as_str())
                 })
                 .map(|provider| {
                     provider.relay.auth_contents = relay.auth_contents.clone();
@@ -3530,7 +3536,8 @@ fn add_account_provider(
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
-    apply::add_provider(&store, relay, &format!("login:{kind}"), skip_agents)?;
+    let prefix = if agy && kind != "sub:antigravity" { "agy:" } else { "" };
+    apply::add_provider(&store, relay, &format!("{prefix}login:{kind}"), skip_agents)?;
     Ok(format!("已添加「{name}」，{count} 个模型。"))
 }
 
@@ -3553,11 +3560,12 @@ pub async fn start_gateway_copilot_login()
 pub async fn finish_gateway_copilot_login(
     code: codex_plus_core::gateway::accounts::DeviceCode,
     skip_agents: Option<Vec<String>>,
+    agy_pool: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     let outcome = cancellable_login(async move {
         let relay = codex_plus_core::gateway::accounts::copilot_finish(&code).await?;
-        add_account_provider(relay, "copilot", "login", skip_agents.as_deref())
+        add_account_provider(relay, "copilot", "login", skip_agents.as_deref(), agy_pool)
     })
     .await;
     login_response(outcome, &before).await
@@ -3567,6 +3575,7 @@ pub async fn finish_gateway_copilot_login(
 #[tauri::command]
 pub async fn login_gateway_grok(
     skip_agents: Option<Vec<String>>,
+    agy_pool: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -3580,6 +3589,7 @@ pub async fn login_gateway_grok(
             "grok",
             "email",
             skip_agents.as_deref(),
+            agy_pool,
         )
     })
     .await;
@@ -3591,6 +3601,7 @@ pub async fn login_gateway_grok(
 #[tauri::command]
 pub async fn login_gateway_chatgpt_api(
     skip_agents: Option<Vec<String>>,
+    agy_pool: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -3609,6 +3620,7 @@ pub async fn login_gateway_chatgpt_api(
             "chatgpt-api",
             "subject",
             skip_agents.as_deref(),
+            agy_pool,
         )
     })
     .await;
@@ -3670,6 +3682,7 @@ pub async fn finish_gateway_subscription_login(
     kind: String,
     start: codex_plus_core::gateway::subscriptions::LoginStart,
     skip_agents: Option<Vec<String>>,
+    agy_pool: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::subscriptions;
@@ -3687,6 +3700,7 @@ pub async fn finish_gateway_subscription_login(
             &format!("{}{}", subscriptions::KIND_PREFIX, item.id()),
             "account",
             skip_agents.as_deref(),
+            agy_pool,
         )
     })
     .await;

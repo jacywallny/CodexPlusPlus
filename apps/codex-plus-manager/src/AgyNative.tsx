@@ -73,8 +73,9 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
         working.current = false;
         waiting.current = false;
         setPending("");
-        if (action !== "refresh") setBusy(null);
       }
+      // 切换页面后仍需等这次操作真正结束，再解除外层互斥。
+      if (action !== "refresh") setBusy(null);
     }
   }
 

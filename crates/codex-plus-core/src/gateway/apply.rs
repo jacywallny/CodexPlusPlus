@@ -3823,7 +3823,7 @@ fn add_provider_with(
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     store.update(|gateway| {
         // 登录得到的账号名里带邮箱，短名用来源（如 `login:chatgpt` → `chatgpt`）更干净。
-        let slug_base = source
+        let slug_base = source.strip_prefix("agy:").unwrap_or(source)
             .strip_prefix("login:")
             .unwrap_or(&relay.name)
             .to_string();

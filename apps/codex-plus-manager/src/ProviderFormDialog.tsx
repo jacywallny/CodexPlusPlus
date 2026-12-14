@@ -15,7 +15,7 @@ import {
   maskAccountName,
   presetHost,
   providerDraftFromEntry,
-  providerDraftFromPreset,
+  catalogDraft,
   proxyAddressError,
   validateProviderDraft,
   type GatewayPoolEntry,
@@ -83,9 +83,7 @@ export function ProviderFormDialog({
   const preset = form.mode === "preset" ? form.preset : null;
   const [draft, setDraft] = useState<ProviderDraft>(() => {
     if (form.mode === "edit") return providerDraftFromEntry(form.entry);
-    const initial = providerDraftFromPreset(preset);
-    if (pool === "agy") initial.protocol = "geminiNative";
-    return initial;
+    return catalogDraft(pool, preset);
   });
   // 价格在供应商池的详情里按模型编辑；新添加时按公开价格表给每个模型悄悄填上（查不到的不填）。
   const autoPrice = useRef(!editing && !hasPrice(draft));
@@ -185,6 +183,10 @@ export function ProviderFormDialog({
         <div className="pf-body">
           <section className="pf-section">
             <h4>{t("连接")}</h4>
+            {pool === "agy" && !subscriptionEditing && <small className="pf-hint">
+              {draft.protocol === "geminiNative" && !draft.proxy?.trim() && !headerCount
+                ? t("Gemini 原生协议可使用直连。") : t("此配置需要 AGY 网关，保存后不会自动切换连接方式。")}
+            </small>}
             <div className="pf-grid">
               <label className="pf-field">
                 <span>{t("名称")}</span>
@@ -193,7 +195,7 @@ export function ProviderFormDialog({
               {!subscriptionEditing ? <div className="pf-field">
                 <span>{t("协议")}</span>
                 <div className="pf-seg" role="radiogroup" aria-label={t("协议")}>
-                  {PROTOCOLS.filter((item) => !pool || (pool === "agy") === (item.id === "geminiNative")).map((item) => (
+                  {PROTOCOLS.filter((item) => pool !== "codex" || item.id !== "geminiNative").map((item) => (
                     <button aria-checked={draft.protocol === item.id} data-active={draft.protocol === item.id} key={item.id} onClick={() => update({ protocol: item.id })} role="radio" type="button">
                       {item.label}
                     </button>

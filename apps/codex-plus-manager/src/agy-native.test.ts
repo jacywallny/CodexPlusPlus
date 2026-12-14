@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import ts from "typescript";
+import vm from "node:vm";
 
 const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
 const ui = read("./AgyNative.tsx");
@@ -20,4 +22,106 @@ test("AGY 切号确认草稿并核对目标身份和新会话", () => {
   assert.match(ui, /next.active !== id/);
   assert.match(ui, /next.session === snapshot\?\.session/);
   assert.match(ui, /隔离模式已禁用真实账号操作/);
+});
+
+const compiled = ts.transpileModule(ui, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const flush = () => new Promise<void>((done) => setImmediate(done));
+const account = (id: string) => ({ id, label: "demo-" + id, available: true, saved: true });
+const status = (active: string, session: string, state = "ready") => ({
+  state, active, session, accounts: [account("a"), account("b")], models: ["model-" + active],
+});
+
+function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
+  const hooks: any[] = [];
+  let cursor = 0;
+  let cleanup: (() => void) | undefined;
+  const busy: Array<string | null> = [];
+  const jsx = (type: string, props: any) => ({ type, props });
+  const modules: Record<string, unknown> = {
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    react: {
+      useState(initial: unknown) {
+        const i = cursor++;
+        if (!(i in hooks)) hooks[i] = initial;
+        return [hooks[i], (value: unknown) => { hooks[i] = value; }];
+      },
+      useRef(initial: unknown) { return hooks[cursor++] ??= { current: initial }; },
+      useEffect(effect: () => () => void) { cleanup ??= effect(); },
+    },
+    "@tauri-apps/api/core": { invoke },
+    "./i18n": { t: (value: string) => value },
+    "./cx-layout": { CxRow: "row" },
+    "./app-dialog": { appConfirm: async () => confirm },
+  };
+  const exports: Record<string, any> = {};
+  vm.runInNewContext(compiled, { exports, require: (name: string) => modules[name] });
+  function render() {
+    cursor = 0;
+    const tree = exports.AgyNative({ busy: !!busy.at(-1), setBusy: (value: string | null) => busy.push(value) });
+    const buttons = new Map<string, any>();
+    function visit(child: any): void {
+      if (Array.isArray(child)) return child.forEach(visit);
+      if (!child?.props) return;
+      if (child.type === "button") buttons.set(child.props.children, child.props);
+      visit(child.props.children);
+    }
+    visit(tree);
+    return { buttons, text: JSON.stringify(tree) };
+  }
+  render();
+  return { render, busy, unmount: () => cleanup?.() };
+}
+
+test("原生切号只接受新会话的目标身份，核验后才替换模型", async () => {
+  for (const [active, session] of [["b", "new"], ["b", "old"], ["a", "new"]]) {
+    const calls: string[] = [];
+    const ui = mount(async (cmd, args) => {
+      calls.push([cmd, args.session, args.target].join("/"));
+      return args.target ? status(active, session) : status("a", "old");
+    });
+    await flush();
+    assert.match(ui.render().text, /model-a/);
+    ui.render().buttons.get("切换并重启").onClick();
+    await flush();
+    assert.deepEqual(calls, ["agy_native_accounts//", "agy_native_accounts/old/b"]);
+    assert.deepEqual(ui.busy, ["agy-native", null]);
+    const next = ui.render().text;
+    assert.doesNotMatch(next, /model-a/);
+    if (active === "b" && session === "new") assert.match(next, /model-b/);
+    else {
+      assert.match(next, /未核实目标账号/);
+      assert.doesNotMatch(next, /model-b/);
+    }
+  }
+});
+
+test("忙碌和隔离不可切号，取消确认不发命令，离开页面取消尚未完成的授权", async () => {
+  for (const state of ["busy", "isolated", "ready"]) {
+    let count = 0;
+    const ui = mount(async () => { count++; return status("a", "old", state); }, false);
+    await flush();
+    const buttons = ui.render().buttons;
+    if (state === "ready") buttons.get("切换并重启").onClick();
+    else assert.ok(buttons.get("切换并重启").disabled);
+    if (state === "isolated") assert.ok(buttons.get("添加 Google 账号").disabled);
+    await flush();
+    assert.equal(count, 1);
+  }
+  let cancel!: (e: Error) => void;
+  const actions: string[] = [];
+  const ui = mount(async (cmd, args) => {
+    if (cmd === "agy_native_accounts") return status("a", "old");
+    actions.push(args.action);
+    if (args.action === "login") return new Promise((_, reject) => { cancel = reject; });
+    if (args.action === "cancel") cancel(new Error("cancel"));
+  });
+  await flush();
+  ui.render().buttons.get("添加 Google 账号").onClick();
+  await flush();
+  ui.unmount();
+  await flush();
+  assert.deepEqual(actions, ["login", "cancel"]);
+  assert.deepEqual(ui.busy, ["agy-native", null]);
 });

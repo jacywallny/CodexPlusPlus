@@ -1560,6 +1560,14 @@ span.gw-popover-check {
   white-space: nowrap;
 }
 
+.gw-catalog-copy > small {
+  display: block;
+  margin-top: 2px;
+  color: var(--gw-mute);
+  font-size: 11px;
+  line-height: 1.2;
+}
+
 .gw-catalog-logo {
   width: 22px;
   height: 22px;

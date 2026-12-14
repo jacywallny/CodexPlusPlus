@@ -23,7 +23,8 @@ import {
   connectedAgents,
   failureLabel,
   formatRemaining,
-  gatewayPresets,
+  catalogPresets,
+  catalogSource,
   groupModeLabel,
   groupStickyLabel,
   importCandidates,
@@ -187,7 +188,7 @@ export function ProvidersView({
       key={entry.id}
       onEdit={() => setForm({ mode: "edit", entry })}
       loggingIn={Boolean(entry.account) && loginPending === entry.account}
-      onRelogin={() => void login(entry.account as AccountKind)}
+      onRelogin={() => void login(entry.account as AccountKind, undefined, entry.poolOwner === "agy")}
       onToggleExpand={() => setExpanded(expanded === entry.id ? null : entry.id)}
       payload={payload}
       run={run}
@@ -273,7 +274,7 @@ export function ProvidersView({
         {agentScope === "agy" && subscriptionOf(payload, "sub:antigravity") ? (
           <button className="cx-secondary" disabled={busy !== null || loginPending !== null} type="button"
             title={t("账号仅供网关使用，不会更改 AGY 桌面登录")}
-            onClick={() => void login("sub:antigravity", payload?.agents.filter((a) => a.agent !== "agy").map((a) => a.agent as GatewayAgentId))}>
+            onClick={() => void login("sub:antigravity", payload?.agents.filter((a) => a.agent !== "agy").map((a) => a.agent as GatewayAgentId), true)}>
             {t("添加 AGY 订阅账号")}
           </button>
         ) : agentScope !== "agy" && pool.length ? (
@@ -345,6 +346,7 @@ export function ProvidersView({
           busy={busy}
           credentialSettings={<ProviderAccessEditor busy={busy} entry={editingEntry ?? form.entry} run={run} />}
           form={form}
+          pool={form.entry.poolOwner === "agy" ? "agy" : undefined}
           onCancel={closeForm}
           onEditWindows={(models) => setFormWindows(models)}
           onSubmit={(draft) => void saveEdit(draft)}
@@ -409,7 +411,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
   const [pending, setPending] = useState<AccountKind | null>(null);
   const [deviceCode, setDeviceCode] = useState<DeviceCode | null>(null);
   // 私有接口订阅：先选登录方式（或粘贴凭据），确认后才开始。
-  const [choosing, setChoosing] = useState<{ item: SubscriptionView; skip?: GatewayAgentId[] } | null>(null);
+  const [choosing, setChoosing] = useState<{ item: SubscriptionView; skip?: GatewayAgentId[]; agyPool: boolean } | null>(null);
   // 当前这次登录的序号：取消或开始新的登录后，旧登录的收尾不再改界面。
   const attempt = useRef(0);
   // 私有接口订阅的 `login()` 要等选登录方式 → 登录这一整段结束才返回：调用方（添加供应商）
@@ -429,7 +431,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
     void invoke("cancel_gateway_login").catch(() => undefined);
   };
   /** 私有接口订阅的登录：开始 → （验证码弹窗 / 浏览器）→ 等完成后加进池里。 */
-  const loginSubscription = async (item: SubscriptionView, method: SubscriptionLoginMethod, input: string, skip?: GatewayAgentId[]) => {
+  const loginSubscription = async (item: SubscriptionView, method: SubscriptionLoginMethod, input: string, skip?: GatewayAgentId[], agyPool = false) => {
     const kind: AccountKind = `sub:${item.id}`;
     const id = ++attempt.current;
     const current = () => attempt.current === id;
@@ -463,7 +465,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
       } else if (start.openUrl) {
         void notify(title, start.message || t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
       }
-      await run(`login:${kind}`, "finish_gateway_subscription_login", { kind: item.id, start, skipAgents: skip }, title, false, { background: true });
+      await run(`login:${kind}`, "finish_gateway_subscription_login", { kind: item.id, start, skipAgents: skip, agyPool }, title, false, { background: true });
     } finally {
       if (current()) {
         setPending(null);
@@ -474,7 +476,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
   };
   /** 登录订阅账号：ChatGPT / ChatGPT API / SuperGrok 走浏览器登录；Copilot 先显示验证码，再等你在 GitHub 上授权。
    * `skip` 是新添加时取消勾选的 Agent；重新登录已有账号时不传。 */
-  const login = async (kind: AccountKind, skip?: GatewayAgentId[]) => {
+  const login = async (kind: AccountKind, skip?: GatewayAgentId[], agyPool = false) => {
     const subscription = subscriptionOf(payload, kind);
     if (kind.startsWith("sub:")) {
       if (!subscription) {
@@ -484,7 +486,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
       settleChooser();
       return new Promise<void>((resolve) => {
         chooserDone.current = resolve;
-        setChoosing({ item: subscription, skip });
+        setChoosing({ item: subscription, skip, agyPool });
       });
     }
     const id = ++attempt.current;
@@ -509,11 +511,11 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
         // 拿验证码期间已经取消了。
         if (!current()) return;
         setDeviceCode(code);
-        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip }, title, false, { background: true });
+        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip, agyPool }, title, false, { background: true });
         return;
       }
       void notify(title, t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
-      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip ? { skipAgents: skip } : undefined, title, false, { background: true });
+      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], { skipAgents: skip, agyPool }, title, false, { background: true });
     } finally {
       if (current()) {
         setPending(null);
@@ -529,7 +531,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
         setChoosing(null);
         settleChooser();
       }}
-      onStart={(method, input) => void loginSubscription(choosing.item, method, input, choosing.skip)}
+      onStart={(method, input) => void loginSubscription(choosing.item, method, input, choosing.skip, choosing.agyPool)}
     />
   ) : deviceCode ? (
     <DeviceCodeDialog code={deviceCode} notify={notify} onCancel={cancel} />
@@ -631,7 +633,7 @@ export function ProviderAdder({
   const submit = async (draft: ProviderDraft) => {
     if (!form || form.mode === "edit") return;
     const input = providerInput(draft);
-    if (await run("add:create", "create_gateway_provider", { input, source: form.mode === "preset" ? `preset:${form.preset.key}` : "custom", skipAgents }, t("添加供应商"))) onClose();
+    if (await run("add:create", "create_gateway_provider", { input, source: catalogSource(pool, form.mode === "preset" ? form.preset : null), skipAgents }, t("添加供应商"))) onClose();
   };
   return (
     <>
@@ -646,7 +648,7 @@ export function ProviderAdder({
           onLogin={(kind) => {
             setCatalogOpen(false);
             setLoggingIn(true);
-            void login(kind, skipAgents).finally(onClose);
+            void login(kind, skipAgents, pool === "agy").finally(onClose);
           }}
           onPreset={(preset) => { setCatalogOpen(false); setForm({ mode: "preset", preset }); }}
           payload={payload}
@@ -1238,7 +1240,7 @@ function AgentPicks({ payload, picked, onChange }: { payload: GatewayPayload | n
   );
 }
 
-type CatalogItem = { key: string; name: string; added?: boolean; icon?: ReactNode; onClick: () => void };
+type CatalogItem = { key: string; name: string; route?: string; added?: boolean; icon?: ReactNode; onClick: () => void };
 
 /** 编辑时给哪些 Agent 用（#3030）：每个已接入 Agent 一个开关，改的是各自的「挑选」排除列表。 */
 function EditAgentPicks({ payload, busy, run, entry }: { payload: GatewayPayload | null; busy: string | null; run: Run; entry: GatewayPoolEntry }) {
@@ -1305,14 +1307,17 @@ function ProviderCatalog({
 }) {
   const [query, setQuery] = useState("");
   const [importing, setImporting] = useState(false);
-  const presets = useMemo(() => gatewayPresets(), []);
+  const presets = useMemo(() => catalogPresets(pool), [pool]);
+  const visible = useMemo(() => pool && payload
+    ? { ...payload, pool: payload.pool.filter((p) => providerForAgent(p, pool)) }
+    : payload, [pool, payload]);
+  const route = (direct = false) => pool === "agy" ? (direct ? t("可直连") : t("需网关")) : undefined;
   const needle = query.trim().toLowerCase();
   const hit = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle));
   const presetItems = (section: PresetSection): CatalogItem[] => presets
-    .filter((preset) => !pool || (pool === "agy") === (preset.protocol === "geminiNative"))
-    .filter((preset) => preset.section === section && hit(preset.name, preset.baseUrl))
-    .map((preset) => ({ key: preset.key, name: preset.name, added: presetAdded(payload, preset), onClick: () => onPreset(preset) }));
-  const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
+    .filter((preset) => preset.section === section && hit(preset.name, preset.baseUrl, protocolLabel(preset.protocol), route(preset.protocol === "geminiNative") ?? ""))
+    .map((preset) => ({ key: preset.key, name: preset.name, route: route(preset.protocol === "geminiNative"), added: presetAdded(visible, preset), onClick: () => onPreset(preset) }));
+  const loggedIn = (kind: AccountKind) => Boolean(visible?.pool.some((entry) => entry.account === kind));
   const subscriptions: CatalogItem[] = (
     [
       { kind: "chatgpt", name: "ChatGPT", icon: "openai" },
@@ -1322,11 +1327,12 @@ function ProviderCatalog({
       ...(payload?.subscriptions ?? []).map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name, icon: item.id })),
     ] as Array<{ kind: AccountKind; name: string; icon: string }>
   )
-    .filter((item) => !pool || (pool === "agy") === (item.kind === "sub:antigravity"))
-    .filter((item) => hit(item.name, t("订阅")))
+    .filter((item) => pool !== "codex" || item.kind !== "sub:antigravity")
+    .filter((item) => hit(item.name, t("订阅"), route() ?? ""))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
+      route: route(),
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
@@ -1335,7 +1341,7 @@ function ProviderCatalog({
     ...(hit(t("自定义")) ? [{ key: "custom", name: t("自定义"), icon: <span className="gw-avatar gw-avatar-plus" data-size="sm"><Plus className="h-3.5 w-3.5" /></span>, onClick: onCustom }] : []),
   ];
   const sections: Array<{ key: string; title: string; hint: string; items: CatalogItem[] }> = [
-    { key: "subscription", title: t("订阅"), hint: t("登录即可，无需密钥；与 Codex 自己的登录互不影响"), items: subscriptions },
+    { key: "subscription", title: t("订阅"), hint: pool === "agy" ? t("这里添加网关订阅。直连切号请使用「原生账号」。") : t("登录即可，无需密钥；与 Codex 自己的登录互不影响"), items: subscriptions },
     { key: "vendor", title: t("供应商"), hint: t("模型厂商的 API"), items: presetItems("vendor") },
     { key: "relay", title: t("中转"), hint: t("一个密钥用多家模型"), items: presetItems("relay") },
     { key: "local", title: t("本机"), hint: t("本机运行的模型服务，或任意兼容地址"), items: local },
@@ -1364,7 +1370,7 @@ function ProviderCatalog({
                 {section.items.map((item) => (
                   <button className="gw-catalog-item" disabled={busy !== null} key={item.key} onClick={item.onClick} type="button">
                     {item.icon ?? <Avatar name={item.name} size="sm" />}
-                    <span>{item.name}</span>
+                    <span className="gw-catalog-copy">{item.name}{item.route && <small>{item.route}</small>}</span>
                     {item.added ? <i className="gw-dot" data-tone="added" title={t("已在供应商池里")} /> : null}
                   </button>
                 ))}
