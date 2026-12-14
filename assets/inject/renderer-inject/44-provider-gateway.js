@@ -171,7 +171,7 @@
       message: `仅从 Codex 聚合池移除「${entry.name}」？其他 Agent、共享密钥和官方登录保持不变。`,
       options: [{ value: "delete", label: "从 Codex 移除" }],
     });
-    if (answer !== "delete") return;
+    if (answer?.value !== "delete") return;
     await codexPlusGatewayMutate("set_gateway_pool_member", { agents: ["codex"], id: entry.id, used: false }, { busy: "delete", success: `已从 Codex 聚合池移除「${entry.name}」。` });
   }
 

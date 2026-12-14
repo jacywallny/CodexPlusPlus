@@ -316,7 +316,7 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.match(page.gw.status, /下一条请求/);
   });
 
-  it("直连与网关两个页签的详情都用原生设置页的卡片，删除收在底部「危险操作」", () => {
+  it("直连删除收在危险操作，网关详情只允许从 Codex 聚合池移除", () => {
     const page = loadPage({ postJson: () => listResult() });
     page.applyList(listResult("r1", "a"));
     page.state.selectedId = "b";
@@ -333,9 +333,34 @@ describe("供应商页的网关页签（44 分片）", () => {
       const html = page.gwDetail();
       assert.doesNotMatch(html, /codex-plus-provider-section"|codex-plus-provider-field/, `${id} 不再用旧的平铺小节`);
       assert.match(html, /codex-plus-provider-card/);
-      assert.match(html, /危险操作[\s\S]*data-codex-gateway-action="delete"/);
+      assert.match(html, /从 Codex 聚合池移除[\s\S]*data-codex-gateway-action="delete"[^>]*>从 Codex 移除/);
       assert.match(html, /data-codex-gateway-test-model="true"/, "「测试」读的下拉还在");
     }
+  });
+
+  it("取消不写，确认只退出 Codex，聚合列表可找回已移出项", async () => {
+    let confirmed = false;
+    const page = loadPage({
+      ask: (question) => confirmed ? { value: question.options[0].value, text: null } : null,
+      postJson: () => {
+        const result = gatewayResult();
+        Object.assign(result.gateway.bindings.codex, { poolExclude: ["gw-a"] });
+        return result;
+      },
+    });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    page.gwApply(gatewayResult());
+    assert.match(page.unifiedList("aggregate"), /data-row="pool:gw-a"/);
+    await page.rowAction("pool:gw-a", "delete");
+    assert.equal(page.calls.length, 0);
+    confirmed = true;
+    await page.rowAction("pool:gw-a", "delete");
+    assert.deepEqual(page.calls, [{ path: "/providers/gateway", payload: {
+      command: "set_gateway_pool_member", args: { agents: ["codex"], id: "gw-a", used: false },
+    } }]);
+    assert.doesNotMatch(page.unifiedList("aggregate"), /data-row="pool:gw-a"/);
+    page.gw.showOthers = true;
+    assert.match(page.unifiedList("aggregate"), /data-row="pool:gw-a"/);
   });
 
   it("新建必须填 Key，提交 create_gateway_provider{source:custom}", async () => {
