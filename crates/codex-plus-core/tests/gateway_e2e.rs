@@ -158,6 +158,15 @@ fn providers(relays: Vec<RelayProfile>) -> Vec<GatewayProvider> {
         .collect()
 }
 
+// 已从其他 Agent 导入的模拟供应商保留原用途。无来源的 OpenAI 格式会默认归入 Codex。
+fn imported_providers(owner: &str, relays: Vec<RelayProfile>) -> Vec<GatewayProvider> {
+    let mut entries = providers(relays);
+    for entry in &mut entries {
+        entry.source = format!("{owner}:{}", entry.relay.id);
+    }
+    entries
+}
+
 fn save(gateway: &GatewaySettings) {
     GatewayStore::default().save(gateway).unwrap();
 }
@@ -329,7 +338,7 @@ async fn gateway_end_to_end() {
     let (chat_base, chat_seen) =
         mock_upstream(vec![(200, "text/event-stream", chat_sse("你好呀"))]).await;
     let mut gateway = GatewaySettings {
-        providers: providers(vec![relay(
+        providers: imported_providers("claude", vec![relay(
             "chat",
             &chat_base,
             "sk-chat",
@@ -415,7 +424,7 @@ async fn gateway_end_to_end() {
 
     // —— 2. Chat 上游返回工具调用 → tool_use 块 ——
     let (tool_base, _) = mock_upstream(vec![(200, "text/event-stream", chat_tool_sse())]).await;
-    gateway.providers = providers(vec![relay(
+    gateway.providers = imported_providers("claude", vec![relay(
         "chat",
         &tool_base,
         "sk-chat",
@@ -451,7 +460,7 @@ async fn gateway_end_to_end() {
     })
     .to_string();
     let (json_base, _) = mock_upstream(vec![(200, "application/json", json_completion)]).await;
-    gateway.providers = providers(vec![relay(
+    gateway.providers = imported_providers("claude", vec![relay(
         "chat",
         &json_base,
         "sk-chat",
@@ -480,7 +489,7 @@ async fn gateway_end_to_end() {
     .to_string();
     let (resp_base, resp_seen) =
         mock_upstream(vec![(200, "application/json", responses_body)]).await;
-    gateway.providers = providers(vec![relay(
+    gateway.providers = imported_providers("claude", vec![relay(
         "resp",
         &resp_base,
         "sk-resp",
@@ -533,7 +542,7 @@ async fn gateway_end_to_end() {
         let mut fit_relay = relay("fit", &fit_base, "sk-fit", RelayProtocol::Responses, "gpt-up");
         fit_relay.model_metadata =
             format!(r#"{{"gpt-up":{{"supported_reasoning_levels":{levels}}}}}"#);
-        gateway.providers = providers(vec![fit_relay]);
+        gateway.providers = imported_providers("claude", vec![fit_relay]);
         save(&gateway);
         let mut request = claude_request(false);
         request["thinking"] = json!({ "type": "adaptive" });
@@ -548,7 +557,7 @@ async fn gateway_end_to_end() {
     let anthropic_sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-up\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string();
     let (anth_base, anth_seen) =
         mock_upstream(vec![(200, "text/event-stream", anthropic_sse.clone())]).await;
-    gateway.providers = providers(vec![relay(
+    gateway.providers = imported_providers("claude", vec![relay(
         "anth",
         &anth_base,
         "sk-anth",
@@ -613,7 +622,7 @@ async fn gateway_end_to_end() {
         },
     ];
     multi.active_api_key_id = "one".into();
-    gateway.providers = providers(vec![multi]);
+    gateway.providers = imported_providers("claude", vec![multi]);
     gateway
         .bindings
         .insert("claude".into(), binding("deepseek-v4-pro", token));
@@ -656,7 +665,7 @@ async fn gateway_end_to_end() {
     .await;
     let (good_base, good_seen) =
         mock_upstream(vec![(200, "text/event-stream", chat_sse("备用成员"))]).await;
-    gateway.providers = providers(vec![
+    gateway.providers = imported_providers("claude", vec![
         relay(
             "bad",
             &bad_base,
@@ -813,6 +822,9 @@ async fn gateway_end_to_end() {
 
     // Codex 的公开列表直接验证条目、顺序和去重：错误的额外裸模型不能
     // 借默认组或默认供应商获得伪归属。
+    for provider in &mut gateway.providers {
+        provider.source.clear();
+    }
     let mut codex_binding = binding("group/group", "cpx-gw-codex-e2e");
     codex_binding.extra_models = vec![
         "deepseek-v4-pro".into(),
@@ -881,6 +893,9 @@ async fn gateway_end_to_end() {
     save(&gateway);
 
     // Claude Desktop：请求仍用稳定 ID 生成数字别名，display_name 跟随组改名。
+    for provider in &mut gateway.providers {
+        provider.source = format!("claude:{}", provider.relay.id);
+    }
     gateway.bindings.insert(
         "claude-desktop".into(),
         binding("deepseek-v4-pro", "cpx-gw-desktop-e2e"),
@@ -928,7 +943,7 @@ async fn gateway_end_to_end() {
     // —— 8. Grok：Responses 客户端 → Chat 上游，输出 Responses 事件流 ——
     let (grok_base, grok_seen) =
         mock_upstream(vec![(200, "text/event-stream", chat_sse("Grok 你好"))]).await;
-    gateway.providers = providers(vec![relay(
+    gateway.providers = imported_providers("grok", vec![relay(
         "grokup",
         &grok_base,
         "sk-grok",
@@ -1006,13 +1021,18 @@ async fn gateway_end_to_end() {
     };
     chatgpt.model = "gpt-6.1-sol".into();
     gateway.providers = providers(vec![chatgpt]);
+    gateway.bindings.insert("codex".into(), binding("gpt-6.1-sol", "cpx-gw-codex-e2e"));
     gateway
         .bindings
         .insert("grok".into(), binding("gpt-6.1-sol", "cpx-gw-grok-e2e"));
     save(&gateway);
+    let (blocked, _) = post(port, "/gw/grok/v1/responses", "cpx-gw-grok-e2e",
+        &json!({"model":"gpt-6.1-sol","input":"blocked","stream":true})).await;
+    assert!(blocked >= 400);
+    assert!(official_seen.lock().unwrap().is_empty());
     let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/gw/grok/v1/responses"))
-        .bearer_auth("cpx-gw-grok-e2e")
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+        .bearer_auth("cpx-gw-codex-e2e")
         .json(&json!({
             "model": "gpt-6.1-sol",
             "stream": false,
@@ -1053,7 +1073,11 @@ async fn gateway_end_to_end() {
         assert!(!roles.contains(&"system".to_string()), "{roles:?}");
         assert!(roles.contains(&"developer".to_string()), "{roles:?}");
     }
-    // 流式转给 Grok 时去掉后端私有事件，否则 Grok 解析失败。
+    // 同一模拟上游的第二条流交给 Grok 自己的 Responses 供应商，仍须去掉后端私有事件。
+    gateway.providers = imported_providers("grok", vec![relay(
+        "grok-stream", &official_base, "sk-grok", RelayProtocol::Responses, "gpt-6.1-sol",
+    )]);
+    save(&gateway);
     let response = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/gw/grok/v1/responses"))
         .bearer_auth("cpx-gw-grok-e2e")
@@ -1107,8 +1131,8 @@ async fn gateway_end_to_end() {
     gateway.providers = providers(vec![siwc]);
     save(&gateway);
     let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/gw/grok/v1/responses"))
-        .bearer_auth("cpx-gw-grok-e2e")
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+        .bearer_auth("cpx-gw-codex-e2e")
         .json(&json!({
             "model": "gpt-6.1-sol",
             "stream": false,
@@ -1475,7 +1499,7 @@ async fn gateway_end_to_end() {
         json!({ "data": [{ "b64_json": "AAAA" }] }).to_string(),
     )])
     .await;
-    gateway.providers = providers(vec![
+    gateway.providers = imported_providers("grok", vec![
         relay(
             "chatonly",
             &grok_base,
@@ -1629,7 +1653,7 @@ async fn gateway_end_to_end() {
         (200, "text/event-stream", chat_sse("双子座")),
     ])
     .await;
-    gateway.providers = providers(vec![relay(
+    gateway.providers = imported_providers("opencode", vec![relay(
         "generic",
         &generic_base,
         "sk-generic",

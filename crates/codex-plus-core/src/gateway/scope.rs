@@ -20,7 +20,8 @@ impl GatewayProvider {
         if self.source.starts_with("agy:") || self.source == "preset:nanlab-agy" {
             return Some("agy");
         }
-        if self.source.starts_with("claude:") || self.source.starts_with("grok:") {
+        if self.source.starts_with("claude:") || self.source.starts_with("grok:")
+            || self.source.starts_with("opencode:") {
             return None;
         }
         match self.relay.protocol {
