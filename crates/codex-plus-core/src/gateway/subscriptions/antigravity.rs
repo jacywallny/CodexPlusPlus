@@ -62,12 +62,18 @@ pub fn parse_available_models(value: &Value) -> Vec<String> {
             }
         }
     }
+    // A tiered backend can have a display name even though it is absent from
+    // the selector. Keep the selectable level, not the duplicate backing ID.
+    let tiered = value.get("tieredModelIds").and_then(Value::as_array);
     let mut out: Vec<String> = models
         .iter()
         .filter(|(id, info)| {
             !id.starts_with("chat_")
                 && !id.starts_with("tab_")
                 && !id.contains("-image")
+                && !(id.contains("-tiered-") && !rank.contains(id)
+                    && tiered.is_some_and(|items| items.iter().any(|v| v.as_str() == Some(id.as_str())))
+                    && rank.contains(&id.replace("-tiered-", "-")))
                 && !HIDDEN_MODELS.contains(&id.as_str())
                 && !info
                     .get("disabled")
@@ -241,6 +247,31 @@ mod tests {
             ]
         );
         assert!(parse_available_models(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn agy_240_shows_eleven_gemini_four_choices_without_tiered_duplicates() {
+        let mut models = json!({
+            "gemini-4-hydrogen-sonar": {},
+            "gemini-4-hydrogen-tiered-high": {"displayName":"Hydrogen (High)"},
+            "gemini-4-hydrogen-tiered-xhigh": {"displayName":"Hydrogen (Extra)"}
+        });
+        let mut choices = Vec::new();
+        for family in ["neon", "carbon", "hydrogen"] {
+            for level in ["low", "medium", "high", "xhigh"] {
+                if family == "carbon" && level == "xhigh" { continue; }
+                let id = format!("gemini-4-{family}-{level}");
+                models[id.as_str()] = json!({"displayName": id});
+                choices.push(id);
+            }
+        }
+        let value = json!({
+            "models": models,
+            "tieredModelIds": ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh"],
+            "agentModelSorts": [{"groups":[{"modelIds":choices}]}]
+        });
+        assert_eq!(choices.len(), 11);
+        assert_eq!(parse_available_models(&value), choices);
     }
 
     #[test]

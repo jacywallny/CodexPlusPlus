@@ -63,10 +63,11 @@ test("直接保存供应商时合并还未确认的模型勾选（#3524）", () 
   assert.match(form, /onSubmit\(\{ \.\.\.submitDraft, model: defaultModel\(submitDraft\) \}\)/);
 });
 
-test("同步预览弹窗：先拉预览、不写入；下架的默认勾选移除，新增的默认不勾、可搜索、全选 / 全不选", () => {
+test("同步预览弹窗：AGY 订阅保留缺项，其他供应商默认勾选移除，新增的默认不勾", () => {
   const dialog = read("ProviderSyncDialog.tsx");
   assert.match(dialog, /invoke<PreviewResult>\("preview_gateway_provider_models_sync", \{ id: entry\.id \}\)/);
-  assert.match(dialog, /setRemove\(new Set\(preview\.removed\)\);\r?\n\s*setAdd\(new Set\(\)\);/);
+  assert.match(dialog, /const agySubscription = entry\.account === "sub:antigravity";/);
+  assert.match(dialog, /setRemove\(new Set\(agySubscription \? \[\] : preview\.removed\)\);\r?\n\s*setAdd\(new Set\(\)\);/);
   assert.match(dialog, /t\("全选"\)/);
   assert.match(dialog, /t\("全不选"\)/);
   assert.match(dialog, /tf\("默认模型 \{0\} 将被移除，改用 \{1\}。"/);

@@ -88,7 +88,9 @@ pub static ANTIGRAVITY: GoogleApp = GoogleApp {
 /// 冒充的 Gemini CLI 版本。
 const GEMINI_CLI_VERSION: &str = "0.61.0";
 /// 冒充的 Antigravity 版本。
-const ANTIGRAVITY_VERSION: &str = "2.9.1";
+// Keep in sync with the supported AGY desktop. The version also selects
+// the model catalog: 2.9.1 omits the Gemini 4 families on a paid Pro account.
+const ANTIGRAVITY_VERSION: &str = "2.40.0";
 
 /// 存在 gateway.json 里的凭据。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1089,7 +1091,7 @@ mod tests {
                 .user_agent("gemini-2.5-flash")
                 .contains("/gemini-2.5-flash (")
         );
-        assert!(ANTIGRAVITY.user_agent("").starts_with("antigravity/hub/"));
+        assert!(ANTIGRAVITY.user_agent("").starts_with("antigravity/hub/2.40.0 "));
     }
 
     #[test]
