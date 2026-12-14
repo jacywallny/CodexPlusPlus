@@ -158,6 +158,16 @@ test("Agent 页对全局关闭的供应商提供真正的全局启用操作", ()
   assert.match(providers, /onToggle=\{agentScope \? .*"set_gateway_pool_member".*used: !included.* : setGlobalEnabled\}/);
 });
 
+test("Codex 和 AGY 移除仅退出当前池，全局删除必须指定范围", () => {
+  const manager = read("GatewayProviders.tsx");
+  assert.match(manager, /agentScope === "codex" \|\| agentScope === "agy"/);
+  assert.match(manager, /const listed = ordered\.filter[\s\S]*?providerForAgent\(entry, agentScope\)[\s\S]*?const removed = listed\.filter/);
+  assert.match(manager, /if \(local\) \{[\s\S]*?"set_gateway_pool_member", \{ agents: \[local\], id: entry.id, used: false \}[\s\S]*?return;[\s\S]*?"delete_gateway_provider", \{ id: entry.id, scope: "all" \}/);
+  assert.match(manager, /"set_gateway_pool_member", \{ agents: \[local\], id: entry.id, used: true \}/);
+  const fragment = read("../../../assets/inject/renderer-inject/44-provider-gateway.js");
+  assert.doesNotMatch(fragment, /"delete_gateway_provider"/);
+});
+
 test("本地服务的页签提供全局供应商池入口", () => {
   const app = read("App.tsx");
   assert.match(app, /aria-label=\{t\("本地服务"\)\}[\s\S]*?\["gateway", "gatewayProviders", "gatewayRouting", "gatewaySettings"\][\s\S]*?item === "gatewayProviders" \? t\("供应商池"\)/);

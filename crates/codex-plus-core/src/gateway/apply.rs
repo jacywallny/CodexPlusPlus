@@ -2893,12 +2893,17 @@ pub fn restore_all_for_exit(
 /// 不碰恢复现场；某个 Agent 写失败时继续写其它的，最后返回第一个错误。
 /// 已被别的工具接管的 Agent 不重写（界面提示漂移，由用户决定要不要重新接入）。
 pub fn refresh_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
+    refresh_enabled_for(ctx, None)
+}
+
+/// A membership change is local to its binding. Never republish another client's config.
+pub fn refresh_enabled_for(ctx: &ApplyContext, only: Option<&ToolId>) -> anyhow::Result<usize> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let gateway = ctx.gateway.load()?;
     let mut count = 0;
     let mut first_error = None;
     for (agent, binding) in &gateway.bindings {
-        if !binding.enabled {
+        if !binding.enabled || only.is_some_and(|target| target.as_str() != agent.as_str()) {
             continue;
         }
         let agent = ToolId::parse(agent);

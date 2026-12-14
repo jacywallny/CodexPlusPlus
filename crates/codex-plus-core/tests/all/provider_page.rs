@@ -318,6 +318,8 @@ fn commit_route_requires_registered_host() {
 fn gateway_commands_are_whitelisted_and_codex_only() {
     assert!(gateway_command_allowed("load_gateway", &json!({})).is_ok());
     assert!(gateway_command_allowed("set_gateway_pool_member", &json!({"agents":["codex"]})).is_ok());
+    assert!(gateway_command_allowed("set_gateway_pool_member", &json!({"agents":["agy"]})).is_err());
+    assert!(gateway_command_allowed("delete_gateway_provider", &json!({"id":"shared","scope":"all"})).is_err());
     assert!(gateway_command_allowed("set_gateway_pool_member", &json!({"agents":["codex","claude"]})).is_err());
     assert!(gateway_command_allowed("set_gateway_pool_member", &json!({})).is_err());
     assert!(gateway_command_allowed("update_gateway_provider", &json!({ "id": "x" })).is_ok());

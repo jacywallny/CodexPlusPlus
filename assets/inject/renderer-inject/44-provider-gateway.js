@@ -40,7 +40,11 @@
   /** 聚合列表要列的：不勾「显示其他 Agent 的供应商」时去掉别的 Agent 的（和管理器 entriesForPage 一致）。 */
   function codexPlusGatewayVisibleEntries() {
     const others = codexPlusGatewayPageState.showOthers;
-    return codexPlusGatewayEntries().filter((entry) => others || !entry.owner || entry.owner === "codex");
+    // Keep direct sign-in independent of aggregate pool membership.
+    const excluded = codexPlusProviderPageState.data?.gatewayMode
+      ? codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude || []
+      : [];
+    return codexPlusGatewayEntries().filter((entry) => others || ((!entry.owner || entry.owner === "codex") && !excluded.includes(entry.id)));
   }
 
   function codexPlusGatewaySelected() {
@@ -163,12 +167,12 @@
 
   async function codexPlusGatewayDelete(entry) {
     const answer = await codexPlusAsk({
-      title: "从共享供应商删除供应商",
-      message: `确定从共享供应商删除「${entry.name}」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。`,
-      options: [{ value: "delete", label: "删除" }],
+      title: "从 Codex 移除",
+      message: `仅从 Codex 聚合池移除「${entry.name}」？其他 Agent、共享密钥和官方登录保持不变。`,
+      options: [{ value: "delete", label: "从 Codex 移除" }],
     });
-    if (!answer) return;
-    await codexPlusGatewayMutate("delete_gateway_provider", { id: entry.id }, { busy: "delete", success: `已删除「${entry.name}」。` });
+    if (answer?.value !== "delete") return;
+    await codexPlusGatewayMutate("set_gateway_pool_member", { agents: ["codex"], id: entry.id, used: false }, { busy: "delete", success: `已从 Codex 聚合池移除「${entry.name}」。` });
   }
 
   async function codexPlusGatewayReplaceKey(entry, keyId) {
@@ -377,7 +381,7 @@
       <div><div class="codex-plus-provider-title">${escapeHtml(state.isNew ? (state.draft?.name || "新供应商") : entry.name)}</div>
         <div class="codex-plus-provider-subtitle">共享供应商${entry && !enabled ? " · 已停用" : ""}${state.dirty ? " · 有未保存的修改" : ""}</div></div>
       <div class="codex-plus-provider-actions">
-        ${entry ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="toggle" ${busy ? "disabled" : ""}>${enabled ? "停用" : "启用"}</button>` : ""}
+        ${entry ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="toggle" ${busy ? "disabled" : ""}>${enabled ? "全局停用" : "全局启用"}</button>` : ""}
         ${editable ? `<button type="button" class="codex-plus-action-button" data-primary="true" data-codex-gateway-action="save" ${busy || !state.dirty ? "disabled" : ""}>${state.busy === "save" ? "保存中…" : "保存"}</button>` : ""}
         ${entry ? `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="test" ${busy ? "disabled" : ""}>${state.busy === "test" ? "测试中…" : "测试"}</button>` : ""}
         ${state.isNew ? '<button type="button" class="codex-plus-action-button" data-codex-gateway-action="cancel-new">取消</button>' : ""}
@@ -386,9 +390,8 @@
     const statusBanner = state.status
       ? `<div class="codex-plus-provider-banner" data-tone="${escapeHtml(state.statusTone || "info")}" role="${state.statusTone === "error" ? "alert" : "status"}">${escapeHtml(state.status)}</div>`
       : "";
-    // 删除放到页面底部的「危险操作」卡片，与直连页一致。
-    const dangerCard = entry ? codexPlusProviderCard("危险操作", codexPlusProviderActionLine("从共享供应商删除", "它的 Key 和模型配置会一起删掉；只想暂时不用可以点右上角「停用」。",
-      `<button type="button" class="codex-plus-action-button" data-danger="true" data-codex-gateway-action="delete" ${busy ? "disabled" : ""}>删除</button>`)) : "";
+    const dangerCard = entry ? codexPlusProviderCard("供应商池", codexPlusProviderActionLine("从 Codex 聚合池移除", "保留共享密钥、其他 Agent 的使用权限和官方登录。",
+      `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="delete" ${busy ? "disabled" : ""}>从 Codex 移除</button>`)) : "";
     // 与直连页同一套卡片：小节标题 + 圆角卡片，卡片里一行一项（左标题右控件）。
     const testRow = entry
       ? codexPlusProviderActionLine("测试用模型", "点右上角「测试」时用这个模型发一次请求。",

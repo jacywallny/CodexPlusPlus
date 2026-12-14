@@ -8400,6 +8400,7 @@ function RelayScreen({
         {gatewayProviderAdderOpen ? (
           <ProviderAdder
             busy={gatewayProviderBusy}
+            initialAgent="codex"
             notify={actions.showMessage}
             onClose={() => setGatewayProviderAdderOpen(false)}
             payload={gatewayPayload}

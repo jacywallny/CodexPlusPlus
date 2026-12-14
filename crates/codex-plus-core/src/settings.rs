@@ -3201,6 +3201,19 @@ impl SettingsStore {
         }
     }
 
+    // 网关发布时只读登录引用，避免归一化设置再次进入网关，也不获取设置写锁。
+    pub(crate) fn read_native_selection(&self) -> anyhow::Result<Option<NativeAuthSelection>> {
+        #[derive(serde::Deserialize)]
+        struct Selection {
+            #[serde(rename = "nativeAuthSelection", default)]
+            selected: Option<NativeAuthSelection>,
+        }
+        let Some(raw) = self.read_contents()? else { return Ok(None) };
+        let selection = serde_json::from_str::<Selection>(&raw)
+            .map_err(|_| anyhow::anyhow!("无法确认 Codex 登录选择，请检查设置文件"))?;
+        Ok(selection.selected)
+    }
+
     fn read_contents(&self) -> anyhow::Result<Option<String>> {
         let file = match File::open(&self.path) {
             Ok(file) => file,

@@ -523,7 +523,15 @@ pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()
         },
         None => NativeAuthSelection::None,
     });
-    settings_store.save_with_commit(&settings, |_| {
+    // 设置写锁 → 网关发布锁。准备之后到提交或回滚结束，其他进程不能移除新选择。
+    let mut publication = None;
+    let prepare = |_: &str| -> anyhow::Result<()> {
+        if let Some((id, auth)) = account_ref.zip(selected_auth.as_deref()) {
+            publication = Some(gateway.lock_login_selection(id.trim(), auth)?);
+        }
+        Ok(())
+    };
+    settings_store.save_with_prepared_commit(&settings, prepare, |_| {
         if read_auth(&home)? != previous_auth {
             anyhow::bail!("原生登录已被其他进程更新，已停止切换，请重试");
         }
@@ -575,6 +583,181 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    fn selected_gateway(root: &Path) -> (GatewayStore, String) {
+        let store = GatewayStore::at(root.join("gateway.json"));
+        let id = preserve_auth(&store, &BackendSettings::default(), &auth("alice", 0))
+            .unwrap().unwrap();
+        std::fs::write(root.join("settings.json"), json!({
+            "nativeAuthSelection": {"mode":"account","accountRef":id}
+        }).to_string()).unwrap();
+        (store, id)
+    }
+
+    #[test]
+    fn login_guard_rejects_delete_and_wholesale_replacement_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let path = tmp.path().join("gateway.json");
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.check_provider_removal(&id).is_err());
+        assert!(crate::gateway::apply::delete_provider(&store, &id).is_err());
+        assert!(store.save(&Default::default()).is_err());
+        assert!(store.update(|gw| { gw.providers.clear(); Ok(()) }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn login_guard_rejects_identity_swaps_duplicates_and_token_loss_but_allows_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let mut next = store.load().unwrap();
+        let original = next.providers[0].clone();
+        for invalid in [auth("bob", 1), "{}".into(), "invalid".into()] {
+            next.providers[0].relay.auth_contents = invalid;
+            assert!(store.save(&next).is_err());
+        }
+        next.providers[0] = original.clone();
+        next.providers[0].relay.relay_mode = crate::settings::RelayMode::PureApi;
+        assert!(store.save(&next).is_err());
+        next.providers[0] = original.clone();
+        next.providers.push(original);
+        assert!(store.save(&next).is_err());
+        assert!(store.lock_login_selection(&id, &auth("alice", 0)).is_ok());
+        assert!(persist_gateway_rotation_with(&store, &id, &auth("alice", 0), &auth("alice", 1)).unwrap());
+        assert!(store.lock_login_selection(&id, &auth("alice", 0)).is_err());
+        assert!(store.lock_login_selection(&id, &auth("alice", 1)).is_ok());
+    }
+
+    #[test]
+    fn login_guard_pool_removal_is_reversible_and_local_in_both_directions() {
+        use crate::gateway::apply::{add_provider, set_pool_member};
+        use crate::gateway::route::{binding_pool_relays, pool_models};
+        use crate::tools::ToolId;
+
+        for (target, other) in [("codex", "agy"), ("agy", "codex")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (store, login) = selected_gateway(tmp.path());
+            let add = |name: &str, protocol| add_provider(&store, RelayProfile {
+                name: name.into(),
+                protocol,
+                relay_mode: crate::settings::RelayMode::PureApi,
+                api_key: "fixture-key".into(),
+                model_list: "shared-chat".into(),
+                ..Default::default()
+            }, "custom", Some(&[])).unwrap().1;
+            let codex = add("Codex fixture", crate::settings::RelayProtocol::Responses);
+            let agy = add("AGY fixture", crate::settings::RelayProtocol::GeminiNative);
+            let (id, other_id) = if target == "codex" { (codex, agy) } else { (agy, codex) };
+            store.update(|gw| {
+                for name in [target, other] {
+                    let binding = gw.bindings.entry(name.to_string()).or_default();
+                    binding.model = "shared-chat".into();
+                    binding.pool_exclude = vec![login.clone()];
+                }
+                Ok(())
+            }).unwrap();
+            let before = store.load().unwrap();
+            let expected_models = pool_models(&before.scoped_to(&ToolId::parse(other)), &before.bindings[other]);
+            assert!(!expected_models.is_empty());
+            let agents = [ToolId::parse(target)];
+            let path = tmp.path().join("gateway.json");
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(set_pool_member(&store, &agents, &other_id, true).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let mut expected = before.clone();
+            expected.bindings.get_mut(target).unwrap().pool_exclude.push(id.clone());
+            for _ in 0..2 {
+                set_pool_member(&store, &agents, &id, false).unwrap();
+                let gw = store.load().unwrap();
+                assert_eq!(json!(gw), json!(expected));
+                let here = gw.scoped_to(&agents[0]);
+                let there = gw.scoped_to(&ToolId::parse(other));
+                assert!(binding_pool_relays(&here, &gw.bindings[target]).is_empty());
+                assert!(pool_models(&here, &gw.bindings[target]).is_empty());
+                let relays = binding_pool_relays(&there, &gw.bindings[other]);
+                assert_eq!(relays.len(), 1);
+                assert_eq!(relays[0].id, other_id);
+                assert_eq!(pool_models(&there, &gw.bindings[other]), expected_models);
+                assert!(store.check_provider_removal(&login).is_err());
+            }
+            set_pool_member(&store, &[ToolId::parse(other)], &other_id, false).unwrap();
+            set_pool_member(&store, &agents, &id, true).unwrap();
+            assert!(store.load().unwrap().bindings[other].pool_exclude.contains(&other_id));
+            set_pool_member(&store, &[ToolId::parse(other)], &other_id, true).unwrap();
+            assert_eq!(json!(store.load().unwrap()), json!(before));
+        }
+    }
+
+    #[test]
+    fn login_guard_keeps_disabled_account_when_adding_and_removing_agy() {
+        use crate::gateway::apply::{add_provider, delete_provider, set_pool_member, set_provider_enabled};
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let profile = RelayProfile {
+            name: "NaNLab AGY".into(),
+            relay_mode: crate::settings::RelayMode::PureApi,
+            protocol: crate::settings::RelayProtocol::GeminiNative,
+            model_list: "gemini-4-neon".into(),
+            ..Default::default()
+        };
+        let (_, agy) = add_provider(&store, profile, "preset:nanlab-agy", Some(&["codex".into()])).unwrap();
+        set_provider_enabled(&store, &id, true).unwrap();
+        set_provider_enabled(&store, &id, false).unwrap();
+        let gw = set_pool_member(&store, &[crate::tools::ToolId::parse("agy")], &id, false).unwrap();
+        assert!(gw.bindings["agy"].pool_exclude.contains(&id));
+        assert!(!gw.provider(&id).unwrap().enabled);
+        let mut only_agy = gw.clone();
+        only_agy.providers.retain(|p| p.relay.id == agy);
+        assert!(store.save(&only_agy).is_err());
+        assert_eq!(store.load().unwrap().providers.len(), 2);
+        store.check_provider_removal(&agy).unwrap();
+        delete_provider(&store, &agy).unwrap();
+        assert!(store.load().unwrap().provider(&id).is_some());
+    }
+
+    #[test]
+    fn login_guard_checks_latest_selection_even_if_edit_started_before_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, first) = selected_gateway(tmp.path());
+        let second = preserve_auth(&store, &BackendSettings::default(), &auth("bob", 0))
+            .unwrap().unwrap();
+        let before = std::fs::read(tmp.path().join("gateway.json")).unwrap();
+        let result = store.update(|gw| {
+            gw.providers.retain(|p| p.relay.id != second);
+            let _guard = store.lock_login_selection(&second, &auth("bob", 0))?;
+            std::fs::write(tmp.path().join("settings.json"), json!({
+                "nativeAuthSelection":{"mode":"account","accountRef":second}
+            }).to_string())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(tmp.path().join("gateway.json")).unwrap(), before);
+        store.check_provider_removal(&first).unwrap();
+        crate::gateway::apply::delete_provider(&store, &first).unwrap();
+        assert!(store.check_provider_removal(&second).is_err());
+    }
+
+    #[test]
+    fn login_guard_rechecks_selection_and_allows_explicit_release_and_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let settings = tmp.path().join("settings.json");
+        let snapshot = store.load().unwrap();
+        std::fs::write(&settings, "{").unwrap();
+        assert!(store.save(&Default::default()).is_err());
+        for selection in [json!({"mode":"none"}), Value::Null] {
+            std::fs::write(&settings, json!({"nativeAuthSelection":selection}).to_string()).unwrap();
+            store.check_provider_removal(&id).unwrap();
+            store.save(&Default::default()).unwrap();
+            assert!(store.lock_login_selection(&id, &auth("alice", 0)).is_err());
+            std::fs::write(&settings, json!({
+                "nativeAuthSelection":{"mode":"account","accountRef":id}
+            }).to_string()).unwrap();
+            store.save(&snapshot).unwrap();
+            assert!(store.check_provider_removal(&id).is_err());
+        }
     }
 
     #[test]

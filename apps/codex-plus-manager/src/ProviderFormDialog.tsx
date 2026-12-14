@@ -55,6 +55,7 @@ const PROTOCOLS: Array<{ id: GatewayProtocol; label: string }> = [
 ];
 
 export function ProviderFormDialog({
+  pool,
   form,
   busy,
   onSubmit,
@@ -65,6 +66,7 @@ export function ProviderFormDialog({
   credentialSettings,
 }: {
   form: ProviderFormState;
+  pool?: "codex" | "agy";
   busy: string | null;
   onSubmit: (draft: ProviderDraft) => void;
   onCancel: () => void;
@@ -80,7 +82,10 @@ export function ProviderFormDialog({
   const subscriptionEditing = form.mode === "edit" && form.entry.account === "chatgpt";
   const preset = form.mode === "preset" ? form.preset : null;
   const [draft, setDraft] = useState<ProviderDraft>(() => {
-    return form.mode === "edit" ? providerDraftFromEntry(form.entry) : providerDraftFromPreset(preset);
+    if (form.mode === "edit") return providerDraftFromEntry(form.entry);
+    const initial = providerDraftFromPreset(preset);
+    if (pool === "agy") initial.protocol = "geminiNative";
+    return initial;
   });
   // 价格在供应商池的详情里按模型编辑；新添加时按公开价格表给每个模型悄悄填上（查不到的不填）。
   const autoPrice = useRef(!editing && !hasPrice(draft));
@@ -188,7 +193,7 @@ export function ProviderFormDialog({
               {!subscriptionEditing ? <div className="pf-field">
                 <span>{t("协议")}</span>
                 <div className="pf-seg" role="radiogroup" aria-label={t("协议")}>
-                  {PROTOCOLS.map((item) => (
+                  {PROTOCOLS.filter((item) => !pool || (pool === "agy") === (item.id === "geminiNative")).map((item) => (
                     <button aria-checked={draft.protocol === item.id} data-active={draft.protocol === item.id} key={item.id} onClick={() => update({ protocol: item.id })} role="radio" type="button">
                       {item.label}
                     </button>

@@ -2209,9 +2209,16 @@ pub fn start_model_watch() {
 
 /// 删除网关供应商（直连模式的数据不受影响）。
 #[tauri::command]
-pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
+pub fn delete_gateway_provider(id: String, scope: String) -> CommandResult<Option<GatewayPayload>> {
+    if scope != "all" {
+        return failed("请在全局管理中确认删除共享供应商", current_payload());
+    }
+    let store = GatewayStore::default();
+    if let Err(error) = store.check_provider_removal(&id) {
+        return failed(&error.to_string(), current_payload());
+    }
     // ChatGPT API 账号：删除时顺带让 OpenAI 吊销它的 refresh token（失败不影响删除）。
-    if let Some(relay) = GatewayStore::default()
+    if let Some(relay) = store
         .load()
         .ok()
         .and_then(|gateway| gateway.provider(&id).map(|provider| provider.relay.clone()))
@@ -2225,7 +2232,6 @@ pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayloa
         });
     }
     // 正借给 Codex 登录的账号：先从 Codex 收回，免得 Codex 留着一个网关已经不管的登录。
-    let store = GatewayStore::default();
     if store.load().ok().and_then(|gateway| {
         gateway
             .provider(&id)
@@ -2240,7 +2246,7 @@ pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayloa
     respond(
         "已删除。",
         "删除供应商失败",
-        refresh_agents(apply::delete_provider(&GatewayStore::default(), &id)),
+        refresh_agents(apply::delete_provider(&store, &id)),
     )
 }
 
@@ -2279,11 +2285,22 @@ pub fn set_gateway_pool_member(
         .iter()
         .map(|agent| parse_agent(agent))
         .collect::<anyhow::Result<Vec<_>>>()
-        .and_then(|agents| apply::set_pool_member(&GatewayStore::default(), &agents, &id, used));
+        .and_then(|agents| {
+            let result = apply::set_pool_member(&GatewayStore::default(), &agents, &id, used);
+            if let [target] = agents.as_slice()
+                && matches!(target.as_str(), "codex" | "agy")
+            {
+                let saved = result?;
+                apply::refresh_enabled_for(&context(), Some(target))
+                    .context("供应商池已保存，但当前 Agent 配置刷新失败")?;
+                return Ok(saved);
+            }
+            refresh_agents(result)
+        });
     respond(
         if used { "已打开，新开的会话就能用它的模型。" } else { "已关闭，不再用它的模型。" },
         "保存供应商开关失败",
-        refresh_agents(result),
+        result,
     )
 }
 
@@ -2684,6 +2701,72 @@ fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn login_guard_blocks_manager_delete_before_returning_a_lent_login() {
+        use serde_json::json;
+        use std::fs;
+
+        // 单独进程验证管理器实际使用的默认路径、选号提交和删除命令，不修改测试宿主环境。
+        const CHILD: &str = "CODEX_PLUS_TEST_MANAGER_LOGIN_GUARD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gateway_commands::tests::login_guard_blocks_manager_delete_before_returning_a_lent_login", "--nocapture"])
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("USERPROFILE", root.path())
+                .env("CODEX_HOME", root.path().join("codex"))
+                .env("CODEX_PLUS_STATE_DIR", root.path().join("state"))
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("manager login guard checked"));
+            return;
+        }
+        let state = std::path::PathBuf::from(std::env::var_os("CODEX_PLUS_STATE_DIR").unwrap());
+        let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert_eq!(state, root.join("state"));
+        assert_eq!(home, root.join("codex"));
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&home).unwrap();
+        let auth = json!({
+            "auth_mode":"chatgpt", "codex_plus_gateway":true, "codex_plus_lent_to_codex":true,
+            "tokens":{"account_id":"fixture","access_token":"fixture-access","refresh_token":"fixture-refresh"}
+        }).to_string();
+        let paths = [
+            state.join("gateway.json"),
+            state.join("settings.json"),
+            home.join("auth.json"),
+            home.join("config.toml"),
+        ];
+        fs::write(&paths[0], json!({
+            "version":4, "localLoginDiscovery":false, "providers":[{
+                "enabled":false, "source":"login:chatgpt",
+                "relay":{"id":"saved","name":"Fixture","relayMode":"official","authContents":auth}
+            }]
+        }).to_string()).unwrap();
+        fs::write(&paths[3], "model_provider = \"openai\"\n").unwrap();
+        codex_plus_core::native_auth::set_native_auth_selection(Some("saved")).unwrap();
+        let login = super::native_auth_state().unwrap();
+        assert_eq!(login.actual_account_ref.as_deref(), Some("saved"));
+        assert!(login.drift.is_none());
+        let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
+        let before = snapshot();
+        for scope in ["", "codex", "agy"] {
+            let denied = super::delete_gateway_provider("saved".into(), scope.into());
+            assert_eq!(denied.status, "failed");
+            assert!(denied.message.contains("全局管理"));
+            assert_eq!(snapshot(), before);
+        }
+        let result = super::delete_gateway_provider("saved".into(), "all".into());
+        assert_eq!(result.status, "failed");
+        assert!(result.message.contains("Codex 登录"));
+        assert_eq!(snapshot(), before);
+        codex_plus_core::native_auth::set_native_auth_selection(None).unwrap();
+        super::GatewayStore::default().check_provider_removal("saved").unwrap();
+        println!("manager login guard checked");
+    }
 
     #[test]
     fn default_model_view_uses_the_extension_routing_snapshot() {
@@ -3789,7 +3872,6 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "skipAgents")?,
             )),
             "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
-            "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
             }
