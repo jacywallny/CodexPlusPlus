@@ -251,6 +251,10 @@ impl NativeAccountVault {
         );
         let mut vault = self.load_raw()?;
         let existing = vault.accounts.get(&normalized);
+        let mut credential = credential.clone();
+        if let Some(previous) = existing {
+            credential.metadata.inherit(&previous.credential.metadata);
+        }
         let added_at_ms = existing.map(|e| e.added_at_ms).unwrap_or(now_ms);
         let last_used_at_ms = existing.map(|e| e.last_used_at_ms).unwrap_or(0);
         vault.accounts.insert(
@@ -355,6 +359,7 @@ mod tests {
             refresh_token: "1//secret-refresh".into(),
             expires_at_ms: 1_900_000_000_000,
             id_token: None,
+            metadata: Default::default(),
         };
         let saved = vault
             .upsert("alice@example.invalid", &cred, AccountSource::OauthLogin, 100)

@@ -13,7 +13,49 @@ use tokio::sync::oneshot;
 
 use crate::gateway::subscriptions::{google, oauth};
 
-use super::cred::NativeCredential;
+use super::cred::{NativeCredential, Slot};
+
+/// 独立浏览器授权和刷新必须使用相同客户端。绝不从 AGY 程序、网关或其他账号提取客户端密钥。
+struct App {
+    slot: Slot,
+    id: String,
+    secret: String,
+}
+
+impl App {
+    fn classic() -> Self {
+        Self {
+            slot: Slot::Classic,
+            id: google::ANTIGRAVITY.client_id.into(),
+            secret: google::ANTIGRAVITY.client_secret.into(),
+        }
+    }
+
+    fn unified(id: &str, secret: &str) -> anyhow::Result<Self> {
+        // 与 Prism 已确认的 Unified OAuth 客户端 ID 摘要一致，不能把 Classic 令牌改名使用。
+        let known = "69dee430c4e956f6b672b99a846566d6a86814999fc3b3b050697c0d65ea80c3";
+        ensure!(crate::gateway::subscriptions::b_shared::sha256_hex(id.trim().as_bytes()) == known
+            && !secret.trim().is_empty(), "Unified 客户端配置不完整或不匹配，未开始授权");
+        Ok(Self { slot: Slot::Unified, id: id.trim().into(), secret: secret.trim().into() })
+    }
+
+    fn for_slot(slot: Slot) -> anyhow::Result<Self> {
+        if slot == Slot::Classic { return Ok(Self::classic()); }
+        Self::unified(
+            &std::env::var("CODEX_PLUS_AGY_UNIFIED_CLIENT_ID").unwrap_or_default(),
+            &std::env::var("CODEX_PLUS_AGY_UNIFIED_CLIENT_SECRET").unwrap_or_default(),
+        )
+    }
+}
+
+pub(super) fn login_slot() -> Slot {
+    if std::env::var_os("CODEX_PLUS_AGY_UNIFIED_CLIENT_ID").is_some()
+        || std::env::var_os("CODEX_PLUS_AGY_UNIFIED_CLIENT_SECRET").is_some() {
+        Slot::Unified
+    } else {
+        Slot::Classic
+    }
+}
 use super::store::{is_valid_email, normalize_email};
 
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -59,6 +101,7 @@ pub struct PendingNativeLogin {
 }
 
 struct ParkedLogin {
+    app: App,
     listener: Arc<tokio::net::TcpListener>,
     redirect_uri: String,
     verifier: String,
@@ -96,11 +139,11 @@ pub fn cancel_login(login_id: Option<&str>) -> bool {
     had_any
 }
 
-pub fn build_authorize_url(redirect_uri: &str, challenge: &str, state: &str) -> String {
+fn build_authorize_url(app: &App, redirect_uri: &str, challenge: &str, state: &str) -> String {
     format!(
         "{AUTHORIZE_URL}?{}",
         oauth::query(&[
-            ("client_id", google::ANTIGRAVITY.client_id),
+            ("client_id", app.id.as_str()),
             ("redirect_uri", redirect_uri),
             ("response_type", "code"),
             ("scope", &NATIVE_SCOPES.join(" ")),
@@ -117,6 +160,10 @@ pub fn build_authorize_url(redirect_uri: &str, challenge: &str, state: &str) -> 
 pub async fn begin_login() -> anyhow::Result<PendingNativeLogin> {
     // 清理之前的未完成登录，保证同一时刻只有一个原生 OAuth 会话在监听。
     cancel_login(None);
+    begin_with(App::for_slot(login_slot())?).await
+}
+
+async fn begin_with(app: App) -> anyhow::Result<PendingNativeLogin> {
     let listener = oauth::bind_callback(0).await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!(
@@ -126,13 +173,14 @@ pub async fn begin_login() -> anyhow::Result<PendingNativeLogin> {
     let (verifier, challenge) = oauth::pkce_pair();
     let state = oauth::random_state();
     let login_id = oauth::random_state();
-    let open_url = build_authorize_url(&redirect_uri, &challenge, &state);
+    let open_url = build_authorize_url(&app, &redirect_uri, &challenge, &state);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     if let Ok(mut map) = parked_logins().lock() {
         map.retain(|_, v| v.created.elapsed() < oauth::LOGIN_TIMEOUT + Duration::from_secs(30));
         map.insert(
             login_id.clone(),
             ParkedLogin {
+                app,
                 listener: Arc::new(listener),
                 redirect_uri,
                 verifier,
@@ -160,7 +208,7 @@ async fn finish_login_with_urls(
     token_url: &str,
     userinfo_url: &str,
 ) -> anyhow::Result<(String, NativeCredential)> {
-    let (listener, redirect_uri, verifier, expected_state, cancel_rx) = {
+    let (listener, redirect_uri, verifier, expected_state, cancel_rx, app) = {
         let mut map = parked_logins()
             .lock()
             .map_err(|_| anyhow::anyhow!("登录状态异常"))?;
@@ -176,6 +224,7 @@ async fn finish_login_with_urls(
             entry.verifier.clone(),
             entry.state.clone(),
             rx,
+            App { slot: entry.app.slot, id: entry.app.id.clone(), secret: entry.app.secret.clone() },
         )
     };
 
@@ -205,15 +254,16 @@ async fn finish_login_with_urls(
             ("grant_type", "authorization_code"),
             ("code", &code),
             ("redirect_uri", &redirect_uri),
-            ("client_id", google::ANTIGRAVITY.client_id),
-            ("client_secret", google::ANTIGRAVITY.client_secret),
+            ("client_id", app.id.as_str()),
+            ("client_secret", app.secret.as_str()),
             ("code_verifier", &verifier),
         ],
     )
     .await
     .context("Google 登录换取 token 失败")?;
 
-    let cred = parse_token_response(&token_reply, None)?;
+    let mut cred = parse_token_response(&token_reply, None)?;
+    cred.metadata.slot = app.slot;
     ensure!(
         !cred.refresh_token.is_empty(),
         "Google 没有返回 refresh token，请重新登录并勾选同意授权"
@@ -225,7 +275,7 @@ async fn finish_login_with_urls(
 /// 抽象 OAuth 客户端，便于在切换集成测试里使用 `wiremock` 或无网桩。
 #[async_trait::async_trait]
 pub trait NativeOAuthClient: Send + Sync {
-    async fn refresh(&self, refresh_token: &str) -> Result<NativeCredential, RefreshError>;
+    async fn refresh(&self, slot: Slot, refresh_token: &str) -> Result<NativeCredential, RefreshError>;
     async fn userinfo_email(&self, access_token: &str) -> anyhow::Result<String>;
 }
 
@@ -255,8 +305,9 @@ impl HttpNativeOAuthClient {
 
 #[async_trait::async_trait]
 impl NativeOAuthClient for HttpNativeOAuthClient {
-    async fn refresh(&self, refresh_token: &str) -> Result<NativeCredential, RefreshError> {
-        refresh_token_with_url(&self.http, &self.token_url, refresh_token).await
+    async fn refresh(&self, slot: Slot, refresh_token: &str) -> Result<NativeCredential, RefreshError> {
+        let app = App::for_slot(slot).map_err(|e| RefreshError::Transient(e.to_string()))?;
+        refresh_token_with_url(&self.http, &self.token_url, refresh_token, &app).await
     }
 
     async fn userinfo_email(&self, access_token: &str) -> anyhow::Result<String> {
@@ -264,10 +315,11 @@ impl NativeOAuthClient for HttpNativeOAuthClient {
     }
 }
 
-pub async fn refresh_token_with_url(
+async fn refresh_token_with_url(
     http: &reqwest::Client,
     token_url: &str,
     refresh_token: &str,
+    app: &App,
 ) -> Result<NativeCredential, RefreshError> {
     if refresh_token.trim().is_empty() {
         return Err(RefreshError::InvalidGrant("缺少 refresh token，请重新授权".into()));
@@ -279,8 +331,8 @@ pub async fn refresh_token_with_url(
         .body(oauth::query(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
-            ("client_id", google::ANTIGRAVITY.client_id),
-            ("client_secret", google::ANTIGRAVITY.client_secret),
+            ("client_id", app.id.as_str()),
+            ("client_secret", app.secret.as_str()),
         ]))
         .send()
         .await
@@ -302,8 +354,10 @@ pub async fn refresh_token_with_url(
     }
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| RefreshError::Transient("Google 刷新响应不是合法 JSON".into()))?;
-    parse_token_response(&value, Some(refresh_token))
-        .map_err(|e| RefreshError::Transient(e.to_string()))
+    let mut next = parse_token_response(&value, Some(refresh_token))
+        .map_err(|e| RefreshError::Transient(e.to_string()))?;
+    next.metadata.slot = app.slot;
+    Ok(next)
 }
 
 pub async fn fetch_userinfo_email(
@@ -365,6 +419,7 @@ fn parse_token_response(
         refresh_token,
         expires_at_ms,
         id_token,
+        metadata: Default::default(),
     })
 }
 
@@ -415,9 +470,28 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), roundtrip).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn agy_native_unified_client_kept_for_authorization_and_refresh() {
+        assert!(App::unified(&App::classic().id, "fixture").is_err());
+        let app = App { slot: Slot::Unified, id: "synthetic-unified".into(), secret: "fixture".into() };
+        let url = build_authorize_url(&app, "http://localhost:12345/oauth-callback", "chal", "st");
+        assert!(url.contains("client_id=synthetic-unified"));
+        assert!(!url.contains("fixture"));
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token":"fresh", "expires_in":3600
+            }))).expect(1).mount(&server).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fresh = refresh_token_with_url(&http, &format!("{}/token",server.uri()), "fixture-r", &app).await.unwrap();
+        assert_eq!(fresh.metadata.slot, Slot::Unified);
+        let request = server.received_requests().await.unwrap();
+        assert!(String::from_utf8_lossy(&request[0].body).contains("client_id=synthetic-unified"));
+    }
+
     #[test]
     fn authorize_url_includes_aicode_scope_and_select_account_consent() {
-        let url = build_authorize_url("http://localhost:12345/oauth-callback", "chal", "st");
+        let url = build_authorize_url(&App::classic(), "http://localhost:12345/oauth-callback", "chal", "st");
         assert!(url.contains("aicode"));
         assert!(url.contains("select_account%20consent"));
         assert!(url.contains("access_type=offline"));
@@ -445,12 +519,12 @@ mod tests {
             .await;
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err1 = refresh_token_with_url(&http, &format!("{}/invalid-grant", server.uri()), "r1")
+        let err1 = refresh_token_with_url(&http, &format!("{}/invalid-grant", server.uri()), "r1", &App::classic())
             .await
             .err().expect("mock failure");
         assert!(matches!(err1, RefreshError::InvalidGrant(_)));
 
-        let err2 = refresh_token_with_url(&http, &format!("{}/invalid-client", server.uri()), "r1")
+        let err2 = refresh_token_with_url(&http, &format!("{}/invalid-client", server.uri()), "r1", &App::classic())
             .await
             .err().expect("mock failure");
         assert!(matches!(err2, RefreshError::Transient(_)));

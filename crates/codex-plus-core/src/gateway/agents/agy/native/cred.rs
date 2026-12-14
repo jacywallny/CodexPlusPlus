@@ -10,8 +10,81 @@ use serde_json::{Map, Value};
 
 use crate::gateway::subscriptions::oauth;
 
-pub const WIN_CRED_TARGET: &str = "gemini:antigravity";
-pub const WIN_CRED_USER: &str = "antigravity";
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Slot {
+    // 旧的独立保险库只支持一个已知的 Classic OAuth 客户端。
+    #[default]
+    Classic,
+    Unified,
+}
+
+impl Slot {
+    pub(super) fn label(self) -> &'static str {
+        match self { Self::Classic => "Classic", Self::Unified => "Unified" }
+    }
+    pub(super) fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Classic => ("gemini:antigravity", "antigravity"),
+            Self::Unified => ("gemini:antigravity-unified", "antigravity-unified"),
+        }
+    }
+}
+
+fn valid_writer(value: &str) -> bool {
+    value.len() == 43 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn valid_method(value: &str) -> bool {
+    (1..=64).contains(&value.len()) &&
+        value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// 仅保存同一账号、同一授权类型的格式元数据。不得从另一个账号继承。
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Metadata {
+    pub slot: Slot,
+    pub writer_id: String,
+    pub auth_method: String,
+}
+
+impl Metadata {
+    pub fn inherit(&mut self, previous: &Self) {
+        if self.slot != previous.slot { return; }
+        if !valid_method(self.auth_method.trim()) && valid_method(previous.auth_method.trim()) {
+            self.auth_method = previous.auth_method.trim().to_owned();
+        }
+        if self.slot == Slot::Unified && !valid_writer(self.writer_id.trim())
+            && valid_writer(previous.writer_id.trim()) {
+            self.writer_id = previous.writer_id.trim().to_owned();
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.auth_method = self.auth_method.trim().to_owned();
+        if !valid_method(&self.auth_method) { self.auth_method = "consumer".into(); }
+        self.writer_id = self.writer_id.trim().to_owned();
+        if self.slot == Slot::Classic {
+            self.writer_id.clear();
+        } else if !valid_writer(&self.writer_id) {
+            // 独立的 32 字节随机摘要，base64url 无填充。
+            use sha2::{Digest, Sha256};
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            self.writer_id = URL_SAFE_NO_PAD.encode(Sha256::digest(
+                crate::gateway::subscriptions::b_shared::random_bytes(48)));
+        }
+    }
+}
+
+pub(super) fn payload_email(value: &Value) -> Option<String> {
+    let email = value.get("id_token_email").and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let claim = value.get("id_token").and_then(Value::as_str).and_then(jwt_email);
+    if email.is_some() && claim.is_some() && claim != email { return None; }
+    email.or(claim)
+}
+
 pub const MAX_WIN_CRED_BYTES: usize = 2560;
 
 /// AGY 桌面原生登录凭据（仅在后端内部传递，绝不序列化到前端或日志）。
@@ -23,22 +96,30 @@ pub struct NativeCredential {
     pub expires_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
+    #[serde(default)]
+    pub(super) metadata: Metadata,
 }
 
 /// 抽象系统凭据存储，便于单元测试与隔离验证注入，而不触碰真实用户 Windows 凭据管理器。
 pub trait SystemCredentialStore: Send + Sync {
-    fn read_system_raw(&self) -> anyhow::Result<Option<String>>;
-    fn write_system_raw(&self, payload: &str) -> anyhow::Result<()>;
-    fn delete_system(&self) -> anyhow::Result<()>;
+    fn selection(&self) -> anyhow::Result<super::slots::Selection>;
+    fn read_system_raw(&self, slot: Slot) -> anyhow::Result<Option<String>>;
+    fn write_system_raw(&self, slot: Slot, payload: &str) -> anyhow::Result<()>;
+    fn delete_system(&self, slot: Slot) -> anyhow::Result<()>;
 }
 
-pub struct DefaultSystemCredentialStore;
+pub struct DefaultSystemCredentialStore<'a>(pub &'a Path);
 
-impl SystemCredentialStore for DefaultSystemCredentialStore {
-    fn read_system_raw(&self) -> anyhow::Result<Option<String>> {
+impl SystemCredentialStore for DefaultSystemCredentialStore<'_> {
+    fn selection(&self) -> anyhow::Result<super::slots::Selection> {
+        let profile = std::env::var_os("APPDATA").context("未找到 AGY 应用目录")?;
+        super::slots::Selection::read(self.0, &Path::new(&profile).join("Antigravity"),
+            super::super::desktop::installed_version().as_deref())
+    }
+    fn read_system_raw(&self, slot: Slot) -> anyhow::Result<Option<String>> {
         #[cfg(windows)]
         {
-            let Some(bytes) = crate::windows_integration::read_generic_credential(WIN_CRED_TARGET)? else {
+            let Some(bytes) = crate::windows_integration::read_generic_credential(slot.names().0)? else {
                 return Ok(None);
             };
             let text = String::from_utf8(bytes)
@@ -51,12 +132,12 @@ impl SystemCredentialStore for DefaultSystemCredentialStore {
         }
     }
 
-    fn write_system_raw(&self, payload: &str) -> anyhow::Result<()> {
+    fn write_system_raw(&self, slot: Slot, payload: &str) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
             crate::windows_integration::write_generic_credential(
-                WIN_CRED_TARGET,
-                WIN_CRED_USER,
+                slot.names().0,
+                slot.names().1,
                 payload.as_bytes(),
             )
         }
@@ -67,10 +148,10 @@ impl SystemCredentialStore for DefaultSystemCredentialStore {
         }
     }
 
-    fn delete_system(&self) -> anyhow::Result<()> {
+    fn delete_system(&self, slot: Slot) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
-            crate::windows_integration::delete_generic_credential(WIN_CRED_TARGET)
+            crate::windows_integration::delete_generic_credential(slot.names().0)
         }
         #[cfg(not(windows))]
         {
@@ -129,9 +210,16 @@ pub fn encode_desktop_payload(
 
     let mut payload = Map::new();
     payload.insert("token".into(), Value::Object(token_obj));
-    payload.insert("auth_method".into(), Value::String("consumer".into()));
+    let mut metadata = credential.metadata.clone();
+    metadata.normalize();
+    payload.insert("auth_method".into(), Value::String(metadata.auth_method));
+    if metadata.slot == Slot::Unified {
+        payload.insert("unified".into(), Value::Bool(true));
+        payload.insert("writer_id".into(), Value::String(metadata.writer_id));
+    }
 
     let target_email = expected_email.trim().to_ascii_lowercase();
+    payload.insert("id_token_email".into(), Value::String(target_email.clone()));
     if let Some(id_token) = credential.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         // 仅当 id_token 归属明确匹配目标邮箱时才携带，避免身份混淆。
         let matches = jwt_email(id_token).is_some_and(|claim| claim == target_email);
@@ -141,7 +229,7 @@ pub fn encode_desktop_payload(
     }
 
     let mut encoded = serde_json::to_string(&Value::Object(payload.clone()))?;
-    if encoded.len() > MAX_WIN_CRED_BYTES && payload.remove("id_token").is_some() {
+    if encoded.len() > 2500 && payload.remove("id_token").is_some() {
         encoded = serde_json::to_string(&Value::Object(payload))?;
     }
     ensure!(
@@ -154,15 +242,16 @@ pub fn encode_desktop_payload(
 // 只恢复自己刚写入的内容，不能覆盖用户在另一窗口完成的新登录。
 pub(super) fn replace_checked(
     store: &dyn SystemCredentialStore,
+    slot: Slot,
     expected: Option<&str>,
     new: Option<&str>,
 ) -> anyhow::Result<()> {
-    ensure!(store.read_system_raw()?.as_deref() == expected, "AGY 登录已变化，未覆盖当前登录");
+    ensure!(store.read_system_raw(slot)?.as_deref() == expected, "AGY 登录已变化，未覆盖当前登录");
     match new {
-        Some(raw) => store.write_system_raw(raw)?,
-        None => store.delete_system()?,
+        Some(raw) => store.write_system_raw(slot, raw)?,
+        None => store.delete_system(slot)?,
     }
-    ensure!(store.read_system_raw()?.as_deref() == new, "AGY 登录写入后核对失败");
+    ensure!(store.read_system_raw(slot)?.as_deref() == new, "AGY 登录写入后核对失败");
     Ok(())
 }
 
@@ -208,7 +297,41 @@ mod tests {
             refresh_token: "1//test-refresh-token".into(),
             expires_at_ms: 1_800_000_000_000,
             id_token,
+            metadata: Metadata::default(),
         }
+    }
+
+    #[test]
+    fn agy_native_unified_long_payload_preserves_fields_and_classic_is_independent() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let email = "alice@example.invalid";
+        let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({"email":email,"padding":"p".repeat(2400)}).to_string());
+        let jwt = format!("e30.{claims}.sig");
+        assert_eq!(jwt_email(&jwt).as_deref(), Some(email));
+        let mut c = sample_cred(Some(jwt));
+        let writer = "a-_".to_string() + &"b".repeat(40);
+        c.metadata = Metadata { slot: Slot::Unified, writer_id: writer.clone(), auth_method: "test.method-1".into() };
+        let encode = |c: &NativeCredential| -> Value {
+            serde_json::from_str(&encode_desktop_payload(c, email, 1_700_000_000_000).unwrap()).unwrap()
+        };
+        let v = encode(&c);
+        assert_eq!(v["unified"], true);
+        assert_eq!(v["writer_id"], writer);
+        assert_eq!(v["id_token_email"], email);
+        assert_eq!(v["auth_method"], "test.method-1");
+        assert!(v.get("id_token").is_none());
+        c.metadata.writer_id = "bad/id".into();
+        c.metadata.auth_method = "bad method".into();
+        let fresh = encode(&c);
+        assert_eq!(fresh["auth_method"], "consumer");
+        let generated = fresh["writer_id"].as_str().unwrap();
+        assert!(valid_writer(generated));
+        assert_eq!(URL_SAFE_NO_PAD.decode(generated).unwrap().len(), 32);
+        c.metadata.slot = Slot::Classic;
+        let classic = encode(&c);
+        assert!(classic.get("unified").is_none() && classic.get("writer_id").is_none());
+        assert_eq!(Slot::Classic.names().0, "gemini:antigravity");
+        assert_eq!(Slot::Unified.names().0, "gemini:antigravity-unified");
     }
 
     #[test]

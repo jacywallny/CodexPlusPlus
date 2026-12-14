@@ -8,6 +8,12 @@ Switching requires your explicit confirmation. Save drafts first. Codex++ checks
 
 For offline validation use the Windows CI native tests with mock OAuth, local RPC fixtures and an in-memory desktop login store. Setting `CODEX_PLUS_AGY_USER_DATA_DIR` disables real native account actions. Changing HOME alone does not isolate Windows sign-in. Use a separate Windows user or VM for authorized integration trials. A real Google account test is still outstanding.
 
+## Windows AGY 2.40 and later
+
+The built-in browser flow uses the Classic client by default. An operator who already has an authorized Unified OAuth configuration can provide the matching client through the manager process environment (`CODEX_PLUS_AGY_UNIFIED_CLIENT_ID` and `CODEX_PLUS_AGY_UNIFIED_CLIENT_SECRET`). Keep these values in protected configuration. Incomplete or unrecognized pairs stop login. Each saved authorization retains its own client type on refresh. Re-authorizing the same email replaces its previous local authorization. Codex++ does not load credentials from Prism, gateway accounts or the AGY executable.
+
+Based on [Context Viewer #275](https://github.com/elviscjn-cjn/antigravity-context-viewer/issues/275), [v1.0.27](https://github.com/elviscjn-cjn/antigravity-context-viewer/commit/2ea85655e5e733afe8cd98fd7d75e38e41e59029) and [Prism Windows](https://github.com/jacywallny/antigravity-context-viewer-prism/commit/13948f7a6cff4a0b2567ab015140a50d130bd4d4). The desktop version comes from the installation, independent of the catalog version. The selected Windows credential and session marker must agree with the running host. The other slot is retained. Multiple or nonempty markers that would require removal, a missing active Windows login, and inconsistent identity stop the switch. No plaintext copies are created. A new desktop and hub, matching GetUserStatus email and continuity of the selected authorization are required. If AGY shows sign-in, use the official client and recheck the account. This path is tested with simulated Windows slots only.
+
 ## Historical two-package prototype (commit 0f69b6504 only)
 
 

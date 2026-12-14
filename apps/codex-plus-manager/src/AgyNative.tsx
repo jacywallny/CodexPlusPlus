@@ -8,7 +8,8 @@ type Snapshot = {
   session: string;
   state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated";
   active: string;
-  accounts: { id: string; label: string; available: boolean; saved: boolean }[];
+  login_slot?: "Unified" | "Classic";
+  accounts: { id: string; label: string; slot?: string; available: boolean; saved: boolean }[];
   models: string[];
 };
 
@@ -93,10 +94,10 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     if (working.current || busy) return;
     const seq = generation.current;
     const text = action === "login"
-      ? t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于原生切换。")
+      ? (snapshot?.login_slot ? `${snapshot.login_slot} · ` : "") + t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于原生切换。")
       : action === "remove"
         ? t("仅移除 Codex++ 保存的原生授权。不会退出 AGY，也不会撤销 Google 端授权。")
-        : t("请先保存对话和规则草稿，并暂停 CLI 和 IDE 中的任务。AGY 将正常关闭后重新启动，共享登录也会改变。若保持当前窗口，请取消。");
+        : (account?.slot ? `${account.slot} · ` : "") + t("请先保存对话和规则草稿，并暂停 CLI 和 IDE 中的任务。AGY 将正常关闭后重新启动，共享登录也会改变。若保持当前窗口，请取消。");
     const button = action === "login" ? t("打开 Google 授权") : action === "remove"
       ? t("移除授权") : t("已保存草稿，切换并重启");
     if (!await appConfirm(text, { title: account ? account.label : t("添加 Google 账号"),
@@ -122,7 +123,7 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
       </>}
     </CxRow>
     {pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
-      detail={!a.saved ? t("仅在 AGY 登录，尚未单独授权") : !a.available ? t("请重新授权") : undefined}>
+      detail={!a.saved ? t("仅在 AGY 登录，尚未单独授权") : !a.available ? t("请重新授权") : a.slot || undefined}>
       {a.id === snapshot.active ? <span>{t("使用中")}</span> : a.available ?
         <button type="button" className="cx-secondary" disabled={disabled || snapshot.state !== "ready"}
           onClick={() => void confirm("switch", a)}>{t("切换并重启")}</button> : null}

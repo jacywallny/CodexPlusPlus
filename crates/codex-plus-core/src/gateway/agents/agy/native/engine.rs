@@ -2,6 +2,7 @@
 //! 先核验目标，再重新核验桌面会话。只在正常退出后提交，只在新会话核对后报告成功。
 use super::super::{desktop, direct_state};
 use super::cred::{DefaultSystemCredentialStore, SystemCredentialStore, encode_desktop_payload, replace_checked};
+use super::cred::{Slot, Metadata, NativeCredential, payload_email};
 use super::host::{DaemonLiveHostProbe, LiveHostProbe, LiveHostSnapshot};
 use super::oauth::{self, HttpNativeOAuthClient, NativeOAuthClient, RefreshError};
 use super::store::{NativeAccountVault, account_id, mask_email};
@@ -94,7 +95,7 @@ impl Desktop for WindowsDesktop<'_> {
 
 fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Result<NativeStatus> {
     let mut accounts = vault.list()?.into_iter().map(|a| NativeAccount {
-        available: a.available(), id: a.id, label: a.label, saved: true,
+        slot: a.credential.metadata.slot.label(), available: a.available(), id: a.id, label: a.label, saved: true,
     }).collect::<Vec<_>>();
     let mut active = String::new();
     let mut models = vec![];
@@ -106,7 +107,7 @@ fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Re
             models = s.live.models.clone();
             if !accounts.iter().any(|a| a.id == active) {
                 accounts.push(NativeAccount {
-                    id: active.clone(), label: mask_email(email), saved: false, available: false,
+                    slot: "", id: active.clone(), label: mask_email(email), saved: false, available: false,
                 });
             }
             accounts.sort_by_key(|a| a.id != active);
@@ -114,19 +115,33 @@ fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Re
         }
     }
     Ok(NativeStatus {
-        state, active, accounts, models, session: session.map(Session::fingerprint).unwrap_or_default(),
+        login_slot: oauth::login_slot().label(), state, active, accounts, models, session: session.map(Session::fingerprint).unwrap_or_default(),
     })
+}
+
+fn desktop_metadata(v: &serde_json::Value, slot: Slot) -> Metadata {
+    let mut meta = Metadata { slot, ..Default::default() };
+    meta.inherit(&Metadata {
+        slot,
+        writer_id: v["writer_id"].as_str().unwrap_or_default().to_string(),
+        auth_method: v["auth_method"].as_str().unwrap_or_default().to_string(),
+    });
+    meta
 }
 
 async fn prepare_target(
     vault: &NativeAccountVault, google: &dyn NativeOAuthClient, target: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, NativeCredential)> {
     let account = vault.find_by_id(target)?.context("账号已移除，请重新检测")?;
     ensure!(account.available(), "请先重新授权此账号");
     let mut cred = account.credential;
     if oauth::needs_refresh(&cred, now_ms()) {
-        cred = match google.refresh(&cred.refresh_token).await {
-            Ok(new) => new,
+        cred = match google.refresh(cred.metadata.slot, &cred.refresh_token).await {
+            Ok(mut new) => {
+                ensure!(new.metadata.slot == cred.metadata.slot, "刷新返回的登录类型与目标不符");
+                new.metadata.inherit(&cred.metadata);
+                new
+            },
             Err(RefreshError::InvalidGrant(_)) => {
                 vault.mark_auth_invalid(&account.email, "invalid_grant")?;
                 bail!("目标账号授权已失效，请重新授权");
@@ -136,9 +151,8 @@ async fn prepare_target(
     }
     let verified = google.userinfo_email(&cred.access_token).await.context("无法核验目标账号，未重启 AGY")?;
     ensure!(verified == account.email, "Google 返回的账号与目标不符，未切换");
-    let payload = encode_desktop_payload(&cred, &verified, now_ms())?;
     vault.upsert(&verified, &cred, account.source, now_ms())?;
-    Ok(payload)
+    Ok((verified, cred))
 }
 
 async fn checked_session(desktop: &dyn Desktop, expected: &str, target: &str) -> anyhow::Result<Session> {
@@ -155,13 +169,64 @@ async fn switch(
     vault: &NativeAccountVault, expected: &str, target: &str, attempts: usize,
 ) -> anyhow::Result<NativeStatus> {
     checked_session(desktop, expected, target).await?;
-    let payload = prepare_target(vault, google, target).await?;
+    let (email, mut cred) = prepare_target(vault, google, target).await?;
+    let slot = cred.metadata.slot;
     let current = checked_session(desktop, expected, target).await?;
-    // 快照仅存在于本次确认操作内。若退出时另一个客户端改写了共享登录则停止。
-    let previous = store.read_system_raw().context("无法保留现有登录，未重启 AGY")?;
+    // 仅在用户确认后读取相关槽位。当前登录与宿主不一致时，不猜测也不清理另一槽。
+    let before = store.selection()?;
+    let after = before.target(slot)?;
+    let active = before.active();
+    let original = store.read_system_raw(active).context("无法确认当前登录，未重启 AGY")?;
+    let previous = if active == slot { original.clone() } else { store.read_system_raw(slot)? };
+    let current_email = current.live.email.as_deref().context("无法核实当前账号")?;
+    if let Some(raw) = original.as_deref() {
+        let live: serde_json::Value = serde_json::from_str(raw).context("当前槽位格式异常，请在 AGY 核对登录")?;
+        let owner = payload_email(&live);
+        ensure!(owner.as_deref().is_none_or(|v| v == current_email)
+            && (owner.is_some() || (live.get("id_token_email").is_none() && live.get("id_token").is_none()))
+            && !(active == Slot::Classic && live["unified"] == true),
+            "登录槽位与 AGY 当前账号不符，未重启");
+        if owner.is_some() {
+            if let Some(mut saved) = vault.find_by_id(&account_id(current_email))?
+                .filter(|a| a.available() && a.credential.metadata.slot == active) {
+                let mut meta = desktop_metadata(&live, active);
+                meta.inherit(&saved.credential.metadata);
+                if meta != saved.credential.metadata {
+                    saved.credential.metadata = meta;
+                    vault.upsert(current_email, &saved.credential, saved.source, now_ms())?;
+                }
+            }
+        }
+    } else {
+        bail!("没有可核实的活动登录槽位，请先在 AGY 中登录个人账号");
+    }
+    if let Some(old) = previous.as_deref().and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+        && payload_email(&old).as_deref() == Some(email.as_str()) {
+        let mut meta = desktop_metadata(&old, slot);
+        meta.inherit(&cred.metadata);
+        cred.metadata = meta;
+    }
+    cred.metadata.normalize();
+    let payload = encode_desktop_payload(&cred, &email, now_ms())?;
+    vault.upsert(&email, &cred, super::store::AccountSource::OauthLogin, now_ms())?;
+    let current = checked_session(desktop, expected, target).await?;
     desktop.close(&current).await?;
     desktop.closed()?;
-    let started = match replace_checked(store, previous.as_deref(), Some(&payload)) {
+    ensure!(store.selection()? == before && store.read_system_raw(active)? == original
+        && store.read_system_raw(slot)? == previous,
+        "退出期间 AGY 登录已改变，未覆盖。请在 AGY 重新核对");
+    let mut selected = false;
+    let commit = (|| -> anyhow::Result<()> {
+        replace_checked(store, slot, previous.as_deref(), Some(&payload))?;
+        desktop.closed()?;
+        ensure!(store.selection()? == before, "登录标记已变化");
+        before.change_to(&after)?;
+        selected = true;
+        ensure!(store.selection()? == after && store.read_system_raw(slot)?.as_deref() == Some(payload.as_str()),
+                "未能核对 AGY 活动槽位");
+        Ok(())
+    })();
+    let started = match commit {
         Ok(()) => desktop.launch().await,
         Err(e) => Err(e),
     };
@@ -169,8 +234,19 @@ async fn switch(
         Ok(id) => id,
         Err(_) => {
             desktop.closed().context("AGY 启动状态不确定，请检查当前登录")?;
-            if store.read_system_raw()? != previous {
-                replace_checked(store, Some(&payload), previous.as_deref())
+            let actual = store.read_system_raw(slot)?;
+            ensure!(actual == previous || actual.as_deref() == Some(payload.as_str()),
+                    "登录已被其他客户端修改，未自动恢复");
+            if active != slot {
+                ensure!(store.read_system_raw(active)? == original, "原登录已发生变化，未自动恢复");
+            }
+            if selected {
+                ensure!(store.selection()? == after, "登录标记已变化，未自动恢复");
+                after.change_to(&before)?;
+            }
+            ensure!(store.selection()? == before, "无法确认原有登录标记");
+            if actual != previous {
+                replace_checked(store, slot, Some(&payload), previous.as_deref())
                     .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
             }
             desktop.launch().await.context("已保留原登录，请手动启动 AGY")?;
@@ -182,9 +258,19 @@ async fn switch(
         if tokio::time::Instant::now() >= deadline { break; }
         if i != 0 { tokio::time::sleep(Duration::from_millis(900)).await; }
         let Ok(Ok(Some(next))) = tokio::time::timeout_at(deadline, desktop.observe()).await else { continue };
-        if next.desktop != identity || next.desktop == current.desktop || next.live.not_consumer
+        if next.desktop != identity || next.desktop == current.desktop
             || next.live.hub_pid == current.live.hub_pid { continue; }
+        ensure!(!next.live.not_consumer && next.live.email.is_some(),
+                "新窗口未报告个人登录，切换未核实。请在 AGY 检查账号");
         if next.live.email.as_deref().map(account_id).as_deref() == Some(target) {
+            // 仅凭用户在登录页重新登录后的邮箱相同，不足以认定本次切换成功。
+            ensure!(store.selection()?.active() == slot, "重启后的活动登录槽位不符，请在 AGY 核对");
+            let stored = store.read_system_raw(slot)?.context("重启后未找到目标槽位")?;
+            let live: serde_json::Value = serde_json::from_str(&stored).context("未能核实重启后的目标凭据")?;
+            ensure!(live["token"]["refresh_token"].as_str() == Some(cred.refresh_token.as_str())
+                && (slot != Slot::Unified || (live["unified"] == true
+                    && live["writer_id"].as_str() == Some(cred.metadata.writer_id.as_str()))),
+                "重启后登录来源已变化，请重新检测");
             let _ = vault.mark_used(next.live.email.as_deref().unwrap_or_default(), now_ms());
             return snapshot(vault, Some(&next));
         }
@@ -216,7 +302,7 @@ pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: 
             }
         },
         (Some(expected), Some(id)) if super::valid(expected) && super::valid(id) => {
-            switch(&desktop, &DefaultSystemCredentialStore,
+            switch(&desktop, &DefaultSystemCredentialStore(&ctx.agent_env.home),
                 &HttpNativeOAuthClient::new(client()?), &vault, expected, id, 36).await
         }
         _ => bail!("切换请求无效，请刷新账号列表"),
@@ -226,15 +312,19 @@ pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::cred::NativeCredential;
     use super::super::store::{DefaultSecretProtector, AccountSource};
     use std::sync::{Mutex, atomic::{AtomicBool, AtomicU32, Ordering::SeqCst}};
 
+    const ORIGINAL: &str = r#"{"id_token_email":"alpha@example.invalid","auth_method":"consumer"}"#;
     const A: &str = "alpha@example.invalid";
     const B: &str = "bravo@example.invalid";
 
     struct Fixture {
         login: Mutex<Option<String>>,
+        unified: Mutex<Option<String>>,
+        home: tempfile::TempDir,
+        login_page: AtomicBool,
+        rewritten: AtomicBool,
         pid: AtomicU32,
         stops: AtomicU32,
         busy: AtomicBool,
@@ -248,31 +338,44 @@ mod tests {
     }
     impl Default for Fixture {
         fn default() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir(home.path().join(".gemini")).unwrap();
             Self {
-                login: Mutex::new(Some("original".into())), pid: AtomicU32::new(100),
+                home, unified: Mutex::new(None), login_page: false.into(), rewritten: false.into(),
+                login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
                 multiple: false.into(), reject: false.into(), wrong_user: false.into(),
                 wrong_host: false.into(), fail_launch: false.into(), changed: false.into(),
             }
         }
     }
-    impl SystemCredentialStore for Fixture {
-        fn read_system_raw(&self) -> anyhow::Result<Option<String>> {
-            Ok(self.login.lock().unwrap().clone())
+    impl Fixture {
+        fn data(&self, slot: Slot) -> &Mutex<Option<String>> {
+            if slot == Slot::Unified { &self.unified } else { &self.login }
         }
-        fn write_system_raw(&self, value: &str) -> anyhow::Result<()> {
-            *self.login.lock().unwrap() = Some(value.into());
+    }
+    impl SystemCredentialStore for Fixture {
+        fn selection(&self) -> anyhow::Result<super::super::slots::Selection> {
+            super::super::slots::Selection::read(self.home.path(), self.home.path(), Some("2.40.0"))
+        }
+        fn read_system_raw(&self, slot: Slot) -> anyhow::Result<Option<String>> {
+            Ok(self.data(slot).lock().unwrap().clone())
+        }
+        fn write_system_raw(&self, slot: Slot, value: &str) -> anyhow::Result<()> {
+            assert_eq!(self.pid.load(SeqCst), 0, "旧进程退出前不得写登录");
+            *self.data(slot).lock().unwrap() = Some(value.into());
             Ok(())
         }
-        fn delete_system(&self) -> anyhow::Result<()> {
-            *self.login.lock().unwrap() = None;
+        fn delete_system(&self, slot: Slot) -> anyhow::Result<()> {
+            assert_eq!(self.pid.load(SeqCst), 0);
+            *self.data(slot).lock().unwrap() = None;
             Ok(())
         }
     }
 
     #[async_trait::async_trait]
     impl NativeOAuthClient for Fixture {
-        async fn refresh(&self, _: &str) -> Result<NativeCredential, RefreshError> {
+        async fn refresh(&self, _: Slot, _: &str) -> Result<NativeCredential, RefreshError> {
             Err(RefreshError::InvalidGrant("expired".into()))
         }
         async fn userinfo_email(&self, access: &str) -> anyhow::Result<String> {
@@ -285,13 +388,14 @@ mod tests {
         async fn observe(&self) -> anyhow::Result<Option<Session>> {
             let pid = self.pid.load(SeqCst);
             if pid == 0 { return Ok(None); }
-            let is_b = self.login.lock().unwrap().as_deref().unwrap_or_default().contains(B)
+            let is_b = self.data(self.selection()?.active()).lock().unwrap().as_deref().unwrap_or_default().contains(B)
                 && !self.wrong_host.load(SeqCst);
             Ok(Some(Session {
                 desktop: pid.to_string(), windows: if self.multiple.load(SeqCst) { 2 } else { 1 },
                 live: LiveHostSnapshot {
                     hub_pid: pid + 100, http_port: 2222, not_consumer: false,
-                    email: Some(if is_b { B } else { A }.to_string()),
+                    email: if pid > 100 && self.login_page.load(SeqCst) { None }
+                        else { Some(if is_b { B } else { A }.to_string()) },
                     models: vec![if is_b { "Carbon" } else { "Neon" }.to_string()],
                     busy: self.busy.load(SeqCst),
                 },
@@ -301,7 +405,7 @@ mod tests {
             ensure!(!self.draft.load(SeqCst), "veto");
             self.stops.fetch_add(1, SeqCst);
             self.pid.store(0, SeqCst);
-            if self.changed.load(SeqCst) { self.write_system_raw("external")?; }
+            if self.changed.load(SeqCst) { self.write_system_raw(Slot::Classic, "external")?; }
             Ok(())
         }
         fn closed(&self) -> anyhow::Result<()> {
@@ -310,6 +414,9 @@ mod tests {
         }
         async fn launch(&self) -> anyhow::Result<String> {
             if self.fail_launch.swap(false, SeqCst) { bail!("launch failed"); }
+            if self.rewritten.load(SeqCst) {
+                self.write_system_raw(self.selection()?.active(), r#"{"id_token_email":"bravo@example.invalid"}"#)?;
+            }
             let id = 100 + self.stops.load(SeqCst);
             self.pid.store(id, SeqCst);
             Ok(id.to_string())
@@ -319,7 +426,7 @@ mod tests {
         let vault = NativeAccountVault::new(tmp.path().join("accounts.json"), Box::new(DefaultSecretProtector));
         for email in [A, B] {
             let c = NativeCredential { access_token: email.into(), refresh_token: "synthetic".into(),
-                id_token: None, expires_at_ms: expires };
+                metadata: Default::default(), id_token: None, expires_at_ms: expires };
             vault.upsert(email, &c, AccountSource::OauthLogin, now_ms()).unwrap();
         }
         vault
@@ -346,6 +453,70 @@ mod tests {
         assert_eq!(f.stops.load(SeqCst), 2);
     }
 
+    fn unified(vault: &NativeAccountVault, email: &str) {
+        let mut entry = vault.find_by_id(&account_id(email)).unwrap().unwrap();
+        entry.credential.metadata.slot = Slot::Unified;
+        vault.upsert(email, &entry.credential, entry.source, now_ms()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agy_native_unified_selected_after_exit_and_preserves_classic_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        unified(&vault, B);
+        let f = Fixture::default();
+        let writer = "Z".repeat(43);
+        let old = serde_json::json!({"unified":true,"writer_id":writer,"auth_method":"consumer_2","id_token_email":B}).to_string();
+        *f.unified.lock().unwrap() = Some(old.clone());
+        f.fail_launch.store(true, SeqCst);
+        let a = session(&f).await;
+        assert!(switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.is_err());
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+        assert_eq!(f.read_system_raw(Slot::Unified).unwrap(), Some(old));
+        assert_eq!(f.selection().unwrap().active(), Slot::Classic);
+
+        let a = session(&f).await;
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.unwrap();
+        assert_eq!(b.active, account_id(B));
+        assert_eq!(f.selection().unwrap().active(), Slot::Unified);
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+        let written = f.read_system_raw(Slot::Unified).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(v["writer_id"], writer);
+        assert_eq!(v["auth_method"], "consumer_2");
+        assert_eq!(v["unified"], true);
+        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 1).await.unwrap();
+        assert_eq!(back.active, account_id(A));
+        assert_eq!(f.selection().unwrap().active(), Slot::Classic);
+        assert_eq!(f.read_system_raw(Slot::Unified).unwrap(), Some(written));
+    }
+
+    #[tokio::test]
+    async fn agy_native_unified_roundtrip_retains_each_accounts_own_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        for email in [A,B] { unified(&vault, email); }
+        let f = Fixture::default();
+        let writer = "Q".repeat(43);
+        *f.unified.lock().unwrap() = Some(serde_json::json!({
+            "unified":true, "id_token_email":A, "writer_id":writer, "auth_method":"sign-in.v2"
+        }).to_string());
+        let before = f.selection().unwrap();
+        before.change_to(&before.target(Slot::Unified).unwrap()).unwrap();
+        let a = session(&f).await;
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.unwrap();
+        let b_meta = vault.find_by_id(&account_id(B)).unwrap().unwrap().credential.metadata;
+        assert_eq!(b_meta.writer_id.len(), 43);
+        assert_ne!(b_meta.writer_id, writer);
+        assert_eq!(b_meta.auth_method, "consumer");
+        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 1).await.unwrap();
+        assert_eq!(back.active, account_id(A));
+        let v: serde_json::Value = serde_json::from_str(&f.read_system_raw(Slot::Unified).unwrap().unwrap()).unwrap();
+        assert_eq!(v["writer_id"], writer);
+        assert_eq!(v["auth_method"], "sign-in.v2");
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+    }
+
     #[tokio::test]
     async fn agy_native_preflight_never_writes_on_failure() {
         let tmp = tempfile::tempdir().unwrap();
@@ -361,23 +532,25 @@ mod tests {
         assert!(switch(&f, &f, &f, &expired, &a, &account_id(B), 1).await.is_err());
         assert!(!expired.find_by_id(&account_id(B)).unwrap().unwrap().available());
         assert_eq!(f.stops.load(SeqCst), 0);
-        assert_eq!(f.read_system_raw().unwrap().as_deref(), Some("original"));
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
     }
 
     #[tokio::test]
     async fn agy_native_rollback_preserves_external_login_and_rejects_wrong_host() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = seed(&tmp, now_ms() + 3600000);
-        for case in ["launch", "external", "identity"] {
+        for case in ["launch", "external", "identity", "page", "manual"] {
             let f = Fixture::default();
+            f.login_page.store(case == "page", SeqCst);
+            f.rewritten.store(case == "manual", SeqCst);
             f.fail_launch.store(case == "launch", SeqCst);
             f.wrong_host.store(case == "identity", SeqCst);
             f.changed.store(case == "external", SeqCst);
             let a = session(&f).await;
             assert!(switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.is_err());
-            if case != "identity" {
-                let expected = if case == "launch" { "original" } else { "external" };
-                assert_eq!(f.read_system_raw().unwrap().as_deref(), Some(expected));
+            if matches!(case, "launch" | "external") {
+                let expected = if case == "launch" { ORIGINAL } else { "external" };
+                assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(expected));
             }
             assert_eq!(f.stops.load(SeqCst), 1);
         }

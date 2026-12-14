@@ -3,6 +3,7 @@
 ## 2.9.9.32 - 2026-12-14
 
 - Windows 版内置 Antigravity 原生账号切换，无需另外安装 Prism 或接入网关。在「连接与供应商 → 直连」中恢复原生登录，重启 AGY 后为要切换的 Google 账号分别授权。切换前请保存草稿、暂停 CLI 和 IDE 任务。确认后会重启 AGY，并核对新会话的账号及模型。网关订阅不会自动导入。
+- 参考 [Context Viewer #275](https://github.com/elviscjn-cjn/antigravity-context-viewer/issues/275)，Windows AGY 2.40+ 分开处理 Classic 与 Unified，保留账号各自的写入标识及认证方式。新授权默认使用 Classic。Unified 需要单独配置匹配的 OAuth 客户端。不会把 Classic 登录改成 Unified。恢复登录页、登录被改写或身份不符时不报告成功。
 - 修复 NaNLab AGY 直连丢失 Gemini 4 思考档位的问题。原有配置请重新应用供应商并重启 AGY。更新 Pro 订阅的套餐与模型目录识别，修复同步时误报 Base URL 为空。已有订阅可用「从上游同步」预览并添加新模型。
 - 参考 [上游 PR #3707](https://github.com/BigPizzaV3/CodexPlusPlus/pull/3707) 的版本下限策略，适配 Windows 的 AGY 安装版本检测。检测到较新的客户端时跟随本机版本，未安装或版本较旧时保留 2.40.0 兼容基线。
 - AGY 添加供应商时可选用 Codex 的厂商、中转、本机和订阅模板。保留模板的实际协议，标明可直连或需网关。

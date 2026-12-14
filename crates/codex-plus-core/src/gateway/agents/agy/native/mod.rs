@@ -12,12 +12,15 @@ mod host;
 mod oauth;
 #[cfg(windows)]
 mod store;
+#[cfg(windows)]
+mod slots;
 
 #[derive(Serialize)]
 pub struct NativeAccount {
     id: String,
     label: String,
     saved: bool,
+    slot: &'static str,
     available: bool,
 }
 
@@ -26,6 +29,7 @@ pub struct NativeStatus {
     state: &'static str,
     session: String,
     active: String,
+    login_slot: &'static str,
     accounts: Vec<NativeAccount>,
     models: Vec<String>,
 }
