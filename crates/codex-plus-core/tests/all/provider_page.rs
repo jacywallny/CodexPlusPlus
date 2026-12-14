@@ -338,6 +338,14 @@ fn gateway_commands_are_whitelisted_and_codex_only() {
 }
 
 #[test]
+fn codex_embedded_gateway_page_excludes_antigravity() {
+    let data = redact_gateway_result(json!({
+        "pool": [{"id":"a","poolOwner":"agy"},{"id":"b","poolOwner":"codex"},{"id":"c"}]
+    }));
+    assert_eq!(data["pool"], json!([{"id":"b","poolOwner":"codex"},{"id":"c"}]));
+}
+
+#[test]
 fn gateway_results_drop_local_gateway_tokens() {
     let redacted = redact_gateway_result(json!({
         "status": "ok",

@@ -1,6 +1,6 @@
 /** 本地网关 · 智能体：每个 Agent 一行，接入后供应商池里的模型都出现在它自己的模型列表里，也可以在这里直接选。 */
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { agentPayload } from "./gateway-model";
+import { agentPayload } from "./gateway-scope";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, FolderOpen, List, Loader2, Play, RotateCcw, Search, Shuffle, Square, Star, Waypoints, X } from "lucide-react";
@@ -113,7 +113,7 @@ export function AgentsView({
       onManage={onManage}
       onOpenCodexProviderSettings={onOpenCodexProviderSettings}
       onToggleExpand={() => setExpanded(expanded === agent.agent ? null : agent.agent)}
-      payload={payload}
+      payload={agentPayload(payload, agent.agent)}
       run={run}
     />
   );
@@ -183,7 +183,7 @@ export function AgentConnectDialog({
 export function AgentRow({
   connectionPage = false,
   agent,
-  payload: shared,
+  payload,
   busy,
   expanded,
   onToggleExpand,
@@ -205,7 +205,6 @@ export function AgentRow({
   run: Run;
   notify: Notify;
 }) {
-  const payload = useMemo(() => agentPayload(shared, agent.agent), [shared, agent.agent]);
   const binding = payload?.gateway.bindings[agent.agent as GatewayAgentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
   const [pickerOpen, setPickerOpen] = useState(false);

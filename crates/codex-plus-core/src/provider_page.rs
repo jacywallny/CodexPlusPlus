@@ -117,6 +117,10 @@ pub fn redact_gateway_result(mut value: Value) -> Value {
         strip_binding_tokens(gateway);
     }
     strip_binding_tokens(&mut value);
+    // 此接口只服务于 Codex 内嵌页，管理器的总览仍可维护所有供应商。
+    if let Some(pool) = value.get_mut("pool").and_then(Value::as_array_mut) {
+        pool.retain(|entry| entry.get("poolOwner").and_then(Value::as_str) != Some("agy"));
+    }
     value
 }
 

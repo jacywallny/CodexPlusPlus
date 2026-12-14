@@ -1,4 +1,4 @@
-import { agentPayload } from "./gateway-model";
+import { agentPayload } from "./gateway-scope";
 import { displayWeixinWorkDir } from "./weixin-work-dir-display";
 import { buildCodexUnifiedProviders } from "./codex-unified-providers";
 import {
