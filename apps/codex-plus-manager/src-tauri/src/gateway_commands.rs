@@ -2207,8 +2207,12 @@ pub fn start_model_watch() {
 /// 删除网关供应商（直连模式的数据不受影响）。
 #[tauri::command]
 pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
+    let store = GatewayStore::default();
+    if let Err(error) = store.check_provider_removal(&id) {
+        return failed(&error.to_string(), current_payload());
+    }
     // ChatGPT API 账号：删除时顺带让 OpenAI 吊销它的 refresh token（失败不影响删除）。
-    if let Some(relay) = GatewayStore::default()
+    if let Some(relay) = store
         .load()
         .ok()
         .and_then(|gateway| gateway.provider(&id).map(|provider| provider.relay.clone()))
@@ -2222,7 +2226,6 @@ pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayloa
         });
     }
     // 正借给 Codex 登录的账号：先从 Codex 收回，免得 Codex 留着一个网关已经不管的登录。
-    let store = GatewayStore::default();
     if store.load().ok().and_then(|gateway| {
         gateway
             .provider(&id)
@@ -2237,7 +2240,7 @@ pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayloa
     respond(
         "已删除。",
         "删除供应商失败",
-        refresh_agents(apply::delete_provider(&GatewayStore::default(), &id)),
+        refresh_agents(apply::delete_provider(&store, &id)),
     )
 }
 

@@ -1097,9 +1097,57 @@ impl GatewayStore {
         read_store(&self.path)
     }
 
+    fn selected_login(&self) -> anyhow::Result<Option<String>> {
+        use crate::settings::{NativeAuthSelection, SettingsStore};
+        let settings = if self.path == crate::paths::default_app_state_dir().join(STORE_FILE) {
+            SettingsStore::default()
+        } else {
+            SettingsStore::new(self.path.with_file_name("settings.json"))
+        };
+        match settings.read_native_selection()? {
+            Some(NativeAuthSelection::Account { account_ref }) => Ok(Some(account_ref)),
+            _ => Ok(None),
+        }
+    }
+
+    /// 管理器必须在吊销或收回凭证之前检查。最终写入仍在发布锁内复查。
+    pub fn check_provider_removal(&self, id: &str) -> anyhow::Result<()> {
+        if self.selected_login()?.as_deref() == Some(id) {
+            anyhow::bail!(LOGIN_IN_USE);
+        }
+        Ok(())
+    }
+
+    // 与显式选号共用跨进程锁，覆盖最终校验到原子替换。锁内不做网络请求或设置归一化。
+    fn publication_lock(&self) -> anyhow::Result<fs::File> {
+        use fs2::FileExt;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true).truncate(false).read(true).write(true)
+            .open(self.path.with_extension("json.lock"))?;
+        lock.lock_exclusive().context("获取网关发布锁失败")?;
+        Ok(lock)
+    }
+
+    // 选号准备期间供应商可能刚被删除或轮换。只读原始数据，持锁到设置和登录一起发布。
+    pub(crate) fn lock_login_selection(&self, id: &str, expected: &str) -> anyhow::Result<fs::File> {
+        let guard = self.publication_lock()?;
+        let raw: GatewaySettings = serde_json::from_slice(&fs::read(&self.path)?)?;
+        let mut matches = raw.providers.iter().filter(|p| p.relay.id == id);
+        let selected = matches.next().context("该登录账号已被删除，请重新选择")?;
+        if matches.next().is_some()
+            || !crate::native_auth::same_credential_generation(&selected.relay.auth_contents, expected)
+        {
+            anyhow::bail!("登录账号或凭证已变化，请重新选择");
+        }
+        Ok(guard)
+    }
+
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
         let _guard = self.lock();
-        write_store(&self.path, settings)
+        write_store(self, settings)
     }
 
     /// 带锁的读-改-写：同一进程里对同一个文件的 `update` 依次进行，后台任务（检查模型、
@@ -1156,7 +1204,7 @@ impl GatewayStore {
             settings.bindings.get_mut(ToolId::Codex.as_str()).unwrap().known_models.extend(retired);
         }
         if settings != before {
-            write_store(&self.path, &settings)?;
+            write_store(self, &settings)?;
         }
         Ok((settings, value))
     }
@@ -1266,17 +1314,56 @@ fn read_store(path: &Path) -> anyhow::Result<GatewaySettings> {
     Ok(settings)
 }
 
-fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
+const LOGIN_IN_USE: &str = "该账号正用于 Codex 登录，已阻止移除或替换。仅调整 AGY 时可关闭该账号在 AGY 中的调度。如需删除，请先切换 Codex 登录或选择不登录。";
+
+// 已经缺失的旧引用不能阻止用户重新登录。只保护落盘前实际存在的绑定。
+fn protect_selected_login(old: &Value, next: &GatewaySettings, id: &str) -> anyhow::Result<()> {
+    let Some(previous) = old.get("providers").and_then(Value::as_array)
+        .and_then(|providers| providers.iter().find(|p| p.pointer("/relay/id").and_then(Value::as_str) == Some(id)))
+    else {
+        return Ok(());
+    };
+    let mut matches = next.providers.iter().filter(|p| p.relay.id == id);
+    let relay = &matches.next().context(LOGIN_IN_USE)?.relay;
+    if matches.next().is_some() {
+        anyhow::bail!("Codex 登录账号 ID 重复，已阻止保存网关");
+    }
+    let previous = &previous["relay"];
+    let auth = previous["authContents"].as_str().unwrap_or_default();
+    if previous["relayMode"] == "official"
+        && previous["officialMixApiKey"] != true
+        && !crate::official_login::is_official_login_profile(relay)
+    {
+        anyhow::bail!(LOGIN_IN_USE);
+    }
+    let login = crate::official_login::official_login_from_auth_contents;
+    if auth != relay.auth_contents && login(auth).is_some()
+        && (login(&relay.auth_contents).is_none()
+            || !crate::native_auth::same_account(auth, &relay.auth_contents))
+    {
+        anyhow::bail!(LOGIN_IN_USE);
+    }
+    Ok(())
+}
+
+fn write_store(store: &GatewayStore, settings: &GatewaySettings) -> anyhow::Result<()> {
+    let path = &store.path;
     let mut settings = settings.clone();
     settings.version = STORE_VERSION;
     settings.app_version = crate::version::VERSION.to_string();
-    let existed = path.is_file();
     let mut value = serde_json::to_value(&settings)?;
+    let _publication = store.publication_lock()?;
+    let previous = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("读取原网关失败，已停止保存"),
+    };
     // 磁盘上原有的、这一版不认识的取值（供应商配置里的新字段、枚举的新选项）照原样带回去。
-    if let Some(old) = fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    {
+    if let Some(text) = previous.as_deref().filter(|s| !s.trim().is_empty()) {
+        let old: Value = serde_json::from_str(text).context("无法核对原网关，已停止保存")?;
+        if let Some(id) = store.selected_login()? {
+            protect_selected_login(&old, &settings, &id)?;
+        }
         preserve_raw_unknowns(&mut value, &old);
     }
     let mut text = serde_json::to_string_pretty(&value)?;
@@ -1284,7 +1371,7 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     crate::settings::atomic_write(path, text.as_bytes())
         .with_context(|| format!("无法写入 {}", path.display()))?;
     // 里面有本地 token：新建的文件只给本人读写。
-    if !existed {
+    if previous.is_none() {
         set_private(path)?;
     }
     Ok(())

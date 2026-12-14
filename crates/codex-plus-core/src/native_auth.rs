@@ -523,7 +523,15 @@ pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()
         },
         None => NativeAuthSelection::None,
     });
-    settings_store.save_with_commit(&settings, |_| {
+    // 设置写锁 → 网关发布锁。准备之后到提交或回滚结束，其他进程不能移除新选择。
+    let mut publication = None;
+    let prepare = |_: &str| -> anyhow::Result<()> {
+        if let Some((id, auth)) = account_ref.zip(selected_auth.as_deref()) {
+            publication = Some(gateway.lock_login_selection(id.trim(), auth)?);
+        }
+        Ok(())
+    };
+    settings_store.save_with_prepared_commit(&settings, prepare, |_| {
         if read_auth(&home)? != previous_auth {
             anyhow::bail!("原生登录已被其他进程更新，已停止切换，请重试");
         }
@@ -575,6 +583,121 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    fn selected_gateway(root: &Path) -> (GatewayStore, String) {
+        let store = GatewayStore::at(root.join("gateway.json"));
+        let id = preserve_auth(&store, &BackendSettings::default(), &auth("alice", 0))
+            .unwrap().unwrap();
+        std::fs::write(root.join("settings.json"), json!({
+            "nativeAuthSelection": {"mode":"account","accountRef":id}
+        }).to_string()).unwrap();
+        (store, id)
+    }
+
+    #[test]
+    fn login_guard_rejects_delete_and_wholesale_replacement_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let path = tmp.path().join("gateway.json");
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.check_provider_removal(&id).is_err());
+        assert!(crate::gateway::apply::delete_provider(&store, &id).is_err());
+        assert!(store.save(&Default::default()).is_err());
+        assert!(store.update(|gw| { gw.providers.clear(); Ok(()) }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn login_guard_rejects_identity_swaps_duplicates_and_token_loss_but_allows_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let mut next = store.load().unwrap();
+        let original = next.providers[0].clone();
+        for invalid in [auth("bob", 1), "{}".into(), "invalid".into()] {
+            next.providers[0].relay.auth_contents = invalid;
+            assert!(store.save(&next).is_err());
+        }
+        next.providers[0] = original.clone();
+        next.providers[0].relay.relay_mode = crate::settings::RelayMode::PureApi;
+        assert!(store.save(&next).is_err());
+        next.providers[0] = original.clone();
+        next.providers.push(original);
+        assert!(store.save(&next).is_err());
+        assert!(store.lock_login_selection(&id, &auth("alice", 0)).is_ok());
+        assert!(persist_gateway_rotation_with(&store, &id, &auth("alice", 0), &auth("alice", 1)).unwrap());
+        assert!(store.lock_login_selection(&id, &auth("alice", 0)).is_err());
+        assert!(store.lock_login_selection(&id, &auth("alice", 1)).is_ok());
+    }
+
+    #[test]
+    fn login_guard_keeps_disabled_account_when_adding_and_removing_agy() {
+        use crate::gateway::apply::{add_provider, delete_provider, set_pool_member, set_provider_enabled};
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let profile = RelayProfile {
+            name: "NaNLab AGY".into(),
+            relay_mode: crate::settings::RelayMode::PureApi,
+            protocol: crate::settings::RelayProtocol::GeminiNative,
+            model_list: "gemini-4-neon".into(),
+            ..Default::default()
+        };
+        let (_, agy) = add_provider(&store, profile, "preset:nanlab-agy", Some(&["codex".into()])).unwrap();
+        set_provider_enabled(&store, &id, true).unwrap();
+        set_provider_enabled(&store, &id, false).unwrap();
+        let gw = set_pool_member(&store, &[crate::tools::ToolId::parse("agy")], &id, false).unwrap();
+        assert!(gw.bindings["agy"].pool_exclude.contains(&id));
+        assert!(!gw.provider(&id).unwrap().enabled);
+        let mut only_agy = gw.clone();
+        only_agy.providers.retain(|p| p.relay.id == agy);
+        assert!(store.save(&only_agy).is_err());
+        assert_eq!(store.load().unwrap().providers.len(), 2);
+        store.check_provider_removal(&agy).unwrap();
+        delete_provider(&store, &agy).unwrap();
+        assert!(store.load().unwrap().provider(&id).is_some());
+    }
+
+    #[test]
+    fn login_guard_checks_latest_selection_even_if_edit_started_before_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, first) = selected_gateway(tmp.path());
+        let second = preserve_auth(&store, &BackendSettings::default(), &auth("bob", 0))
+            .unwrap().unwrap();
+        let before = std::fs::read(tmp.path().join("gateway.json")).unwrap();
+        let result = store.update(|gw| {
+            gw.providers.retain(|p| p.relay.id != second);
+            let _guard = store.lock_login_selection(&second, &auth("bob", 0))?;
+            std::fs::write(tmp.path().join("settings.json"), json!({
+                "nativeAuthSelection":{"mode":"account","accountRef":second}
+            }).to_string())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(tmp.path().join("gateway.json")).unwrap(), before);
+        store.check_provider_removal(&first).unwrap();
+        crate::gateway::apply::delete_provider(&store, &first).unwrap();
+        assert!(store.check_provider_removal(&second).is_err());
+    }
+
+    #[test]
+    fn login_guard_rechecks_selection_and_allows_explicit_release_and_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = selected_gateway(tmp.path());
+        let settings = tmp.path().join("settings.json");
+        let snapshot = store.load().unwrap();
+        std::fs::write(&settings, "{").unwrap();
+        assert!(store.save(&Default::default()).is_err());
+        for selection in [json!({"mode":"none"}), Value::Null] {
+            std::fs::write(&settings, json!({"nativeAuthSelection":selection}).to_string()).unwrap();
+            store.check_provider_removal(&id).unwrap();
+            store.save(&Default::default()).unwrap();
+            assert!(store.lock_login_selection(&id, &auth("alice", 0)).is_err());
+            std::fs::write(&settings, json!({
+                "nativeAuthSelection":{"mode":"account","accountRef":id}
+            }).to_string()).unwrap();
+            store.save(&snapshot).unwrap();
+            assert!(store.check_provider_removal(&id).is_err());
+        }
     }
 
     #[test]
