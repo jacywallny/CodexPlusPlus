@@ -3,8 +3,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
   agyLevels,
-  agyMixOptions,
-  agyMixMembers,
   collapseAgyModels,
   compactionNote,
   parseCompactionNote,
@@ -62,6 +60,7 @@ import {
   type GatewayAgentView,
   type GatewayPayload,
 } from "./gateway-model.ts";
+import { agyMixOptions, agyMixMembers } from "./agy-mix.ts";
 
 const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");

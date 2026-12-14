@@ -9,7 +9,8 @@ import { t, tf } from "./i18n";
 import { maskAccountName, type GatewayAgentView, type GatewayPayload } from "./gateway-model";
 import type { Notify, Run } from "./gateway-ui";
 import { AppSelect } from "./AppSelect";
-import { agyMixMembers, agyMixOptions, type GroupMode } from "./gateway-model";
+import type { GroupMode } from "./gateway-model";
+import { agyMixMembers, agyMixOptions } from "./agy-mix";
 
 export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: boolean; run: Run }) {
   const [first, setFirst] = useState("");
