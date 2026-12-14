@@ -730,7 +730,8 @@ function QuotaEstimates({ id, quota, maxAgeSeconds }: {
   })}</>;
 }
 
-function DeleteProviderItem({ entry, agent, payload, busy, run }: {
+function DeleteProviderItem({ entry, agent, payload, busy, run, direct = false }: {
+  direct?: boolean;
   entry: GatewayPoolEntry;
   agent?: GatewayAgentId;
   payload: GatewayPayload | null;
@@ -749,7 +750,7 @@ function DeleteProviderItem({ entry, agent, payload, busy, run }: {
     }
   };
   return <MenuItem danger disabled={busy !== null || active} title={active ? t("请先切换直连供应商或恢复原生登录") : undefined}
-    onClick={() => void confirmDelete()}>{label}</MenuItem>;
+    onClick={() => void confirmDelete()}>{direct ? t("删除") : label}</MenuItem>;
 }
 
 function PoolRow({
@@ -924,10 +925,12 @@ function PoolRow({
             {!entry.account || entry.account === "chatgpt" ? (
               <MenuItem disabled={busy !== null} onClick={onEdit}>{entry.account ? t("编辑订阅额度策略") : t("编辑")}</MenuItem>
             ) : null}
-            <MenuItem disabled={busy !== null || !!testBlocked} onClick={() => setTestKey(null)}>{t("测试")}</MenuItem>
-            {agentScope && included ? <MenuItem disabled={busy !== null || current} onClick={() => void remove()}
-              title={current ? t("请先切换直连供应商或恢复原生登录") : undefined}>{removeLabel}</MenuItem> : null}
-            <DeleteProviderItem agent={agentScope} entry={entry} payload={payload} busy={busy} run={run} />
+            {!agyDirect && <>
+              <MenuItem disabled={busy !== null || !!testBlocked} onClick={() => setTestKey(null)}>{t("测试")}</MenuItem>
+              {agentScope && included ? <MenuItem disabled={busy !== null || current} onClick={() => void remove()}
+                title={current ? t("请先切换直连供应商或恢复原生登录") : undefined}>{removeLabel}</MenuItem> : null}
+            </>}
+            <DeleteProviderItem direct={agyDirect} agent={agentScope} entry={entry} payload={payload} busy={busy} run={run} />
           </Menu>
           {connectionAction ?? (agentScope && !enabled ? (
             <button

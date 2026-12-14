@@ -29,3 +29,14 @@ test("供应商行整行点击展开，「添加供应商」在右上角", () =>
 test("明细最后一行在正式版样式顺序下也用自适应标签列，不压到按钮", () => {
   assert.match(css, /\.shell \.gw-detail-row\.gw-detail-foot \{\s*grid-template-columns: auto minmax\(0, 1fr\);/);
 });
+
+test("AGY 直连行只留编辑和删除，池内保留测试和移除，删除仍需确认", () => {
+  const menu = source.slice(source.indexOf('className="gw-pool-actions"')).split("</Menu>")[0];
+  assert.match(menu, /onClick=\{onEdit\}[\s\S]*?\{!agyDirect && <>[\s\S]*?t\("测试"\)[\s\S]*?removeLabel[\s\S]*?<\/>\}/);
+  const direct = menu.replace(/\{!agyDirect && <>[\s\S]*?<\/>\}/, "");
+  assert.equal(direct.match(/<MenuItem\b/g)?.length, 1);
+  assert.match(direct, /<DeleteProviderItem direct=\{agyDirect\}/);
+  assert.doesNotMatch(direct, /setTestKey|removeLabel/);
+  assert.match(source, /if \(await appConfirm\(\[warning, detail\][\s\S]*?danger: true[\s\S]*?"delete_gateway_provider"/);
+  assert.match(source, /onClick=\{\(\) => void confirmDelete\(\)\}>\{direct \? t\("删除"\) : label\}/);
+});
