@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import * as gateway from "./gateway-model.ts";
+import * as catalog from "./provider-catalog.ts";
 import * as forms from "./provider-form-model.ts";
 import * as headers from "./relay-headers.ts";
 import * as sync from "./provider-sync-model.ts";
@@ -71,6 +72,7 @@ function harness(official = true, configured = true, customHeaders?: Array<{ key
       tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
     },
     "./gateway-model": gateway,
+    "./provider-catalog": catalog,
     "./gateway-ui": { Avatar: "Avatar", QuotaWindows: "QuotaWindows" },
     "./use-escape-layer": { useEscapeLayer: () => {} },
     "./ProviderExtrasDialog": { lookupPublicPrices: () => { assert.fail("editing must not fetch prices"); } },
