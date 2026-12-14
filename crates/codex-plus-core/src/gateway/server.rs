@@ -817,6 +817,19 @@ async fn handle_gemini(
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::gateway::gemini_inbound::GeminiAction;
+    // 此处已验证绑定和令牌。必须在档位改写和创建上游请求日志前识别原始模板。
+    if gateway.agy_local_title
+        && agent.as_str() == "agy"
+        && method == "POST"
+        && action == GeminiAction::StreamGenerate
+        && let Some(response) = super::agy_title::local_response(body)
+    {
+        let frames = super::gemini_outbound::gemini_response_to_sse(&response);
+        write_http_response(stream, "200 OK", "text/event-stream; charset=utf-8", &frames).await?;
+        stream.shutdown().await?;
+        log_helper_response("gateway.agy_local_title", method, path, "200 OK", remote_addr_text);
+        return Ok(());
+    }
     let mut adjusted_body = None;
     let model = if agent.as_str() == "agy" {
         if let Some((base, effort)) = crate::gateway::agents::agy::split_choice(&model) {

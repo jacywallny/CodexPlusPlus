@@ -3,7 +3,8 @@ import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AgentRow } from "./GatewayAgents";
 import { ProvidersView } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
-import { makeRun, type Notify } from "./gateway-ui";
+import { makeRun, Switch, type Notify } from "./gateway-ui";
+import { CxRow } from "./cx-layout";
 import type { GatewayAgentId } from "./gateway-model";
 import { bindingFromDraft, draftFromBinding, groupModelId, validateDraft } from "./gateway-model";
 import { t } from "./i18n";
@@ -45,6 +46,16 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
         <div className="gw-card">
           <AgentRow agent={client} busy={busy} expanded={expanded} notify={notify}
             onManage={() => setExpanded(false)} onToggleExpand={() => setExpanded(!expanded)} payload={payload} run={run} />
+          {agent === "agy" && payload && typeof payload.gateway.agyLocalTitle === "boolean" ? (
+            <CxRow title={t("本地生成会话标题")} detail={t("仅在接入网关时生效。按首条消息提取标题，最多 24 字。无法识别的请求照常转发。")}>
+              <Switch
+                label={t("本地生成会话标题")}
+                on={payload.gateway.agyLocalTitle}
+                pending={busy !== null}
+                onToggle={() => void run("agy-local-title", "save_gateway_agy_local_title", { enabled: !payload.gateway.agyLocalTitle }, t("保存网关选项"), true)}
+              />
+            </CxRow>
+          ) : null}
         </div>
       ) : null}
       {code && client ? (
