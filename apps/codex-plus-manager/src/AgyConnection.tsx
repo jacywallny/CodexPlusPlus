@@ -29,7 +29,7 @@ export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: 
     let name = base;
     for (let i = 2; payload.groups.some((g) => g.name === name); i++) name = base + " " + i;
     const group = { id: "", name, mode, sticky: "off", members, hideMembers: false, pick: "", imageInputModel: "" };
-    if (await run("agy-mix", "save_gateway_group", { group }, t("保存组"))) {
+    if (await run("agy-mix", "save_gateway_group", { agent: "agy", group }, t("保存组"))) {
       setFirst(""); setSecond(""); setRelay("");
     }
   };

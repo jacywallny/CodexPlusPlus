@@ -1,3 +1,4 @@
+import { catalogDraft } from "./provider-catalog";
 /** 网关「添加 / 编辑供应商」弹窗：连接（名称、协议、地址、多个 Key）、模型（从上游获取后勾选）、价格（按公开价格表自动填）；
  * 编辑时还能从这里打开上下文窗口弹窗。 */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -15,7 +16,6 @@ import {
   maskAccountName,
   presetHost,
   providerDraftFromEntry,
-  catalogDraft,
   proxyAddressError,
   validateProviderDraft,
   type GatewayPoolEntry,

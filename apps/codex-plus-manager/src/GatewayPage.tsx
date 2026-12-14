@@ -67,6 +67,7 @@ import { TopbarActions } from "./TopbarActions";
 import { GatewayNavContext } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { gatewayGeneration, publishGatewayPayload, subscribeGatewayPayload } from "./gateway-store";
+import { routingPayload } from "./gateway-scope";
 import { visibleAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
 import "./GatewayPage.css";
@@ -269,6 +270,29 @@ const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
 
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
 function RoutingView({ payload, busy, run }: { payload: GatewayPayload | null; busy: string | null; run: Run }) {
+  const focus = useAgentFocus();
+  const [selected, setSelected] = useState("codex");
+  const agents = visibleAgents(focus, payload?.agents ?? []);
+  const rank = (id: string) => id === "codex" ? 0 : id === "agy" ? 1 : 2;
+  const choices = [...agents].sort((a, b) => rank(a.agent) - rank(b.agent));
+  const agent = choices.find((a) => a.agent === selected)?.agent ?? choices[0]?.agent;
+  const scoped = useMemo(() => agent ? routingPayload(payload, agent) : null, [payload, agent]);
+  if (!agent) return <div className="gw-card gw-empty">{t("正在读取…")}</div>;
+  // 编辑器、搜索、拖动和未保存的权重均绑定当前 Agent，不能跨页复用。
+  const scopedRun: Run = (key, command, args, ...rest) => run(key, command,
+    command === "save_gateway_stream_health_routing" ? args : { ...args, agent }, ...rest);
+  return <>
+    <nav className="gw-tabs gw-routing-agents" aria-label={t("路由")}>
+      {choices.map((item) => <button type="button" key={item.agent} data-active={item.agent === agent}
+        aria-pressed={item.agent === agent} disabled={busy !== null} onClick={() => setSelected(item.agent)}>
+        {item.name || agentName(item.agent)}
+      </button>)}
+    </nav>
+    <AgentRoutes key={agent} agent={agent} payload={scoped} busy={busy} run={scopedRun} />
+  </>;
+}
+
+function AgentRoutes({ agent, payload, busy, run }: { agent: string; payload: GatewayPayload | null; busy: string | null; run: Run }) {
   const [editing, setEditing] = useState<GatewayGroupEntry | "new" | null>(null);
   const [query, setQuery] = useState("");
   const autoOn = payload?.gateway.autoModels !== false;
@@ -316,7 +340,7 @@ function RoutingView({ payload, busy, run }: { payload: GatewayPayload | null; b
             onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
           />
         </div>
-        <div className="gw-models-auto" title={t("仅用于 Codex HTTP 自动组。某供应商的同一模型连续两次流式故障后，后续请求暂时跳过它。")}>
+        {agent === "codex" ? <div className="gw-models-auto" title={t("仅用于 Codex HTTP 自动组。某供应商的同一模型连续两次流式故障后，后续请求暂时跳过它。")}>
           <span>{t("自动组熔断")}</span>
           <Switch
             disabled={busy !== null || !payload}
@@ -324,7 +348,7 @@ function RoutingView({ payload, busy, run }: { payload: GatewayPayload | null; b
             on={healthRoutingOn}
             onToggle={() => void run("stream-health-routing", "save_gateway_stream_health_routing", { enabled: !healthRoutingOn }, t("自动组熔断"), true)}
           />
-        </div>
+        </div> : null}
         <button className="cx-primary" disabled={busy !== null || !payload} onClick={() => setEditing("new")} type="button">
           <Plus />
           {t("新建组")}

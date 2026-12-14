@@ -78,6 +78,8 @@ export const EN_PLAIN: Record<string, string> = {
   "重新应用": "Reapply",
   "需网关": "Gateway required",
   "可直连": "Direct available",
+  "需验证账号": "Verification required",
+  "请先在 Google 官方页面完成账号验证，再重新登录此订阅。验证前已暂停使用该账号。": "Verify this account with Google, then sign in to this subscription again. Requests to this account are paused.",
   "这里添加网关订阅。直连切号请使用「原生账号」。": "Subscriptions here use the gateway. For direct sign-in, use Native accounts.",
   "Gemini 原生协议可使用直连。": "Direct mode is available with the native Gemini protocol.",
   "此配置需要 AGY 网关，保存后不会自动切换连接方式。": "This configuration requires the AGY gateway. Saving it does not change the connection mode.",

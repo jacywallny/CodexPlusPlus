@@ -3,29 +3,30 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import * as catalogModel from "./provider-catalog.ts";
 import * as model from "./gateway-model.ts";
 import { providerForAgent } from "./gateway-scope.ts";
 
 test("AGY 沿用 Codex 每一个模板的协议、地址和模型，独立保存", () => {
-  const codex = model.catalogPresets("codex");
-  const agy = model.catalogPresets("agy");
+  const codex = catalogModel.catalogPresets("codex");
+  const agy = catalogModel.catalogPresets("agy");
   for (const preset of codex) {
     const match = agy.find((item) => item.key === preset.key);
     assert.ok(match);
-    const input = model.providerInput(model.catalogDraft("agy", match));
+    const input = model.providerInput(catalogModel.catalogDraft("agy", match));
     assert.equal(input.protocol, preset.protocol);
     assert.equal(input.baseUrl, preset.baseUrl);
     assert.equal(input.model, preset.model);
-    assert.equal(model.catalogSource("agy", match), "agy:preset:" + preset.key);
-    assert.equal(model.catalogSource("codex", preset), "preset:" + preset.key);
+    assert.equal(catalogModel.catalogSource("agy", match), "agy:preset:" + preset.key);
+    assert.equal(catalogModel.catalogSource("codex", preset), "preset:" + preset.key);
   }
   const nanlab = agy.find((p) => p.key === "nanlab-agy");
   assert.ok(nanlab);
-  assert.equal(model.catalogSource("agy", nanlab), "preset:nanlab-agy");
-  assert.ok(model.providerInput(model.catalogDraft("agy", nanlab)).agyEfforts);
-  assert.equal(model.catalogSource("agy", null), "agy:custom");
-  assert.equal(model.catalogDraft("agy", null).protocol, "geminiNative");
-  assert.equal(model.catalogDraft("codex", null).protocol, "chatCompletions");
+  assert.equal(catalogModel.catalogSource("agy", nanlab), "preset:nanlab-agy");
+  assert.ok(model.providerInput(catalogModel.catalogDraft("agy", nanlab)).agyEfforts);
+  assert.equal(catalogModel.catalogSource("agy", null), "agy:custom");
+  assert.equal(catalogModel.catalogDraft("agy", null).protocol, "geminiNative");
+  assert.equal(catalogModel.catalogDraft("codex", null).protocol, "chatCompletions");
 });
 
 // 渲染实际目录，防止仅共用了模型数据，界面仍过滤了非 Gemini 或订阅。
@@ -43,6 +44,7 @@ function catalog(pool: string, query = "") {
     react: { useMemo: (f: () => unknown) => f(), useState: (v: unknown) => [v === "" ? query : v, () => {}] },
     "./i18n": { t: passthrough },
     "./gateway-model": model,
+    "./provider-catalog": catalogModel,
     "./gateway-scope": { providerForAgent },
     "./use-escape-layer": { useEscapeLayer: () => {} },
   };

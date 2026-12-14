@@ -14,6 +14,46 @@ use crate::gateway::subscriptions::{ChatStream, LoginDone, LoginMethod, LoginSta
 
 pub struct Antigravity;
 
+pub const VERIFY_MESSAGE: &str = "Antigravity 返回 403。请在 Google 官方页面完成账号验证，再在 Codex++ 重新登录此 AGY 订阅。";
+const VERIFY_FLAG: &str = "codex_plus_agy_verification_required";
+
+/// 只识别明确的 Google 账号验证要求。项目、地区、套餐类 403 保留原错误。
+pub fn verification_challenge(status: u16, body: &str) -> bool {
+    if status != 403 { return false; }
+    let message = |text: &str| text.to_ascii_lowercase().contains("verify your account to continue");
+    let Ok(value) = serde_json::from_str::<Value>(body) else { return message(body) };
+    let error = value.get("error").unwrap_or(&value);
+    error.get("message").and_then(Value::as_str).or_else(|| error.as_str()).is_some_and(message)
+        || error.get("details").and_then(Value::as_array).is_some_and(|items| {
+            items.iter().any(|d| d["reason"] == "VALIDATION_REQUIRED" || d["reason"] == "ACCOUNT_VERIFICATION_REQUIRED")
+        })
+}
+
+pub fn needs_verification(relay: &crate::settings::RelayProfile) -> bool {
+    relay.auth_contents.contains(VERIFY_FLAG)
+        && serde_json::from_str::<Value>(&relay.auth_contents).is_ok_and(|auth| {
+            auth[crate::gateway::accounts::ACCOUNT_KIND_FIELD] == "sub:antigravity" && auth[VERIFY_FLAG] == true
+        })
+}
+
+/// 只标记发出本次请求的授权。重新登录会整体替换 auth_contents，普通模型同步不会解除验证。
+pub(super) fn mark_verification(
+    store: &crate::gateway::store::GatewayStore, id: &str, credentials: &Value,
+) -> anyhow::Result<()> {
+    store.update(|gateway| {
+        let Some(p) = gateway.providers.iter_mut().find(|p| p.relay.id == id) else { return Ok(()) };
+        let Ok(mut auth) = serde_json::from_str::<Value>(&p.relay.auth_contents) else { return Ok(()) };
+        if auth[crate::gateway::accounts::ACCOUNT_KIND_FIELD] == "sub:antigravity"
+            && credentials.is_object() && auth.get("credentials") == Some(credentials)
+        {
+            auth[VERIFY_FLAG] = Value::Bool(true);
+            p.relay.auth_contents = serde_json::to_string(&auth)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// 拉不到模型列表时用的。
 pub const DEFAULT_MODELS: &[&str] = &[
     "gemini-3.8-flash-high",
@@ -277,5 +317,39 @@ mod tests {
     #[test]
     fn note_warns_about_account_risk() {
         assert!(Antigravity.note().contains("可以承受损失的账号"));
+    }
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+    use crate::gateway::{apply, quota, store::GatewayStore};
+    use crate::settings::RelayProfile;
+    use serde_json::json;
+
+    #[test]
+    fn agy_verify_403_is_not_a_generic_failure_and_stops_only_that_login() {
+        assert!(verification_challenge(403, r#"{"error":{"message":"Verify your account to continue."}}"#));
+        assert!(verification_challenge(403, r#"{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}"#));
+        assert!(!verification_challenge(401, "Verify your account to continue."));
+        assert!(!verification_challenge(403, "Permission denied for project"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(dir.path().join("gateway.json"));
+        let login = |n| json!({"codex_plus_account":"sub:antigravity","credentials":{"generation":n}}).to_string();
+        let mut ids = vec![];
+        for n in [1, 2] {
+            let relay = RelayProfile { name: "demo".into(), auth_contents: login(n), ..Default::default() };
+            ids.push(apply::add_provider(&store, relay, "login:sub:antigravity", None).unwrap().1);
+        }
+        let stale = json!({"generation":1});
+        mark_verification(&store, &ids[0], &stale).unwrap();
+        let current = store.load().unwrap();
+        let blocked = quota::dispatch_decision(&current, &current.providers[0].relay).unwrap_err();
+        assert_eq!(blocked.status, 403);
+        assert_eq!(blocked.message, VERIFY_MESSAGE);
+        assert!(quota::dispatch_decision(&current, &current.providers[1].relay).is_ok());
+        store.update(|g| { g.providers[0].relay.auth_contents = login(3); Ok(()) }).unwrap();
+        mark_verification(&store, &ids[0], &stale).unwrap();
+        assert!(!needs_verification(&store.load().unwrap().providers[0].relay));
     }
 }

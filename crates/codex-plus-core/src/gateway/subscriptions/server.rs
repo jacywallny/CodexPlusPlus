@@ -88,6 +88,9 @@ async fn ready(
             .ok_or_else(|| subscriptions::fail(404, format!("网关里没有供应商 {id}")))?;
         let (item, credentials) = kind_of(&provider.relay)
             .ok_or_else(|| subscriptions::fail(400, format!("{id} 不是订阅供应商")))?;
+        if subscriptions::antigravity::needs_verification(&provider.relay) {
+            return Err(subscriptions::fail(403, subscriptions::antigravity::VERIFY_MESSAGE));
+        }
         let http = crate::http_client::proxied_client_for_relay("", &provider.relay)?;
         Ok((item, credentials, http))
     };
@@ -97,6 +100,7 @@ async fn ready(
     // 等锁期间别的请求可能已经刷新过：重新读一次。
     let (item, credentials, http) = match load() {
         Ok(latest) => latest,
+        Err(error) if status_of(&error) == 403 => return Err(error),
         Err(_) => (item, credentials, http),
     };
     let Some(fresh) = item.refresh(&http, &credentials).await? else {
@@ -183,6 +187,11 @@ pub(crate) async fn handle(
             let mut events = match item.chat(&http, &credentials, request).await {
                 Ok(events) => events,
                 Err(error) => {
+                    if item.id() == "antigravity" && status_of(&error) == 403
+                        && error.to_string() == subscriptions::antigravity::VERIFY_MESSAGE
+                    {
+                        let _ = subscriptions::antigravity::mark_verification(&GatewayStore::default(), &id, &credentials);
+                    }
                     return write_error(stream, status_of(&error), &format!("{error:#}")).await;
                 }
             };

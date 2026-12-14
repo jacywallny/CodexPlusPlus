@@ -271,6 +271,14 @@ pub fn dispatch_decision(
     gateway: &GatewaySettings,
     relay: &RelayProfile,
 ) -> Result<(), SubscriptionBlocked> {
+    if super::subscriptions::antigravity::needs_verification(relay) {
+        // 仅跳过此授权，候选仍由既有模型组及回退策略决定。
+        return Err(SubscriptionBlocked {
+            action: SubscriptionLimitAction::ApiFallback,
+            status: 403,
+            message: super::subscriptions::antigravity::VERIFY_MESSAGE.to_string(),
+        });
+    }
     dispatch_decision_at(gateway, relay, now_ms())
 }
 

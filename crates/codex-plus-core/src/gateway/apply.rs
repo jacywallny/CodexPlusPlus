@@ -4563,7 +4563,9 @@ pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Gateway
         // `<id>/…` 的成员一般指向它；但模型名本身带 `/`、被别的供应商声明的（如 OpenRouter 的
         // `openai/gpt-5`），以及还能匹配到别家模型的通配符，留着。
         let remaining = &gateway.providers;
-        for group in &mut gateway.groups {
+        for group in gateway.groups.iter_mut()
+            .chain(gateway.agent_routes.values_mut().flat_map(|r| r.groups.iter_mut()))
+        {
             group
                 .members
                 .retain(|member| route::member_outlives_provider(remaining, id, &member.model));
@@ -4716,7 +4718,7 @@ pub fn save_group(
     store: &GatewayStore,
     input: &GroupInput,
 ) -> anyhow::Result<(GatewaySettings, String)> {
-    store.update(|gateway| save_group_in(gateway, input))
+    store.update_routes(|gateway| save_group_in(gateway, input))
 }
 
 /// 只修改当前成员顺序。成员增删时让界面刷新后再拖动。
@@ -4725,11 +4727,24 @@ pub fn reorder_group_members(
     id: &str,
     order: &[String],
 ) -> anyhow::Result<GatewaySettings> {
-    let (gateway, ()) = store.update(|gateway| {
+    let (gateway, ()) = store.update_routes(|gateway| {
         let group = gateway.groups.iter_mut().find(|group| group.id == id)
             .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
         if !matches!(group.mode, GroupMode::InOrder | GroupMode::Rotate) {
             bail!("当前路由方式不支持手动调整成员顺序");
+        }
+        // 旧版的同一个组可能横跨多个池，只在可见成员的原槽位之间重排。
+        if store.route_agent.is_some() && !order.is_empty() && order.len() < group.members.len() {
+            let mut selected = group.members.iter().filter(|m| order.contains(&m.model)).cloned().collect::<Vec<_>>();
+            if selected.len() != order.len() {
+                bail!("模型组成员已变更，请刷新后重试");
+            }
+            for slot in group.members.iter_mut().filter(|m| order.contains(&m.model)).zip(order) {
+                let index = selected.iter().position(|m| m.model == *slot.1)
+                    .ok_or_else(|| anyhow::anyhow!("模型组成员已变更，请刷新后重试"))?;
+                *slot.0 = selected.remove(index);
+            }
+            return Ok(());
         }
         if order.len() != group.members.len() {
             bail!("模型组成员已变更，请刷新后重试");
@@ -4752,7 +4767,7 @@ pub fn set_group_enabled(
     id: &str,
     enabled: bool,
 ) -> anyhow::Result<GatewaySettings> {
-    let (gateway, ()) = store.update(|gateway| {
+    let (gateway, ()) = store.update_routes(|gateway| {
         let group = gateway
             .groups
             .iter_mut()
@@ -4848,7 +4863,7 @@ pub fn save_auto_group_with_hidden(
     if key.is_empty() {
         bail!("没有指定自动组的模型");
     }
-    let (gateway, _) = store.update(|gateway| {
+    let (gateway, _) = store.update_routes(|gateway| {
         let mut settings = settings;
         let current = gateway.auto_groups.get(&key);
         settings.hidden = hidden.unwrap_or_else(|| current.is_some_and(|entry| entry.hidden));
@@ -4891,7 +4906,7 @@ pub fn set_auto_group_enabled(
     if key.is_empty() {
         bail!("没有指定自动组的模型");
     }
-    let (gateway, ()) = store.update(|gateway| {
+    let (gateway, ()) = store.update_routes(|gateway| {
         let settings = gateway.auto_groups.entry(key.clone()).or_default();
         settings.hidden = !enabled;
         if *settings == AutoGroupSettings::default() {
@@ -4904,7 +4919,7 @@ pub fn set_auto_group_enabled(
 
 /// 删除模型组：其它组里引用它的成员一并去掉。
 pub fn delete_group(store: &GatewayStore, id: &str) -> anyhow::Result<GatewaySettings> {
-    let (gateway, ()) = store.update(|gateway| {
+    let (gateway, ()) = store.update_routes(|gateway| {
         let before = gateway.groups.len();
         gateway.groups.retain(|group| group.id != id);
         if gateway.groups.len() == before {

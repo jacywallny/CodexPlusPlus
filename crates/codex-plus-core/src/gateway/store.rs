@@ -766,6 +766,11 @@ pub struct GatewaySettings {
     /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着供应商池自动变化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_groups: BTreeMap<String, AutoGroupSettings>,
+    /// 旧版共用路由保留为基线。只记录每个 Agent 独立修改的部分。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_routes: BTreeMap<String, super::scope::AgentRoutes>,
+    #[serde(skip)]
+    pub route_scope: String,
     /// 收藏的模型（管理器模型下拉里点的星标）：写给 Codex 的模型目录时标出来，Codex 的选择器里也显示星标。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
@@ -818,6 +823,8 @@ impl Default for GatewaySettings {
             responses_websocket: false,
             agy_local_title: false,
             auto_groups: BTreeMap::new(),
+            agent_routes: BTreeMap::new(),
+            route_scope: String::new(),
             group_sticky_revisions: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
@@ -912,12 +919,14 @@ impl GatewaySettings {
 #[derive(Debug, Clone)]
 pub struct GatewayStore {
     pub path: PathBuf,
+    pub(super) route_agent: Option<ToolId>,
 }
 
 impl Default for GatewayStore {
     fn default() -> Self {
         Self {
             path: Self::default_path(),
+            route_agent: None,
         }
     }
 }
@@ -1089,7 +1098,7 @@ impl GatewayStore {
     }
 
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self { path: path.into(), route_agent: None }
     }
 
     /// 读状态；文件不存在或为空视作全部关闭。
@@ -1193,12 +1202,15 @@ impl GatewayStore {
         if let Some(previous) = before.active_binding(&ToolId::Codex)
             && let Some(binding) = settings.active_binding(&ToolId::Codex)
             && (before.providers != settings.providers || before.groups != settings.groups
+                || before.agent_routes.get("codex") != settings.agent_routes.get("codex")
                 || previous.pool_exclude != binding.pool_exclude)
         {
-            let retired: Vec<_> = super::route::codex_binding_models(&before, previous)
+            let old = before.clone().with_routes(&ToolId::Codex);
+            let new = settings.clone().with_routes(&ToolId::Codex);
+            let retired: Vec<_> = super::route::codex_binding_models(&old, previous)
                 .into_iter()
-                .filter(|model| super::route::codex_model_available(&before, previous, model)
-                    && !super::route::codex_model_available(&settings, binding, model))
+                .filter(|model| super::route::codex_model_available(&old, previous, model)
+                    && !super::route::codex_model_available(&new, binding, model))
                 .map(|model| model.to_ascii_lowercase())
                 .collect();
             settings.bindings.get_mut(ToolId::Codex.as_str()).unwrap().known_models.extend(retired);

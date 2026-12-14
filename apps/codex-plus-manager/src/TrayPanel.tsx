@@ -1,4 +1,4 @@
-import { agentPayload } from "./gateway-scope";
+import { agentPayload, trayAgents } from "./gateway-scope";
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
 /**
@@ -44,7 +44,6 @@ import { useEscapeLayer } from "./use-escape-layer";
 import { ModelList, Floating, ownCurrent } from "./GatewayAgents";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import {
-  glanceAgents,
   agentName,
   bindingFromDraft,
   disabledGroup,
@@ -766,6 +765,7 @@ function GatewayTab({
 
   const now = Date.now();
   const recent = logs.filter((entry) => agentVisible(focus, entry.agent || "codex")).slice(0, 8);
+  const active = visibleAgents(focus, trayAgents(payload));
   return (
     <>
       <div className="tp-gateway-status">
@@ -774,14 +774,14 @@ function GatewayTab({
         <LinkButton label={t("管理")} onClick={() => void onOpenRoute("gateway")} />
       </div>
 
-      <Section title={solo ? tf("{0} 用的模型", [agentName(solo)]) : t("各 Agent 用的模型")}>
+      {active.length > 0 ? <Section title={solo ? tf("{0} 用的模型", [agentName(solo)]) : t("各 Agent 用的模型")}>
         <div className="tp-card tp-list">
-          {visibleAgents(focus, glanceAgents(payload?.agents)).map((agent) => (
+          {active.map((agent) => (
             <PanelAgentRow agent={agent} key={agent.agent} onRun={run} payload={agentPayload(payload, agent.agent)} />
           ))}
         </div>
         {message ? <p className="tp-error">{message}</p> : null}
-      </Section>
+      </Section> : null}
 
       <Section aside={<LinkButton label={t("全部")} onClick={() => void onOpenRoute("requestLog")} />} title={t("最近请求")}>
         <div className="tp-card tp-list">

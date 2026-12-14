@@ -1495,7 +1495,7 @@ fn expand_group(
     }
     visiting.push(group.id.clone());
     let mut relays: Vec<(RelayProfile, String)> = Vec::new();
-    for member in ordered_members(group, advance) {
+    for member in ordered_members_in(group, advance, &gateway.route_scope) {
         for (relay, model) in expand_model(
             gateway,
             binding,
@@ -1740,7 +1740,13 @@ fn prefer_remembered(relays: &mut Vec<(RelayProfile, String)>, remembered: &(Str
 
 /// 按模型组模式排出成员的尝试顺序。轮换 / 权重的进度存在内存里，各组独立；
 /// `advance` 为 false 时只看当前进度、不往前推（count_tokens 这类预览用）。
+#[cfg(test)]
 fn ordered_members(group: &GatewayGroup, advance: bool) -> Vec<GroupMember> {
+    ordered_members_in(group, advance, "")
+}
+
+fn ordered_members_in(group: &GatewayGroup, advance: bool, agent: &str) -> Vec<GroupMember> {
+    let counter = || group_counter(&format!("{agent}:{}", group.id), advance);
     let members: Vec<_> = group.members.iter().filter(|member| !member.disabled).cloned().collect();
     if group.mode == GroupMode::Manual {
         // 手动：只用选中的那个成员（没选或选的已不在组里时用第一个），答不了也不换。
@@ -1756,13 +1762,13 @@ fn ordered_members(group: &GatewayGroup, advance: bool) -> Vec<GroupMember> {
     }
     let start = match group.mode {
         GroupMode::InOrder | GroupMode::Usage | GroupMode::Fast | GroupMode::Manual => 0,
-        GroupMode::Rotate => (group_counter(&group.id, advance) % members.len() as u64) as usize,
+        GroupMode::Rotate => (counter() % members.len() as u64) as usize,
         GroupMode::Weighted => {
             let total: u64 = members
                 .iter()
                 .map(|member| u64::from(member.weight.max(1)))
                 .sum();
-            let mut slot = group_counter(&group.id, advance) % total.max(1);
+            let mut slot = counter() % total.max(1);
             let mut index = 0;
             for (position, member) in members.iter().enumerate() {
                 let weight = u64::from(member.weight.max(1));
@@ -1857,6 +1863,15 @@ fn resolve_plan_with(
 ) -> anyhow::Result<RoutePlan> {
     let scoped = gateway.scoped_to(agent);
     let gateway = scoped.as_ref();
+    // 别的 Agent 独有的组不能被「未知模型回落」静默替换成本池默认模型。
+    let (slug, _) = crate::model_suffix::parse_model_suffix(requested_model.trim());
+    if let Some(id) = slug.strip_prefix("group/")
+        && gateway.group(id).is_none()
+        && gateway.agent_routes.values().any(|routes| routes.groups.iter().any(|g| g.id == id)
+            || routes.removed.iter().any(|g| g == id))
+    {
+        bail!("该模型组不属于当前 Agent 的路由");
+    }
     if let Some((prefix, _)) = requested_model.trim().split_once('/')
         && gateway.providers.iter().any(|p| p.relay.id.eq_ignore_ascii_case(prefix)
             && !p.available_to(agent.as_str()))
@@ -1926,11 +1941,12 @@ fn resolve_plan_with(
         && group
             .as_ref()
             .is_some_and(|group| group.mode == GroupMode::Usage);
-    let sticky_revision = group.as_ref().and_then(|group| gateway.group_sticky_revisions.get(&group.id));
+    let sticky_revision = group.as_ref().map(|group| format!("{}:{}", agent.as_str(),
+        gateway.group_sticky_revisions.get(&group.id).map(String::as_str).unwrap_or_default()));
     if let (Some(group), Some(conversation)) = (group.as_ref(), conversation.as_deref())
         && image_group.is_none()
         && group.mode != GroupMode::Manual
-        && let Some(remembered) = recall_answer(group, conversation, sticky_revision.map(String::as_str), Instant::now())
+        && let Some(remembered) = recall_answer(group, conversation, sticky_revision.as_deref(), Instant::now())
     {
         prefer_remembered(&mut relays, &remembered);
     }
@@ -2121,7 +2137,7 @@ fn resolve_plan_with(
         group_id,
         conversation,
         sticky_ttl,
-        sticky_revision: sticky_revision.cloned(),
+        sticky_revision,
         preferred,
         hold_on_switch,
         candidates,
@@ -2288,6 +2304,33 @@ mod tests {
         let codex = settings.scoped_to(&ToolId::Codex);
         assert!(is_disabled_group_model(&codex, "group/agyonly"));
         assert!(preview_plan(&settings, &ToolId::Codex, "group/agyonly", None).is_err());
+    }
+
+    #[test]
+    fn agent_routes_separate_same_name_auto_groups_and_runtime_counters() {
+        let mut gw = gateway("shared");
+        let agy = ToolId::parse("agy");
+        let codex = ToolId::Codex;
+        gw.groups.clear();
+        gw.providers = vec![provider("c1", "shared"), provider("c2", "shared"),
+            provider("a1", "shared"), provider("a2", "shared")];
+        for p in &mut gw.providers[2..] { p.source = "agy:custom".into(); }
+        for agent in [&codex, &agy] {
+            let binding = gw.bindings["claude"].clone();
+            gw.bindings.insert(agent.as_str().to_string(), binding);
+        }
+        let a = gw.agent_routes.entry("agy".into()).or_default();
+        a.auto_groups.insert("shared".into(), AutoGroupSettings {
+            mode: GroupMode::Manual, pick: "a2/shared".into(), ..Default::default()
+        });
+        a.groups.push(group("agent-exclusive", GroupMode::InOrder, vec![member("a1/shared")]));
+        assert_eq!(preview_plan(&gw, &agy, "shared", None).unwrap().candidates[0].relay.id, "a2");
+        assert_eq!(preview_plan(&gw, &codex, "shared", None).unwrap().candidates[0].relay.id, "c1");
+        assert!(preview_plan(&gw, &codex, "group/agent-exclusive", None).is_err());
+        let g = group("separate-counters", GroupMode::Rotate, vec![member("x"), member("y")]);
+        assert_eq!(ordered_members_in(&g, true, "agy")[0].model, "x");
+        assert_eq!(ordered_members_in(&g, true, "codex")[0].model, "x");
+        assert_eq!(ordered_members_in(&g, true, "agy")[0].model, "y");
     }
 
     fn routed(gateway: &GatewaySettings, model: &str) -> Vec<(String, String)> {

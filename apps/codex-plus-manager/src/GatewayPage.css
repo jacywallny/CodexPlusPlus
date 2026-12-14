@@ -4467,3 +4467,8 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 .gw-portal .gw-disconnect-confirm:hover {
   background: color-mix(in srgb, var(--gw-err) 88%, black);
 }
+
+.gw-routing-agents {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}

@@ -12,6 +12,7 @@ import { appConfirm } from "./app-dialog";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
 import { t, tf } from "./i18n";
 import { TopbarActions } from "./TopbarActions";
+import { catalogAdded, catalogPresets, catalogSource } from "./provider-catalog";
 import { providerForAgent } from "./gateway-scope";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
@@ -23,14 +24,11 @@ import {
   connectedAgents,
   failureLabel,
   formatRemaining,
-  catalogPresets,
-  catalogSource,
   groupModeLabel,
   groupStickyLabel,
   importCandidates,
   memberStatus,
   pendingImportCount,
-  presetAdded,
   presetHost,
   poolExcludeToggle,
   protocolLabel,
@@ -748,10 +746,11 @@ function PoolRow({
   const setGlobalEnabled = () => void run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: !enabled }, t("切换供应商"), true);
   // 拖动中跟手移动，松手时 200ms 滑到新位置；拖着的那一行本身不加过渡，免得跟不上指针。
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: entry.id });
+  const verification = entry.account === "sub:antigravity" && Boolean(entry.subscriptionBlockReason);
   const status = memberStatus(payload, entry.id);
   const failures = (payload?.health.keys ?? []).filter((key) => key.relayId === entry.id && key.state !== "ok");
   const breaker = payload?.health.providers.some((item) => item.relayId === entry.id && item.breakerOpen);
-  const tone = !enabled ? "off" : status.state === "cooling" ? "error" : "on";
+  const tone = !enabled ? "off" : verification || status.state === "cooling" ? "error" : "on";
   const billing = useRelayBillingProbe(
     relayBillingGatewayCacheKey(entry),
     () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
@@ -811,7 +810,7 @@ function PoolRow({
   const price = priceSummary(entry);
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
   const hasQuota = quotaSupported(entry);
-  const testBlocked = subscriptionBlockReason(entry);
+  const testBlocked = verification ? entry.subscriptionBlockReason : subscriptionBlockReason(entry);
   const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy: string) => {
     const title = extrasOpen === "proxy" ? t("保存代理") : t("保存价格");
     if (await run(`extras:${entry.id}`, "save_gateway_provider_extras", { id: entry.id, price: nextPrice, modelPrices, proxy }, title)) setExtrasOpen(null);
@@ -867,7 +866,7 @@ function PoolRow({
           ) : null}
           <i className="gw-dot" data-tone={tone} />
           {/* 订阅账号空闲时显示套餐（和剩余额度），中转站（sub2api / new-api）显示倍率（和余额），其它供应商显示 Key 数。 */}
-          {!enabled ? (agentScope ? t("全局已关闭") : t("已关闭")) : status.state === "idle" && entry.account && entry.plan ? entry.plan
+          {!enabled ? (agentScope ? t("全局已关闭") : t("已关闭")) : verification ? t("需验证账号") : status.state === "idle" && entry.account && entry.plan ? entry.plan
             : status.state === "idle" && billing.probe?.rate ? <RelayBillingPoolLabel probe={billing.probe} />
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
             : status.text === "{0} 个 Key" ? entry.keyCount <= 1 ? t("可用") : <KeyCount count={entry.keyCount} />
@@ -918,6 +917,11 @@ function PoolRow({
       </div>
       {expanded ? (
         <div className="gw-agent-detail gw-pool-detail">
+          {verification && <div className="gw-detail-row" role="alert">
+            <span className="gw-detail-label">{t("需验证账号")}</span>
+            <span className="gw-detail-value">{t("请先在 Google 官方页面完成账号验证，再重新登录此订阅。验证前已暂停使用该账号。")}</span>
+            <button type="button" disabled={busy !== null || loggingIn} className="cx-secondary" onClick={onRelogin}>{t("重新登录")}</button>
+          </div>}
           {/* 模型单独一块：标题行带数量和操作，下面是模型名标签（Agent 里的完整名「供应商/模型」在悬停提示里）。 */}
           <div className="gw-detail-row gw-detail-models">
             <span className="gw-detail-label">{t("模型")}<span className="gw-detail-count">{chatModels.length}</span></span>
@@ -1316,7 +1320,7 @@ function ProviderCatalog({
   const hit = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle));
   const presetItems = (section: PresetSection): CatalogItem[] => presets
     .filter((preset) => preset.section === section && hit(preset.name, preset.baseUrl, protocolLabel(preset.protocol), route(preset.protocol === "geminiNative") ?? ""))
-    .map((preset) => ({ key: preset.key, name: preset.name, route: route(preset.protocol === "geminiNative"), added: presetAdded(visible, preset), onClick: () => onPreset(preset) }));
+    .map((preset) => ({ key: preset.key, name: preset.name, route: route(preset.protocol === "geminiNative"), added: catalogAdded(visible, preset), onClick: () => onPreset(preset) }));
   const loggedIn = (kind: AccountKind) => Boolean(visible?.pool.some((entry) => entry.account === kind));
   const subscriptions: CatalogItem[] = (
     [
