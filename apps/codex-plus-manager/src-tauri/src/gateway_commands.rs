@@ -1273,6 +1273,17 @@ pub fn select_agy_direct(id: Option<String>) -> CommandResult<Option<GatewayPayl
 }
 
 #[tauri::command]
+pub async fn agy_native_accounts(session: Option<String>, target: Option<String>)
+    -> Result<codex_plus_core::gateway::agents::agy::native::NativeStatus, String>
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::gateway::agents::agy::native::accounts(
+            &context(), session.as_deref(), target.as_deref()
+        ).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn agy_desktop(expected: Option<String>) -> Result<String, String> {
     #[cfg(windows)]
     {

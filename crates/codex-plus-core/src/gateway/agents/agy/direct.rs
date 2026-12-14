@@ -163,6 +163,12 @@ mod tests {
         switch(&env, &backup, Some(("a", wiring))).unwrap();
         let read = || files::parse_jsonc(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(read()["models"]["defaultModelId"], "gemini-4-neon-medium");
+        p.relay.base_url = "https://sub.nanlabapi.top/antigravity/v1beta".into();
+        switch(&env, &backup, Some(("lab", direct_wiring(&p).unwrap()))).unwrap();
+        let config = read();
+        assert_eq!(config["models"]["defaultModelId"], "gemini-4-neon%2Dmedium");
+        assert_eq!(config["models"]["list"][1]["modelId"], config["models"]["defaultModelId"]);
+        assert_eq!(config["models"]["list"][1]["displayName"], "Gemini 4 Neon (Medium)");
         p.relay.base_url = "https://another.test".into();
         switch(&env, &backup, Some(("b", direct_wiring(&p).unwrap()))).unwrap();
         assert_eq!(read()["gateway"]["url"], "https://another.test");

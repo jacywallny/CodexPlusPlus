@@ -29,7 +29,8 @@ export function ProviderSyncDialog({
   onCancel: () => void;
 }) {
   const [loaded, setLoaded] = useState<Loaded>({ state: "loading" });
-  // 勾选移除的（默认全部）和勾选新增的（默认不勾）。
+  // AGY 的订阅目录可能比原生客户端少，默认保留已有模型。
+  const agySubscription = entry.account === "sub:antigravity";
   const [remove, setRemove] = useState<Set<string>>(new Set());
   const [add, setAdd] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
@@ -50,7 +51,7 @@ export function ProviderSyncDialog({
         added: result.added ?? [],
         removed: result.removed ?? [],
       };
-      setRemove(new Set(preview.removed));
+      setRemove(new Set(agySubscription ? [] : preview.removed));
       setAdd(new Set());
       setLoaded({ state: "ready", preview });
     } catch (error) {
@@ -89,7 +90,7 @@ export function ProviderSyncDialog({
           <Avatar baseUrl={entry.baseUrl} name={entry.name} />
           <div>
             <strong>{tf("从上游同步 {0} 的模型", [maskAccountName(entry.name)])}</strong>
-            <small>{t("先列出和上游的差异，勾选后才会改模型列表")}</small>
+            <small>{agySubscription ? t("订阅接口返回的模型可能与 AGY 原生菜单不同。仅更改勾选项。") : t("先列出和上游的差异，勾选后才会改模型列表")}</small>
           </div>
           <button aria-label={t("关闭")} className="pf-icon" onClick={onCancel} type="button"><X /></button>
         </header>
@@ -115,8 +116,8 @@ export function ProviderSyncDialog({
           {preview?.removed.length ? (
             <section className="pf-section">
               <h4>
-                {t("上游已没有")}<em>{preview.removed.length}</em>
-                <small>{t("默认移除，取消勾选可保留")}</small>
+                {agySubscription ? t("本次未列出") : t("上游已没有")}<em>{preview.removed.length}</em>
+                <small>{agySubscription ? t("默认保留，勾选后移除") : t("默认移除，取消勾选可保留")}</small>
               </h4>
               <div className="pf-picker">
                 <div className="pf-picker-list">

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod direct;
+pub mod native;
 pub use direct::{direct_state, select_direct};
 #[cfg(windows)]
 pub mod desktop;
@@ -84,8 +85,20 @@ fn write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<(
     write_config(env, wiring, set, false)
 }
 
+// AGY 2.40 将已知的 -medium 等后缀拆到 thinkingLevel，NaNLab 却按完整路径路由。
+// 仅对已校验的 NaNLab 直连档位编码最后一个连字符，保留原 ID 用于标签、窗口和网关。
+fn direct_id(root: &str, id: &str) -> String {
+    if root.eq_ignore_ascii_case("https://sub.nanlabapi.top/antigravity")
+        && crate::gemini_native::tier(id).is_some()
+        && let Some((family, level)) = id.rsplit_once('-')
+    {
+        return format!("{family}%2D{level}");
+    }
+    id.to_owned()
+}
+
 fn write_config(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet, direct: bool) -> anyhow::Result<()> {
-    let model_id = |id: &str| if direct { id.to_owned() } else { menu_id(id) };
+    let model_id = |id: &str| if direct { direct_id(&wiring.root, id) } else { menu_id(id) };
     let config = set.json(&path(env))?;
     config.insert("gateway".into(), json!({
         "enabled": true, "url": wiring.root, "wireProtocol": "genai", "apiKey": wiring.token,
@@ -121,6 +134,26 @@ fn write_config(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet, direct: bool
 mod tests {
     use super::*;
     use crate::gateway::agents::ModelEntry;
+
+    #[test]
+    fn nanlab_direct_only_encodes_the_final_tier_separator() {
+        let root = "https://sub.nanlabapi.top/antigravity";
+        for family in ["neon", "carbon", "hydrogen"] {
+            for level in ["low", "medium", "high", "xhigh"] {
+                let id = format!("gemini-4-{family}-{level}");
+                let encoded = direct_id(root, &id);
+                if family == "carbon" && level == "xhigh" {
+                    assert_eq!(encoded, id);
+                } else {
+                    assert_eq!(encoded, format!("gemini-4-{family}%2D{level}"));
+                    assert_eq!(direct_id(root, &encoded), encoded);
+                }
+                assert_eq!(direct_id("https://example.test/antigravity", &id), id);
+            }
+        }
+        assert_eq!(direct_id(root, "gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(direct_id(root, "other-high"), "other-high");
+    }
 
     #[test]
     fn gemini_native_agy_projection_and_round_trip() {

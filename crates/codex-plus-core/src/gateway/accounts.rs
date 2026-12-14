@@ -1967,6 +1967,8 @@ pub fn account_plan(relay: &RelayProfile) -> String {
     };
     match kind.as_str() {
         "chatgpt-api" => with_plan("ChatGPT", &text("plan")),
+        "sub:antigravity" => value.pointer("/credentials/plan")
+            .and_then(Value::as_str).unwrap_or_default().trim().to_owned(),
         "copilot" => copilot_plan_label(&text("sku"), &text("api_base")),
         "grok" => "SuperGrok".to_string(),
         _ => String::new(),
@@ -2628,6 +2630,14 @@ mod tests {
             &[],
         );
         assert_eq!(account_plan(&grok), "SuperGrok");
+        let agy = RelayProfile {
+            auth_contents: json!({
+                "codex_plus_account": "sub:antigravity",
+                "credentials": { "plan": "Google AI Pro" }
+            }).to_string(),
+            ..RelayProfile::default()
+        };
+        assert_eq!(account_plan(&agy), "Google AI Pro");
 
         let account = account_from_tokens(&json!({
             "access_token": "a",

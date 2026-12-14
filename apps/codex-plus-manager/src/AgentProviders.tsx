@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AgentRow } from "./GatewayAgents";
 import { AgyLaunch, AgyMix, selectAgyDirect } from "./AgyConnection";
+import { AgyNative } from "./AgyNative";
 import { agentPayload } from "./gateway-scope";
 import { maskAccountName, type GatewayPoolEntry } from "./gateway-model";
 import { agyAccountChoice } from "./agy-mix";
@@ -75,7 +76,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       ) : null}
       {agy && client && payload ? <>
         <div className="gw-card">
-          {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("在 AGY 中退出并用另一个 Google 账号登录。已授权的订阅账号可在网关模式选择。")}>
+          {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("原生登录无需网关。恢复后重启 AGY，在 AGY 内切换 Google 账号。下方的订阅仅供网关调用。")}>
             {client.agyDirectState === "provider" ? <button type="button" className="cx-secondary" disabled={busy !== null}
               onClick={() => void selectAgyDirect(run, null)}>{t("恢复原生登录")}</button>
               : client.agyDirectState === "native" ? <span>{t("原生模式")}</span> : null}
@@ -90,6 +91,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
               </CxRow>;
             })}
           </>}
+          {agyDirect && client.agyDirectState === "native" ? <AgyNative busy={busy !== null} setBusy={setBusy} /> : null}
         </div>
       </> : null}
       {code && client ? (
@@ -108,6 +110,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       {payload && agyDirect ? (
         <ProvidersView agentScope="agy" busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
           const current = client?.directPoolProvider === entry.id;
+          if (entry.account === "sub:antigravity") return <span>{t("网关订阅")}</span>;
           const supported = entry.protocol === "geminiNative" && !entry.account && !entry.proxy && !entry.customHeaders?.length;
           return supported ? <button type="button" className="cx-secondary"
             disabled={busy !== null || !client || client.agyDirectState === "external" || entry.enabled === false}

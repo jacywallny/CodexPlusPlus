@@ -77,6 +77,11 @@ pub async fn upstream_models(relay: &RelayProfile) -> anyhow::Result<Vec<String>
     // 模型列表也按供应商自己的代理设置拉（#2775）。
     let proxy = crate::relay_proxy::proxy_for_relay(relay);
     let models = match accounts::relay_account_kind(relay).as_deref() {
+        Some("sub:antigravity") => {
+            let (_, credentials) = crate::gateway::subscriptions::kind_of(relay)
+                .ok_or_else(|| anyhow::anyhow!("请重新登录 Antigravity 订阅"))?;
+            crate::gateway::subscriptions::antigravity::sync_models(relay, &credentials).await?
+        }
         Some("copilot") => {
             let prepared = accounts::prepare_relay(relay).await?;
             let token = accounts::CopilotToken {
@@ -382,6 +387,8 @@ pub async fn check_due(store: &GatewayStore, max_age: Duration) -> usize {
             provider.enabled
                 && now_ms().saturating_sub(provider.models_checked_at_ms)
                     >= max_age.as_millis() as u64
+                // 仅手动同步 AGY 订阅，避免为旧账号新增定时的 Google 请求。
+                && accounts::relay_account_kind(&provider.relay).as_deref() != Some("sub:antigravity")
         })
         .map(|provider| provider.relay.id.clone())
         .collect();
@@ -562,6 +569,19 @@ pub async fn fill_missing_prices(
 mod tests {
     use super::*;
     use crate::gateway::store::GatewayProvider;
+
+    #[tokio::test]
+    async fn agy_subscription_sync_uses_account_without_a_base_url_or_fallback() {
+        let relay = RelayProfile {
+            auth_contents: serde_json::json!({
+                "codex_plus_account": "sub:antigravity",
+                "credentials": { "access_token": "test", "project_id": "test", "expires_at": 1 }
+            }).to_string(),
+            ..RelayProfile::default()
+        };
+        let error = upstream_models(&relay).await.unwrap_err().to_string();
+        assert!(error.contains("已过期"), "{error}");
+    }
 
     #[test]
     fn diff_ignores_case_and_reports_both_sides() {

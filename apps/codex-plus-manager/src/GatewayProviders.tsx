@@ -775,7 +775,7 @@ function PoolRow({
   // 生图模型单独一行，「模型」里只列能聊天的。
   const imageModels = entry.imageModels ?? [];
   const chatModels = entry.models.filter((model) => !imageModels.some((image) => image.toLowerCase() === model.toLowerCase()));
-  const [allModels, setAllModels] = useState(false);
+  const [allModels, setAllModels] = useState(entry.account === "sub:antigravity");
   const modelsCollapsible = chatModels.length > MODEL_CHIP_COLLAPSE;
   const shownModels = modelsCollapsible && !allModels ? chatModels.slice(0, MODEL_CHIP_PREVIEW) : chatModels;
   const [reasoningOpen, setReasoningOpen] = useState(false);

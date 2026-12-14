@@ -4,6 +4,14 @@ import test from "node:test";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
+test("AGY 订阅默认展开，目录缺项不会预选删除，原生登录不要求网关", () => {
+  assert.match(read("GatewayProviders.tsx"), /allModels, setAllModels\] = useState\(entry.account === "sub:antigravity"\)/);
+  assert.match(read("ProviderSyncDialog.tsx"), /setRemove\(new Set\(agySubscription \? \[\] : preview.removed\)\)/);
+  const connections = read("AgentProviders.tsx");
+  assert.match(connections, /原生登录无需网关/);
+  assert.match(connections, /entry.account === "sub:antigravity"\) return <span>\{t\("网关订阅"\)/);
+});
+
 test("供应商设置写盘在后台，内嵌页继续复用同一个保存实现", () => {
   const commands = read("../src-tauri/src/gateway_commands.rs");
   assert.match(commands, /async fn run_provider_save\([^]*?spawn_blocking\(save\)\.await/);

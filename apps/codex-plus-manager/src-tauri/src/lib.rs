@@ -487,6 +487,7 @@ pub fn run() {
             gateway_commands::save_gateway_responses_websocket,
             gateway_commands::save_gateway_agy_local_title,
             gateway_commands::select_agy_direct,
+            gateway_commands::agy_native_accounts,
             gateway_commands::agy_desktop,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,

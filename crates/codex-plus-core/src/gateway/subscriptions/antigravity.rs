@@ -98,6 +98,41 @@ fn default_models() -> Vec<String> {
         .collect()
 }
 
+// 同步预览必须使用真实目录。登录时允许的兜底列表不能用于建议用户移除模型。
+async fn live_models(
+    http: &reqwest::Client,
+    credentials: &GoogleCredentials,
+) -> anyhow::Result<Vec<String>> {
+    let reply = ANTIGRAVITY.call(
+        http,
+        ANTIGRAVITY.base,
+        "fetchAvailableModels",
+        &credentials.access_token,
+        &serde_json::json!({ "project": credentials.project_id }),
+        &[],
+    ).await?;
+    let models = parse_available_models(&reply);
+    if models.is_empty() {
+        bail!("Antigravity 没有返回可识别的模型，已保留当前列表");
+    }
+    Ok(models)
+}
+
+pub(crate) async fn sync_models(
+    relay: &crate::settings::RelayProfile,
+    value: &Value,
+) -> anyhow::Result<Vec<String>> {
+    let credentials = GoogleCredentials::from_value(value)?;
+    if credentials.project_id.trim().is_empty() {
+        bail!("Antigravity 订阅缺少项目，请重新登录该订阅");
+    }
+    if credentials.access_token.is_empty() || super::oauth::expiring(value, "expires_at", 0) {
+        bail!("Antigravity 订阅登录已过期，请重新登录该订阅后同步");
+    }
+    let http = crate::http_client::relay_client_for_request("", relay, ANTIGRAVITY.base, false)?;
+    live_models(&http, &credentials).await
+}
+
 #[async_trait::async_trait]
 impl Subscription for Antigravity {
     fn id(&self) -> &'static str {
@@ -161,24 +196,7 @@ impl Subscription for Antigravity {
                 _ => return Ok(default_models()),
             }
         }
-        let reply = ANTIGRAVITY
-            .call(
-                http,
-                ANTIGRAVITY.base,
-                "fetchAvailableModels",
-                &credentials.access_token,
-                &serde_json::json!({ "project": credentials.project_id }),
-                &[],
-            )
-            .await;
-        let models = reply
-            .map(|value| parse_available_models(&value))
-            .unwrap_or_default();
-        Ok(if models.is_empty() {
-            default_models()
-        } else {
-            models
-        })
+        Ok(live_models(http, &credentials).await.unwrap_or_else(|_| default_models()))
     }
 
     async fn chat(
