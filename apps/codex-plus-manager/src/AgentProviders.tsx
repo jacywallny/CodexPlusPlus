@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AgentRow } from "./GatewayAgents";
-import { AgyLaunch, selectAgyDirect } from "./AgyConnection";
+import { AgyLaunch, AgyMix, selectAgyDirect } from "./AgyConnection";
 import { maskAccountName, pickerSections, type GatewayPoolEntry } from "./gateway-model";
 import { ProvidersView } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
@@ -107,6 +107,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
         {(["providers", "groups"] as const).map((id) => <button key={id} role="tab" type="button" aria-selected={tab === id}
           className={tab === id ? "active" : ""} onClick={() => setTab(id)}>{id === "providers" ? t("供应商") : t("模型组")}</button>)}
       </nav> : null}
+      {payload && agy && connected && tab === "groups" ? <AgyMix payload={payload} busy={busy !== null} run={run} /> : null}
       {payload && agyDirect ? (
         <ProvidersView agentScope="agy" busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
           const current = client?.directPoolProvider === entry.id;

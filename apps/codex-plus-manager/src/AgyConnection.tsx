@@ -8,6 +8,49 @@ import { TopbarActions } from "./TopbarActions";
 import { t, tf } from "./i18n";
 import { maskAccountName, type GatewayAgentView, type GatewayPayload } from "./gateway-model";
 import type { Notify, Run } from "./gateway-ui";
+import { AppSelect } from "./AppSelect";
+import { agyMixMembers, agyMixOptions, type GroupMode } from "./gateway-model";
+
+export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: boolean; run: Run }) {
+  const [first, setFirst] = useState("");
+  const [second, setSecond] = useState("");
+  const [relay, setRelay] = useState("");
+  const [mode, setMode] = useState<GroupMode>("inOrder");
+  const { accounts, relays } = agyMixOptions(payload);
+  const current = accounts.find((a) => a.value === first);
+  const others = accounts.filter((a) => a.provider !== current?.provider);
+  const members = agyMixMembers(payload, first, second, relay);
+  const duplicate = payload.groups.some((g) => members && g.members.length === 3 &&
+    members.every((m, i) => g.members[i].model === m.model) && g.mode === mode);
+  const save = async () => {
+    if (!members || duplicate) return;
+    const base = t("AGY 双账号与中转");
+    let name = base;
+    for (let i = 2; payload.groups.some((g) => g.name === name); i++) name = base + " " + i;
+    const group = { id: "", name, mode, sticky: "off", members, hideMembers: false, pick: "", imageInputModel: "" };
+    if (await run("agy-mix", "save_gateway_group", { group }, t("保存组"))) {
+      setFirst(""); setSecond(""); setRelay("");
+    }
+  };
+  const ready = new Set(accounts.map((a) => a.provider)).size >= 2 && relays.length > 0;
+  return <div className="gw-card">
+    <CxRow title={t("两个官方账号 + 一个中转")} detail={ready
+      ? t("按顺序为三家选模型。保存到共享网关后，可在下方设为 AGY 默认模型。")
+      : t("请先在供应商页启用两个不同的 AGY 订阅账号和一个 Gemini 原生中转。")}>
+      <button type="button" className="cx-secondary" disabled={busy || !members || duplicate} onClick={() => void save()}>
+        {duplicate ? t("已有相同组") : t("新建模型组")}
+      </button>
+    </CxRow>
+    {ready ? <>
+      <CxRow title={t("官方账号一")}><AppSelect ariaLabel={t("官方账号一")} options={accounts} value={first} disabled={busy} placeholder={t("选择模型")}
+        onChange={(id) => { setFirst(id); setSecond(""); }} /></CxRow>
+      <CxRow title={t("官方账号二")}><AppSelect ariaLabel={t("官方账号二")} options={others} value={second} disabled={busy || !current} placeholder={t("选择模型")} onChange={setSecond} /></CxRow>
+      <CxRow title={t("Gemini 中转")}><AppSelect ariaLabel={t("Gemini 中转")} options={relays} value={relay} disabled={busy} placeholder={t("选择模型")} onChange={setRelay} /></CxRow>
+      <CxRow title={t("调度方式")}><AppSelect<GroupMode> ariaLabel={t("调度方式")} value={mode} disabled={busy} onChange={setMode}
+        options={[{ value: "inOrder", label: t("依次") }, { value: "rotate", label: t("轮换") }, { value: "usage", label: t("额度优先") }]} /></CxRow>
+    </> : null}
+  </div>;
+}
 
 export function AgyLaunch({ busy, notify }: { busy: boolean; notify: Notify }) {
   const [identity, setIdentity] = useState<string | null>(null);

@@ -3,6 +3,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
   agyLevels,
+  agyMixOptions,
+  agyMixMembers,
   collapseAgyModels,
   compactionNote,
   parseCompactionNote,
@@ -63,6 +65,19 @@ import {
 
 const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+
+test("AGY 混合组保留两个不同账号和中转的限定名称，拒绝失效成员", () => {
+  const p = payload();
+  const item = { ...p.pool[0], official: false, models: ["same", "extra"], enabled: true, account: "sub:antigravity" };
+  p.pool = [{ ...item, id: "a" }, { ...item, id: "b" },
+    { ...item, id: "lab", account: "", protocol: "geminiNative" }, { ...item, id: "off", enabled: false }];
+  assert.equal(agyMixOptions(p).accounts.length, 4);
+  assert.deepEqual(agyMixMembers(p, "a/same", "b/same", "lab/same")?.map(m => m.model), ["a/same", "b/same", "lab/same"]);
+  assert.equal(agyMixMembers(p, "a/same", "a/extra", "lab/same"), null);
+  assert.equal(agyMixMembers(p, "a/same", "b/same", "b/extra"), null);
+  p.gateway.bindings.agy = { ...blankBinding(), poolExclude: ["b"] };
+  assert.equal(agyMixMembers(p, "a/same", "b/same", "lab/same"), null);
+});
 
 function payload(): GatewayPayload {
   return {
