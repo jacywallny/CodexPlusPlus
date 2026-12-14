@@ -74,6 +74,7 @@ export type GatewaySettings = {
 };
 
 export type GatewayPoolEntry = {
+  poolOwner?: "agy" | "codex" | null;
   id: string;
   name: string;
   baseUrl: string;
@@ -318,6 +319,8 @@ export type GatewayPayload = {
   relayProfilesEnabled?: boolean;
   /** 网关自己的供应商池（不含 Key）。 */
   pool: GatewayPoolEntry[];
+  /** 在单个 Agent 页拖动时保留其他池的位置。 */
+  fullPoolOrder?: string[];
   groups: GatewayGroupEntry[];
   agents: GatewayAgentView[];
   health: { keys: KeyHealthView[]; providers: ProviderHealthView[] };
@@ -580,6 +583,41 @@ export function slugify(name: string): string {
 /** 池里这个供应商是否打开。 */
 export function providerEnabled(entry: GatewayPoolEntry): boolean {
   return entry.enabled !== false;
+}
+
+export function providerForAgent(entry: GatewayPoolEntry, agent: string): boolean {
+  return entry.poolOwner ? entry.poolOwner === agent : agent !== "agy";
+}
+
+/** 网关总览保留完整数据，连接页、模型选择器、托盘取独立视图。 */
+export function agentPayload(payload: GatewayPayload | null, agent: string): GatewayPayload | null {
+  if (!payload) return null;
+  const pool = payload.pool.filter((p) => providerForAgent(p, agent));
+  const ids = new Set(pool.map((p) => p.id.toLowerCase()));
+  const known = new Set(pool.flatMap((p) => p.models.map((model) => model.toLowerCase())));
+  const groupIds = new Set<string>();
+  const visible = (member: GroupMember) => {
+    const key = member.model.toLowerCase();
+    if (key.startsWith("group/")) return groupIds.has(key.slice(6));
+    return known.has(key) || (key.includes("/") && ids.has(key.split("/")[0]))
+      || (isPattern(key) && pool.some((p) => p.models.some((m) => globMatches(key, m) || globMatches(key, p.id + "/" + m))));
+  };
+  // 多层模型组只从可用的叶子成员开始展开，纯循环自然排除。
+  for (let prev = -1; prev !== groupIds.size;) {
+    prev = groupIds.size;
+    for (const group of payload.groups) {
+      if (group.members.some(visible)) groupIds.add(group.id.toLowerCase());
+    }
+  }
+  const scoped = <G extends GatewayGroupEntry>(group: G) => ({ ...group, members: group.members.filter(visible) });
+  return {
+    ...payload, pool, fullPoolOrder: payload.fullPoolOrder ?? payload.pool.map((entry) => entry.id),
+    groups: payload.groups.map(scoped).filter((g) => g.members.length > 0),
+    autoGroups: payload.autoGroups?.map(scoped).filter((g) => g.members.length > 1 || g.customized && g.members.length > 0),
+    imageOptions: payload.imageOptions?.filter((option) => ids.has(option.providerId.toLowerCase())),
+    codexProviders: agent === "agy" ? [] : payload.codexProviders,
+    codexAggregates: agent === "agy" ? [] : payload.codexAggregates,
+  };
 }
 
 /** Agent 能用的池内供应商：打开的，再去掉它「挑选」里排除的。 */
@@ -1276,7 +1314,7 @@ export function modelDispatch(payload: GatewayPayload | null): DispatchRow[] {
   // 模型名（小写）→ 行；每行再记已列出的供应商 id。池大时轮询刷新也不会 O(n²)。
   const byModel = new Map<string, { row: DispatchRow; ids: Set<string> }>();
   for (const entry of agentPoolProviders(payload)) {
-    const excludedBy = connected.filter((agent) => payload?.gateway.bindings[agent]?.poolExclude?.includes(entry.id));
+    const excludedBy = connected.filter((agent) => !providerForAgent(entry, agent) || payload?.gateway.bindings[agent]?.poolExclude?.includes(entry.id));
     for (const model of entry.models) {
       const key = model.toLowerCase();
       let slot = byModel.get(key);

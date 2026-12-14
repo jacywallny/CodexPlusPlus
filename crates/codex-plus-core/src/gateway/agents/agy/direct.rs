@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn direct_wiring(provider: &GatewayProvider) -> anyhow::Result<Wiring> {
     let relay = &provider.relay;
-    ensure!(provider.enabled && relay.protocol == RelayProtocol::GeminiNative
+    ensure!(provider.available_to("agy") && provider.enabled && relay.protocol == RelayProtocol::GeminiNative
         && relay.relay_mode == RelayMode::PureApi && !relay.uses_no_auth()
         && crate::gateway::accounts::relay_account_kind(relay).is_none(),
         "直连需要已启用的 Gemini 原生 API Key 供应商");

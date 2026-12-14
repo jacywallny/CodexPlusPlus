@@ -1855,6 +1855,14 @@ fn resolve_plan_with(
     images: bool,
     priority: bool,
 ) -> anyhow::Result<RoutePlan> {
+    let scoped = gateway.scoped_to(agent);
+    let gateway = scoped.as_ref();
+    if let Some((prefix, _)) = requested_model.trim().split_once('/')
+        && gateway.providers.iter().any(|p| p.relay.id.eq_ignore_ascii_case(prefix)
+            && !p.available_to(agent.as_str()))
+    {
+        bail!("该供应商不属于当前 Agent 的供应商池");
+    }
     let binding = gateway
         .active_binding(agent)
         .with_context(|| format!("Codex++ 网关模式没有为 {} 开启", agent.as_str()))?;
@@ -2233,6 +2241,53 @@ mod tests {
             },
         );
         gateway
+    }
+
+    #[test]
+    fn agy_scope_prefers_login_and_source_before_protocol() {
+        let mut p = provider("relay", "same");
+        assert_eq!(p.pool_owner(), Some("codex"));
+        p.relay.protocol = crate::settings::RelayProtocol::GeminiNative;
+        assert_eq!(p.pool_owner(), Some("agy"));
+        assert!(!p.gateway_access("codex"));
+        assert!(!p.gateway_access("gemini-cli"));
+        p.source = "codex:import".to_string();
+        assert_eq!(p.pool_owner(), Some("codex"));
+        p.relay.auth_contents = r#"{"codex_plus_account":"sub:antigravity"}"#.to_string();
+        assert_eq!(p.pool_owner(), Some("agy"));
+        p.relay.auth_contents.clear();
+        p.source = "claude:import".to_string();
+        assert_eq!(p.pool_owner(), None);
+        assert!(p.gateway_access("claude"));
+    }
+
+    #[test]
+    fn codex_and_agy_do_not_share_candidates_or_explicit_routes() {
+        let mut settings = gateway("shared");
+        let mut agy = provider("agy1", "shared");
+        agy.relay.protocol = crate::settings::RelayProtocol::GeminiNative;
+        settings.providers = vec![provider("code1", "shared"), agy];
+        settings.groups = vec![
+            group("legacy", GroupMode::InOrder, vec![member("code1/shared"), member("agy1/shared")]),
+            group("agyonly", GroupMode::InOrder, vec![member("agy1/shared")]),
+        ];
+        for (agent, own, foreign) in [
+            (ToolId::Codex, "code1", "agy1"),
+            (ToolId::parse("agy"), "agy1", "code1"),
+        ] {
+            let binding = settings.bindings["claude"].clone();
+            settings.bindings.insert(agent.as_str().to_string(), binding);
+            for name in ["shared", "group/legacy"] {
+                let plan = resolve_plan(&settings, &agent, name, None).unwrap();
+                assert_eq!(plan.candidates.len(), 1);
+                assert_eq!(plan.candidates[0].relay.id, own);
+            }
+            assert!(preview_plan(&settings, &agent, &format!("{foreign}/shared"), None).is_err());
+            assert!(settings.providers.iter().all(|p| p.enabled));
+        }
+        let codex = settings.scoped_to(&ToolId::Codex);
+        assert!(is_disabled_group_model(&codex, "group/agyonly"));
+        assert!(preview_plan(&settings, &ToolId::Codex, "group/agyonly", None).is_err());
     }
 
     fn routed(gateway: &GatewaySettings, model: &str) -> Vec<(String, String)> {

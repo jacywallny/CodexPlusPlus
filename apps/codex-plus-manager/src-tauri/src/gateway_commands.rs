@@ -28,6 +28,7 @@ use crate::commands::{CommandResult, failed, ok, sync_resident_helper};
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPoolEntry {
+    pub pool_owner: Option<&'static str>,
     pub id: String,
     pub name: String,
     pub base_url: String,
@@ -255,6 +256,7 @@ fn pool_entry(
     upstream: (Vec<String>, Vec<String>),
 ) -> GatewayPoolEntry {
     GatewayPoolEntry {
+        pool_owner: None,
         id: relay.id.clone(),
         name: relay.name.clone(),
         base_url: relay.base_url.trim().to_string(),
@@ -353,6 +355,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .providers
         .iter()
         .map(|provider| GatewayPoolEntry {
+            pool_owner: provider.pool_owner(),
             keys: apply::provider_keys(&provider.relay),
             newapi_access: apply::provider_newapi_access(provider),
             subscription_policy: provider.subscription_policy.clone(),
@@ -405,7 +408,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             let binding = gateway.binding(agent);
             let enabled = binding.is_some_and(|binding| binding.enabled);
             let (default_model, default_selection_status, default_model_differs) = binding
-                .map(|binding| default_model_view(&gateway, &runtime_gateway, binding))
+                .map(|binding| default_model_view(&gateway.scoped_to(agent), &runtime_gateway.scoped_to(agent), binding))
                 .unwrap_or_default();
             let agy = (agent.as_str() == "agy" && !enabled)
                 .then(|| codex_plus_core::gateway::agents::agy::direct_state(&drift_ctx));

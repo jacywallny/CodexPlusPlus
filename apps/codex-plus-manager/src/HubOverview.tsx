@@ -156,7 +156,7 @@ export function HubOverview({
                 ? t("正在读取网关状态…")
                 : solo
                   ? tf("{0} 通过 Codex++ 使用 {1} 个供应商。请求按模型名路由，Key 冷却或供应商熔断时自动换上游。", [agentName(solo), providers.length])
-                  : tf("{0} 个 Agent 通过 Codex++ 共用 {1} 个供应商。请求按模型名路由，Key 冷却或供应商熔断时自动换上游。", [connected, providers.length])}
+                  : tf("已接入 {0} 个 Agent，共启用 {1} 个供应商。网关在各自的供应商池内选路和故障转移。", [connected, providers.length])}
             >
               {[
                 t("按模型名路由"),

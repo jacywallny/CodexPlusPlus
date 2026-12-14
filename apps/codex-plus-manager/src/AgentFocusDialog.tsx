@@ -18,7 +18,7 @@ import "./OnboardingTour.css";
 const MODE_TEXT: Record<FocusMode, { name: string; hint: string }> = {
   codex: { name: "只管理 Codex", hint: "管理 Codex 的供应商、增强、皮肤和拓展。隐藏其他 Agent 的界面，已有网关连接保持不变。" },
   enhance: { name: "只用增强功能", hint: "保留 Codex、Claude Code 的增强、皮肤和拓展，隐藏供应商、网关和用量，并关闭旧版供应商配置切换。已有网关连接保持不变。" },
-  all: { name: "全部功能", hint: "同时管理 Codex、Claude Code、Grok 等多个 Agent，经同一个网关共用供应商池。" },
+  all: { name: "全部功能", hint: "同时管理多个 Agent。Codex 和 Antigravity 的供应商池相互独立。" },
 };
 
 type GatewayState = { status: "loading" | "error"; agents: string[] } | { status: "ready"; agents: string[] };

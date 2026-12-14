@@ -1,3 +1,4 @@
+import { agentPayload } from "./gateway-model.ts";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
@@ -111,6 +112,25 @@ function payload(): GatewayPayload {
 }
 
 const initials = (name: string) => name.slice(0, 2).toUpperCase();
+
+test("Codex 和 AGY 分池，混合旧组只显示本池成员，嵌套组不泄漏", () => {
+  const data = payload();
+  data.pool[0].poolOwner = "codex";
+  data.pool[1].poolOwner = "agy";
+  data.pool[2].poolOwner = "codex";
+  data.groups.push({ id: "child", name: "C", mode: "inOrder", members: [{ model: "glm/glm-5.3", weight: 1 }] });
+  data.groups.push({ id: "parent", name: "P", mode: "inOrder", members: [{ model: "group/child", weight: 1 }] });
+  const codex = agentPayload(data, "codex")!;
+  const agy = agentPayload(data, "agy")!;
+  assert.deepEqual(codex.pool.map((p) => p.id), ["deepseek", "bare"]);
+  assert.deepEqual(agentPayload(data, "claude")!.pool, []);
+  assert.deepEqual(agy.pool.map((p) => p.id), ["glm"]);
+  assert.deepEqual(codex.groups.map((g) => g.id), ["daily"]);
+  assert.deepEqual(agy.groups.map((g) => g.id), ["daily", "child", "parent"]);
+  assert.equal(agy.groups[0].members.length, 1);
+  assert.equal(data.groups[0].members.length, 2);
+  assert.deepEqual(agy.fullPoolOrder, ["deepseek", "glm", "bare"]);
+});
 
 test("上下文窗口支持 k / M 写法", () => {
   assert.equal(parseContextWindow(""), null);

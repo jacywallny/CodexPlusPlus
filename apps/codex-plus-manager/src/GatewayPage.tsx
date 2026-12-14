@@ -1190,7 +1190,7 @@ function GatewayHeaderBackupSettings({ payload, busy, run }: { payload: GatewayP
   const providerId = draft?.providerId ?? saved?.providerId ?? "";
   const model = draft?.model ?? saved?.model ?? "";
   const enabled = saved?.enabled === true;
-  const providers = payload.pool.filter((provider) => provider.enabled && provider.models.length > 0);
+  const providers = payload.pool.filter((provider) => provider.poolOwner === "codex" && provider.enabled && provider.models.length > 0);
   const provider = providers.find((entry) => entry.id === providerId);
   const savedAvailable = providers.some((entry) => entry.id === saved?.providerId && entry.models.includes(saved.model));
   const valid = provider?.models.includes(model) === true;

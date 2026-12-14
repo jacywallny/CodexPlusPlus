@@ -1,3 +1,4 @@
+import { agentPayload } from "./gateway-model";
 import { displayWeixinWorkDir } from "./weixin-work-dir-display";
 import { buildCodexUnifiedProviders } from "./codex-unified-providers";
 import {
@@ -5169,7 +5170,7 @@ export function App() {
     setCodexConnecting(true);
     try {
       const loaded = await invoke<GatewayResult>("load_gateway");
-      const payload = loaded.gateway && Array.isArray(loaded.pool) ? (loaded as GatewayPayload) : null;
+      const payload = agentPayload(loaded.gateway && Array.isArray(loaded.pool) ? (loaded as GatewayPayload) : null, "codex");
       const previous = payload?.gateway.bindings?.codex;
       const draft = draftFromBinding(previous);
       const issue = validateDraft(draft, payload);
@@ -8076,7 +8077,7 @@ function LegacyRelayGatewayHint({
       ? count
         ? tf("用供应商池里的 {0} 个模型：多 Key 轮换、按模型路由、出错自动换下一家", [count])
         : t("用供应商池里的模型：多 Key 轮换、按模型路由、出错自动换下一家")
-      : t("Codex 直接请求这个供应商，不经网关；切到「经网关」后所有 Agent 共用供应商池");
+      : t("Codex 直连当前供应商。切到「聚合」后只使用 Codex 供应商池。");
   return (
     <CxCard className="cx-codex-connection">
       <CxRow
@@ -8103,7 +8104,8 @@ function LegacyRelayGatewayHint({
  * 复制走网关「导入供应商」同一条命令，只往池里加，不改直连配置，也不切换 Codex 的连接方式。
  */
 function useCodexPoolLink(actions: Actions, profileIds: string[]) {
-  const payload = useGatewayPayload(15_000);
+  const shared = useGatewayPayload(15_000);
+  const payload = useMemo(() => agentPayload(shared, "codex"), [shared]);
   const [importing, setImporting] = useState<string | null>(null);
   // 只看当前直连列表里还在的供应商：刚删掉、网关数据还没刷新的不算。
   const candidates = importCandidates(payload).filter((item) => (item.source === "codex" || item.source === "aggregate") && profileIds.includes(item.id));
@@ -8143,7 +8145,7 @@ type CodexPoolLink = ReturnType<typeof useCodexPoolLink>;
 /** 行右侧的「已在供应商池 / 加入供应商池」。 */
 function PoolLinkControl({ link, profileId }: { link: CodexPoolLink; profileId: string }) {
   const state = link.stateOf(profileId);
-  if (state === "pooled") return <CxBadge title={t("网关的供应商池里已经有它，所有接入网关的 Agent 都能用")} tone="ok">{t("已在供应商池")}</CxBadge>;
+  if (state === "pooled") return <CxBadge title={t("已加入 Codex 供应商池")} tone="ok">{t("已在供应商池")}</CxBadge>;
   if (state !== "available") return null;
   return (
     <button
@@ -8153,7 +8155,7 @@ function PoolLinkControl({ link, profileId }: { link: CodexPoolLink; profileId: 
         event.stopPropagation();
         void link.addOne(profileId);
       }}
-      title={t("复制进网关的供应商池：所有接入网关的 Agent 都能用；直连配置照旧保留")}
+      title={t("复制到 Codex 供应商池，保留直连配置")}
       type="button"
     >
       {link.importing === profileId ? <Loader2 className="animate-spin" /> : <Waypoints />}
@@ -8413,7 +8415,7 @@ function RelayScreen({
     ? buildCodexUnifiedProviders(directProfiles, gatewayPayload?.pool ?? []).flatMap((row) => row.profile && !row.poolEntry ? [row.profile] : [])
     : [];
   const poolHint = normalized.relayProfilesEnabled && poolLink.pending.length && (takenOverByGateway || !nudgeDismissed) ? (
-    <span className="cx-pool-hint" title={t("加入后 Codex、Claude Code 等所有接入网关的 Agent 都能用，支持多 Key 轮换和故障转移；直连配置照旧保留。")}>
+    <span className="cx-pool-hint" title={t("加入 Codex 供应商池，支持多 Key 轮换和故障转移。保留直连配置。")}>
       <Waypoints aria-hidden="true" />
       {tf("{0} 个还没加入供应商池", [poolLink.pending.length])}
       <button className="cx-secondary" disabled={poolLink.importing !== null} onClick={() => void poolLink.addAll()} type="button">
@@ -18086,7 +18088,7 @@ function routeSubtitle(route: Route, soloAgent: string | null = null) {
     remoteControl: t("在浏览器里查看和操控 Codex 桌面的会话：发消息、停止、审批命令、回答提问"),
     hub: t("任意 Agent 经 Codex++ 接入任意供应商：谁在用、走哪家、是否健康，一屏看全"),
     gateway: t("选择哪些 Agent 经 Codex++ 网关接入，以及它们默认用哪个模型"),
-    gatewayProviders: t("所有接入的 Agent 共用的供应商池，支持多 Key 轮换"),
+    gatewayProviders: t("管理各 Agent 的供应商，支持多 Key 轮换"),
     gatewayRouting: t("多家都有的模型怎么分、你建的组怎么走：路由方式、会话固定、出错换谁"),
     gatewayUsage: t("调用统计与每条请求：按 Agent、供应商与模型汇总 token、缓存与费用"),
     gatewaySettings: t("监听地址、Key 轮换方式与退出时的恢复策略"),

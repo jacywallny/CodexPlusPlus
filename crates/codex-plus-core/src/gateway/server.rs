@@ -129,7 +129,7 @@ pub(crate) async fn handle(
         stream.shutdown().await?;
         return Ok(());
     }
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers().into_request_scope(&agent);
     let Some(binding) = gateway.active_binding(&agent) else {
         let message = format!(
             "Codex++ 网关模式没有为 {} 开启，请在 Codex++ 里打开网关模式或切回直连供应商",
@@ -502,7 +502,7 @@ pub(crate) async fn open_responses_for_agent(
     client: Option<&tokio::net::TcpStream>,
 ) -> anyhow::Result<(UpstreamProxyResponse, Option<KeySlot>)> {
     let settings = SettingsStore::default().load().unwrap_or_default();
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers().into_request_scope(agent);
     let mut request: Value = serde_json::from_str(request_body)?;
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
     let title_model = route::title_model_override(&gateway, agent, &request);
@@ -1564,6 +1564,8 @@ async fn handle_models(
 
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn exposed_models(gateway: &GatewaySettings, agent: &ToolId) -> Vec<String> {
+    let scoped = gateway.scoped_to(agent);
+    let gateway = scoped.as_ref();
     gateway
         .binding(agent)
         .map(|binding| {

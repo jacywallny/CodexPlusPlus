@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AgentRow } from "./GatewayAgents";
 import { AgyLaunch, AgyMix, selectAgyDirect } from "./AgyConnection";
-import { maskAccountName, type GatewayPoolEntry } from "./gateway-model";
+import { agentPayload, maskAccountName, type GatewayPoolEntry } from "./gateway-model";
 import { agyAccountChoice } from "./agy-mix";
 import { ProvidersView } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
@@ -19,7 +19,8 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
   listedIds?: ReadonlySet<string>;
   showConnection?: boolean;
 }) {
-  const payload = useGatewayPayload(10000);
+  const shared = useGatewayPayload(10000);
+  const payload = useMemo(() => agentPayload(shared, agent), [shared, agent]);
   const [busy, setBusy] = useState<string | null>(null);
   const [tab, setTab] = useState<"providers" | "groups">("providers");
   const [expanded, setExpanded] = useState(false);

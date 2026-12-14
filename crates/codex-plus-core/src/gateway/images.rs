@@ -119,6 +119,8 @@ pub fn targets(
     agent: &ToolId,
     requested: Option<&str>,
 ) -> Result<Vec<ImageTarget>, String> {
+    let scoped = gateway.scoped_to(agent);
+    let gateway = scoped.as_ref();
     let wanted = gateway.image_model_for(agent).trim();
     if wanted.eq_ignore_ascii_case(IMAGE_OFF) {
         return Err(

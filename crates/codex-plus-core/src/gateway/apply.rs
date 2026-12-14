@@ -261,7 +261,7 @@ fn write_agent_config(
     reapply: bool,
 ) -> anyhow::Result<(Option<String>, bool)> {
     // 拓展声明的供应商也写进 Agent 的模型资料（只读，不落盘）。
-    let gateway = ctx.gateway.load()?.with_extension_providers();
+    let gateway = ctx.gateway.load()?.with_extension_providers().into_agent_scope(agent);
     let default_model = binding_default_model(&gateway, binding);
     let (selected_model, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
     route::check_selected_default(
@@ -1947,7 +1947,7 @@ fn enable_binding_inner(
     agent: &ToolId,
     mut binding: AgentBinding,
 ) -> anyhow::Result<(GatewaySettings, bool)> {
-    let gateway = ctx.gateway.load()?;
+    let gateway = ctx.gateway.load()?.into_agent_scope(agent);
     ensure_routable(&gateway, &binding)?;
     if *agent == ToolId::Codex {
         validate_codex_model(&ctx.settings.load()?, &gateway, &binding)?;
@@ -1998,7 +1998,7 @@ fn enable_binding_inner(
         previous_model.eq_ignore_ascii_case(&selected_model)
             && previous.default_model_selection == binding.default_model_selection
     });
-    let gateway_with_extensions = gateway.clone().with_extension_providers();
+    let gateway_with_extensions = gateway.clone().with_extension_providers().into_agent_scope(agent);
     let model_to_check = if unchanged {
         binding_default_model(&gateway_with_extensions, &binding)
     } else {
@@ -2079,7 +2079,7 @@ pub fn reset_model_selections(
 ) -> anyhow::Result<GatewaySettings> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let (gateway, ()) = store.update(|gateway| {
-        let runtime = gateway.clone().with_extension_providers();
+        let runtime = gateway.clone().with_extension_providers().into_agent_scope(agent);
         let Some(binding) = gateway.bindings.get_mut(agent.as_str()) else {
             bail!("还没有配置网关绑定");
         };
@@ -4645,6 +4645,9 @@ pub fn set_pool_member(
             bail!("供应商不存在：{id}");
         }
         for agent in agents {
+            if used && gateway.provider(id).is_some_and(|p| !p.gateway_access(agent.as_str())) {
+                bail!("该供应商不属于当前 Agent 的供应商池");
+            }
             let binding = gateway.bindings.entry(agent.as_str().to_string()).or_default();
             binding.pool_exclude.retain(|excluded| excluded != id);
             if !used {

@@ -12,6 +12,7 @@ import { appConfirm } from "./app-dialog";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
 import { t, tf } from "./i18n";
 import { TopbarActions } from "./TopbarActions";
+import { providerForAgent } from "./gateway-model";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -138,7 +139,7 @@ export function ProvidersView({
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [adding, setAdding] = useState<false | "catalog" | "import">(false);
-  const pendingImports = pendingImportCount(payload);
+  const pendingImports = agentScope === "agy" ? 0 : pendingImportCount(payload);
   const [dragging, setDragging] = useState<string | null>(null);
   // 拖动用 dnd-kit：行跟手移动、松手时有位移动画；按住把手稍微一动（4px）才算拖，单击照样展开。
   const sensors = useSensors(
@@ -195,7 +196,8 @@ export function ProvidersView({
     const next = reorderProviderSlots(initial, groupOrder);
     if (next.join("\n") === initial.join("\n")) return;
     setOrder(next);
-    void run("reorder", "reorder_gateway_providers", { ids: next }, t("调整顺序"), true).finally(() => setOrder(null));
+    const ordered = payload?.fullPoolOrder ? reorderProviderSlots(payload.fullPoolOrder, next) : next;
+    void run("reorder", "reorder_gateway_providers", { ids: ordered }, t("调整顺序"), true).finally(() => setOrder(null));
   };
   /** 一组可拖动排序的行：两组各自一个拖动区，只在组内换位置。 */
   const sortableList = (group: GatewayPoolEntry[], className: string, extra?: ReactNode) => (
@@ -284,7 +286,7 @@ export function ProvidersView({
           {pendingImports ? (
             <span>{tf("直连模式里有 {0} 个供应商，可以一次导入网关；之后两边各改各的。也可以登录订阅，或添加新的厂商 API、中转站。", [pendingImports])}</span>
           ) : (
-            <span>{t("登录订阅，或添加厂商 API、中转站的 Key。所有接入的 Agent 共用这里的供应商。")}</span>
+            <span>{t("登录订阅或添加中转。Codex 和 Antigravity 会分别使用各自的供应商。")}</span>
           )}
           <div className="gw-pool-empty-actions">
             {pendingImports ? (
@@ -803,7 +805,7 @@ function PoolRow({
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}</small>
+          <small>{!agentScope && entry.poolOwner ? (entry.poolOwner === "agy" ? "Antigravity · " : "Codex · ") : null}{sub}</small>
           {hasQuota ? entry.quota
             ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} />
             : <small>{t("额度待刷新")}</small> : null}
@@ -1196,7 +1198,8 @@ function EditAgentPicks({ payload, busy, run, entry }: { payload: GatewayPayload
   const focus = useAgentFocus();
   const connected = connectedAgents(payload);
   // 只列已接入的 Agent：没接入的谈不上用不用这家供应商。
-  const agents = visibleAgents(focus, glanceAgents(payload?.agents)).filter((agent) => connected.includes(agent.agent));
+  const agents = visibleAgents(focus, glanceAgents(payload?.agents)).filter((agent) =>
+    connected.includes(agent.agent) && providerForAgent(entry, agent.agent));
   if (!agents.length || singleAgent(focus)) return null;
   const toggle = (agent: GatewayAgentId, on: boolean) => {
     const binding = payload?.gateway.bindings[agent];

@@ -60,6 +60,7 @@ pub mod quota_history;
 pub mod quota_value;
 pub mod restore;
 pub mod route;
+pub mod scope;
 pub mod server;
 pub mod sessions;
 pub mod speed;

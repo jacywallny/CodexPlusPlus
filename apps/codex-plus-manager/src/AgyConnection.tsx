@@ -36,7 +36,7 @@ export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: 
   const ready = new Set(accounts.map((a) => a.provider)).size >= 2 && relays.length > 0;
   return <div className="gw-card">
     <CxRow title={t("两个官方账号 + 一个中转")} detail={ready
-      ? t("按顺序为三家选模型。保存到共享网关后，可在下方设为 AGY 默认模型。")
+      ? t("依次选择三个成员的模型。保存后可在下方设为 AGY 默认模型。")
       : t("请先在供应商页启用两个不同的 AGY 订阅账号和一个 Gemini 原生中转。")}>
       <button type="button" className="cx-secondary" disabled={busy || !members || duplicate} onClick={() => void save()}>
         {duplicate ? t("已有相同组") : t("新建模型组")}

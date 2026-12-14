@@ -1,3 +1,4 @@
+import { agentPayload } from "./gateway-model";
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
 /**
@@ -890,7 +891,7 @@ function FlowTab({ today, payload, onOpenRoute }: { today: UsageSummary | null; 
 /** 一个 Agent：名字 + 当前模型下拉；选模型即接入，选「默认」即断开。 */
 function PanelAgentRow({
   agent,
-  payload,
+  payload: shared,
   onRun,
 }: {
   agent: GatewayAgentView;
@@ -900,6 +901,7 @@ function PanelAgentRow({
   const [open, setOpen] = useState(false);
   const [disconnectTarget, setDisconnectTarget] = useState<PickerItem | "disconnect" | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const payload = agentPayload(shared, agent.agent);
   const binding = payload?.gateway.bindings[agent.agent];
   const draft = draftFromBinding(binding);
   const inactive = disabledGroup(payload, draft.model, binding?.defaultModelSelection);
