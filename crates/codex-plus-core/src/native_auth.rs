@@ -631,6 +631,56 @@ mod tests {
     }
 
     #[test]
+    fn login_guard_pool_removal_is_reversible_and_local_in_both_directions() {
+        use crate::gateway::apply::{add_provider, set_pool_member};
+        use crate::gateway::route::{binding_pool_relays, pool_models};
+        use crate::tools::ToolId;
+
+        for (target, other) in [("codex", "agy"), ("agy", "codex")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (store, login) = selected_gateway(tmp.path());
+            let profile = RelayProfile {
+                name: "Shared".into(),
+                relay_mode: crate::settings::RelayMode::PureApi,
+                api_key: "fixture-key".into(),
+                model_list: "shared-chat".into(),
+                ..Default::default()
+            };
+            let (_, id) = add_provider(&store, profile, "custom", Some(&[])).unwrap();
+            store.update(|gw| {
+                for name in [target, other] {
+                    let binding = gw.bindings.entry(name.to_string()).or_default();
+                    binding.model = "shared-chat".into();
+                    binding.pool_exclude = vec![login.clone()];
+                }
+                Ok(())
+            }).unwrap();
+            let before = store.load().unwrap();
+            let expected_models = pool_models(&before, &before.bindings[other]);
+            assert!(!expected_models.is_empty());
+            let agents = [ToolId::parse(target)];
+            let mut expected = before.clone();
+            expected.bindings.get_mut(target).unwrap().pool_exclude.push(id.clone());
+            for _ in 0..2 {
+                set_pool_member(&store, &agents, &id, false).unwrap();
+                let gw = store.load().unwrap();
+                assert_eq!(json!(gw), json!(expected));
+                assert!(binding_pool_relays(&gw, &gw.bindings[target]).is_empty());
+                assert!(pool_models(&gw, &gw.bindings[target]).is_empty());
+                assert_eq!(binding_pool_relays(&gw, &gw.bindings[other])[0].id, id);
+                assert_eq!(pool_models(&gw, &gw.bindings[other]), expected_models);
+                assert!(store.check_provider_removal(&login).is_err());
+            }
+            set_pool_member(&store, &[ToolId::parse(other)], &id, false).unwrap();
+            assert!(store.load().unwrap().provider(&id).is_some());
+            set_pool_member(&store, &agents, &id, true).unwrap();
+            assert!(store.load().unwrap().bindings[other].pool_exclude.contains(&id));
+            set_pool_member(&store, &[ToolId::parse(other)], &id, true).unwrap();
+            assert_eq!(json!(store.load().unwrap()), json!(before));
+        }
+    }
+
+    #[test]
     fn login_guard_keeps_disabled_account_when_adding_and_removing_agy() {
         use crate::gateway::apply::{add_provider, delete_provider, set_pool_member, set_provider_enabled};
         let tmp = tempfile::tempdir().unwrap();

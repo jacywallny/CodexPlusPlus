@@ -2206,7 +2206,10 @@ pub fn start_model_watch() {
 
 /// 删除网关供应商（直连模式的数据不受影响）。
 #[tauri::command]
-pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
+pub fn delete_gateway_provider(id: String, scope: String) -> CommandResult<Option<GatewayPayload>> {
+    if scope != "all" {
+        return failed("请在全局管理中确认删除共享供应商", current_payload());
+    }
     let store = GatewayStore::default();
     if let Err(error) = store.check_provider_removal(&id) {
         return failed(&error.to_string(), current_payload());
@@ -2279,11 +2282,22 @@ pub fn set_gateway_pool_member(
         .iter()
         .map(|agent| parse_agent(agent))
         .collect::<anyhow::Result<Vec<_>>>()
-        .and_then(|agents| apply::set_pool_member(&GatewayStore::default(), &agents, &id, used));
+        .and_then(|agents| {
+            let result = apply::set_pool_member(&GatewayStore::default(), &agents, &id, used);
+            if let [target] = agents.as_slice()
+                && matches!(target.as_str(), "codex" | "agy")
+            {
+                let saved = result?;
+                apply::refresh_enabled_for(&context(), Some(target))
+                    .context("供应商池已保存，但当前 Agent 配置刷新失败")?;
+                return Ok(saved);
+            }
+            refresh_agents(result)
+        });
     respond(
         if used { "已打开，新开的会话就能用它的模型。" } else { "已关闭，不再用它的模型。" },
         "保存供应商开关失败",
-        refresh_agents(result),
+        result,
     )
 }
 
@@ -2736,7 +2750,13 @@ mod tests {
         assert!(login.drift.is_none());
         let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
         let before = snapshot();
-        let result = super::delete_gateway_provider("saved".to_string());
+        for scope in ["", "codex", "agy"] {
+            let denied = super::delete_gateway_provider("saved".into(), scope.into());
+            assert_eq!(denied.status, "failed");
+            assert!(denied.message.contains("全局管理"));
+            assert_eq!(snapshot(), before);
+        }
+        let result = super::delete_gateway_provider("saved".into(), "all".into());
         assert_eq!(result.status, "failed");
         assert!(result.message.contains("Codex 登录"));
         assert_eq!(snapshot(), before);
@@ -3849,7 +3869,6 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "skipAgents")?,
             )),
             "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
-            "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
             }

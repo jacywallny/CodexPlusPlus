@@ -1085,7 +1085,7 @@
     const menu = profile
       ? [["edit", "编辑"], ...resetAction, ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
       : entry
-        ? [["edit", "编辑"], ...resetAction, ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
+        ? [["edit", "编辑"], ...resetAction, ["test", "测试", !enabled], ["toggle", enabled ? "全局停用" : "全局启用"], ["delete", "从 Codex 移除"]]
         : [];
     return `<div class="codex-plus-provider-item" role="listitem" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
         <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
@@ -1182,7 +1182,7 @@
     // 「+ 新建」：聚合时加共享供应商；直连时加直连供应商，或直连专用的模型聚合 / 故障转移。
     const newOptions = [
       ...(aggregate ? [["shared", "添加供应商"]] : [["direct", "添加供应商"], ["model", "新建模型聚合"], ["failover", "新建故障转移"]]),
-      ["toggle-others", codexPlusGatewayPageState.showOthers ? "隐藏其他 Agent 的供应商" : "显示其他 Agent 的供应商"],
+      ["toggle-others", codexPlusGatewayPageState.showOthers ? "隐藏其他和已移出的供应商" : "显示其他和已移出的供应商"],
     ];
     const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
     const connection = [
@@ -1491,7 +1491,7 @@
       }
       await codexPlusGatewayHandleClick(target);
       // 删掉了就回列表，不停在另一家的详情上。
-      if (deletingId && !codexPlusGatewayEntries().some((entry) => entry.id === deletingId)) {
+      if (deletingId && codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude?.includes(deletingId)) {
         state.view = "list";
         renderCodexPlusProviderPage();
       }

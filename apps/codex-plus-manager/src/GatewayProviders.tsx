@@ -118,7 +118,8 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 供应商池上次用的视图（切页再回来保持）。 */
 
 export function ProvidersView({
-  agentScope,
+  agentScope: pageAgent,
+  showPoolSelector = false,
   connectionAction,
   listedIds,
   payload,
@@ -127,6 +128,7 @@ export function ProvidersView({
   notify,
 }: {
   agentScope?: GatewayAgentId;
+  showPoolSelector?: boolean;
   connectionAction?: (entry: GatewayPoolEntry) => ReactNode;
   listedIds?: ReadonlySet<string>;
   payload: GatewayPayload | null;
@@ -134,6 +136,12 @@ export function ProvidersView({
   run: Run;
   notify: Notify;
 }) {
+  const [view, setView] = useState<"codex" | "agy" | "all">("codex");
+  const solo = singleAgent(useAgentFocus());
+  const fixed = solo === "codex" || solo === "agy" ? solo : null;
+  const scope = fixed ?? view;
+  const agentScope = showPoolSelector ? (scope === "all" ? undefined : scope) : pageAgent;
+  const local = agentScope === "codex" || agentScope === "agy" ? agentScope : undefined;
   const pool = payload?.pool ?? [];
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -158,7 +166,10 @@ export function ProvidersView({
   const needle = query.trim().toLowerCase();
   const ordered = order ? order.map((id) => pool.find((entry) => entry.id === id)).filter((entry): entry is GatewayPoolEntry => Boolean(entry)) : pool;
   // 开启 / 关闭两组只是展示上的分组，不改池里的调度顺序（搜索也匹配地址和模型）。
-  const { active: onList, inactive: offList } = providerPoolSections(listedIds ? ordered.filter((entry) => listedIds.has(entry.id)) : ordered, query);
+  const listed = listedIds ? ordered.filter((entry) => listedIds.has(entry.id)) : ordered;
+  const excluded = new Set(local ? payload?.gateway.bindings[local]?.poolExclude : []);
+  const removed = listed.filter((entry) => excluded.has(entry.id));
+  const { active: onList, inactive: offList } = providerPoolSections(listed.filter((entry) => !excluded.has(entry.id)), query);
   const visible = ordered.filter((entry) => onList.includes(entry) || offList.includes(entry));
   // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。
   const [offOpen, setOffOpen] = useState(false);
@@ -234,6 +245,16 @@ export function ProvidersView({
 
   return (
     <>
+      {showPoolSelector && !fixed ? (
+        <nav className="gw-tabs" aria-label={t("供应商池")}>
+          {(["codex", "agy", "all"] as const).map((item) => (
+            <button type="button" key={item} data-active={item === view} aria-pressed={item === view} disabled={busy !== null}
+              onClick={() => { setExpanded(null); setQuery(""); setView(item); }}>
+              {item === "all" ? t("全局管理") : agentName(item)}
+            </button>
+          ))}
+        </nav>
+      ) : null}
       {agentScope === "agy" ? <TopbarActions>
         {pendingImports ? <button className="cx-secondary" disabled={busy !== null} onClick={() => setAdding("import")} type="button">{t("导入供应商")}</button> : null}
         <button className="cx-primary" disabled={busy !== null} onClick={openCatalog} type="button">
@@ -275,6 +296,20 @@ export function ProvidersView({
           ) : null}
         </div>
       ) : null}
+      {local && removed.length ? (
+        <details className="gw-card" key={local}>
+          <summary className="gw-pool-off-toggle">{tf("未加入 {0} 的供应商", [agentName(local)])} ({removed.length})</summary>
+          {removed.map((entry) => (
+            <div className="cx-row" key={entry.id}>
+              <strong>{maskAccountName(entry.name)}</strong>
+              <button type="button" className="cx-secondary" disabled={busy !== null}
+                onClick={() => void run("member:" + entry.id, "set_gateway_pool_member", { agents: [local], id: entry.id, used: true }, t("保存供应商开关"), true)}>
+                {tf("加入 {0}", [agentName(local)])}
+              </button>
+            </div>
+          ))}
+        </details>
+      ) : null}
       {localLogins.length && localDismissed !== localKey ? (
         <LocalLoginsCard busy={busy !== null} found={localLogins} onDismiss={() => setLocalDismissed(localKey)} onImport={importLocal} pending={loginPending} />
       ) : null}
@@ -299,7 +334,7 @@ export function ProvidersView({
           </div>
         </div>
       ) : null}
-      {adding ? <ProviderAdder busy={busy} notify={notify} onClose={() => setAdding(false)} payload={payload} run={run} startWith={adding === "import" ? "import" : "catalog"} /> : null}
+      {adding ? <ProviderAdder busy={busy} initialAgent={local} notify={notify} onClose={() => setAdding(false)} payload={payload} run={run} startWith={adding === "import" ? "import" : "catalog"} /> : null}
       {loginDialog}
       {form?.mode === "edit" ? (
         <ProviderFormDialog
@@ -563,6 +598,7 @@ function LocalLoginsCard({ found, busy, pending, onImport, onDismiss }: { found:
 /** 「添加供应商」整套流程：目录弹窗 → 填写表单或订阅登录，顶部可选给哪些 Agent 用。
  * 供应商池和总览都用它；流程结束（添加成功、取消或登录结束）时调 `onClose`。 */
 export function ProviderAdder({
+  initialAgent,
   payload,
   busy,
   run,
@@ -570,6 +606,7 @@ export function ProviderAdder({
   onClose,
   startWith = "catalog",
 }: {
+  initialAgent?: GatewayAgentId;
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
@@ -579,7 +616,7 @@ export function ProviderAdder({
   startWith?: "catalog" | "import";
 }) {
   // 这次添加给哪些 Agent 用：按各 Agent 的「添加供应商时自动加入」预选。
-  const [picked, setPicked] = useState<GatewayAgentId[]>(() => defaultProviderAgents(payload));
+  const [picked, setPicked] = useState<GatewayAgentId[]>(() => initialAgent ? [initialAgent] : defaultProviderAgents(payload));
   const skipAgents = skippedAgents(payload, picked);
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
@@ -777,9 +814,16 @@ function PoolRow({
   const saveLimits = async (rpm: number | null, concurrency: number | null) => {
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) setLimitsOpen(false);
   };
+  const local = agentScope === "codex" || agentScope === "agy" ? agentScope : undefined;
+  const removeLabel = local ? tf("从 {0} 移除", [agentName(local)]) : t("从所有 Agent 删除");
   const remove = async () => {
-    const ok = await appConfirm(tf("从网关删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
-    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
+    if (local) {
+      const ok = await appConfirm(tf("仅从 {0} 的供应商池移除「{1}」？其他 Agent、共享密钥和官方登录保持不变。", [agentName(local), maskAccountName(entry.name)]), { title: removeLabel, confirmText: removeLabel });
+      if (ok) await run(`remove:${entry.id}`, "set_gateway_pool_member", { agents: [local], id: entry.id, used: false }, removeLabel);
+      return;
+    }
+    const ok = await appConfirm(tf("从所有 Agent 的网关池永久删除「{0}」及共享密钥和模型引用？", [maskAccountName(entry.name)]), { title: removeLabel, confirmText: removeLabel, danger: true });
+    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id, scope: "all" }, removeLabel);
   };
   return (
     <div className="gw-pool-item" data-dragging={dragging || isDragging} data-expanded={expanded} data-off={!enabled} data-pool-id={entry.id} ref={setNodeRef} style={{ transform: DndCSS.Translate.toString(transform), transition: isDragging ? "none" : transition ?? "transform 200ms ease" }}>
@@ -1085,7 +1129,7 @@ function PoolRow({
                 ) : null}
               </span>
               <button className="gw-danger-link" disabled={busy !== null} onClick={() => void remove()} type="button">
-                {t("删除")}
+                {removeLabel}
               </button>
             </div>
           </div>
