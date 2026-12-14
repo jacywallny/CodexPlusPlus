@@ -1,6 +1,6 @@
 /** 本地网关 · 供应商：网关自己的供应商池（可开关、排序、编辑、删除），右上角「添加供应商」打开目录弹窗。
  *
- * 与直连模式完全独立：这里的增删改只动 gateway.json；「导入…」是把直连模式的供应商复制一份过来。
+ * Codex 直连配置通过导入复制进池。AGY 直连复用池中记录，需手动重新应用才更新客户端。
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
@@ -14,7 +14,9 @@ import { t, tf } from "./i18n";
 import { TopbarActions } from "./TopbarActions";
 import { catalogAdded, catalogPresets, catalogSource } from "./provider-catalog";
 import { providerForAgent } from "./gateway-scope";
-import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
+import { Menu, MenuItem } from "./ManagementPages";
+import { CxBadge, CxRow } from "./cx-layout";
+import { canDeleteFromPool, showAgyDirect, providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import { providerHeadersSummary } from "./relay-headers";
@@ -120,6 +122,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 export function ProvidersView({
   agentScope: pageAgent,
   showPoolSelector = false,
+  onPoolChange,
   connectionAction,
   listedIds,
   payload,
@@ -129,6 +132,7 @@ export function ProvidersView({
 }: {
   agentScope?: GatewayAgentId;
   showPoolSelector?: boolean;
+  onPoolChange?: (agent: "codex" | "agy") => void;
   connectionAction?: (entry: GatewayPoolEntry) => ReactNode;
   listedIds?: ReadonlySet<string>;
   payload: GatewayPayload | null;
@@ -136,11 +140,13 @@ export function ProvidersView({
   run: Run;
   notify: Notify;
 }) {
-  const [view, setView] = useState<"codex" | "agy" | "all">("codex");
+  const [localView, setView] = useState<"codex" | "agy">("codex");
+  const view = onPoolChange ? (pageAgent === "agy" ? "agy" : "codex") : localView;
   const solo = singleAgent(useAgentFocus());
   const fixed = solo === "codex" || solo === "agy" ? solo : null;
-  const scope = fixed ?? view;
-  const agentScope = showPoolSelector ? (scope === "all" ? undefined : scope) : pageAgent;
+  const agentScope = showPoolSelector ? fixed ?? view : pageAgent;
+  const agyDirect = agentScope === "agy" && !!connectionAction;
+  const current = payload?.agents.find((a) => a.agent === agentScope)?.directPoolProvider;
   const local = agentScope === "codex" || agentScope === "agy" ? agentScope : undefined;
   const pool = payload?.pool ?? [];
   const [query, setQuery] = useState("");
@@ -167,14 +173,17 @@ export function ProvidersView({
   const ordered = order ? order.map((id) => pool.find((entry) => entry.id === id)).filter((entry): entry is GatewayPoolEntry => Boolean(entry)) : pool;
   // 开启 / 关闭两组只是展示上的分组，不改池里的调度顺序（搜索也匹配地址和模型）。
   const listed = ordered.filter((entry) =>
-    (!agentScope || providerForAgent(entry, agentScope)) && (!listedIds || listedIds.has(entry.id)));
+    (!agentScope || providerForAgent(entry, agentScope)) && (!listedIds || listedIds.has(entry.id))
+    && (!agyDirect || showAgyDirect(entry, current)));
   const excluded = new Set(local ? payload?.gateway.bindings[local]?.poolExclude : []);
+  // 网关池的排除标记不能隐藏仍写在 AGY 配置中的直连项。
+  if (agyDirect && current) excluded.delete(current);
   const removed = listed.filter((entry) => excluded.has(entry.id));
   const { active: onList, inactive: offList } = providerPoolSections(listed.filter((entry) => !excluded.has(entry.id)), query);
   const visible = ordered.filter((entry) => onList.includes(entry) || offList.includes(entry));
   // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。
   const [offOpen, setOffOpen] = useState(false);
-  const collapseOff = onList.length > 0 && offList.length > 0 && !needle;
+  const collapseOff = !agyDirect && onList.length > 0 && offList.length > 0 && !needle;
   const renderRow = (entry: GatewayPoolEntry) => (
     <PoolRow
       agentScope={agentScope}
@@ -223,7 +232,7 @@ export function ProvidersView({
   );
 
   const { login, importLocal, pending: loginPending, dialog: loginDialog } = useAccountLogin(payload, run, notify);
-  const localLogins = useLocalLogins(payload?.gateway.localLoginDiscovery === true, pool.map((entry) => entry.id).join("\n"));
+  const localLogins = useLocalLogins(agentScope !== "agy" && payload?.gateway.localLoginDiscovery === true, pool.map((entry) => entry.id).join("\n"));
   // 本次打开页面里点过关闭就不再显示（下次进来、或池子变了扫出新的还会提示）。
   const [localDismissed, setLocalDismissed] = useState("");
   const localKey = localLogins.map((item) => `${item.id}:${item.account}`).join("\n");
@@ -249,10 +258,10 @@ export function ProvidersView({
     <>
       {showPoolSelector && !fixed ? (
         <nav className="gw-tabs" aria-label={t("供应商池")}>
-          {(["codex", "agy", "all"] as const).map((item) => (
+          {(["codex", "agy"] as const).map((item) => (
             <button type="button" key={item} data-active={item === view} aria-pressed={item === view} disabled={busy !== null}
-              onClick={() => { setExpanded(null); setQuery(""); setView(item); }}>
-              {item === "all" ? t("全局管理") : agentName(item)}
+              onClick={() => { setExpanded(null); setQuery(""); setOffOpen(false); (onPoolChange ?? setView)(item); }}>
+              {agentName(item)}
             </button>
           ))}
         </nav>
@@ -263,7 +272,9 @@ export function ProvidersView({
           <Plus className="h-4 w-4" />{t("添加供应商")}
         </button>
       </TopbarActions> : null}
-      <div className="gw-provider-search-row">
+      {agyDirect ? (
+        <header className="cx-section-head"><h2>{t("直连供应商")}</h2></header>
+      ) : <div className="gw-provider-search-row">
         {/* 只有按供应商的列表：每个模型由哪几家提供，在「路由」的自动组里看。 */}
         <label className="gw-sheet-search">
           <Search className="h-4 w-4" />
@@ -281,11 +292,13 @@ export function ProvidersView({
             {t("添加供应商")}
           </button>
         ) : null}
-      </div>
-      {pool.length ? (
+      </div>}
+      {pool.length || agyDirect ? (
         // 开启的一组在上面；关掉的收进「已关闭」，两组各自拖动排序。
         <div className="gw-pool-lists" ref={listRef}>
-          {sortableList(collapseOff ? onList : visible, "gw-card gw-pool-card", visible.length === 0 ? <div className="gw-empty">{t("没有匹配的供应商")}</div> : null)}
+          {sortableList(collapseOff ? onList : visible, "gw-card gw-pool-card", visible.length === 0 ? <div className="gw-empty">{agyDirect
+            ? t("暂无可直连的供应商。请添加已启用的 Gemini 原生 API，或在供应商池检查配置。")
+            : t("没有匹配的供应商")}</div> : null)}
           {collapseOff ? (
             <>
               <button aria-expanded={offOpen} className="gw-pool-off-toggle" onClick={() => setOffOpen(!offOpen)} type="button">
@@ -302,20 +315,24 @@ export function ProvidersView({
         <details className="gw-card" key={local}>
           <summary className="gw-pool-off-toggle">{tf("未加入 {0} 的供应商", [agentName(local)])} ({removed.length})</summary>
           {removed.map((entry) => (
-            <div className="cx-row" key={entry.id}>
-              <strong>{maskAccountName(entry.name)}</strong>
+            <CxRow key={entry.id} title={maskAccountName(entry.name)}>
+              {canDeleteFromPool(entry, local) ? (
+                <Menu label={tf("管理 {0}", [maskAccountName(entry.name)])}>
+                  <DeleteProviderItem entry={entry} agent={local} payload={payload} busy={busy} run={run} />
+                </Menu>
+              ) : null}
               <button type="button" className="cx-secondary" disabled={busy !== null}
                 onClick={() => void run("member:" + entry.id, "set_gateway_pool_member", { agents: [local], id: entry.id, used: true }, t("保存供应商开关"), true)}>
                 {tf("加入 {0}", [agentName(local)])}
               </button>
-            </div>
+            </CxRow>
           ))}
         </details>
       ) : null}
       {localLogins.length && localDismissed !== localKey ? (
         <LocalLoginsCard busy={busy !== null} found={localLogins} onDismiss={() => setLocalDismissed(localKey)} onImport={importLocal} pending={loginPending} />
       ) : null}
-      {payload !== null && pool.length === 0 ? (
+      {!agyDirect && payload !== null && pool.length === 0 ? (
         <div className="gw-card gw-pool-empty">
           <strong>{t("供应商池还是空的")}</strong>
           {pendingImports ? (
@@ -713,6 +730,28 @@ function QuotaEstimates({ id, quota, maxAgeSeconds }: {
   })}</>;
 }
 
+function DeleteProviderItem({ entry, agent, payload, busy, run }: {
+  entry: GatewayPoolEntry;
+  agent?: GatewayAgentId;
+  payload: GatewayPayload | null;
+  busy: string | null;
+  run: Run;
+}) {
+  if (!agent || !canDeleteFromPool(entry, agent)) return null;
+  const active = payload?.agents.some((a) => a.directPoolProvider === entry.id);
+  const label = t("永久删除供应商");
+  const confirmDelete = async () => {
+    const warning = tf("将永久删除 {0} 独占的「{1}」、保存的凭据及模型引用。此操作无法撤销。", [agentName(agent), maskAccountName(entry.name)]);
+    const detail = entry.account === "chatgpt-api" ? t("同时会请求吊销该 API 登录令牌。")
+      : agent === "agy" && !entry.account ? t("直连列表和供应商池共用这条配置。") : "";
+    if (await appConfirm([warning, detail].filter(Boolean).join("\n"), { title: label, confirmText: label, danger: true })) {
+      await run(`delete:${entry.id}`, "delete_gateway_provider", { id: entry.id, scope: agent }, label);
+    }
+  };
+  return <MenuItem danger disabled={busy !== null || active} title={active ? t("请先切换直连供应商或恢复原生登录") : undefined}
+    onClick={() => void confirmDelete()}>{label}</MenuItem>;
+}
+
 function PoolRow({
   agentScope,
   entry,
@@ -820,19 +859,18 @@ function PoolRow({
   const saveLimits = async (rpm: number | null, concurrency: number | null) => {
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) setLimitsOpen(false);
   };
-  const local = agentScope === "codex" || agentScope === "agy" ? agentScope : undefined;
-  const removeLabel = local ? tf("从 {0} 移除", [agentName(local)]) : t("从所有 Agent 删除");
+  const agyDirect = agentScope === "agy" && !!connectionAction;
+  const current = payload?.agents.some((a) => a.agent === agentScope && a.directPoolProvider === entry.id);
+  const removeLabel = agentScope ? tf("从 {0} 移除", [agentName(agentScope)]) : "";
   const remove = async () => {
-    if (local) {
-      const ok = await appConfirm(tf("仅从 {0} 的供应商池移除「{1}」？其他 Agent、共享密钥和官方登录保持不变。", [agentName(local), maskAccountName(entry.name)]), { title: removeLabel, confirmText: removeLabel });
-      if (ok) await run(`remove:${entry.id}`, "set_gateway_pool_member", { agents: [local], id: entry.id, used: false }, removeLabel);
-      return;
+    if (!agentScope || current) return;
+    const prompt = tf("仅从 {0} 移除「{1}」？可以在供应商池重新加入。其他 Agent、密钥和官方登录保持不变。", [agentName(agentScope), maskAccountName(entry.name)]);
+    if (await appConfirm(prompt, { title: removeLabel, confirmText: removeLabel })) {
+      await run(`remove:${entry.id}`, "set_gateway_pool_member", { agents: [agentScope], id: entry.id, used: false }, removeLabel);
     }
-    const ok = await appConfirm(tf("从所有 Agent 的网关池永久删除「{0}」及共享密钥和模型引用？", [maskAccountName(entry.name)]), { title: removeLabel, confirmText: removeLabel, danger: true });
-    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id, scope: "all" }, removeLabel);
   };
   return (
-    <div className="gw-pool-item" data-dragging={dragging || isDragging} data-expanded={expanded} data-off={!enabled} data-pool-id={entry.id} ref={setNodeRef} style={{ transform: DndCSS.Translate.toString(transform), transition: isDragging ? "none" : transition ?? "transform 200ms ease" }}>
+    <div className="gw-pool-item" data-direct-current={agyDirect && current} data-dragging={dragging || isDragging} data-expanded={expanded} data-off={!enabled} data-pool-id={entry.id} ref={setNodeRef} style={{ transform: DndCSS.Translate.toString(transform), transition: isDragging ? "none" : transition ?? "transform 200ms ease" }}>
       {/* 整行点击展开；把手、开关、按钮各管各的。 */}
       <div
         className="gw-pool-row"
@@ -852,7 +890,10 @@ function PoolRow({
         </span>
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
-          <strong>{maskAccountName(entry.name)}</strong>
+          <strong>{maskAccountName(entry.name)}{agyDirect ? <>
+            {" "}<CxBadge>{t("纯 API")}</CxBadge>
+            {current ? <> <CxBadge tone="ok">{t("使用中")}</CxBadge></> : null}
+          </> : null}</strong>
           <small>{!agentScope && entry.poolOwner ? (entry.poolOwner === "agy" ? "Antigravity · " : "Codex · ") : null}{sub}</small>
           {hasQuota ? entry.quota
             ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} />
@@ -879,20 +920,15 @@ function PoolRow({
           ) : null}
         </span>
         <span className="gw-pool-actions">
-          {/* 普通订阅没有可编辑的连接；ChatGPT 订阅可编辑独立的额度策略。 */}
-          {entry.account && entry.account !== "chatgpt" ? (
-            <span aria-hidden="true" className="gw-pool-edit-slot" />
-          ) : (
-            <button
-              aria-label={tf("编辑 {0}", [maskAccountName(entry.name)])}
-              className="gw-icon-button gw-pool-edit"
-              onClick={onEdit}
-              title={entry.account === "chatgpt" ? t("编辑订阅额度策略") : t("编辑名称、地址、协议与模型")}
-              type="button"
-            >
-              <Pencil className="h-4 w-4" />
-            </button>
-          )}
+          <Menu label={tf("管理 {0}", [maskAccountName(entry.name)])}>
+            {!entry.account || entry.account === "chatgpt" ? (
+              <MenuItem disabled={busy !== null} onClick={onEdit}>{entry.account ? t("编辑订阅额度策略") : t("编辑")}</MenuItem>
+            ) : null}
+            <MenuItem disabled={busy !== null || !!testBlocked} onClick={() => setTestKey(null)}>{t("测试")}</MenuItem>
+            {agentScope && included ? <MenuItem disabled={busy !== null || current} onClick={() => void remove()}
+              title={current ? t("请先切换直连供应商或恢复原生登录") : undefined}>{removeLabel}</MenuItem> : null}
+            <DeleteProviderItem agent={agentScope} entry={entry} payload={payload} busy={busy} run={run} />
+          </Menu>
           {connectionAction ?? (agentScope && !enabled ? (
             <button
               aria-label={tf("全局启用 {0}", [maskAccountName(entry.name)])}
@@ -1140,9 +1176,6 @@ function PoolRow({
                   </button>
                 ) : null}
               </span>
-              <button className="gw-danger-link" disabled={busy !== null} onClick={() => void remove()} type="button">
-                {removeLabel}
-              </button>
             </div>
           </div>
         </div>

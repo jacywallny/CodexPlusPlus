@@ -225,7 +225,7 @@ test("请求日志按 Agent 筛选；网关记录带 agent 字段，没有的算
 
 test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没接入时建议改用新版网关，接入后显示状态并能断开还原", () => {
   const app = functionSource("App");
-  assert.match(app, /<LegacyRelayGatewayHint[\s\S]*onOpenGateway=\{\(\) => void navigate\("gatewayProviders"\)\}/);
+  assert.match(app, /<LegacyRelayGatewayHint[\s\S]*onOpenGateway=\{\(\) => openProviderPool\("codex"\)\}/);
   // 连接方式作为 connection 传进 RelayScreen，只在列表视图显示；旧版代理设置作为 advanced 收进同一页底部。
   assert.match(app, /\{route === "relay" \|\| route === "relayEnvironment" \? \(\n\s*<RelayScreen/);
   assert.match(app, /connection=\{\(\n\s*<LegacyRelayGatewayHint/);
@@ -258,7 +258,9 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   assert.match(relay, /<RelayProfileList form=\{normalized\} visibleProfiles=\{directProfiles\}/);
   assert.doesNotMatch(relay, /<AgentProviders\b/);
   assert.match(hint, /viaGateway \? <button[^>]+onClick=\{onOpenGateway\}[^>]*>\{t\("打开供应商池"\)\}<\/button>/);
-  assert.match(readSource("./App.tsx"), /onOpenGateway=\{\(\) => void navigate\("gatewayProviders"\)\}/);
+  assert.match(readSource("./App.tsx"), /onOpenPool=\{\(\) => openProviderPool\("agy"\)\}/);
+  assert.match(readSource("./App.tsx"), /setPoolAgent\(agent\);\s*void navigate\("gatewayProviders"\)/);
+  assert.match(readSource("./App.tsx"), /onOpenGateway=\{\(\) => openProviderPool\("codex"\)\}/);
   // 直连用户可以关掉「加入供应商池」的提醒；网关接管时总是提示。
   assert.match(relay, /poolLink\.pending\.length && \(takenOverByGateway \|\| !nudgeDismissed\)/);
   assert.match(relay, /window\.localStorage\.setItem\(DIRECT_POOL_NUDGE_KEY, "1"\)/);

@@ -4,6 +4,7 @@ import { Cable, Loader2, Play, RotateCw, Waypoints } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { appConfirm } from "./app-dialog";
 import { CxRow, CxStatusIcon } from "./cx-layout";
+import { Menu, MenuItem } from "./ManagementPages";
 import { TopbarActions } from "./TopbarActions";
 import { t, tf } from "./i18n";
 import { maskAccountName, type GatewayAgentView, type GatewayPayload } from "./gateway-model";
@@ -85,7 +86,8 @@ export function AgyLaunch({ busy, notify }: { busy: boolean; notify: Notify }) {
     </Button></span></TopbarActions>;
 }
 
-export function AgyConnection({ client, payload, busy, toggle }: {
+export function AgyConnection({ client, payload, busy, toggle, onOpenPool }: {
+  onOpenPool?: () => void;
   client: GatewayAgentView; payload: GatewayPayload | null; busy: boolean; toggle: () => void;
 }) {
   const gateway = client.enabled;
@@ -100,10 +102,15 @@ export function AgyConnection({ client, payload, busy, toggle }: {
   return <CxRow title={title} detail={detail} icon={<CxStatusIcon tone={problem ? "warn" : "ok"}>{gateway ? <Waypoints /> : <Cable />}</CxStatusIcon>}>
     <div aria-label={t("Antigravity 的连接方式")} className="mg-segmented cx-connection-switch" role="radiogroup">
       <button type="button" role="radio" data-active={gateway} aria-checked={gateway} disabled={busy || gateway || external} onClick={toggle}>
-        <Waypoints />{t("网关")}</button>
+        <Waypoints />{t("聚合")}</button>
       <button type="button" role="radio" data-active={!gateway && !external} aria-checked={!gateway && !external} disabled={busy || !gateway} onClick={toggle}
         title={t("先预览，再确认还原接入前的配置")}><Cable />{t("直连")}</button>
     </div>
+    {onOpenPool && (gateway ? (
+      <button type="button" className="cx-secondary" disabled={busy} onClick={onOpenPool}>{t("打开供应商池")}</button>
+    ) : (
+      <Menu label={t("连接选项")}><MenuItem disabled={busy} onClick={onOpenPool}>{t("打开供应商池")}</MenuItem></Menu>
+    ))}
   </CxRow>;
 }
 

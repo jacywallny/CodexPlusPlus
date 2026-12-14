@@ -83,6 +83,21 @@ fn backup_path(ctx: &ApplyContext) -> std::path::PathBuf {
     ctx.backup_root.join("agy-before-direct.json")
 }
 
+/// 与实际写入使用同一校验，界面只收到布尔值。
+pub fn direct_supported(provider: &GatewayProvider) -> bool {
+    direct_wiring(provider).is_ok()
+}
+
+/// 接入网关后，断开时仍可能还原之前的直连供应商。
+pub(crate) fn saved_direct_id(ctx: &ApplyContext) -> anyhow::Result<Option<String>> {
+    let backup = backup_path(ctx);
+    if !backup.try_exists()? {
+        return Ok(None);
+    }
+    let saved: Saved = restore::load_stash(&backup).context("AGY 直连备份无法读取")?;
+    Ok(Some(saved.id))
+}
+
 /// 只回传状态和供应商 ID，不把 AGY 文件内容交给前端。
 pub fn direct_state(ctx: &ApplyContext) -> (&'static str, Option<String>) {
     let mut set = FileSet::new();
@@ -157,6 +172,10 @@ mod tests {
         p.relay.base_url = "https://example.test/antigravity/v1beta".into();
         p.relay.api_key = "fixture".into();
         p.relay.model_metadata = r#"{"gemini-4-neon":{"codex_plus_agy":true}}"#.into();
+        assert!(direct_supported(&p));
+        p.proxy = "http://localhost:8000".into();
+        assert!(!direct_supported(&p));
+        p.proxy.clear();
         let wiring = direct_wiring(&p).unwrap();
         assert_eq!(wiring.root, "https://example.test/antigravity");
         assert_eq!(wiring.models.len(), 4);

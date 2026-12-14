@@ -2675,19 +2675,16 @@ body.gw-sorting * {
   opacity: 0.75;
 }
 
-/* 供应商标题栏右侧：编辑（铅笔）+ 开关放在同一格里，不改整行的列宽（#2782）。
-   订阅账号没有编辑按钮，留同宽的空位让各行开关对齐。 */
+/* 供应商标题栏的更多操作和启用开关。 */
 .shell .gw-pool-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
-.shell .gw-pool-actions .gw-pool-edit,
-.shell .gw-pool-actions .gw-pool-edit-slot {
-  width: 26px;
-  height: 26px;
-  flex: none;
+.shell .gw-pool-item[data-direct-current="true"] > .gw-pool-row {
+  background: var(--gw-soft);
+  box-shadow: inset 3px 0 var(--gw-ink);
 }
 
 /* 详情各行的「编辑」等小图标按钮：比标题栏的再小一号，跟在文字后面。 */

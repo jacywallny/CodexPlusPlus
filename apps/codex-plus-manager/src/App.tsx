@@ -1855,6 +1855,11 @@ export function App() {
   const [systemDark, setSystemDark] = useState(() => systemPrefersDark());
   const theme: Theme = resolveTheme(themePreference, systemDark);
   const [route, setRoute] = useState<Route>(() => loadInitialRoute());
+  const [poolAgent, setPoolAgent] = useState<"codex" | "agy">("codex");
+  const openProviderPool = (agent: "codex" | "agy") => {
+    setPoolAgent(agent);
+    void navigate("gatewayProviders");
+  };
   /** 合并后的「设置」页里要滚到的分组（原来跳「关于」的地方滚到版本与更新、日志）。 */
   const [settingsFocus, setSettingsFocus] = useState<string | null>(() => initialSettingsFocus());
   /** 设置模式里整体设置页当前显示的卡片（一个分类一页）；深链到某张卡片时换到它所在的分类。 */
@@ -5531,7 +5536,7 @@ export function App() {
                   onConnect={() => void connectCodexGateway()}
                   onDisconnect={() => setLegacyDisconnectOpen(true)}
                   onManageAgents={() => void navigate("gateway")}
-                  onOpenGateway={() => void navigate("gatewayProviders")}
+                  onOpenGateway={() => openProviderPool("codex")}
                 />
               )}
               advanced={(
@@ -5728,12 +5733,14 @@ export function App() {
               ))}
             </nav>
           ) : null}
-          {route === "agyProviders" ? <AgentProviders key={route} agent="agy" notify={actions.showMessage} /> : null}
+          {route === "agyProviders" ? <AgentProviders key={route} agent="agy" notify={actions.showMessage} onOpenPool={() => openProviderPool("agy")} /> : null}
           {route === "claudeProviders" || route === "claudeDesktopProviders" ? (
             <AgentProviders key={route} agent={route === "claudeProviders" ? "claude" : "claude-desktop"} notify={actions.showMessage} />
           ) : null}
           {gatewayTabByRoute[route] ? (
             <GatewayPage
+              poolAgent={poolAgent}
+              onPoolChange={setPoolAgent}
               extraSettings={
                 <SharedServiceSettings
                   autoSave={<SettingsAutoSave dirty={settingsDirty} form={settingsForm} actions={actions} />}

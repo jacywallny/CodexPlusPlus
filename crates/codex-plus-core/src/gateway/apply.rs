@@ -4553,13 +4553,36 @@ pub fn set_provider_metadata(
 /// Key 健康、额度、速度（id 会被之后添加的供应商复用，比如重新登录的 `chatgpt`）。
 /// 直连模式的数据不受影响。
 pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<GatewaySettings> {
-    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let (gateway, ()) = store.update(|gateway| {
-        let before = gateway.providers.len();
-        gateway.providers.retain(|provider| provider.relay.id != id);
-        if gateway.providers.len() == before {
-            bail!("供应商不存在：{id}");
+    delete_checked(store, id, |_| Ok(())).map(|(settings, _)| settings)
+}
+
+/// 管理器的永久删除只接受当前池独占的记录。在更新锁内复查，避免误删已变为共享的条目。
+pub fn delete_owned_provider(ctx: &ApplyContext, id: &str, owner: &str) -> anyhow::Result<RelayProfile> {
+    anyhow::ensure!(matches!(owner, "codex" | "agy"), "请指定供应商所属的 Agent");
+    ctx.gateway.check_provider_removal(id)?;
+    let (_, relay) = delete_checked(&ctx.gateway, id, |provider| {
+        anyhow::ensure!(provider.pool_owner() == Some(owner), "仅可永久删除当前 Agent 独占的供应商");
+        anyhow::ensure!(!crate::official_login::is_lent_to_codex(&provider.relay), "请先切换 Codex 登录");
+        if owner == "agy" {
+            anyhow::ensure!(agents::agy::saved_direct_id(ctx)?.as_deref() != Some(id),
+                "请先切换 AGY 直连供应商或恢复原生登录");
         }
+        Ok(())
+    })?;
+    Ok(relay)
+}
+
+fn delete_checked(
+    store: &GatewayStore,
+    id: &str,
+    check: impl FnOnce(&GatewayProvider) -> anyhow::Result<()>,
+) -> anyhow::Result<(GatewaySettings, RelayProfile)> {
+    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (gateway, relay) = store.update(|gateway| {
+        let index = gateway.providers.iter().position(|p| p.relay.id == id)
+            .with_context(|| format!("供应商不存在：{id}"))?;
+        check(&gateway.providers[index])?;
+        let removed = gateway.providers.remove(index);
         // `<id>/…` 的成员一般指向它；但模型名本身带 `/`、被别的供应商声明的（如 OpenRouter 的
         // `openai/gpt-5`），以及还能匹配到别家模型的通配符，留着。
         let remaining = &gateway.providers;
@@ -4611,12 +4634,12 @@ pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Gateway
                 }
             }
         }
-        Ok(())
+        Ok(removed.relay)
     })?;
     crate::gateway::key_pool::reset(id);
     crate::gateway::quota::forget(id);
     crate::gateway::speed::forget(id);
-    Ok(gateway)
+    Ok((gateway, relay))
 }
 
 /// 打开或关掉池里的某个供应商：关掉后不参与路由，也不出现在 Agent 的模型列表里。
@@ -5020,6 +5043,46 @@ mod tests {
             std::fs::read_to_string(home.join("config.toml")).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn pool_removal_and_permanent_delete_respect_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = ApplyContext {
+            gateway: GatewayStore::at(temp.path().join("gateway.json")),
+            backup_root: temp.path().join("backups"),
+            ..ApplyContext::default_paths(57394)
+        };
+        let shared_relay = RelayProfile {
+            name: "shared".into(),
+            protocol: RelayProtocol::AnthropicMessages,
+            ..Default::default()
+        };
+        let (_, shared) = add_provider(&ctx.gateway, shared_relay, "claude:custom", None).unwrap();
+        let (_, owned) = add_provider(&ctx.gateway, RelayProfile {
+            name: "exclusive".into(),
+            protocol: RelayProtocol::GeminiNative,
+            ..Default::default()
+        }, "agy:custom", None).unwrap();
+        let before = ctx.gateway.load().unwrap();
+        for scope in ["all", "codex", "agy"] {
+            assert!(delete_owned_provider(&ctx, &shared, scope).is_err());
+        }
+        assert!(delete_owned_provider(&ctx, &owned, "codex").is_err());
+        let removed = set_pool_member(&ctx.gateway, &[ToolId::Codex], &shared, false).unwrap();
+        assert_eq!(removed.providers, before.providers);
+        assert_eq!(removed.bindings.get("claude"), before.bindings.get("claude"));
+        assert!(removed.bindings["codex"].pool_exclude.contains(&shared));
+        let restored = set_pool_member(&ctx.gateway, &[ToolId::Codex], &shared, true).unwrap();
+        assert!(!restored.bindings["codex"].pool_exclude.contains(&shared));
+        let backup = ctx.backup_root.join("agy-before-direct.json");
+        stash::save_stash(&backup, &json!({"id": owned, "before": {}, "fingerprint": "fixture"})).unwrap();
+        assert!(delete_owned_provider(&ctx, &owned, "agy").is_err());
+        stash::remove_stash(&backup);
+        assert_eq!(delete_owned_provider(&ctx, &owned, "agy").unwrap().id, owned);
+        let after = ctx.gateway.load().unwrap();
+        assert!(after.provider(&owned).is_none());
+        assert_eq!(after.provider(&shared), before.provider(&shared));
     }
 
     #[test]

@@ -182,6 +182,7 @@ export function AgentConnectDialog({
 
 export function AgentRow({
   connectionPage = false,
+  onOpenPool,
   agent,
   payload,
   busy,
@@ -198,6 +199,7 @@ export function AgentRow({
   busy: string | null;
   codexRun?: CodexRunControls;
   connectionPage?: boolean;
+  onOpenPool?: () => void;
   expanded: boolean;
   onToggleExpand: () => void;
   onManage: () => void;
@@ -323,7 +325,7 @@ export function AgentRow({
   const agyPage = connectionPage && agent.agent === "agy";
   return (
     <div className="gw-agent" data-expanded={expanded}>
-      {agyPage ? <AgyConnection client={agent} payload={payload} busy={busy !== null} toggle={toggle} /> : null}
+      {agyPage ? <AgyConnection onOpenPool={onOpenPool} client={agent} payload={payload} busy={busy !== null} toggle={toggle} /> : null}
       {/* 已接入时整行点击展开详情，模型下拉和开关各管各的。 */}
       <div
         className="gw-agent-row cx-row"

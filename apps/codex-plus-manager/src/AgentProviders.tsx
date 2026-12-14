@@ -15,10 +15,11 @@ import { bindingFromDraft, draftFromBinding, groupModelId, validateDraft } from 
 import { t } from "./i18n";
 
 /** Read the same pool as the local service. Each Agent controls only its own binding. */
-export function AgentProviders({ agent, notify, listedIds, showConnection = true }: {
+export function AgentProviders({ agent, notify, listedIds, onOpenPool, showConnection = true }: {
   agent: GatewayAgentId;
   notify: Notify;
   listedIds?: ReadonlySet<string>;
+  onOpenPool?: () => void;
   showConnection?: boolean;
 }) {
   const shared = useGatewayPayload(10000);
@@ -32,8 +33,8 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
   const connected = client?.enabled === true;
   const agy = agent === "agy";
   const agyDirect = agy && !connected;
-  const agyAccounts = payload?.pool.filter((p) => p.account === "sub:antigravity") ?? [];
   const previousAgy = payload?.gateway.bindings.agy;
+  const agyAccounts = payload?.pool.filter((p) => p.account === "sub:antigravity" && !previousAgy?.poolExclude?.includes(p.id)) ?? [];
   const useAgyAccount = async (entry: GatewayPoolEntry) => {
     const item = agyAccountChoice(payload, entry);
     if (!item?.providerModel || !connected) return;
@@ -60,7 +61,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
     <div className="cx-page gw-page" data-provider-agent={agent}>
       {showConnection && client ? (
         <div className={agy ? "gw-card cx-codex-connection" : "gw-card"}>
-          <AgentRow agent={client} connectionPage={agy} busy={busy} expanded={expanded} notify={notify}
+          <AgentRow agent={client} connectionPage={agy} onOpenPool={onOpenPool} busy={busy} expanded={expanded} notify={notify}
             onManage={() => setExpanded(false)} onToggleExpand={() => setExpanded(!expanded)} payload={payload} run={run} />
           {agy && connected && payload && typeof payload.gateway.agyLocalTitle === "boolean" ? (
             <CxRow title={t("本地生成会话标题")} detail={t("仅在接入网关时生效。按首条消息提取标题，最多 24 字。无法识别的请求照常转发。")}>
@@ -74,7 +75,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
           ) : null}
         </div>
       ) : null}
-      {agy && client && payload ? <>
+      {agy && client && payload && (agyDirect || agyAccounts.length > 0) ? <>
         <div className="gw-card">
           {agyDirect ? <CxRow title={t("Antigravity 官方登录")} detail={t("原生登录无需网关。恢复后重启 AGY，即可管理 Google 账号。")}>
             {client.agyDirectState === "provider" ? <button type="button" className="cx-secondary" disabled={busy !== null}
@@ -102,7 +103,13 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       ) : null}
       {pendingProvider && client ? <AgentDisconnectDialog agent={client} busy={busy !== null}
         onApply={(token) => useDirect(pendingProvider, token)} onClose={() => setPendingProvider(null)} /> : null}
-      {payload && !direct && !agyDirect ? <nav role="tablist" aria-label={t("供应商")} className="tp-tabs cx-pills">
+      {payload && agy && connected ? (
+        <div><button type="button" className="cx-secondary" aria-expanded={tab === "groups"}
+          onClick={() => setTab(tab === "groups" ? "providers" : "groups")}>
+          {tab === "groups" ? t("收起模型组") : t("模型组")}
+        </button></div>
+      ) : null}
+      {payload && !direct && !agy ? <nav role="tablist" aria-label={t("供应商")} className="tp-tabs cx-pills">
         {(["providers", "groups"] as const).map((id) => <button key={id} role="tab" type="button" aria-selected={tab === id}
           className={tab === id ? "active" : ""} onClick={() => setTab(id)}>{id === "providers" ? t("供应商") : t("模型组")}</button>)}
       </nav> : null}
@@ -110,14 +117,12 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
       {payload && agyDirect ? (
         <ProvidersView agentScope="agy" busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
           const current = client?.directPoolProvider === entry.id;
-          if (entry.account === "sub:antigravity") return <span>{t("网关订阅")}</span>;
-          const supported = entry.protocol === "geminiNative" && !entry.account && !entry.proxy && !entry.customHeaders?.length;
-          return supported ? <button type="button" className="cx-secondary"
-            disabled={busy !== null || !client || client.agyDirectState === "external" || entry.enabled === false}
-            title={current ? t("重新写入最新的地址、Key 和模型") : undefined}
+          return <button type="button" className="cx-secondary"
+            disabled={busy !== null || !client || client.agyDirectState === "external" || !entry.agyDirectSupported}
+            title={!entry.agyDirectSupported ? t("请在供应商池检查配置") : current ? t("重新写入最新的地址、Key 和模型") : undefined}
             onClick={() => void selectAgyDirect(run, entry.id, maskAccountName(entry.name))}>
-            {current ? t("重新应用") : entry.enabled === false ? t("已停用") : t("使用")}
-          </button> : <span>{t("需网关")}</span>;
+            {current ? t("重新应用") : t("使用")}
+          </button>;
         }} />
       ) : payload && !direct && tab === "groups" ? (
         <div className="gw-card">{payload.groups.length ? payload.groups.map((group) => {
@@ -127,8 +132,8 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
               {selected ? t("使用中") : connected ? t("设为默认模型") : t("接入并设为默认模型")}
             </button></div>;
         }) : <p>{t("还没有模型组")}</p>}</div>
-      ) : payload && direct ? (
-        <ProvidersView busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
+      ) : payload && agy ? null : payload && direct ? (
+        <ProvidersView agentScope={agent} busy={busy} listedIds={listedIds} notify={notify} payload={payload} run={run} connectionAction={(entry) => {
           const supported = entry.protocol === "anthropicMessages" && !entry.account && entry.enabled !== false && Boolean(entry.baseUrl.trim()) && !entry.baseUrl.trim().endsWith("#");
           const current = client?.directPoolProvider === entry.id;
           return supported ? <button type="button" className="cx-secondary" disabled={busy !== null || current} onClick={() => pickDirect(entry.id)}>

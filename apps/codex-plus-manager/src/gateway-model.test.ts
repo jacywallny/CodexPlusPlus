@@ -873,9 +873,8 @@ test("供应商池详情能编辑每个 Key 的限速", () => {
 
 test("供应商池：编辑在标题栏、各处编辑是图标按钮；已保存的 Key 打码列出，按标识单独替换、删除（#2782）", () => {
   const providers = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
-  // 详情里不再有「编辑」文字按钮，底部也没有「编辑 >」；标题栏有铅笔按钮，悬停与无障碍名保留文案。
-  assert.doesNotMatch(providers, /\{t\("编辑"\)\}/);
-  assert.match(providers, /aria-label=\{tf\("编辑 \{0\}", \[maskAccountName\(entry\.name\)\]\)\}\s+className="gw-icon-button gw-pool-edit"/);
+  // 标题栏通过带供应商名的菜单编辑，详情仍保留各项独立的图标按钮。
+  assert.match(providers, /<Menu label=\{tf\("管理 \{0\}", \[maskAccountName\(entry.name\)\]\)\}>[\s\S]*?onClick=\{onEdit\}/);
   assert.match(providers, /<button aria-label=\{label\} className="gw-icon-button gw-inline-icon"[^>]*title=\{label\}/);
   for (const label of ["编辑模型列表", "编辑价格", "编辑上下文窗口", "编辑思考等级", "编辑代理", "编辑限速"]) {
     assert.match(providers, new RegExp(`<EditIcon [^>]*label=\\{t\\("${label}"\\)\\}`), label);

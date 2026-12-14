@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 mod direct;
 pub mod native;
-pub use direct::{direct_state, select_direct};
+pub use direct::{direct_state, direct_supported, select_direct};
+pub(crate) use direct::saved_direct_id;
 #[cfg(windows)]
 pub mod desktop;
 

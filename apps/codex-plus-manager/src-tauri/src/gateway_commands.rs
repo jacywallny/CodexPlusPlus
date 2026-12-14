@@ -29,6 +29,7 @@ use crate::commands::{CommandResult, failed, ok, sync_resident_helper};
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPoolEntry {
     pub pool_owner: Option<&'static str>,
+    pub agy_direct_supported: bool,
     pub id: String,
     pub name: String,
     pub base_url: String,
@@ -266,6 +267,7 @@ fn pool_entry(
 ) -> GatewayPoolEntry {
     GatewayPoolEntry {
         pool_owner: None,
+        agy_direct_supported: false,
         id: relay.id.clone(),
         name: relay.name.clone(),
         base_url: relay.base_url.trim().to_string(),
@@ -382,6 +384,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .iter()
         .map(|provider| GatewayPoolEntry {
             pool_owner: provider.pool_owner(),
+            agy_direct_supported: codex_plus_core::gateway::agents::agy::direct_supported(provider),
             keys: apply::provider_keys(&provider.relay),
             newapi_access: apply::provider_newapi_access(provider),
             subscription_policy: provider.subscription_policy.clone(),
@@ -2255,47 +2258,21 @@ pub fn start_model_watch() {
     ));
 }
 
-/// 删除网关供应商（直连模式的数据不受影响）。
+/// 从所属池永久删除独占记录。共享记录只能通过 set_gateway_pool_member 移出。
 #[tauri::command]
 pub fn delete_gateway_provider(id: String, scope: String) -> CommandResult<Option<GatewayPayload>> {
-    if scope != "all" {
-        return failed("请在全局管理中确认删除共享供应商", current_payload());
-    }
-    let store = GatewayStore::default();
-    if let Err(error) = store.check_provider_removal(&id) {
-        return failed(&error.to_string(), current_payload());
-    }
-    // ChatGPT API 账号：删除时顺带让 OpenAI 吊销它的 refresh token（失败不影响删除）。
-    if let Some(relay) = store
-        .load()
-        .ok()
-        .and_then(|gateway| gateway.provider(&id).map(|provider| provider.relay.clone()))
-        .filter(|relay| {
-            codex_plus_core::gateway::accounts::relay_account_kind(relay).as_deref()
-                == Some("chatgpt-api")
-        })
-    {
-        tauri::async_runtime::spawn(async move {
-            let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
-        });
-    }
-    // 正借给 Codex 登录的账号：先从 Codex 收回，免得 Codex 留着一个网关已经不管的登录。
-    if store.load().ok().and_then(|gateway| {
-        gateway
-            .provider(&id)
-            .map(|provider| codex_plus_core::official_login::is_lent_to_codex(&provider.relay))
-    }) == Some(true)
-    {
-        let _ = apply::return_lent_login(
-            &store,
-            &codex_plus_core::relay_config::default_codex_home_dir(),
-        );
-    }
-    respond(
-        "已删除。",
-        "删除供应商失败",
-        refresh_agents(apply::delete_provider(&store, &id)),
-    )
+    let ctx = context();
+    let result = apply::delete_owned_provider(&ctx, &id, &scope).and_then(|relay| {
+        // 只在删除成功后吊销被删记录的令牌，拒绝删除不能影响账号。
+        if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
+            tauri::async_runtime::spawn(async move {
+                let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
+            });
+        }
+        apply::refresh_enabled_for(&ctx, Some(&ToolId::parse(&scope)))
+            .context("供应商已删除，但当前 Agent 配置刷新失败")
+    });
+    respond("已删除。", "删除供应商失败", result)
 }
 
 /// 打开或关掉池里的某个供应商。
@@ -2802,13 +2779,13 @@ mod tests {
         assert!(login.drift.is_none());
         let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
         let before = snapshot();
-        for scope in ["", "codex", "agy"] {
+        for scope in ["", "all", "claude"] {
             let denied = super::delete_gateway_provider("saved".into(), scope.into());
             assert_eq!(denied.status, "failed");
-            assert!(denied.message.contains("全局管理"));
+            assert!(denied.message.contains("所属的 Agent"));
             assert_eq!(snapshot(), before);
         }
-        let result = super::delete_gateway_provider("saved".into(), "all".into());
+        let result = super::delete_gateway_provider("saved".into(), "codex".into());
         assert_eq!(result.status, "failed");
         assert!(result.message.contains("Codex 登录"));
         assert_eq!(snapshot(), before);

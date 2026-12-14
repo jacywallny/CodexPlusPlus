@@ -95,6 +95,8 @@ function hasPayload(result: GatewayResult): result is GatewayResult & GatewayPay
  * 不传时保持原来的自管页签。
  */
 export function GatewayPage({
+  poolAgent,
+  onPoolChange,
   notify,
   tab: controlledTab,
   onTabChange,
@@ -103,6 +105,8 @@ export function GatewayPage({
   codexRun,
 }: {
   notify: Notify;
+  poolAgent?: "codex" | "agy";
+  onPoolChange?: (agent: "codex" | "agy") => void;
   tab?: Tab;
   onTabChange?: (tab: Tab) => void;
   /** 「网关设置」末尾附加的内容：主窗口传进来的新旧共用本地服务设置。 */
@@ -251,7 +255,7 @@ export function GatewayPage({
         ) : null}
         {tab === "agents" ? <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={() => setTab("providers")} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} /> : null}
         {tab === "sessions" ? <SessionsView notify={notify} /> : null}
-        {tab === "providers" ? <ProvidersView busy={busy} notify={notify} payload={payload} run={run} showPoolSelector /> : null}
+        {tab === "providers" ? <ProvidersView busy={busy} notify={notify} payload={payload} run={run} showPoolSelector agentScope={poolAgent} onPoolChange={onPoolChange} /> : null}
         {tab === "routing" ? <RoutingView busy={busy} payload={payload} run={run} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" ? <GatewayView busy={busy} notify={notify} payload={payload} run={run} /> : null}

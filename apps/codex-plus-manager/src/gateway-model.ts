@@ -75,6 +75,7 @@ export type GatewaySettings = {
 
 export type GatewayPoolEntry = {
   poolOwner?: "agy" | "codex" | null;
+  agyDirectSupported?: boolean;
   id: string;
   name: string;
   baseUrl: string;
