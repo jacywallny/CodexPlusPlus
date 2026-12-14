@@ -3447,6 +3447,32 @@ mod tests {
     }
 
     #[test]
+    fn agent_routes_keep_same_conversation_and_group_sticky_per_agent() {
+        let model = "group/separate-holds";
+        let mut gateway = gateway(model);
+        let binding = gateway.bindings["claude"].clone();
+        gateway.bindings.insert("codex".to_string(), binding);
+        gateway.groups.push(group(
+            "separate-holds",
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-flash"), member("kimi/kimi-k3")],
+        ));
+        let plan = |agent: &ToolId| {
+            resolve_plan(&gateway, agent, model, Some("shared-hold-conv")).unwrap()
+        };
+        let first = plan(&ToolId::Claude);
+        let fallback = first.candidates.iter().find(|c| c.relay.id == "kimi").unwrap();
+        remember_answer(&first, fallback);
+        assert_eq!(plan(&ToolId::Claude).candidates[0].relay.id, "kimi");
+        let other = plan(&ToolId::Codex);
+        assert_ne!(first.sticky_revision, other.sticky_revision);
+        assert_eq!(other.candidates[0].relay.id, "ds");
+        remember_answer(&other, &other.candidates[0]);
+        assert_eq!(plan(&ToolId::Claude).candidates[0].relay.id, "kimi");
+        assert_eq!(plan(&ToolId::Codex).candidates[0].relay.id, "ds");
+    }
+
+    #[test]
     fn in_order_groups_only_hold_a_fallback_member_briefly() {
         // #2767：依次 + 整个会话固定，第一家答不了换到第二家后，不能把会话永久钉在第二家。
         let mut gateway = gateway("group/prio");
@@ -3460,9 +3486,8 @@ mod tests {
         let plan = |conversation: &str| {
             resolve_plan(&gateway, &ToolId::Claude, "group/prio", Some(conversation)).unwrap()
         };
-        let key = ("prio".to_string(), "prio-conv".to_string(), None);
-
         let first = plan("prio-conv");
+        let key = ("prio".to_string(), "prio-conv".to_string(), first.sticky_revision.clone());
         assert_eq!(
             first.preferred,
             Some(("ds".to_string(), "deepseek-v4-flash".to_string()))
@@ -3526,12 +3551,11 @@ mod tests {
         let plan = |gateway: &GatewaySettings| {
             resolve_plan(gateway, &ToolId::Claude, "group/usage-pin", Some("usage-conv")).unwrap()
         };
-        let key = ("usage-pin".to_string(), "usage-conv".to_string(), None);
-        let entry = || sticky_table().lock().unwrap().get(&key).cloned().unwrap();
-
         record("us-a", quota(20.0));
         record("us-b", quota(40.0));
         let first = plan(&gateway);
+        let key = ("usage-pin".to_string(), "usage-conv".to_string(), first.sticky_revision.clone());
+        let entry = || sticky_table().lock().unwrap().get(&key).cloned().unwrap();
         assert_eq!(first.candidates[0].relay.id, "us-a");
         assert_eq!(first.preferred, None);
         remember_answer(&first, &first.candidates[0].clone());
@@ -3585,7 +3609,7 @@ mod tests {
         remember_answer(&first, &first.candidates[1].clone());
         let table = sticky_table().lock().unwrap();
         let entry = table
-            .get(&("spin-session".to_string(), "spin-conv".to_string(), None))
+            .get(&("spin-session".to_string(), "spin-conv".to_string(), first.sticky_revision.clone()))
             .unwrap();
         assert_eq!(entry.3, SESSION_STICKY_TTL);
         assert!(!entry.4);
@@ -3653,7 +3677,7 @@ mod tests {
         remember_answer(&plan, &answered);
         let table = sticky_table().lock().unwrap();
         assert!(
-            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string(), None)),
+            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string(), plan.sticky_revision.clone())),
             "不固定的组不记会话"
         );
         drop(table);
