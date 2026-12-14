@@ -7,7 +7,7 @@ export function agyAccountChoice(payload: GatewayPayload | null, entry: GatewayP
   const items = pickerSections(payload, "", () => "", binding?.poolExclude)
     .find((section) => section.key === "provider:" + entry.id)?.items
     .filter((item) => item.defaultModelSelection?.providerId === entry.id);
-  const preferred = binding?.defaultModelSelection?.upstreamModel ?? binding?.model.split("/").pop();
+  const preferred = binding?.defaultModelSelection?.upstreamModel ?? binding?.model?.split("/").pop();
   return items?.find((item) => item.defaultModelSelection?.upstreamModel === preferred) ?? items?.[0];
 }
 

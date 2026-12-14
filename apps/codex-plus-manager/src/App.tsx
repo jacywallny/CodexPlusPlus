@@ -5358,7 +5358,7 @@ export function App() {
   const settingsEntries = settingsNavEntries(agentFocus, true);
   const settingsEntryKey = settingsModeRoutes.has(route) ? activeSettingsEntry(settingsEntries, route, settingsSections) : null;
   const agentPageGroups = agentTabGroups(navigationSections, routeTool, activeTool).flatMap((entry) => visibleRoutes(agentFocus, entry.routes));
-  const onAgentPage = !isGlobalPage && !settingsModeRoutes.has(route) && agentPageGroups.length > 1;
+  const onAgentPage = !isGlobalPage && !settingsModeRoutes.has(route) && agentPageGroups.length >= (activeTool === "agy" ? 1 : 2);
   const pageTitle = route === "extension"
     ? activeExtensionPage?.title ?? t("拓展页面")
     : settingsEntryKey
@@ -17505,10 +17505,13 @@ function AppSidebar({
               </button>
             )}
           </div>
-          {/* 每个 Agent 一行；点一下切到它，回到上次看的页面（没有就是落脚页）。它的页面在内容区顶部的胶囊里。 */}
+          {/* 切换 Agent 时展开其可见子页。AGY 只有「连接与供应商」时也保留目录层级。 */}
           {tools.map((tool) => {
             const current = tool.id === activeTool && !onGlobalPage;
-            const expanded = current && collapsedAgent !== tool.id;
+            const pages = current ? agentTabGroups(navigationSections, routeTool, tool.id)
+              .flatMap((entry) => visibleRoutes(focus, entry.routes)) : [];
+            const hasSubnav = pages.length >= (tool.id === "agy" ? 1 : 2);
+            const expanded = hasSubnav && collapsedAgent !== tool.id;
             // 这一行同时管 Claude Code（命令行配置概览）和 Claude Desktop（增强），侧栏只写 Claude，免得误以为增强针对的是命令行（#2913）。
             const displayName = tool.name;
             const title = tool.switchable
@@ -17524,15 +17527,15 @@ function AppSidebar({
               <Fragment key={tool.id}>
               <div className={`cx-side-agent ${tool.id === "codex" && tool.switchable ? "has-run" : ""}`.trim()}>
                 <button
-                  aria-current={current ? "true" : undefined}
-                  aria-expanded={current ? expanded : undefined}
+                  aria-current={current && !expanded ? "page" : undefined}
+                  aria-expanded={hasSubnav ? expanded : undefined}
                   aria-label={tool.switchable ? `${displayName} · ${access.label}` : `${displayName} · ${t("待接入")}`}
-                  className={`cx-side-item ${current ? "active" : ""} ${expanded && agentTabGroups(navigationSections, routeTool, tool.id).flatMap((entry) => visibleRoutes(focus, entry.routes)).length > 1 ? "has-subnav" : ""}`.trim()}
+                  className={`cx-side-item ${current ? "active" : ""} ${expanded ? "has-subnav" : ""}`.trim()}
                   disabled={!tool.switchable}
                   onClick={() => {
                     // 再点当前 Agent：只收起 / 展开它的页面列表，不跳页；点别的 Agent 照常切过去并展开。
                     if (current) {
-                      setCollapsedAgent((value) => (value === tool.id ? null : tool.id));
+                      if (hasSubnav) setCollapsedAgent((value) => (value === tool.id ? null : tool.id));
                       return;
                     }
                     setCollapsedAgent(null);
@@ -17585,11 +17588,7 @@ function AppSidebar({
                 })() : null}
               </div>
               {/* 当前 Agent 的页面：缩进列在它那一行下面（参照 Cursor 侧栏里仓库下面的会话列表），不再占内容区顶部一排胶囊。 */}
-{expanded ? (() => {
-            const pages = agentTabGroups(navigationSections, routeTool, activeTool)
-              .flatMap((entry) => visibleRoutes(focus, entry.routes));
-            if (pages.length < 2) return null;
-            return (
+              {expanded ? (
               <div className="cx-side-subnav" role="group" aria-label={t("Agent 页面")}>
                 {pages.map((routeId) => {
                   const item = routes.find((candidate) => candidate.id === routeId);
@@ -17609,8 +17608,7 @@ function AppSidebar({
                   );
                 })}
               </div>
-            );
-})() : null}
+              ) : null}
               </Fragment>
             );
           })}

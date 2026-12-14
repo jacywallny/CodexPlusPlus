@@ -38,18 +38,17 @@ test("侧栏底部是网关状态卡，点它进入总览；Agent 点名字回�
   assert.match(functionSource("App"), /if \(!globalNavigationRoutes\.includes\(route\)\) lastAgentRoute\.set\(activeTool, route\);/);
 });
 
-test("Agent 一行一个始终可见（与设计图一致）；点开 Agent 后它的全部页面都在内容区顶部的页签里", () => {
+test("Agent 目录按可见页面展开，AGY 在仅有连接页时也保留层级", () => {
   const sidebar = functionSource("AppSidebar");
-  // 在网关、全局管理、工具这些通用页面时 Agent 行不显示选中，侧栏同一时间只有一个选中项。
   assert.match(sidebar, /const current = tool\.id === activeTool && !onGlobalPage;/);
-  assert.match(sidebar, /className=\{`cx-side-item \$\{current \? "active" : ""\} \$\{expanded && agentTabGroups/);
-  // 当前 Agent 的页面缩进列在侧栏里它那一行下面，不再是内容区顶部的胶囊。
+  assert.match(sidebar, /const pages = current \? agentTabGroups\(navigationSections, routeTool, tool\.id\)\s*\.flatMap\(\(entry\) => visibleRoutes\(focus, entry\.routes\)\) : \[\];/);
+  assert.match(sidebar, /const hasSubnav = pages\.length >= \(tool\.id === "agy" \? 1 : 2\);/);
+  assert.match(sidebar, /const expanded = hasSubnav && collapsedAgent !== tool\.id;/);
+  assert.match(sidebar, /if \(hasSubnav\) setCollapsedAgent\(\(value\) => \(value === tool\.id \? null : tool\.id\)\);/);
+  assert.match(sidebar, /aria-expanded=\{hasSubnav \? expanded : undefined\}/);
+  assert.match(sidebar, /expanded \? "has-subnav" : ""/);
   assert.match(sidebar, /className="cx-side-subnav" role="group" aria-label=\{t\("Agent 页面"\)\}/);
-  assert.match(sidebar, /\{expanded \? \(\(\) => \{\n\s*const pages = agentTabGroups\(navigationSections, routeTool, activeTool\)/);
-  // #2913：再点当前 Agent 收起 / 展开它的页面列表，不跳页；切到别的 Agent 时重新展开。
-  assert.match(sidebar, /const expanded = current && collapsedAgent !== tool\.id;/);
-  assert.match(sidebar, /if \(current\) \{\n\s*setCollapsedAgent\(\(value\) => \(value === tool\.id \? null : tool\.id\)\);\n\s*return;/);
-  assert.match(sidebar, /aria-expanded=\{current \? expanded : undefined\}/);
+  assert.match(sidebar, /pages\.map\(\(routeId\) =>[\s\S]*?aria-current=\{selected \? "page" : undefined\}[\s\S]*?data-agent-page=\{routeId\}/);
   // 状态点表示接入方式而不是运行状态（运行状态在顶栏和 Codex 行的播放 / 停止键上）。
   assert.match(sidebar, /tone: "direct"/);
   const access = sidebar.slice(sidebar.indexOf("const access ="), sidebar.indexOf("return (", sidebar.indexOf("const access =")));
@@ -70,7 +69,7 @@ test("Agent 一行一个始终可见（与设计图一致）；点开 Agent 后�
   const lib = readSource("../src-tauri/src/lib.rs");
   assert.match(lib, /commands::stop_codex_plus,/);
   // 侧栏里当前 Agent 下面缩进列出它的页面（概览 / 增强 / 皮肤 / 插件市场 / 微信 / 多开），仍按页面的 tool 归属和使用模式过滤。
-  assert.match(sidebar, /\.flatMap\(\(entry\) => visibleRoutes\(focus, entry\.routes\)\);\n\s*if \(pages\.length < 2\) return null;/);
+  assert.match(text, /id: "agyProviders", get label\(\) \{ return t\("连接与供应商"\); \}, icon: Cable, tool: "agy"/);
   // 「连接与供应商」（原旧版供应商配置 + 旧版代理设置）紧跟概览，是 Codex 自己的页面：直连用户每天在这里切供应商，
   // 不藏进设置；Codex 设置（启动参数、维护）在设置模式里。
   const sections = text.slice(text.indexOf("const navigationSections"), text.indexOf("const globalNavigationRoutes"));

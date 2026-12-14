@@ -83,7 +83,7 @@ export function AgentProviders({ agent, notify, listedIds, showConnection = true
             <CxRow title={t("Antigravity 订阅账号")} detail={t("选择新会话的默认账号和模型。不会切换 AGY 自身的 Google 登录。")} />
             {agyAccounts.map((entry) => {
               const choice = agyAccountChoice(payload, entry);
-              const current = previousAgy?.defaultModelSelection?.providerId === entry.id && !previousAgy.defaultModelSelection.providerRemoved;
+              const current = !!choice && previousAgy?.defaultModelSelection?.providerId === entry.id && !previousAgy.defaultModelSelection.providerRemoved;
               return <CxRow key={entry.id} title={maskAccountName(entry.name)} detail={choice?.label ?? t("请先启用账号并将其加入 AGY 供应商池")}>
                 <button type="button" className="cx-secondary" disabled={busy !== null || current || !choice || !!entry.subscriptionBlockReason}
                   title={entry.subscriptionBlockReason ?? undefined} onClick={() => void useAgyAccount(entry)}>{current ? t("默认账号") : t("设为默认")}</button>

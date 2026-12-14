@@ -52,7 +52,10 @@
         [`let\\[${id},${id}\\]=await Promise\\.all\\(\\[\\(async\\(\\)=>\\{`, `\\}\\)\\(\\),`, `${id}\\?\\.latestModel\\|\\|null|\\k<conversation>`],
       ].map(([start, end, inherit]) => [
         `function\\((?<manager>${id}),\\{settings:(?<settings>${id}),storage:${id},filesystem:${id},runtime:(?<runtime>${id})\\},(?<readDefault>${id}),${id},${id}\\)\\{`,
-        `return async\\((?<conversation>${id}),(?<message>${id})\\)=>\\{let (?<options>${id})=\\k<message>\\.submissionOptions,${id}=\\k<message>\\.context\\.workPermissions,${id}=null!=${id},`,
+        `return async\\((?<conversation>${id}),(?<message>${id})\\)=>\\{`,
+        // 26.1209 在读取档位前可能要求交互。只识别该完整前缀，保留原始暂停分支。
+        `(?:if\\(${call}\\(\\k<message>\\.context\\)\\)return\\{status:"paused",reason:"interactive-preparation-required"\\};)?`,
+        `let (?<options>${id})=\\k<message>\\.submissionOptions,${id}=\\k<message>\\.context\\.workPermissions,${id}=null!=${id},`,
         `(?<host>${id})=\\k<options>\\?\\.executionHostId\\?\\?\\k<manager>\\.getHostId\\(\\);`,
         `[^]{0,2400}?${start}if\\(null==\\k<options>\\)return \\k<readDefault>\\((?:${inherit})\\);`,
         `if\\(null==\\k<options>\\.serviceTier\\)return null;let\\{account:(?<account>${id})\\}=await \\k<manager>\\.getAccount\\(\\{priority:"critical"\\}\\);`,

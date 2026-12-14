@@ -54,6 +54,32 @@ function context(enabled = true, localApi = false) {
   return window;
 }
 
+test("Rspack queued Fast preserves interactive preparation and rejects unknown guards", async () => {
+  const pause = 'if((0,n.pause)(message.context))return{status:"paused",reason:"interactive-preparation-required"};';
+  const make = prefix => providerAwareFixtures().map(f => ({
+    ...f, source: f.source.replace("let options=message.submissionOptions", prefix + "let options=message.submissionOptions"),
+  }));
+  const result = rspack.planFactories(make(pause));
+  assert.equal(result.ok, true);
+  assert.deepEqual(Object.values(result.diagnostics.matches), [1, 1, 1, 1]);
+  const source = result.factories.find(f => f.key === "Queue").source;
+  assert.ok(source.includes(pause));
+  const queue = load(source, context(), { pause: ctx => ctx.interactive });
+  let reads = 0;
+  const submit = queue.explicit({
+    getHostId: () => "local",
+    getAccount: async () => { reads++; return { account: { type: "apiKey" } }; },
+  }, { runtime: { isUsingCopilotInference: async () => false }, settings: { readPermissionRefreshEnabled: () => true } }, () => "default");
+  const message = { context: { interactive: true }, submissionOptions: { serviceTier: "priority" } };
+  assert.equal((await submit("thread", message)).reason, "interactive-preparation-required");
+  assert.equal(reads, 0);
+  message.context.interactive = false;
+  assert.equal(await submit("thread", message), "priority");
+  assert.equal(reads, 1);
+  assert.equal(rspack.planFactories(make(pause.replace("message.context", "other.context"))).ok, false);
+  assert.equal(rspack.planFactories(make(pause.replace("paused", "unknown"))).ok, false);
+});
+
 test("Rspack requires all four gates exactly once across factories", () => {
   const result = rspack.planFactories(fixtures());
   assert.equal(result.ok, true);
