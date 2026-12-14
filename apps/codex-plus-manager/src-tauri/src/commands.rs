@@ -1164,7 +1164,7 @@ pub fn list_tools() -> CommandResult<ToolsPayload> {
             switchable: true,
             active: settings.active_tool.as_str() == spec.id,
             active_relay_name: None,
-            relay_count: gateway.providers.len(),
+            relay_count: gateway.providers.iter().filter(|p| p.gateway_access(spec.id)).count(),
         });
     }
     let payload = ToolsPayload {
