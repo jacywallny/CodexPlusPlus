@@ -104,6 +104,19 @@ fn every_generic_agent_connects_and_restores_exactly() {
         let ctx = &fixture.ctx;
         let agent = ToolId::Unknown(spec.id.to_string());
         let before = snapshot(&fixture.home);
+        if spec.id == "agy" {
+            // 旧夹具只有 OpenAI 协议。先验证不能跨池接入，再用同名的 Gemini 供应商走完整流程。
+            assert!(enable_binding(&fixture.ctx, &agent, binding()).is_err());
+            fixture.ctx.gateway.update(|gateway| {
+                let mut gemini = gateway.providers[0].clone();
+                gemini.source = "custom".into();
+                gemini.relay.id = "agy-fixture".into();
+                gemini.relay.base_url = "https://gemini.test".into();
+                gemini.relay.protocol = RelayProtocol::GeminiNative;
+                gateway.providers.push(gemini);
+                Ok(())
+            }).unwrap();
+        }
 
         enable_binding(ctx, &agent, binding())
             .unwrap_or_else(|error| panic!("{} 接入失败：{error:#}", spec.id));
