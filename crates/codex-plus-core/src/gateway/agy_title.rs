@@ -21,10 +21,13 @@ fn single_text(message: &Value) -> Option<&str> {
 
 fn title_input<'a>(request: &'a Value, fingerprint: &str) -> Option<&'a str> {
     // 白名单排除工具、附件、缓存、多轮和未知扩展。模板升级时保持正常转发。
-    if request.as_object()?.len() != 4
-        || request.pointer("/labels/client")? != "antigravity-hub"
-        || request.get("generationConfig")?
-            != &json!({"thinkingConfig":{"includeThoughts":true,"thinkingBudget":4096}})
+    if request.as_object()?.len() != 4 || request.pointer("/labels/client")? != "antigravity-hub" {
+        return None;
+    }
+    // 2.40.0 的 Neon Medium 和混合模型组分别使用以下完整配置，不能交叉匹配。
+    let config = request.get("generationConfig")?;
+    if config != &json!({"thinkingConfig":{"includeThoughts":true,"thinkingBudget":4096}})
+        && config != &json!({"thinkingConfig":{"includeThoughts":false,"thinkingBudget":0}})
     {
         return None;
     }
@@ -137,6 +140,23 @@ mod tests {
             assert!(title_input(&v, &hash).is_none(), "{key}");
         }
         assert!(local_response(b"bad json").is_none());
+    }
+
+    #[test]
+    fn agy_mixed_group_title_requires_exact_non_thinking_config() {
+        let hash = format!("{:x}", Sha256::digest(b"synthetic test template"));
+        let mut v = request();
+        v["generationConfig"] = json!({"thinkingConfig":{"includeThoughts":false,"thinkingBudget":0}});
+        assert_eq!(title_input(&v, &hash), Some("请帮我生成会话标题"));
+        for config in [
+            json!({"includeThoughts":false,"thinkingBudget":4096}),
+            json!({"includeThoughts":true,"thinkingBudget":0}),
+            json!({"includeThoughts":false,"thinkingBudget":0,"extra":true}),
+            json!({"thinkingBudget":0}),
+        ] {
+            v["generationConfig"]["thinkingConfig"] = config;
+            assert!(title_input(&v, &hash).is_none());
+        }
     }
 
     #[test]
