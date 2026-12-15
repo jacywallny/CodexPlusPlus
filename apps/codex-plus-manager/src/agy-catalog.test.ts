@@ -1,3 +1,4 @@
+import * as modelEfforts from "./model-efforts.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -43,6 +44,7 @@ function catalog(pool: string, query = "") {
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "react-dom": { createPortal: passthrough },
     react: { useMemo: (f: () => unknown) => f(), useState: (v: unknown) => [v === "" ? query : v, () => {}] },
+    "./model-efforts": modelEfforts,
     "./i18n": { t: passthrough },
     "./gateway-model": model,
     "./provider-catalog": catalogModel,

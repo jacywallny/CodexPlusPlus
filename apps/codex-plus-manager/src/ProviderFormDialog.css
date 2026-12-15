@@ -1067,8 +1067,16 @@
 }
 
 /* Shared by native AGY and the provider model editor. */
-.effort-catalog { display: grid; gap: 4px; margin-top: 8px; }
-.effort-catalog > small { justify-self: end; opacity: .7; }
+.effort-native {
+  width: 100%;
+  min-width: 0;
+  padding: 12px 0 12px 14px;
+}
+.effort-header { display: flex; align-items: center; justify-content: space-between; }
+.effort-header > small { opacity: .7; }
+.effort-catalog { display: grid; grid-template-columns: minmax(0, 1fr); margin-top: 6px; }
+.effort-catalog > .effort-row { min-height: 34px; }
+.effort-catalog .effort-choices { justify-content: flex-end; }
 .effort-row {
   display: flex;
   align-items: center;

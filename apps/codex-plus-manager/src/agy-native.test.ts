@@ -25,6 +25,12 @@ test("AGY 切号确认草稿并核对目标身份和新会话", () => {
   assert.match(ui, /隔离模式已禁用真实账号操作/);
 });
 
+test("native effort catalog stays outside the shared horizontal detail flex row", () => {
+  assert.match(ui, /className="effort-catalog"/);
+  assert.doesNotMatch(ui, /className="gw-detail-value effort-catalog"/);
+  assert.match(read("./ProviderFormDialog.css"), /\.effort-catalog\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/);
+});
+
 const compiled = ts.transpileModule(ui, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;

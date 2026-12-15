@@ -13,6 +13,7 @@ import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Searc
 import { t, tf } from "./i18n";
 import { TopbarActions } from "./TopbarActions";
 import { catalogAdded, catalogPresets, catalogSource } from "./provider-catalog";
+import { modelFamilies } from "./model-efforts";
 import { providerForAgent } from "./gateway-scope";
 import { Menu, MenuItem } from "./ManagementPages";
 import { CxBadge, CxRow } from "./cx-layout";
@@ -839,7 +840,7 @@ function PoolRow({
   const applyReasoningSync = async (picks: Array<{ model: string; levels: string[]; defaultLevel: string | null }>) => {
     if (await run(`reasoning-sync:${entry.id}`, "apply_gateway_provider_reasoning_sync", { id: entry.id, picks }, t("从上游同步思考等级"))) setMetaSync(null);
   };
-  const newModels = entry.upstreamNew?.length ?? 0;
+  const newModels = useMemo(() => modelFamilies(entry.upstreamNew ?? []).length, [entry.upstreamNew]);
   const [syncOpen, setSyncOpen] = useState(false);
   const applySync = async (remove: string[], add: string[]) => {
     if (await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove, add }, t("从上游同步"))) setSyncOpen(false);

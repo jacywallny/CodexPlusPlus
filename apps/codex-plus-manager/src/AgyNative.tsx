@@ -186,9 +186,11 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
         onClick={() => void confirm("remove", a)}>{t("移除授权")}</button>}
     </CxRow>)}
     {pending !== "switch" && snapshot?.active ? <div className="cx-row">
-      <div><strong>{t("AGY 原生模型")}</strong>
-        <div className="gw-detail-value effort-catalog">{snapshot.models.length ? <>
-          <small>{t("思考强度")}</small>
+      <div className="effort-native">
+        <div className="effort-header"><strong>{t("AGY 原生模型")}</strong>
+          {snapshot.models.length > 0 && <small>{t("思考强度")}</small>}
+        </div>
+        <div className="effort-catalog">{snapshot.models.length ? <>
           {modelFamilies(snapshot.models).map(({ name, members }) => (
             <div className="effort-row" key={name}>
               <span>{name}</span>
