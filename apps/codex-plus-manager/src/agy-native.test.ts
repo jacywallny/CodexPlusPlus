@@ -131,16 +131,43 @@ test("原生切号只接受新会话的目标身份，核验后才替换模型",
     assert.match(ui.render().text, /model-a/);
     ui.render().buttons.get("切换并重启").onClick();
     await flush();
-    assert.deepEqual(calls, ["agy_native_accounts//", "agy_native_accounts/old/b"]);
+    const verified = active === "b" && session === "new";
+    const expected = ["agy_native_accounts//", "agy_native_accounts/old/b"];
+    if (!verified) expected.push("agy_native_accounts//");
+    assert.deepEqual(calls, expected);
     assert.deepEqual(ui.busy, ["agy-native", null]);
     const next = ui.render().text;
-    assert.doesNotMatch(next, /model-a/);
-    if (active === "b" && session === "new") assert.match(next, /model-b/);
-    else {
+    if (verified) {
+      assert.doesNotMatch(next, /model-a/);
+      assert.match(next, /model-b/);
+    } else {
       assert.match(next, /未核实目标账号/);
+      assert.match(next, /model-a/);
       assert.doesNotMatch(next, /model-b/);
     }
   }
+});
+
+test("切换报错后保留原因，重读账号并使用新会话重试", async () => {
+  const calls: string[] = [];
+  const ui = mount(async (_cmd, args) => {
+    calls.push([args.session, args.target].join("/"));
+    if (args.session === "old") throw new Error("AGY 登录目录无效");
+    if (args.target) return status("b", "new");
+    return status("a", calls.length === 1 ? "old" : "refreshed");
+  });
+  await flush();
+  ui.render().buttons.get("切换并重启").onClick();
+  await flush();
+  const view = ui.render();
+  assert.match(view.text, /AGY 登录目录无效/);
+  assert.match(view.text, /demo-b/);
+  assert.equal(view.buttons.get("切换并重启").disabled, false);
+  assert.deepEqual(calls, ["/", "old/b", "/"]);
+  view.buttons.get("切换并重启").onClick();
+  await flush();
+  assert.equal(calls.at(-1), "refreshed/b");
+  assert.match(ui.render().text, /已核验 AGY 当前登录账号/);
 });
 
 test("忙碌和隔离不可切号，取消确认不发命令，离开页面取消尚未完成的授权", async () => {

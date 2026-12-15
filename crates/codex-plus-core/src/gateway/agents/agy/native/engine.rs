@@ -270,10 +270,16 @@ async fn switch(
         let Ok(Ok(Some(next))) = tokio::time::timeout_at(deadline, desktop.observe()).await else { continue };
         if next.desktop != identity || next.desktop == current.desktop
             || next.live.hub_pid == current.live.hub_pid { continue; }
+        // 新服务能响应 RPC 时登录资料可能还没加载完。只重读，绝不重放切换。
+        if matches!(next.live.personal_email, Err(super::host::LoginIssue::InvalidAuth
+            | super::host::LoginIssue::MissingEmail | super::host::LoginIssue::UnconfirmedTier))
+            && i + 1 < attempts {
+            continue;
+        }
         let verified = next.live.email().context("新窗口未报告个人登录，切换未核实。请在 AGY 检查账号")?;
         if account_id(verified) == target {
             // 仅凭用户在登录页重新登录后的邮箱相同，不足以认定本次切换成功。
-            ensure!(store.selection()?.active() == slot, "重启后的活动登录槽位不符，请在 AGY 核对");
+            ensure!(store.selection()? == after, "重启后的活动登录槽位不符，请在 AGY 核对");
             let stored = store.read_system_raw(slot)?.context("重启后未找到目标槽位")?;
             let live: serde_json::Value = serde_json::from_str(&stored).context("未能核实重启后的目标凭据")?;
             ensure!(live["token"]["refresh_token"].as_str() == Some(cred.refresh_token.as_str())
@@ -333,6 +339,7 @@ mod tests {
         unified: Mutex<Option<String>>,
         home: tempfile::TempDir,
         login_page: AtomicBool,
+        loading: AtomicBool,
         rewritten: AtomicBool,
         pid: AtomicU32,
         stops: AtomicU32,
@@ -351,7 +358,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             std::fs::create_dir(home.path().join(".gemini")).unwrap();
             Self {
-                home, unified: Mutex::new(None), login_page: false.into(), rewritten: false.into(),
+                home, unified: Mutex::new(None), login_page: false.into(), loading: false.into(), rewritten: false.into(),
                 login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
                 multiple: false.into(), reject: false.into(), wrong_user: false.into(),
@@ -405,7 +412,7 @@ mod tests {
                 desktop: pid.to_string(), windows: if self.multiple.load(SeqCst) { 2 } else { 1 },
                 live: LiveHostSnapshot {
                     hub_pid: pid + 100, http_port: 2222,
-                    personal_email: if pid > 100 && self.login_page.load(SeqCst) {
+                    personal_email: if pid > 100 && (self.login_page.load(SeqCst) || self.loading.swap(false, SeqCst)) {
                         Err(super::super::host::LoginIssue::MissingEmail)
                     } else if pid > 100 && self.unconfirmed_restart.load(SeqCst) {
                         Err(super::super::host::LoginIssue::UnconfirmedTier)
@@ -450,6 +457,18 @@ mod tests {
     async fn session(f: &Fixture) -> String {
         f.observe().await.unwrap().unwrap().fingerprint()
     }
+    #[tokio::test]
+    async fn agy_native_rechecks_loading_identity_without_repeating_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        let f = Fixture::default();
+        f.loading.store(true, SeqCst);
+        let a = session(&f).await;
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.unwrap();
+        assert_eq!(b.active, account_id(B));
+        assert_eq!(f.stops.load(SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn agy_native_windows_roundtrip_without_prism() {
         let tmp = tempfile::tempdir().unwrap();

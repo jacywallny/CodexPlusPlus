@@ -82,7 +82,13 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
       if (action === "recheck") return;
       const cancelled = action === "login" && !waiting.current;
       setNote(cancelled ? t("已取消登录") : String(error));
-      if (action === "switch" || action === "refresh") setSnapshot(null);
+      if (action === "switch") {
+        // 失败可能发生在关闭前或重启后。保留报错，只读回实际会话，避免复用旧的切换请求。
+        const current = await query().catch(() => null);
+        if (seq === generation.current) setSnapshot(current);
+      } else if (action === "refresh") {
+        setSnapshot(null);
+      }
     } finally {
       if (seq === generation.current) {
         working.current = false;

@@ -20,6 +20,10 @@ pub(super) struct Selection {
 impl Selection {
     pub(super) fn read(home: &Path, profile: &Path, version: Option<&str>) -> anyhow::Result<Self> {
         let root = home.join(".gemini");
+        // Windows 用户可能将整个 .gemini 迁到另一块盘。把实际目录放入快照，
+        // 这样退出期间联接改指向时，即使两边标记同名，也无法通过快照复核。
+        #[cfg(windows)]
+        let root = resolve_login_root(root)?;
         let sub = root.join("antigravity");
         let primary = root.join("antigravity-unified-session");
         let mut paths = vec![primary.clone(), root.join("jetski-standalone-oauth-token-unified-session"),
@@ -41,8 +45,12 @@ impl Selection {
         }
         let mut flags = vec![];
         for p in paths {
-            if !p.try_exists()? { continue; }
-            ensure!(fs::symlink_metadata(&p)?.is_file(), "AGY 槽位标记异常");
+            let metadata = match fs::symlink_metadata(&p) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(metadata.is_file(), "AGY 槽位标记异常");
             flags.push(p);
         }
         Ok(Self { primary, flags, dual: dual(version) })
@@ -58,6 +66,7 @@ impl Selection {
                 "无法确认 AGY 2.40 或更新版本，未调整 Unified 登录");
         if self.active() != slot {
             if slot == Slot::Unified {
+                check_parent(&self.primary)?;
                 next.flags.push(self.primary.clone());
             } else {
                 ensure!(self.flags.len() == 1, "存在多个 AGY 登录标记，请先在官方客户端核对");
@@ -85,6 +94,54 @@ impl Selection {
     }
 }
 
+#[cfg(windows)]
+fn resolve_login_root(root: PathBuf) -> anyhow::Result<PathBuf> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use std::path::{Component, Prefix};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+            GetFileInformationByHandleEx,
+        },
+    };
+
+    let metadata = fs::symlink_metadata(&root).context("无法读取 AGY 登录目录")?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        ensure!(metadata.is_dir(), "AGY 登录目录无效");
+        return Ok(root);
+    }
+
+    // 只接受目录联接。符号链接、云文件和其他重解析点不作为登录目录。
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+    let handle = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0) // 查询期间禁止替换联接。
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(&root)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: handle 在调用期间有效，缓冲区与 FileAttributeTagInfo 的类型和长度一致。
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(handle.as_raw_handle()),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )?;
+    }
+    ensure!(info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT, "AGY 登录目录不是有效的目录联接");
+    let target = fs::canonicalize(&root).context("无法解析 AGY 登录目录联接")?;
+    ensure!(matches!(target.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && target.parent().is_some() && fs::symlink_metadata(&target)?.is_dir(),
+        "AGY 登录目录联接目标无效");
+    Ok(target)
+}
+
 fn check_parent(p: &Path) -> anyhow::Result<()> {
     let folder = p.parent().context("AGY 标记路径无效")?;
     ensure!(fs::symlink_metadata(folder)?.is_dir(), "AGY 登录目录无效");
@@ -101,6 +158,42 @@ fn check_empty(p: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn agy_native_junction_selected_by_real_path_and_checked_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".gemini");
+        let data = tmp.path().join("migrated data");
+        fs::create_dir(&data).unwrap();
+        let link = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"]).arg(&root).arg(&data).output().unwrap();
+        assert!(link.status.success(), "{link:?}");
+        let flag = data.join("antigravity-unified-session");
+        fs::write(&flag, "").unwrap();
+        let read = || Selection::read(tmp.path(), tmp.path(), Some("2.40.1")).unwrap();
+        let before = read();
+        assert_eq!(before.active(), Slot::Unified);
+        assert_eq!(
+            before.primary,
+            fs::canonicalize(&data).unwrap().join("antigravity-unified-session")
+        );
+        let after = before.target(Slot::Classic).unwrap();
+        before.change_to(&after).unwrap();
+        assert!(!flag.exists() && read() == after);
+        let restore = read().target(Slot::Unified).unwrap();
+        after.change_to(&restore).unwrap();
+        assert!(flag.exists() && read() == before);
+
+        fs::write(&flag, "foreign").unwrap();
+        assert!(read().target(Slot::Classic).is_err());
+        assert!(before.change_to(&after).is_err());
+        assert_eq!(fs::read_to_string(&flag).unwrap(), "foreign");
+        fs::rename(&root, tmp.path().join("previous")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("antigravity-unified-session"), "").unwrap();
+        assert!(read() != before);
+    }
 
     #[test]
     fn agy_native_host_version_and_scoped_marker_are_independent_of_catalog() {
