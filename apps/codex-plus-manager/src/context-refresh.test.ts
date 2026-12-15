@@ -553,7 +553,7 @@ describe("runtime context refresh", () => {
   });
 });
 
-it("steering a missing local turn never replays the message or touches other threads", async () => {
+it("missing local steering and settings requests never replay or touch other threads", async () => {
   const source = catalog.match(/^  async function sendAppServerRequestThroughExchange\([^]*?^  }/m)![0];
   const installed = new Map([["old",1],["active",2]]);
   const notice: string[] = [];
@@ -562,11 +562,14 @@ it("steering a missing local turn never replays the message or touches other thr
     { __codexPlusThreadContexts:installed }, () => {}, (text:string) => notice.push(text));
   let sends = 0;
   for (const [hostId, method, threadId] of [["remote","turn/steer","old"],["local","turn/start","old"],
-    ["local","turn/steer","active"],["local","turn/steer","old"]]) {
+    ["local","turn/steer","active"],["local","turn/steer","old"],["remote","thread/settings/update","old"],
+    ["local","thread/settings/update","old"]]) {
     const error = Error("thread not found: old");
     await assert.rejects(request({hostId},method,{threadId},async () => {sends++; throw error;}), (e:unknown) => e === error);
   }
-  assert.equal(sends,4);
-  assert.equal(notice.length,1);
+  assert.equal(sends,6);
+  assert.equal(notice.length,2);
+  assert.match(notice[0],/追加没有提交/);
+  assert.match(notice[1],/模型设置没有保存/);
   assert.deepEqual([...installed.keys()],["active"]);
 });

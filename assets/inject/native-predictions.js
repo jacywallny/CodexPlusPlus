@@ -189,7 +189,8 @@
   ];
 
   // Rspack uses numeric chunks and wraps imports in module factory calls.
-  const rspackCall = `\\(0,${id}\\.${id}\\)`;
+  // 26.1212 部分模块改用直接调用。保留方法与事件的完整结构检查。
+  const rspackCall = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const rspackFlag = `"4290031608"`;
   // 压缩器会对调等式两边，后续版本也可能排除更多回合状态。只识别当前事件的比较，原样保留所有限制。
   const literalStatus = '"[a-zA-Z][a-zA-Z_]{0,40}"';

@@ -444,7 +444,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "51";
+  const codexAppServerModelRequestPatchVersion = "52";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -25833,14 +25833,17 @@ ${key} = ${value}`]);
     } catch (error) {
       const id = params?.threadId;
       // 重连后旧轮次可能已经被终止。保留原始错误和草稿，不把追加消息改成新任务。
-      if (method === "turn/steer" && client?.hostId === "local" && typeof id === "string" && id &&
+      const updating = method === "thread/settings/update";
+      if ((method === "turn/steer" || updating) && client?.hostId === "local" && typeof id === "string" && id &&
           String(error?.message || error).trim().toLowerCase() === ("thread not found: " + id).toLowerCase()) {
         window.__codexPlusThreadContexts?.delete(id);
         window.__codexPlusObservedContextWindows?.delete(id);
         client.__codexPlusThreadModels?.delete(id);
         try {
-          sendCodexPlusDiagnostic("steer_thread_missing", { reason: "thread_not_loaded" });
-          showToast("本次追加没有提交。请重新打开该会话，核对最后一条消息后再发送。", { type: "warn" });
+          sendCodexPlusDiagnostic(updating ? "settings_thread_missing" : "steer_thread_missing", { reason: "thread_not_loaded" });
+          showToast(updating
+            ? "会话连接已失效，模型设置没有保存。请重新打开该会话，再选择模型和思考强度。"
+            : "本次追加没有提交。请重新打开该会话，核对最后一条消息后再发送。", { type: "warn" });
         } catch {}
       }
       throw error;

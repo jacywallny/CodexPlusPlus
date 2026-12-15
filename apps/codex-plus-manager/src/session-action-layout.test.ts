@@ -163,7 +163,7 @@ it("batches session row layout in refreshExtensionSessionRows without invalidati
   };
 
   const body = makeNode("body");
-  const rows: FakeNode[] = Array.from({ length: 60 }, (_, index) => {
+  const rows: FakeNode[] = Array.from({ length: 300 }, (_, index) => {
     const row = makeNode("div", "row", { left: 0, right: 300, width: 300, height: 30 });
     row.setAttribute("data-app-action-sidebar-thread-id", `thread-${index}`);
     const title = makeNode("span", "title", { left: 40, right: 200, width: 160, height: 20 });
@@ -251,7 +251,7 @@ it("batches session row layout in refreshExtensionSessionRows without invalidati
     refreshExtensionSessionRows(): void;
   };
 
-  // 1. 注册「会话删除」：60 行应批量布局 1 次，读写交替次数 <= 2
+  // 1. 注册「会话删除」：300 行应批量布局 1 次，读写交替次数 <= 2
   rowActions.set("builtin:session-delete:rowAction:session-delete", {
     id: "builtin:session-delete:rowAction:session-delete",
     scriptKey: "builtin:session-delete",
@@ -263,11 +263,11 @@ it("batches session row layout in refreshExtensionSessionRows without invalidati
   batchSizes.length = 0;
   resetMetrics();
   api.refreshExtensionSessionRows();
-  assert.deepEqual(batchSizes, [60], "注册行内操作后 60 行合并为 1 个布局批次");
+  assert.deepEqual(batchSizes, [300], "注册行内操作后 300 行合并为 1 个布局批次");
   assert.ok(flushes <= 2, `注册行内操作应仅触发少量批量布局刷新，实际 ${flushes}`);
   assert.ok(rows.every((row) => row.querySelector(".codex-session-actions")?.dataset.codexActionLayoutStable === "true"));
 
-  // 2. 再注册「Markdown 导出」：60 行重建为 1 个布局批次
+  // 2. 再注册「Markdown 导出」：300 行重建为 1 个布局批次
   rowActions.set("builtin:markdown-export:rowAction:markdown-export", {
     id: "builtin:markdown-export:rowAction:markdown-export",
     scriptKey: "builtin:markdown-export",
@@ -278,7 +278,7 @@ it("batches session row layout in refreshExtensionSessionRows without invalidati
   batchSizes.length = 0;
   resetMetrics();
   api.refreshExtensionSessionRows();
-  assert.deepEqual(batchSizes, [60], "注册菜单操作后 60 行合并为 1 个布局批次");
+  assert.deepEqual(batchSizes, [300], "注册菜单操作后 300 行合并为 1 个布局批次");
   assert.ok(flushes <= 2, `注册菜单操作应仅触发少量批量布局刷新，实际 ${flushes}`);
 
   // 3. 行操作指纹未变化时（如其它拓展注册插槽或补刷定时器）：不重算布局，也不清掉稳定标记
@@ -290,12 +290,12 @@ it("batches session row layout in refreshExtensionSessionRows without invalidati
   assert.ok(rows.every((row) => row.querySelector(".codex-session-actions")?.dataset.codexActionLayoutStable === "true"),
     "行操作未变化时应保留既有按钮组的布局稳定标记");
 
-  // 4. 撤销「会话删除」并保留「Markdown 导出」：60 行重建为 1 个布局批次
+  // 4. 撤销「会话删除」并保留「Markdown 导出」：300 行重建为 1 个布局批次
   rowActions.delete("builtin:session-delete:rowAction:session-delete");
   batchSizes.length = 0;
   resetMetrics();
   api.refreshExtensionSessionRows();
-  assert.deepEqual(batchSizes, [60], "撤销一项行操作后 60 行合并为 1 个布局批次");
+  assert.deepEqual(batchSizes, [300], "撤销一项行操作后 300 行合并为 1 个布局批次");
   assert.ok(flushes <= 2, `撤销一项行操作应仅触发少量批量布局刷新，实际 ${flushes}`);
 
   // 5. 撤销全部行操作：移除按钮组，0 次布局测量

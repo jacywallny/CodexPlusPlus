@@ -90,6 +90,11 @@ async function runSplitSettingsTests() {
   const result = await prepare(sources);
   assert.ok(result.ok, result.reason);
   assert.equal(result.modules.length, 6);
+  const direct = sources.map(source => source.replace(/\(0,(\w+\.\w+)\)/g, "$1"));
+  const directResult = await prepare(direct);
+  assert.ok(directResult.ok, directResult.reason);
+  assert.equal(directResult.modules.length, 6);
+  assert.equal((await prepare(direct.with(2, direct[2].replace("!n.flag", "!n.other")))).ok, false);
   // 开关移到独立分块、目录副本数变化、状态比较移位或反向，均无须按版本写死。
   const relocated = sources.with(3, toggle).with(4, catalog).with(2,
     live.replace('"failed"===c.status||null!=c.automationKind', 'null!=c.automationKind||c.status==="failed"||"interrupted"===c.status'));
