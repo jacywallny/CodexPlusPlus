@@ -1,9 +1,13 @@
 /** 本地网关 · 智能体：每个 Agent 一行，接入后供应商池里的模型都出现在它自己的模型列表里，也可以在这里直接选。 */
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS as DndCSS } from "@dnd-kit/utilities";
+import { loadAgentOrder, moveAgent, orderedAgents, saveAgentOrder } from "./gateway-agent-order";
 import { agentPayload } from "./gateway-scope";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, FolderOpen, List, Loader2, Play, RotateCcw, Search, Shuffle, Square, Star, Waypoints, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, FolderOpen, GripVertical, List, Loader2, Play, RotateCcw, Search, Shuffle, Square, Star, Waypoints, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { appConfirm } from "./app-dialog";
 import { modelSlugFromRowName } from "./model-metadata";
@@ -76,6 +80,7 @@ type ClaudeLocalRunStatus = {
 };
 
 export function AgentsView({
+  showDisconnectedInitially = false,
   payload,
   busy,
   run,
@@ -84,6 +89,7 @@ export function AgentsView({
   onOpenCodexProviderSettings,
   codexRun,
 }: {
+  showDisconnectedInitially?: boolean;
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
@@ -93,18 +99,30 @@ export function AgentsView({
   /** Codex 行的启动 / 停止：不传（比如总览里的接入弹窗）就不显示那个键。 */
   codexRun?: CodexRunControls;
 }) {
-  // 没勾选的 Agent 不列；它们已经接入的话照常工作，到设置里「我用的 Agent」重新勾选就能再管理。
+  // 使用模式限制可管理范围。分组只跟随接入开关，和侧栏的增强入口独立。
   const focus = useAgentFocus();
   const solo = singleAgent(focus);
-  const agents = visibleAgents(focus, payload?.agents ?? []);
+  const [order, setOrder] = useState(loadAgentOrder);
+  const agents = orderedAgents(visibleAgents(focus, payload?.agents ?? []), order);
   const [expanded, setExpanded] = useState<string | null>(solo);
   const connected = agents.filter((agent) => agent.enabled);
   const others = agents.filter((agent) => !agent.enabled);
-  const [othersOpen, setOthersOpen] = useState<boolean | null>(null);
-  const othersShown = othersOpen ?? connected.length === 0;
+  const [othersShown, setOthersShown] = useState(showDisconnectedInitially);
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const onDragEnd = ({ active, over }: DragEndEvent) => {
+    if (!over) return;
+    const next = moveAgent(agents, String(active.id), String(over.id));
+    if (!next) return;
+    setOrder(next);
+    saveAgentOrder(next);
+  };
   const row = (agent: GatewayAgentView) => (
-    <AgentRow
+    <SortableAgentRow
       agent={agent}
+      canSort={(agent.enabled ? connected : others).length > 1}
       busy={busy}
       codexRun={codexRun}
       expanded={expanded === agent.agent}
@@ -117,22 +135,25 @@ export function AgentsView({
       run={run}
     />
   );
-  // 参照 Cursor 的 Customize：「已接入」「未接入」两节，每个 Agent 一行；选模型 + 打开开关就算接入，详情在行下展开。
-  // 单 Agent 模式只有一行，不分节，直接展开它的设置。
-  const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map(row)}</CxCard>;
+  const list = (items: GatewayAgentView[]) => (
+    <DndContext collisionDetection={closestCenter} onDragEnd={onDragEnd} sensors={sensors}>
+      <SortableContext items={items.map((item) => item.agent)} strategy={verticalListSortingStrategy}>
+        <CxCard className="gw-agent-card">{items.map(row)}</CxCard>
+      </SortableContext>
+    </DndContext>
+  );
   return (
     <div className="gw-agents cx-page">
       {!payload ? <CxCard><CxEmpty title={t("正在读取…")} /></CxCard> : null}
-      {solo && agents.length ? list(agents) : null}
+      {solo && connected.length ? list(connected) : null}
       {!solo && connected.length ? <CxSection count={connected.length} title={t("已接入")}>{list(connected)}</CxSection> : null}
-      {/* 未接入的默认折叠，点标题展开；一个都没接入时直接展开，新用户不用再点一下。 */}
-      {!solo && others.length ? (
+      {others.length ? (
         <CxSection
           className="gw-agents-others"
           title={(
-            <button aria-expanded={othersShown} className="cx-section-toggle" onClick={() => setOthersOpen(!othersShown)} type="button">
+            <button aria-expanded={othersShown} className="cx-section-toggle" onClick={() => setOthersShown(!othersShown)} type="button">
               <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
-              {t("未接入")}
+              {othersShown ? t("收起未接入的 Agent") : t("显示未接入的 Agent")}
               <span className="cx-section-count">{others.length}</span>
             </button>
           )}
@@ -173,14 +194,20 @@ export function AgentConnectDialog({
           <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="gw-modal-body gw-agent-modal-body">
-          <AgentsView busy={busy} notify={notify} onManage={onManage} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
+          <AgentsView showDisconnectedInitially busy={busy} notify={notify} onManage={onManage} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
         </div>
       </div>
     </div>
   );
 }
 
+function SortableAgentRow({ canSort, ...props }: ComponentProps<typeof AgentRow> & { canSort: boolean }) {
+  const sortable = useSortable({ id: props.agent.agent, disabled: !canSort });
+  return <AgentRow {...props} sortable={canSort ? sortable : undefined} />;
+}
+
 export function AgentRow({
+  sortable,
   connectionPage = false,
   onOpenPool,
   agent,
@@ -194,6 +221,7 @@ export function AgentRow({
   notify,
   codexRun,
 }: {
+  sortable?: ReturnType<typeof useSortable>;
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
   busy: string | null;
@@ -324,7 +352,13 @@ export function AgentRow({
 
   const agyPage = connectionPage && agent.agent === "agy";
   return (
-    <div className="gw-agent" data-expanded={expanded}>
+    <div
+      className="gw-agent"
+      data-expanded={expanded}
+      data-dragging={sortable?.isDragging}
+      ref={sortable?.setNodeRef}
+      style={sortable ? { transform: DndCSS.Translate.toString(sortable.transform), transition: sortable.transition } : undefined}
+    >
       {agyPage ? <AgyConnection onOpenPool={onOpenPool} client={agent} payload={payload} busy={busy !== null} toggle={toggle} /> : null}
       {/* 已接入时整行点击展开详情，模型下拉和开关各管各的。 */}
       <div
@@ -337,6 +371,19 @@ export function AgentRow({
         }}
       >
         <div className="cx-row-main">
+          {sortable ? (
+            <button
+              {...sortable.attributes}
+              {...sortable.listeners}
+              ref={sortable.setActivatorNodeRef}
+              aria-label={`${t("拖动排序")} ${agent.name}`}
+              className="cx-icon-button gw-agent-grip"
+              title={t("拖动排序，或按空格和方向键")}
+              type="button"
+            >
+              <GripVertical aria-hidden="true" />
+            </button>
+          ) : null}
           <span className="cx-row-icon gw-agent-icon-box">
             <CxStatusIcon tone={!connected ? undefined : diagnostic.tone === "error" ? "danger" : "ok"}>
               {/* 包一层：CxStatusIcon 把直接子级的 <i> 当状态点，Claude / Grok 的遮罩图标正是 <i>。 */}

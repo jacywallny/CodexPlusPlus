@@ -1938,7 +1938,7 @@ export function App() {
     if (!agentFocusChecking) return;
     let disposed = false;
     void resolveAgentFocusPrompt(async () => {
-      // 单独读一次设置：常规的设置加载排在网络请求之后，要等好几秒。
+      // 问卷判定独立读取，不等待启动导航结束。
       const result = await invoke<SettingsResult>("load_settings");
       return isSuccessStatus(result.status) ? result.settings.managerAgentFocus : undefined;
     }).then((ask) => {
@@ -4548,12 +4548,12 @@ export function App() {
   };
 
   useEffect(() => {
-    // 工具栏只依赖本地配置，不能排在广告等网络请求之后。
-    // 切换语言会重载窗口，串行等待会让三个 Agent 图标长时间消失。
+    // 工具和显隐设置先于概览加载。深链分支在切换页面前已经读过设置。
     void refreshTools(true);
     void (async () => {
       const startup = await run(() => call<StartupResult>("startup_options"));
       const handledNavigation = await consumePendingManagerNavigation();
+      if (!handledNavigation) await refreshSettings(true);
       if (!handledNavigation && startup?.showUpdate) {
         setSettingsFocus("app-settings-update");
         setRoute("settings");
@@ -4563,7 +4563,6 @@ export function App() {
       }
       await refreshOverview(true);
       if (PERSONAL_PROMOTIONS_ENABLED) await refreshAds(true);
-      if (!handledNavigation) await refreshSettings(true);
       await refreshRelay(true);
       await refreshEnvConflicts(true);
       await refreshProviderSyncTargets(true);
@@ -5276,7 +5275,10 @@ export function App() {
   const onCodexPage = (routeTool(route) === "codex" && (route !== "userScripts" || extensionHost === "codex")) || (route === "overview" && activeTool === "codex");
   const activeToolName = toolEntries.find((entry) => entry.id === activeTool)?.name ?? t("当前 Agent");
   // 没勾选的 Agent 不进侧栏和命令面板；只影响显示，它的配置和网关接入照旧。
-  const modeTools = toolEntries.filter((entry) => agentVisible(agentFocus, entry.id === "claude-desktop" ? "claude" : entry.id));
+  // list_tools 可能先返回，等显隐设置和使用模式就绪再显示，避免首帧展示全部 Agent 或误切工具。
+  const modeTools = settingsLoaded && !agentFocusChecking
+    ? toolEntries.filter((entry) => agentVisible(agentFocus, entry.id === "claude-desktop" ? "claude" : entry.id))
+    : [];
   const hiddenSidebarAgents = useMemo(() => normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents), [settingsForm.hiddenSidebarAgents]);
   const visibleTools = modeTools.filter((entry) => !hiddenSidebarAgents.includes(entry.id));
   const shownTools = visibleTools.some((entry) => entry.switchable) ? visibleTools : modeTools;

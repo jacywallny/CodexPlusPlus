@@ -3055,6 +3055,9 @@ export const EN_PLAIN: Record<string, string> = {
   "把 Codex++ 菜单插入 Codex 顶部原生菜单栏。": "Insert the Codex++ menu into Codex's top native menu bar.",
   "把主对话和输入框限制到固定最大宽度，适合大屏阅读。": "Constrain the main conversation and input box to a fixed max width, good for large-screen reading.",
   "拖动排序": "Drag to reorder",
+  "拖动排序，或按空格和方向键": "Drag to reorder, or use Space and the arrow keys",
+  "显示未接入的 Agent": "Show disconnected agents",
+  "收起未接入的 Agent": "Hide disconnected agents",
   "按对话轮转": "Per-conversation round-robin",
   "按对话轮转会让同一对话尽量保持固定成员，降低上下文漂移。":
     "Per-conversation round-robin keeps the same conversation on a fixed member where possible, reducing context drift.",
