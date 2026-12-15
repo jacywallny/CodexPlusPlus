@@ -377,12 +377,12 @@
   }
 
   function usesDeclaredReasoningEfforts(modelName) {
-    return /(?:^|\/)gpt-6\.(?:2-(?:astra|sol)|3-astra)$/i.test(codexServiceTierModelFromValue(modelName));
+    return /(?:^|\/)(?:gpt-6\.(?:2-(?:astra|sol)|3-astra)|(?:gemini|claude)-[^/]+)$/i.test(codexServiceTierModelFromValue(modelName));
   }
 
   function modelReasoningEfforts(modelName) {
     const supported = codexPlusModelMetadata(modelName)?.supportedReasoningEfforts;
-    // GPT-6.2 / 6.3 Astra 的滑杆和 app-server 校验使用同一份目录档位。
+    // 分档模型的滑杆和 app-server 校验使用同一份目录档位。
     if (Array.isArray(supported) && usesDeclaredReasoningEfforts(modelName)) {
       return supported.map((entry) => ({ ...entry }));
     }

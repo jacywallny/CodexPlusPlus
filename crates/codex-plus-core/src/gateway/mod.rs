@@ -42,6 +42,7 @@ pub mod connection_generation;
 pub mod diagnostics;
 pub mod disconnect_preview;
 pub mod drift;
+mod effort;
 pub mod gemini_inbound;
 pub mod gemini_outbound;
 pub mod header_backup;

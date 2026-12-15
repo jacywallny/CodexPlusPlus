@@ -876,6 +876,7 @@ fn codex_model_metadata(
         }
         metadata.insert(model, Value::Object(fields));
     }
+    project_effort_families(&mut metadata, &default_model);
     if let Some(fields) = metadata.get_mut(&default_model) {
         fields["codex_plus_agent_default"] = json!(true);
     }
@@ -883,6 +884,54 @@ fn codex_model_metadata(
         return String::new();
     }
     serde_json::to_string(&Value::Object(metadata)).unwrap_or_default()
+}
+
+/// Preserve old slugs for existing sessions and the exact provider identity for each row.
+fn project_effort_families(metadata: &mut Map<String, Value>, default_model: &str) {
+    let mut families: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for (slug, fields) in metadata.iter() {
+        let Some(id) = fields["codex_plus_group_id"].as_str() else { continue };
+        if id == CODEX_AUTO_GROUP_ID || id == CODEX_GROUPS_GROUP_ID || fields["visibility"] == "hide" {
+            continue;
+        }
+        let Some((base, level)) = super::effort::split(route::strip_self_prefix(id, slug)) else {
+            continue;
+        };
+        families.entry((id.to_string(), base.to_string())).or_default()
+            .push((slug.clone(), level.to_string()));
+    }
+    for ((_, base), members) in families {
+        let levels: Vec<_> = super::effort::LEVELS.into_iter()
+            .filter(|level| members.iter().any(|(_, effort)| effort.as_str() == *level))
+            .collect();
+        if levels.is_empty() { continue; }
+        let (primary, preferred) = members.iter().find(|(slug, _)| slug == default_model)
+            .or_else(|| members.iter().find(|(_, level)| level.is_empty()))
+            .or_else(|| members.iter().find(|(_, level)| level == "medium"))
+            .unwrap_or(&members[0]);
+        let favorite = members.iter().any(|(slug, _)| metadata.get(slug).is_some_and(|m| m["codex_plus_favorite"] == true));
+        for (slug, level) in &members {
+            let fields = metadata.get_mut(slug).expect("member exists");
+            let selected = if level.is_empty() { preferred } else { level };
+            let default = if !selected.is_empty() {
+                selected.as_str()
+            } else if levels.contains(&"medium") { "medium" } else { levels[0] };
+            fields["supported_reasoning_levels"] = json!(levels.iter().map(|level| {
+                json!({"effort":level, "description":level})
+            }).collect::<Vec<_>>());
+            fields["default_reasoning_level"] = json!(default);
+            if slug != primary {
+                fields["visibility"] = json!("hide");
+                continue;
+            }
+            let old = fields["display_name"].as_str().unwrap_or_default();
+            let suffix = old.find(['（', '\u{200B}']).map(|i| &old[i..]).unwrap_or_default();
+            let display = pretty_model_name(&base).replace('-', " ");
+            let label = format!("{display}{suffix}");
+            fields["display_name"] = json!(label);
+            if favorite { fields["codex_plus_favorite"] = json!(true); }
+        }
+    }
 }
 
 /// 这个模型在管理器里收藏过没有（与管理器的 `isFavoriteModel` 一致）：直接收藏过这个名字算；

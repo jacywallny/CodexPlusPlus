@@ -1,3 +1,4 @@
+import * as modelEfforts from "./model-efforts.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -59,6 +60,7 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
       },
     },
     "@tauri-apps/api/core": { invoke },
+    "./model-efforts": modelEfforts,
     "./i18n": { t: (value: string) => value },
     "./cx-layout": { CxRow: "row" },
     "./app-dialog": { appConfirm: async () => confirm },

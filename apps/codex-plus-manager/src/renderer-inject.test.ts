@@ -3807,6 +3807,20 @@ describe("renderer model reasoning efforts patch", () => {
     assert.deepEqual(efforts.map((entry) => entry.reasoningEffort), ["low", "medium", "high", "persistent"]);
   });
 
+  it("Gemini 与 Claude 滑杆按供应商声明保留三档、四档或缺档", async () => {
+    const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
+    for (const [model, levels] of Object.entries({
+      "gemini-4-carbon": ["low", "medium", "high"],
+      "relay/gemini-4-neon-high": ["low", "medium", "high", "xhigh"],
+      "claude-opus-5.5-low": ["low", "high"],
+    })) {
+      const efforts = reasoningRuntime(renderer, {
+        supportedReasoningEfforts: levels.map(reasoningEffort => ({ reasoningEffort })),
+      })(model);
+      assert.deepEqual(efforts.map(entry => entry.reasoningEffort), levels);
+    }
+  });
+
   it("仍为名单内确认支持 ultra 的模型补 max 与 ultra", async () => {
     const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
     const efforts = reasoningRuntime(renderer, {

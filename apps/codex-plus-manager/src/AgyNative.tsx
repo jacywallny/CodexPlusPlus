@@ -1,3 +1,4 @@
+import { modelFamilies, effortLabel } from "./model-efforts";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
@@ -186,7 +187,17 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     </CxRow>)}
     {pending !== "switch" && snapshot?.active ? <div className="cx-row">
       <div><strong>{t("AGY 原生模型")}</strong>
-        <div className="gw-detail-value gw-chip-row">{snapshot.models.length ? snapshot.models.map((m) => <code className="gw-chip" key={m}>{m}</code>)
+        <div className="gw-detail-value effort-catalog">{snapshot.models.length ? <>
+          <small>{t("思考强度")}</small>
+          {modelFamilies(snapshot.models).map(({ name, members }) => (
+            <div className="effort-row" key={name}>
+              <span>{name}</span>
+              {members.some(m => m.level) && <span className="effort-choices">
+                {members.map(({ id, level }) => <span key={id} title={id}>{t(effortLabel(level))}</span>)}
+              </span>}
+            </div>
+          ))}
+        </>
           : t("当前桌面未返回模型菜单")}</div>
       </div>
     </div> : null}

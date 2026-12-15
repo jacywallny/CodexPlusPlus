@@ -1043,6 +1043,34 @@ describe("native thread goal renderer integration", () => {
     assert.equal(f.state.nativeCalls.length, 1);
   });
 
+  it("leaves native shared RPC goal writes intact and skips legacy owner discovery", async () => {
+    const f = rendererFixture();
+    let installs = 0;
+    f.context.codexRspackRuntime = async () => ({});
+    f.api.install = async () => { installs++; return false; };
+    class SharedManager {
+      hasLocalHistorySubscription() { return true; }
+      assertHistoryAttached() { if (!this.hasLocalHistorySubscription()) throw Error(); }
+      setThreadGoal() { this.assertHistoryAttached(); return "thread/goal/set"; }
+    }
+    const saved = SharedManager.prototype.setThreadGoal;
+    f.module.shared = SharedManager;
+    f.module.getRpc = (manager: any) => manager.forHost("AppServerManager RPC is unavailable for hostId:");
+    f.context.installFromRenderer();
+    await flush();
+    assert.equal(installs, 1, "a partial match still uses the normal fallback");
+    f.module.write = (client: any) => client.setThreadGoal("composer.threadGoal.setError", {threadSettings: null});
+    for (let i=0;i<2;i++) {
+      f.rendererState.now += 3000;
+      f.context.installFromRenderer();
+      await flush();
+    }
+    assert.equal(installs, 1);
+    assert.equal(f.rendererState.posts.length, 0);
+    assert.equal(f.rendererState.diagnostics.at(-1)?.event, "thread_goal_native_rpc_ready");
+    assert.equal(SharedManager.prototype.setThreadGoal, saved);
+  });
+
   it("does not install without a current thread and debounces overlapping installs", async () => {
     const f = rendererFixture();
     const pending = deferred<boolean>();

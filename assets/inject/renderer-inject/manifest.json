@@ -38,7 +38,7 @@
     {
       "name": "32-thread-goal.js",
       "description": "多窗口会话目标设置与修改转发到原生 owner",
-      "lines": 17
+      "lines": 61
     },
     {
       "name": "33-offline-auto-review.js",

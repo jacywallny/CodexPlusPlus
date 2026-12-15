@@ -1809,7 +1809,7 @@ pub fn resolve_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, false, false)
+    resolve_plan_with(gateway, agent, requested_model, conversation, true, false, false, None)
 }
 
 /// 同 [`resolve_plan`]，再看请求体里有没有图片：模型组设了图像输入模型、请求上下文又带图片时，
@@ -1822,7 +1822,7 @@ pub fn resolve_plan_for_request(
     request: &serde_json::Value,
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, images, wants_priority(request))
+    resolve_plan_with(gateway, agent, requested_model, conversation, true, images, wants_priority(request), super::effort::requested(request))
 }
 
 /// 只预览：和 [`resolve_plan`] 选出同样的第一个候选，但不推进模型组轮换 / 权重和 Key 轮询的进度。
@@ -1833,7 +1833,7 @@ pub fn preview_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, false, false)
+    resolve_plan_with(gateway, agent, requested_model, conversation, false, false, false, None)
 }
 
 /// 同 [`preview_plan`]，带图片的请求按图像输入模型预览（与 [`resolve_plan_for_request`] 一致）。
@@ -1845,7 +1845,7 @@ pub fn preview_plan_for_request(
     request: &serde_json::Value,
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, images, wants_priority(request))
+    resolve_plan_with(gateway, agent, requested_model, conversation, false, images, wants_priority(request), super::effort::requested(request))
 }
 
 fn wants_priority(request: &serde_json::Value) -> bool {
@@ -1860,6 +1860,7 @@ fn resolve_plan_with(
     advance: bool,
     images: bool,
     priority: bool,
+    effort: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
     let scoped = gateway.scoped_to(agent);
     let gateway = scoped.as_ref();
@@ -1986,6 +1987,24 @@ fn resolve_plan_with(
     }
     if relays.is_empty() {
         bail!("网关的供应商池里没有供应商提供模型 {model}");
+    }
+    // Select the raw tier before window, cooldown and key selection. Do not change
+    // automatic groups, other agents, fallback models or routes to another provider.
+    if *agent == ToolId::Codex && group_id.is_none() && !mapped_to_default
+        && let Some(level) = effort
+        && let [(relay, upstream)] = relays.as_mut_slice()
+        && let Some((base, current)) = super::effort::split(upstream)
+        && current != level
+        && strip_self_prefix(&relay.id, &model) == upstream.as_str()
+    {
+        let wanted = format!("{base}-{level}");
+        if relay_models(relay).contains(&wanted) {
+            let hidden = unlisted_members(gateway);
+            let qualified = format!("{}/{wanted}", relay.id).to_ascii_lowercase();
+            if !hidden.contains(&wanted.to_ascii_lowercase()) && !hidden.contains(&qualified) {
+                *upstream = wanted;
+            }
+        }
     }
     let mut relays: Vec<_> = relays
         .into_iter()
@@ -2395,6 +2414,42 @@ mod tests {
 
     fn pair(relay: &str, model: &str) -> (String, String) {
         (relay.to_string(), model.to_string())
+    }
+
+    #[test]
+    fn codex_slider_uses_only_real_sibling_ids_and_keeps_old_sessions() {
+        let model = "gemini-4-neon-high";
+        let mut settings = gateway(model);
+        settings.providers = vec![
+            provider("one", "gemini-4-neon-high\ngemini-4-neon-low\ngemini-4-neon-tiered-high\ngemini-4-carbon-low"),
+            provider("two", "gemini-4-neon-xhigh"),
+        ];
+        let binding = settings.bindings["claude"].clone();
+        settings.bindings.insert("codex".into(), binding.clone());
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&settings, &binding);
+        let meta: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(meta[model]["default_reasoning_level"], "high");
+        assert_eq!(meta[model]["supported_reasoning_levels"][0]["effort"], "low");
+        assert_eq!(meta[model]["supported_reasoning_levels"][1]["effort"], "high");
+        assert_eq!(meta[model]["supported_reasoning_levels"].as_array().unwrap().len(), 2);
+        assert_eq!(meta["gemini-4-neon-low"]["visibility"], "hide");
+        assert_ne!(meta["gemini-4-neon-tiered-high"]["visibility"], "hide");
+        for (slug, level, expected) in [
+            (model, "low", "gemini-4-neon-low"),
+            (model, "xhigh", model),
+            ("gemini-4-neon-low", "high", model),
+            ("gemini-4-neon-tiered-high", "low", "gemini-4-neon-tiered-high"),
+        ] {
+            let body = serde_json::json!({"reasoning":{"effort":level}});
+            let plan = resolve_plan_for_request(&settings, &ToolId::Codex, slug, None, &body).unwrap();
+            assert_eq!(plan.candidates[0].upstream_model, expected);
+            assert_eq!(plan.candidates[0].relay.id, "one");
+        }
+        let body = serde_json::json!({"reasoning_effort":"low"});
+        let preview = preview_plan_for_request(&settings, &ToolId::Codex, model, None, &body).unwrap();
+        assert_eq!(preview.candidates[0].upstream_model, "gemini-4-neon-low");
+        let original = resolve_plan(&settings, &ToolId::Codex, model, None).unwrap();
+        assert_eq!(original.candidates[0].upstream_model, model);
     }
 
     #[test]

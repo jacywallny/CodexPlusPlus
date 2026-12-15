@@ -139,6 +139,7 @@ pub async fn check_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Mo
         };
         provider.models_checked_at_ms = now_ms();
         Ok(fetched.map(|upstream| {
+            let upstream = logical_models(provider, &upstream);
             let diff = diff_models(
                 &crate::gateway::route::relay_models(&provider.relay),
                 &upstream,
@@ -152,6 +153,28 @@ pub async fn check_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Mo
 }
 
 /// 去掉上游列表里的空名；一个都不剩时报错——拉取失败或上游临时返回空，不能据此清空用户的列表。
+// Only managed AGY presets store a logical family instead of upstream model IDs.
+fn logical_models(provider: &crate::gateway::store::GatewayProvider, ids: &[String]) -> Vec<String> {
+    let relay = &provider.relay;
+    if relay.protocol != crate::settings::RelayProtocol::GeminiNative
+        || !(provider.source == "preset:nanlab-agy"
+            || relay.model_metadata.contains(r#""codex_plus_agy""#)
+            || relay.base_url.trim_end_matches('/') == "https://sub.nanlabapi.top/antigravity")
+    {
+        return ids.to_vec();
+    }
+    let mut result = Vec::new();
+    for id in ids {
+        let logical = if crate::gemini_native::tier(id).is_some() {
+            id.rsplit_once('-').map(|(base, _)| base).unwrap_or(id.as_str())
+        } else { id.as_str() };
+        if !result.iter().any(|known: &String| known == logical) {
+            result.push(logical.to_string());
+        }
+    }
+    result
+}
+
 fn clean_upstream(upstream: &[String]) -> anyhow::Result<Vec<String>> {
     let upstream: Vec<String> = upstream
         .iter()
@@ -202,6 +225,7 @@ pub fn preview_upstream_sync(
         .provider(id)
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
     let current = crate::gateway::route::relay_models(&provider.relay);
+    let upstream = logical_models(provider, &upstream);
     let diff = diff_models(&current, &upstream);
     let mut added: Vec<String> = Vec::new();
     for model in diff.added {
@@ -318,6 +342,7 @@ pub fn sync_upstream_models(
         else {
             bail!("供应商不存在：{id}");
         };
+        let upstream = logical_models(provider, &upstream);
         let diff = diff_models(
             &crate::gateway::route::relay_models(&provider.relay),
             &upstream,
@@ -668,6 +693,20 @@ mod tests {
             relay,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn managed_native_refresh_does_not_mark_a_tiered_family_gone() {
+        let mut provider = provider_with(RelayProfile::default());
+        provider.source = "preset:nanlab-agy".into();
+        let upstream = vec!["gemini-4-neon-low".into(), "gemini-4-neon-xhigh".into(),
+            "gemini-4-hydrogen-tiered-high".into()];
+        assert_eq!(logical_models(&provider, &upstream), upstream);
+        provider.relay.protocol = crate::settings::RelayProtocol::GeminiNative;
+        let logical = logical_models(&provider, &upstream);
+        let diff = diff_models(&["gemini-4-neon".into()], &logical);
+        assert!(diff.removed.is_empty());
+        assert_eq!(diff.added, vec!["gemini-4-hydrogen-tiered-high"]);
     }
 
     fn price(input: f64) -> ProviderPrice {

@@ -1065,3 +1065,37 @@
 .gw-portal .pf-windows-entry .pf-link {
   flex: none;
 }
+
+/* Shared by native AGY and the provider model editor. */
+.effort-catalog { display: grid; gap: 4px; margin-top: 8px; }
+.effort-catalog > small { justify-self: end; opacity: .7; }
+.effort-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding-block: 3px;
+}
+.effort-row > :first-child { margin-inline-end: auto; overflow-wrap: anywhere; }
+.effort-row + .effort-row { border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); }
+.effort-choices { display: inline-flex; flex-wrap: wrap; gap: 3px; }
+.effort-choices > * {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  border-radius: 5px;
+  min-width: 36px;
+  padding: 3px 7px;
+  text-align: center;
+}
+.effort-choices > button { cursor: pointer; }
+.effort-choices > button:hover, .effort-choices > [data-active="true"] {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  font-weight: 600;
+}
+.effort-heading { margin-inline-start: auto; }
+.pf-model-diff[data-kind="added"] { max-height: 36vh; overflow-y: auto; }
