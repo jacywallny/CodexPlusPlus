@@ -1,13 +1,14 @@
-import { modelFamilies, effortLabel } from "./model-efforts";
 /** 供应商的模型列表：手动增删、设默认模型，或用存下的凭据从上游刷新（订阅账号也能刷）。
  * 刷新只列出新增 / 已下架的模型，由用户决定加不加、删不删，保存后才写回。 */
+import { AppSelect } from "./AppSelect";
+import { modelFamilies, effortScale, expandFamilies } from "./model-efforts";
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Plus, RefreshCw, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
-import { agyLevels, agyName, collapseAgyModels, providerDraftFromEntry, maskAccountName, splitModels, type GatewayPoolEntry } from "./gateway-model";
+import { agyLevels, collapseAgyModels, providerDraftFromEntry, maskAccountName, splitModels, type GatewayPoolEntry } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
 import { useEscapeLayer } from "./use-escape-layer";
 import "./ProviderFormDialog.css";
@@ -39,8 +40,19 @@ export function ProviderModelsDialog({
   const [checking, setChecking] = useState(false);
   const [note, setNote] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const discovered = normalize(added);
-  const pending = discovered.filter((model) => !models.some((item) => same(item, model)));
+  const byId = new Map(models.map(id => [id.toLowerCase(), id]));
+  const pending = discovered.filter(model => !byId.has(model.toLowerCase()));
+  // Keep a single stable card while individual tiers move between new and selected.
+  const known = [...discovered, ...normalize(entry.models).filter(m => !gone.some(id => same(id, m)))];
+  const families = modelFamilies([...known, ...models].map(id => byId.get(id.toLowerCase()) ?? id));
   const selected = modelFamilies(models);
+  const selectedIds = new Set(models);
+  const isTiered = (group: typeof families[number]) =>
+    group.members.some(m => m.level) || !!(agy && agyLevels(group.name).length);
+  const cards = families.filter(isTiered);
+  const tierNames = new Set(cards.map(card => card.name));
+  const plainNew = modelFamilies(pending).filter(group => !tierNames.has(group.name));
+  const plainSelected = selected.filter(group => !tierNames.has(group.name));
   const available = modelFamilies(pending);
   const goneHere = normalize(gone).filter((model) => !discovered.some(item => same(item, model)) && models.some((item) => same(item, model)));
 
@@ -48,8 +60,73 @@ export function ProviderModelsDialog({
 
   const add = (list: string[]) => setModels((previous) => [...previous, ...normalize(list).filter((model) => !previous.some((item) => same(item, model)))]);
   const remove = (model: string) => setModels((previous) => previous.filter((item) => item !== model));
+  const activeDefault = selectedIds.has(defaultModel) ? defaultModel : models[0];
+  const tierCard = ({ name, members }: typeof families[number]) => {
+    const managed = agy ? agyLevels(name) : [];
+    const selectedHere = members.filter(m => selectedIds.has(m.id));
+    const missing = members.filter(m => !selectedIds.has(m.id));
+    const chosen = selectedHere.find(m => m.id === activeDefault);
+    const defaultId = chosen?.id ?? selectedHere.find(m => m.level === "medium")?.id ?? selectedHere[0]?.id;
+    const allGone = members.every(m => goneHere.some(item => same(item, m.id)));
+    const addFamily = () => add(missing.map(m => m.id));
+    const toggleVariant = (id: string) => {
+      if (!selectedHere.length) {
+        addFamily();
+        if (!models.length) setDefaultModel(id);
+      } else if (selectedIds.has(id)) remove(id);
+      else add([id]);
+    };
+    const choices = members.some(m => !m.level) && !managed.length ? ["", ...effortScale] : effortScale;
+    return (
+      <div key={name} className="effort-row" data-gone={allGone}>
+        <div className="effort-header">
+          {selectedHere.length ? <code title={name}>{name}</code> : (
+            <button type="button" className="effort-name" title={t("加入全部档位")} onClick={addFamily}><code>{name}</code></button>
+          )}
+          {allGone && <small>{t("上游已没有这个模型")}</small>}
+          {selectedHere.length > 0 && (
+            <button className="pf-star" type="button" aria-pressed={!!chosen}
+              aria-label={tf("设 {0} 为默认模型", [name])} title={chosen ? t("默认模型") : t("设为默认模型")}
+              onClick={() => setDefaultModel(defaultId ?? name)}><Star /></button>
+          )}
+          {managed.length ? <small>{tf("默认：{0}", [agy?.[name] ?? "medium"])}</small>
+            : chosen && selectedHere.length > 1 ? (
+              <AppSelect size="sm" label={t("默认等级")} value={chosen.id} menuWidth={150}
+                onChange={setDefaultModel} options={selectedHere.map(m => ({
+                  value: m.id, label: tf("默认：{0}", [m.level || t("自动")]),
+                }))} />
+            ) : null}
+          {missing.length > 0 ? (
+            <button type="button" className="effort-action" onClick={addFamily}>
+              <Plus />{t("加入全部档位")}
+            </button>
+          ) : (
+            <button type="button" className="effort-action" aria-label={tf("移除 {0}", [name])}
+              onClick={() => setModels(previous => previous.filter(id => !members.some(m => m.id === id)))}>
+              <X />{t("移除")}
+            </button>
+          )}
+        </div>
+        <div className="effort-choices" role="group" aria-label={tf("{0} 思考档位", [name])}>
+          {choices.map(level => {
+            const member = members.find(m => m.level === level);
+            const supported = managed.length ? managed.includes(level) : !!member;
+            const gone = member && goneHere.some(item => same(item, member.id));
+            if (!member || managed.length) {
+              return <span key={level} data-active={supported} aria-hidden={!supported}>{level}</span>;
+            }
+            const id = member.id;
+            const picked = selectedIds.has(id);
+            return <button key={level} type="button" aria-pressed={picked} data-active={picked} data-gone={gone}
+              title={gone ? t("上游已没有这个模型") : id} aria-label={picked ? tf("移除 {0}", [id]) : id}
+              onClick={() => toggleVariant(id)}>{level || t("自动")}</button>;
+          })}
+        </div>
+      </div>
+    );
+  };
   const commitInput = () => {
-    if (input.trim()) add(splitModels(input));
+    if (input.trim()) add(expandFamilies(splitModels(input), known));
     setInput("");
   };
 
@@ -61,9 +138,9 @@ export function ProviderModelsDialog({
       if (result.status === "ok" && result.upstream) {
         const upstream = normalize(result.upstream);
         // 和对话框里当前的列表比（可能已经手动改过）。
-        setAdded(upstream.filter((model) => !models.some((item) => same(item, model))));
+        setAdded(upstream);
         setGone(models.filter((model) => !upstream.some((item) => same(item, model))));
-        setNote({ tone: "ok", text: tf("上游有 {0} 个模型", [upstream.length]) });
+        setNote({ tone: "ok", text: tf("上游有 {0} 个模型", [modelFamilies(upstream).length]) });
       } else {
         setNote({ tone: "error", text: result.message });
       }
@@ -77,7 +154,7 @@ export function ProviderModelsDialog({
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
       <form
-        className="pf-modal"
+        className={cards.length ? "pf-modal pf-reasoning-modal" : "pf-modal"}
         onSubmit={(event) => {
           event.preventDefault();
           onSave(models, models.some((model) => model === defaultModel) ? defaultModel : models[0] ?? "");
@@ -105,20 +182,10 @@ export function ProviderModelsDialog({
             {pending.length ? (
               <div className="pf-model-diff" data-kind="added">
                 <span>{tf("上游新增 {0}", [available.length])}</span>
-                {available.some(g => g.members.some(m => m.level) || (agy && agyLevels(g.name).length)) && (
-                  <span className="effort-heading">{t("思考强度")}</span>
-                )}
-                {available.map(({ name, members }) => (
-                  <div className="effort-row" key={name}>
-                    <button className="pf-chip pf-chip-new" onClick={() => add(members.map(m => m.id))} title={t("加入列表")} type="button">
-                      <Plus />{agy ? agyName(name) : name}
-                    </button>
-                    <span className="effort-choices" aria-label={t("思考强度")}>
-                      {members.some(m => m.level) ? members.map(({ id, level }) => (
-                        <button key={id} title={id} onClick={() => add([id])} type="button">+ {t(effortLabel(level))}</button>
-                      )) : agy && agyLevels(name).map(level => <span key={level}>{t(effortLabel(level))}</span>)}
-                    </span>
-                  </div>
+                {plainNew.map(({ name }) => (
+                  <button className="pf-chip pf-chip-new" key={name} onClick={() => add([name])} title={t("加入列表")} type="button">
+                    <Plus />{name}
+                  </button>
                 ))}
                 <button className="pf-text-action" onClick={() => add(pending)} type="button">{t("全部加入")}</button>
               </div>
@@ -132,27 +199,20 @@ export function ProviderModelsDialog({
               </div>
             ) : null}
 
+            {cards.length > 0 && <>
+              <p className="pf-hint">{t("思考强度")}{cards.some(c => c.members.some(m => m.level)) && t(" · 首次加入会选中全部可用档位，之后可按档取消。")}</p>
+              <div className="effort-catalog">{cards.map(tierCard)}</div>
+            </>}
             <div className="pf-chips">
-              {selected.map(({ name, members }) => {
-                const variants = members.some(m => m.level);
-                return <div key={name} className={variants || (agy && agyLevels(name).length) ? "effort-row" : undefined}>
-                  {variants && <span>{name}</span>}
-                  {members.map(({ id: model, level }) => (
-                    <span className="pf-chip" data-default={model === defaultModel} data-gone={goneHere.some((item) => same(item, model))} key={model}>
-                      <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => setDefaultModel(model)} title={model === defaultModel ? t("默认模型") : t("设为默认模型")} type="button">
-                        <Star />
-                      </button>
-                      <span title={goneHere.some((item) => same(item, model)) ? t("上游已没有这个模型") : model}>{variants ? t(effortLabel(level)) : agy ? agyName(model) : model}</span>
-                      <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => remove(model)} type="button"><X /></button>
-                    </span>
-                  ))}
-                  {agy && agyLevels(name).length > 0 && (
-                    <span className="effort-choices" aria-label={t("思考强度")}>
-                      {agyLevels(name).map(level => <span key={level} data-active={level === (agy[name] ?? "medium")}>{t(effortLabel(level))}</span>)}
-                    </span>
-                  )}
-                </div>;
-              })}
+              {plainSelected.map(({ name: model }) => (
+                <span className="pf-chip" data-default={model === activeDefault} data-gone={goneHere.some(item => same(item, model))} key={model}>
+                  <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => setDefaultModel(model)} title={model === activeDefault ? t("默认模型") : t("设为默认模型")} type="button">
+                    <Star />
+                  </button>
+                  <span title={goneHere.some(item => same(item, model)) ? t("上游已没有这个模型") : model}>{model}</span>
+                  <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => remove(model)} type="button"><X /></button>
+                </span>
+              ))}
               <input
                 aria-label={t("添加模型")}
                 className="pf-chip-input"

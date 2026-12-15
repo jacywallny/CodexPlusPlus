@@ -38,7 +38,8 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { expandFamilies, familyIds, searchFamilies, toggleFamily, modelFamilies } from "./model-efforts";
+import { pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
 import { RelayHeaderRows } from "./RelayHeaderRows";
@@ -92,6 +93,7 @@ export function ProviderFormDialog({
   const [picker, setPicker] = useState<PickerState | null>(null);
   const [modelInput, setModelInput] = useState("");
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
+  const fetchedIds = useRef<{ url: string; protocol: string; ids: string[] } | null>(null);
   const pendingModels = pendingPickerModels(picker);
   const submitDraft = pendingModels ? withModels(draft, pendingModels) : draft;
   const validation = subscriptionEditing
@@ -101,6 +103,12 @@ export function ProviderFormDialog({
   const models = draftModels(draft);
   const agy = draft.protocol === "geminiNative" ? draft.agyEfforts : undefined;
   const chosenModel = defaultModel(draft);
+  const typedModel = (previous: ProviderDraft) => {
+    const last = fetchedIds.current;
+    const upstream = last && last.url === previous.baseUrl.trim() && last.protocol === previous.protocol ? last.ids : [];
+    const ids = expandFamilies(draftModels({ ...previous, modelList: modelInput }), upstream);
+    return addModel(previous, ids.join("\n"));
+  };
   const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
@@ -141,6 +149,7 @@ export function ProviderFormDialog({
         setFetchNote({ tone: "error", text: result.message });
       } else {
         // 不论多少都让用户挑（#2785）：已在列表里的默认勾上（取消勾选表示移除），上游新增的默认不勾。
+        fetchedIds.current = { url: draft.baseUrl.trim(), protocol: draft.protocol, ids: fetched };
         setPicker({ rows: pickerRows(models, fetched), selected: new Set(models), query: "", fetched: fetched.length });
       }
     } catch (error) {
@@ -255,7 +264,7 @@ export function ProviderFormDialog({
 
           <section className="pf-section">
             <h4>
-              {t("模型")}<em>{models.length}</em>
+              {t("模型")}<em>{modelFamilies(models).length}</em>
               <button className="pf-action" disabled={!canFetch} onClick={() => void fetchModels()} title={canFetch ? t("请求供应商的 /v1/models") : t("先填地址和 API Key")} type="button">
                 <RefreshCw className={fetching ? "animate-spin" : ""} />{fetching ? t("获取中…") : t("从上游获取")}
               </button>
@@ -273,7 +282,21 @@ export function ProviderFormDialog({
               />
             ) : null}
             <div className="pf-chips" data-agy={Boolean(agy)}>
-              {models.map((model) => (
+              {modelFamilies(models).map(({ name, members }) => {
+                if (members.some(m => m.level)) {
+                  const current = members.find(m => m.id === chosenModel);
+                  return <span className="pf-chip effort-selected" key={name} data-default={!!current}>
+                    <button type="button" className="pf-star" title={t("设为默认模型")} aria-label={tf("设 {0} 为默认模型", [name])}
+                      onClick={() => update({ model: members.find(m => m.level === "medium")?.id ?? members[0].id })}><Star /></button>
+                    <span>{name}</span>
+                    {members.map(m => <button className="effort-option" key={m.id} title={m.id} type="button"
+                      aria-pressed={chosenModel === m.id} onClick={() => update({ model: m.id })}>{m.level || t("自动")}</button>)}
+                    <button aria-label={tf("移除 {0}", [name])} className="pf-chip-remove" type="button"
+                      onClick={() => setDraft(previous => withModels(previous, draftModels(previous).filter(id => !members.some(m => m.id === id))))}><X /></button>
+                  </span>;
+                }
+                const model = members[0].id;
+                return (
                 <span className="pf-chip" data-family={agy && agyLevels(model).length ? model : undefined} data-default={model === chosenModel} key={model}>
                   <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => update({ model })} title={model === chosenModel ? t("默认模型") : t("设为默认模型")} type="button">
                     <Star />
@@ -292,16 +315,17 @@ export function ProviderFormDialog({
                   ) : null}
                   <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => setDraft((previous) => removeModel(previous, model))} type="button"><X /></button>
                 </span>
-              ))}
+                );
+              })}
               <input
                 aria-label={t("添加模型")}
                 className="pf-chip-input"
-                onBlur={() => { if (modelInput.trim()) { setDraft((previous) => addModel(previous, modelInput)); setModelInput(""); } }}
+                onBlur={() => { if (modelInput.trim()) { setDraft(typedModel); setModelInput(""); } }}
                 onChange={(event) => setModelInput(event.currentTarget.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === ",") {
                     event.preventDefault();
-                    if (modelInput.trim()) setDraft((previous) => addModel(previous, modelInput));
+                    if (modelInput.trim()) setDraft(typedModel);
                     setModelInput("");
                   }
                 }}
@@ -464,17 +488,12 @@ export function ModelPicker({
   setPicker: (next: PickerState | null) => void;
   onApply: (models: string[], added: number, removed: number) => void;
 }) {
-  const visible = useMemo(() => filterModels(picker.rows, picker.query, (row) => row.model), [picker.rows, picker.query]);
-  const visibleNew = visible.filter((row) => !row.inList).map((row) => row.model);
+  const visible = useMemo(() => searchFamilies(picker.rows.map(row => row.model), picker.query), [picker.rows, picker.query]);
+  const indexed = new Map(picker.rows.map(row => [row.model, row]));
+  const visibleNew = visible.flatMap(familyIds).filter(id => !indexed.get(id)?.inList);
   const outcome = pickerOutcome(picker.rows, picker.selected);
   // 勾选列表也是一层：Esc 只收起它，不关掉整个表单。
   useEscapeLayer(true, () => setPicker(null));
-  const toggle = (model: string) => {
-    const selected = new Set(picker.selected);
-    if (selected.has(model)) selected.delete(model);
-    else selected.add(model);
-    setPicker({ ...picker, selected });
-  };
   const tag = (row: PickerRow) => {
     if (row.inList && !picker.selected.has(row.model)) return { text: t("将移除"), tone: "remove" };
     if (row.inList && !row.upstream) return { text: t("上游没有"), tone: "gone" };
@@ -499,12 +518,18 @@ export function ModelPicker({
         <button className="pf-link" disabled={!visibleNew.some((model) => picker.selected.has(model))} onClick={() => setPicker({ ...picker, selected: new Set([...picker.selected].filter((model) => !visibleNew.includes(model))) })} title={t("取消勾选搜索结果里新增的模型，已在列表里的不动")} type="button">{t("全不选新增")}</button>
       </div>
       <div className="pf-picker-list">
-        {visible.slice(0, 500).map((row) => {
-          const label = tag(row);
+        {visible.slice(0, 500).map(group => {
+          const ids = familyIds(group);
+          const row = indexed.get(ids[0]);
+          const label = ids.length === 1 && row ? tag(row) : null;
+          const checked = ids.every(id => picker.selected.has(id));
+          const picked = ids.some(id => picker.selected.has(id));
           return (
-            <label data-in-list={row.inList} key={row.model}>
-              <input checked={picker.selected.has(row.model)} onChange={() => toggle(row.model)} type="checkbox" />
-              <span>{row.model}</span>
+            <label data-in-list={ids.some(id => indexed.get(id)?.inList)} key={group.name}>
+              <input checked={checked} ref={el => { if (el) el.indeterminate = picked && !checked; }}
+                onChange={() => setPicker({ ...picker, selected: toggleFamily(picker.selected, ids) })} type="checkbox" />
+              <span title={ids.join(", ")}>{group.name}</span>
+              {group.members.some(m => m.level) && <small className="effort-summary">{group.members.map(m => m.level || t("自动")).join(" · ")}</small>}
               {label ? <span className="pf-picker-tag" data-tone={label.tone}>{label.text}</span> : null}
             </label>
           );

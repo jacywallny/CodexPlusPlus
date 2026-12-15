@@ -1,3 +1,4 @@
+import * as efforts from "./model-efforts.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -78,6 +79,7 @@ function harness(official = true, configured = true, customHeaders?: Array<{ key
     "./ProviderExtrasDialog": { lookupPublicPrices: () => { assert.fail("editing must not fetch prices"); } },
     "./provider-form-model": forms,
     "./ProviderWindowsDialog": { windowSummary: () => "" },
+    "./model-efforts": efforts,
     "./provider-sync-model": sync,
     "./subscription-policy": policies,
     "./AppSelect": { AppSelect: "AppSelect" },

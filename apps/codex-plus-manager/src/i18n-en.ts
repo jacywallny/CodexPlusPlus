@@ -46,6 +46,8 @@ export const EN_PLAIN: Record<string, string> = {
   "请重新授权": "Reauthorize",
   "切换并重启": "Switch and restart",
   "授权账号": "Authorize account",
+  " · 首次加入会选中全部可用档位，之后可按档取消。": " · Adding a model selects all available levels. Click a level to deselect it.",
+  "加入全部档位": "Add all levels",
   "思考强度": "Reasoning effort",
   "低": "Low",
   "中": "Medium",

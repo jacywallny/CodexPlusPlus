@@ -1066,44 +1066,98 @@
   flex: none;
 }
 
-/* Shared by native AGY and the provider model editor. */
+/* Model families share the spacing, typography and level states of the reasoning editor. */
 .effort-native {
   width: 100%;
   min-width: 0;
   padding: 12px 0 12px 14px;
 }
-.effort-header { display: flex; align-items: center; justify-content: space-between; }
-.effort-header > small { opacity: .7; }
-.effort-catalog { display: grid; grid-template-columns: minmax(0, 1fr); margin-top: 6px; }
-.effort-catalog > .effort-row { min-height: 34px; }
-.effort-catalog .effort-choices { justify-content: flex-end; }
-.effort-row {
+.effort-header {
   display: flex;
   align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
-  gap: 5px;
-  width: 100%;
   min-width: 0;
-  padding-block: 3px;
 }
-.effort-row > :first-child { margin-inline-end: auto; overflow-wrap: anywhere; }
-.effort-row + .effort-row { border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); }
-.effort-choices { display: inline-flex; flex-wrap: wrap; gap: 3px; }
-.effort-choices > * {
-  background: color-mix(in srgb, currentColor 7%, transparent);
-  border: 0;
+.effort-header > :first-child { margin-inline-end: auto; }
+.effort-header small { font-size: 11.5px; color: hsl(var(--muted-foreground)); }
+.effort-catalog {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  overflow-y: auto;
+  max-height: min(420px, 46vh);
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+}
+.effort-native .effort-catalog { margin-top: 10px; max-height: none; }
+.effort-catalog .effort-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 11px 12px;
+}
+.effort-row + .effort-row { border-top: 1px solid hsl(var(--border) / .65); }
+.effort-row code {
   color: inherit;
-  font: inherit;
-  font-size: 12px;
-  border-radius: 5px;
-  min-width: 36px;
-  padding: 3px 7px;
-  text-align: center;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.effort-row .app-select { width: 130px; }
+.effort-row .pf-star { width: 22px; height: 22px; }
+.effort-row .pf-star svg { width: 14px; height: 14px; }
+.effort-row .pf-star[aria-pressed="true"] svg { color: hsl(var(--primary)); fill: currentColor; }
+.effort-choices { display: flex; flex-wrap: wrap; gap: 5px; }
+.effort-choices > * {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1;
+}
+.effort-choices > [aria-hidden="true"] { opacity: .58; }
+.effort-choices > [data-active="true"], .effort-choices > button:hover {
+  border-color: hsl(var(--primary) / .5);
+  background: hsl(var(--primary) / .12);
+  color: hsl(var(--primary));
 }
 .effort-choices > button { cursor: pointer; }
-.effort-choices > button:hover, .effort-choices > [data-active="true"] {
-  background: color-mix(in srgb, currentColor 16%, transparent);
-  font-weight: 600;
+.effort-choices > button[aria-pressed="false"] { border-style: dashed; color: inherit; }
+.effort-choices > [data-gone="true"], .effort-row[data-gone="true"] code { text-decoration: line-through; }
+.effort-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font-size: 11.5px;
 }
-.effort-heading { margin-inline-start: auto; }
-.pf-model-diff[data-kind="added"] { max-height: 36vh; overflow-y: auto; }
+.effort-action:hover { text-decoration: underline; }
+.effort-action svg { width: 12px; height: 12px; }
+.pf-model-diff[data-kind="added"] { max-height: 24vh; overflow-y: auto; }
+
+.effort-summary { color: hsl(var(--muted-foreground)); font: 11px var(--font-mono, monospace); }
+.pf-chip.effort-selected { flex-wrap: wrap; width: 100%; height: auto; padding: 4px; gap: 5px; }
+.effort-selected .pf-chip-remove { margin-inline-start: auto; }
+.effort-option {
+  background: transparent;
+  color: inherit;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  font: inherit;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.effort-option[aria-pressed="true"] { background: hsl(var(--primary) / .12); border-color: hsl(var(--primary) / .5); }
+.effort-name { padding: 0; background: transparent; color: inherit; border: 0; cursor: pointer; }
+.effort-name:hover { text-decoration: underline; }

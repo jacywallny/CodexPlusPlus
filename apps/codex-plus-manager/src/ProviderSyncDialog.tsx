@@ -10,7 +10,8 @@ import { t, tf } from "./i18n";
 import { maskAccountName, type GatewayPoolEntry } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
 import { useEscapeLayer } from "./use-escape-layer";
-import { filterModels, syncOutcome, type ModelSyncPreview } from "./provider-sync-model";
+import { familyIds, modelFamilies, searchFamilies, toggleFamily } from "./model-efforts";
+import { syncOutcome, type ModelSyncPreview } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 
 type PreviewResult = { status: string; message: string } & Partial<ModelSyncPreview>;
@@ -66,7 +67,8 @@ export function ProviderSyncDialog({
   }, []);
 
   const preview = loaded.state === "ready" ? loaded.preview : null;
-  const visibleAdded = useMemo(() => filterModels(preview?.added ?? [], query, (model) => model), [preview, query]);
+  const visibleFamilies = useMemo(() => searchFamilies(preview?.added ?? [], query), [preview, query]);
+  const visibleAdded = visibleFamilies.flatMap(familyIds);
   const outcome = preview ? syncOutcome(preview, remove, add) : null;
   const changes = remove.size + add.size;
   const toggle = (set: Set<string>, model: string, update: (next: Set<string>) => void) => {
@@ -139,7 +141,7 @@ export function ProviderSyncDialog({
           {preview?.added.length ? (
             <section className="pf-section">
               <h4>
-                {t("上游新增")}<em>{preview.added.length}</em>
+                {t("上游新增")}<em>{modelFamilies(preview.added).length}</em>
                 <small>{t("默认不加，勾选要加入的")}</small>
               </h4>
               <div className="pf-picker">
@@ -159,12 +161,14 @@ export function ProviderSyncDialog({
                   <button className="pf-link" disabled={!visibleAdded.some((model) => add.has(model))} onClick={() => setAdd(new Set([...add].filter((model) => !visibleAdded.includes(model))))} type="button">{t("全不选")}</button>
                 </div>
                 <div className="pf-picker-list">
-                  {visibleAdded.slice(0, 500).map((model) => (
-                    <label key={model}>
-                      <input checked={add.has(model)} onChange={() => toggle(add, model, setAdd)} type="checkbox" />
-                      <span>{model}</span>
-                    </label>
-                  ))}
+                  {visibleFamilies.slice(0, 500).map(group => {
+                    const ids = familyIds(group);
+                    return <label key={group.name}>
+                      <input checked={ids.every(id => add.has(id))} onChange={() => setAdd(toggleFamily(add, ids))} type="checkbox" />
+                      <span title={ids.join(", ")}>{group.name}</span>
+                      {group.members.some(m => m.level) && <small className="effort-summary">{group.members.map(m => m.level || t("自动")).join(" · ")}</small>}
+                    </label>;
+                  })}
                   {!visibleAdded.length ? <span className="pf-picker-empty">{t("没有匹配的模型")}</span> : null}
                 </div>
               </div>
