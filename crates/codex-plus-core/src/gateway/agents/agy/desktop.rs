@@ -169,6 +169,7 @@ pub(super) fn close_gracefully(
     let (exe, profile) = resolve_target()?;
     let scope = profile.as_deref();
     let count = win::visible_app_window_count(current.process_id);
+    ensure!(count != 0, "未检测到 AGY 主窗口，请先从托盘打开窗口");
     ensure!(count == 1, "检测到多个 AGY 窗口，请先关闭多余窗口后再切号");
     ensure!(
         current.handle.request_main_close()?,

@@ -3,7 +3,7 @@
 use super::super::{desktop, direct_state};
 use super::cred::{DefaultSystemCredentialStore, SystemCredentialStore, encode_desktop_payload, replace_checked};
 use super::cred::{Slot, Metadata, NativeCredential, payload_email};
-use super::host::{DaemonLiveHostProbe, LiveHostProbe, LiveHostSnapshot};
+use super::host::{Activity, DaemonLiveHostProbe, LiveHostProbe, LiveHostSnapshot};
 use super::oauth::{self, HttpNativeOAuthClient, NativeOAuthClient, RefreshError};
 use super::store::{NativeAccountVault, account_id, mask_email};
 use super::{NativeAccount, NativeStatus};
@@ -41,8 +41,19 @@ impl Session {
         account_id(&format!("{}:{}:{}", self.desktop, self.live.hub_pid,
             self.live.email().unwrap_or_default()))
     }
-    fn ready(&self) -> bool {
-        self.windows == 1 && !self.live.busy && self.live.personal_email.is_ok()
+    // 账号列表和每次真正切换前共用判定，避免「状态未知」被误报成用户有草稿。
+    fn state(&self) -> &'static str {
+        if let Err(issue) = self.live.personal_email.as_ref() {
+            return issue.state();
+        }
+        match (self.windows, self.live.activity) {
+            (0, _) => "noWindow",
+            (2.., _) => "multipleWindows",
+            (1, Activity::Running) => "busy",
+            (1, Activity::Unknown) => "activityUnknown",
+            (1, Activity::Unavailable) => "activityUnavailable",
+            (1, Activity::Idle) => "ready",
+        }
     }
 }
 
@@ -101,19 +112,16 @@ fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Re
     let mut models = vec![];
     let mut state = "offline";
     if let Some(s) = session {
-        match &s.live.personal_email {
-            Ok(email) => {
-                active = account_id(email);
-                models = s.live.models.clone();
-                if !accounts.iter().any(|a| a.id == active) {
-                    accounts.push(NativeAccount {
-                        slot: "", id: active.clone(), label: mask_email(email), saved: false, available: false,
-                    });
-                }
-                accounts.sort_by_key(|a| a.id != active);
-                state = if s.ready() { "ready" } else { "busy" };
+        state = s.state();
+        if let Ok(email) = &s.live.personal_email {
+            active = account_id(email);
+            models = s.live.models.clone();
+            if !accounts.iter().any(|a| a.id == active) {
+                accounts.push(NativeAccount {
+                    slot: "", id: active.clone(), label: mask_email(email), saved: false, available: false,
+                });
             }
-            Err(issue) => state = issue.state(),
+            accounts.sort_by_key(|a| a.id != active);
         }
     }
     Ok(NativeStatus {
@@ -160,7 +168,7 @@ async fn prepare_target(
 async fn checked_session(desktop: &dyn Desktop, expected: &str, target: &str) -> anyhow::Result<Session> {
     let s = desktop.observe().await?.context("请先启动 AGY 并登录个人账号")?;
     ensure!(s.fingerprint() == expected, "AGY 会话已变化，请重新检测");
-    ensure!(s.ready(), "请先结束生成、保存草稿并关闭多余窗口");
+    ensure!(s.state() == "ready", "AGY 窗口或任务状态已变化，请重新检测后再切换");
     ensure!(s.live.email().map(account_id).as_deref() != Some(target), "目标已是当前账号");
     Ok(s)
 }
@@ -405,7 +413,7 @@ mod tests {
                         Ok(if is_b { B } else { A }.to_string())
                     },
                     models: vec![if is_b { "Carbon" } else { "Neon" }.to_string()],
-                    busy: self.busy.load(SeqCst),
+                    activity: if self.busy.load(SeqCst) { Activity::Running } else { Activity::Idle },
                 },
             }))
         }
@@ -543,15 +551,22 @@ mod tests {
         assert_eq!(view.state, "ready");
         assert_eq!(view.accounts.iter().filter(|a| a.saved && a.available && a.slot == "Classic").count(), 2);
         assert!(!serde_json::to_string(&view).unwrap().contains("current@example.invalid"));
-        s.live.busy = true;
+        s.live.activity = Activity::Running;
         assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "busy");
-        s.live.busy = false;
+        s.live.activity = Activity::Unknown;
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "activityUnknown");
+        s.live.activity = Activity::Unavailable;
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "activityUnavailable");
+        s.live.activity = Activity::Idle;
+        s.windows = 0;
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "noWindow");
         s.windows = 2;
-        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "busy");
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "multipleWindows");
         s.windows = 1;
+        assert_eq!(snapshot(&vault, Some(&s)).unwrap().state, "ready");
         user["userStatus"]["userTier"] = json!({"name":"Google AI Pro"});
         s.live.personal_email = personal_email(&auth, &user);
-        assert!(!s.ready());
+        assert_ne!(s.state(), "ready");
         let blocked = snapshot(&vault, Some(&s)).unwrap();
         assert_eq!(blocked.state, "unconfirmedTier");
         assert!(blocked.active.is_empty() && blocked.models.is_empty());

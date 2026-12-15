@@ -3,10 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
 import { CxRow } from "./cx-layout";
 import { appConfirm } from "./app-dialog";
+import { startVisiblePolling } from "./window-visibility";
 
 type Snapshot = {
   session: string;
   state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated"
+    | "noWindow" | "multipleWindows" | "activityUnknown" | "activityUnavailable"
     | "invalidAuth" | "missingEmail" | "unconfirmedTier" | "identityConflict";
   active: string;
   login_slot?: "Unified" | "Classic";
@@ -16,7 +18,11 @@ type Snapshot = {
 
 function statusText(state?: Snapshot["state"]) {
   switch (state) {
-    case "busy": return t("请先结束生成、保存草稿并关闭多余窗口。");
+    case "busy": return t("AGY 仍有任务运行中，结束后会自动重新检测。");
+    case "noWindow": return t("未检测到 AGY 主窗口，请从托盘打开窗口。");
+    case "multipleWindows": return t("检测到多个 AGY 窗口，请只保留一个主窗口。");
+    case "activityUnknown": return t("AGY 返回了无法识别的任务状态，暂时无法确认空闲。");
+    case "activityUnavailable": return t("暂时读不到 AGY 任务状态，请检查本地服务是否已启动。");
     case "offline": return t("请先启动 AGY 并登录个人账号，然后重新检测。");
     case "invalidAuth": return t("AGY 未报告有效的登录状态。请核对登录并重新检测。");
     case "missingEmail": return t("AGY 未返回有效的账号邮箱，已暂停切换。");
@@ -41,14 +47,16 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
   const generation = useRef(0);
   const working = useRef(false);
   const waiting = useRef(false);
+  const confirming = useRef(false);
 
-  async function run(action: "refresh" | "login" | "remove" | "switch", id?: string) {
+  async function run(action: "refresh" | "recheck" | "login" | "remove" | "switch", id?: string) {
     if (working.current || (busy && action !== "refresh")) return;
     const seq = ++generation.current;
     working.current = true;
     setPending(action);
-    if (action !== "refresh") setBusy("agy-native");
-    setNote("");
+    const readOnly = action === "refresh" || action === "recheck";
+    if (!readOnly) setBusy("agy-native");
+    if (action !== "recheck") setNote("");
     try {
       if (action === "login") {
         waiting.current = true;
@@ -71,6 +79,7 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
       setSnapshot(next);
     } catch (error) {
       if (seq !== generation.current) return;
+      if (action === "recheck") return;
       const cancelled = action === "login" && !waiting.current;
       setNote(cancelled ? t("已取消登录") : String(error));
       if (action === "switch" || action === "refresh") setSnapshot(null);
@@ -81,7 +90,7 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
         setPending("");
       }
       // 切换页面后仍需等这次操作真正结束，再解除外层互斥。
-      if (action !== "refresh") setBusy(null);
+      if (!readOnly) setBusy(null);
     }
   }
 
@@ -95,8 +104,23 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     };
   }, []);
 
+  // AGY 刚启动、任务结束或关掉多余窗口后，旧快照不应一直锁住切换按钮。
+  // 只在页面可见且等待宿主就绪时复查，不在确认框中或写操作期间发请求。
+  useEffect(() => {
+    if (busy || !snapshot || !["busy", "offline", "noWindow", "multipleWindows", "activityUnknown", "activityUnavailable", "unknown"].includes(snapshot.state)) return;
+    const recheck = () => {
+      if (!working.current && !confirming.current) return run("recheck");
+    };
+    const stop = startVisiblePolling(recheck, 5000, false);
+    window.addEventListener("focus", recheck);
+    return () => {
+      stop();
+      window.removeEventListener("focus", recheck);
+    };
+  }, [snapshot?.state, busy]);
+
   async function confirm(action: "login" | "remove" | "switch", account?: Snapshot["accounts"][number]) {
-    if (working.current || busy) return;
+    if (working.current || confirming.current || busy) return;
     const seq = generation.current;
     const text = action === "login"
       ? (snapshot?.login_slot ? `${snapshot.login_slot} · ` : "") + t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于原生切换。")
@@ -105,15 +129,20 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
         : (account?.slot ? `${account.slot} · ` : "") + t("请先保存对话和规则草稿，并暂停 CLI 和 IDE 中的任务。AGY 将正常关闭后重新启动，共享登录也会改变。若保持当前窗口，请取消。");
     const button = action === "login" ? t("打开 Google 授权") : action === "remove"
       ? t("移除授权") : t("已保存草稿，切换并重启");
-    if (!await appConfirm(text, { title: account ? account.label : t("添加 Google 账号"),
-      confirmText: button, danger: action === "remove" })) return;
+    confirming.current = true;
+    try {
+      if (!await appConfirm(text, { title: account ? account.label : t("添加 Google 账号"),
+        confirmText: button, danger: action === "remove" })) return;
+    } finally {
+      confirming.current = false;
+    }
     if (seq === generation.current) await run(action, account?.id);
   }
 
   const disabled = busy || !!pending;
   const isolated = snapshot?.state === "isolated";
   const progress = pending === "login" ? t("等待浏览器授权…") : pending === "switch"
-    ? t("正在核验账号并重启 AGY，请勿手动启动。") : pending ? t("读取中…") : "";
+    ? t("正在核验账号并重启 AGY，请勿手动启动。") : pending === "refresh" || pending === "remove" ? t("读取中…") : "";
   const detail = progress || [note, !note || snapshot?.state !== "ready" ? statusText(snapshot?.state) : ""].filter(Boolean).join(" ");
   return <>
     <CxRow title={t("原生账号")} detail={<span role="status">{detail}</span>}>

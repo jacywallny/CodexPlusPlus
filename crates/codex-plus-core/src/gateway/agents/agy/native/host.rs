@@ -47,7 +47,15 @@ pub struct LiveHostSnapshot {
     pub http_port: u16,
     pub(super) personal_email: Result<String, LoginIssue>,
     pub models: Vec<String>,
-    pub busy: bool,
+    pub(super) activity: Activity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Activity {
+    Idle,
+    Running,
+    Unknown,
+    Unavailable,
 }
 
 /// 抽象本地 AGY 宿主探测接口，便于状态机集成测试注入 `wiremock` 或虚拟宿主。
@@ -182,9 +190,9 @@ pub async fn probe_base_url(
     let auth_resp = rpc_post(http, base_url, "GetAuthStatus", csrf_token).await?;
     let personal_email = personal_email(&auth_resp, &user_resp);
     let models = extract_native_models(&user_resp);
-    let busy = match rpc_post(http, base_url, "GetAllCascadeTrajectories", csrf_token).await {
-        Ok(value) => has_active_trajectory(&value),
-        Err(_) => true,
+    let activity = match rpc_post(http, base_url, "GetAllCascadeTrajectories", csrf_token).await {
+        Ok(value) => trajectory_activity(&value),
+        Err(_) => Activity::Unavailable,
     };
 
     Ok(LiveHostSnapshot {
@@ -192,7 +200,7 @@ pub async fn probe_base_url(
         http_port,
         personal_email,
         models,
-        busy,
+        activity,
     })
 }
 
@@ -221,9 +229,8 @@ async fn rpc_post(
         .bytes()
         .await
         .context("读取 AGY 本地接口响应失败")?;
-    if body.is_empty() {
-        return Ok(json!({}));
-    }
+    // 空响应体不是合法的 ProtoJSON，不能和成功返回的空对象混为一谈。
+    ensure!(!body.is_empty(), "AGY 本地接口 {method} 返回空响应");
     serde_json::from_slice(&body).with_context(|| format!("解析 AGY 本地接口 {method} 响应失败"))
 }
 
@@ -365,22 +372,33 @@ pub fn extract_user_email(user_status_resp: &Value) -> Option<String> {
     is_valid_email(&normalized).then_some(normalized)
 }
 
-pub fn has_active_trajectory(trajectories_resp: &Value) -> bool {
+fn trajectory_activity(trajectories_resp: &Value) -> Activity {
+    // AGY 2.40.1 在没有任务时按 ProtoJSON 规则省略空 map，实测返回 HTTP 200 + {}。
+    // 仅接受这个完整空对象。错误对象、字段类型变化和无法识别的任务状态继续阻止重启。
+    if trajectories_resp.as_object().is_some_and(|obj| obj.is_empty()) {
+        return Activity::Idle;
+    }
     let Some(map) = trajectories_resp
         .get("trajectorySummaries")
         .and_then(Value::as_object)
     else {
-        return true;
+        return Activity::Unknown;
     };
-    map.values().any(|summary| {
+    let mut activity = Activity::Idle;
+    for summary in map.values() {
         let status = summary
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_uppercase();
-        !matches!(status.rsplit('_').next(), Some("IDLE" | "DONE" | "FINISHED" | "COMPLETED" |
-            "CANCELED" | "CANCELLED" | "ERROR" | "FAILED" | "STOPPED" | "TERMINATED"))
-    })
+        match status.rsplit('_').next() {
+            Some("IDLE" | "DONE" | "FINISHED" | "COMPLETED" | "CANCELED" | "CANCELLED" |
+                "ERROR" | "FAILED" | "STOPPED" | "TERMINATED") => {}
+            Some("RUNNING" | "GENERATING" | "QUEUED" | "PENDING") => return Activity::Running,
+            _ => activity = Activity::Unknown,
+        }
+    }
+    activity
 }
 
 /// 从 `GetUserStatus` 提取真实原生模型菜单（与此前验证通过的 `companion.cjs` 过滤与去重规则一致）。
@@ -584,7 +602,7 @@ mod tests {
         let (auth, user) = unified_pro();
         let server = MockServer::start().await;
         for (rpc, response) in [("GetAuthStatus", auth), ("GetUserStatus", user),
-            ("GetAllCascadeTrajectories", json!({"trajectorySummaries":{}}))] {
+            ("GetAllCascadeTrajectories", json!({}))] {
             Mock::given(method("POST"))
                 .and(path(format!("/exa.language_server_pb.LanguageServerService/{rpc}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(response))
@@ -593,19 +611,25 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let snap = probe_base_url(&http, &server.uri(), 42, server.address().port(), "fixture").await.unwrap();
         assert_eq!(snap.email(), Some("alice@example.invalid"));
-        assert!(!snap.busy);
+        assert_eq!(snap.activity, Activity::Idle);
         assert_eq!(snap.models, ["Gemini 4 Neon"]);
     }
 
     #[test]
     fn trajectory_status_detects_running_and_idle() {
-        assert!(has_active_trajectory(&json!({})));
+        assert_eq!(trajectory_activity(&json!({})), Activity::Idle);
+        for invalid in [json!(null), json!([]), json!({"error":"unavailable"}),
+            json!({"trajectorySummaries":null}), json!({"trajectorySummaries":[]})] {
+            assert_eq!(trajectory_activity(&invalid), Activity::Unknown);
+        }
+        assert_eq!(trajectory_activity(&json!({"trajectorySummaries":{"t1":{}}})), Activity::Unknown);
+        assert_eq!(trajectory_activity(&json!({"trajectorySummaries":{}})), Activity::Idle);
         let idle = json!({
             "trajectorySummaries": {
                 "t1": { "status": "CASCADE_RUN_STATUS_IDLE" }
             }
         });
-        assert!(!has_active_trajectory(&idle));
+        assert_eq!(trajectory_activity(&idle), Activity::Idle);
 
         let running = json!({
             "trajectorySummaries": {
@@ -613,7 +637,18 @@ mod tests {
                 "t2": { "status": "CASCADE_RUN_STATUS_RUNNING" }
             }
         });
-        assert!(has_active_trajectory(&running));
+        assert_eq!(trajectory_activity(&running), Activity::Running);
+    }
+
+    #[tokio::test]
+    async fn empty_body_and_http_error_cannot_authorize_restart() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for code in [200, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(code))
+                .mount(&server).await;
+            assert!(rpc_post(&http, &server.uri(), "GetAllCascadeTrajectories", "fixture").await.is_err());
+        }
     }
 
     #[test]
@@ -684,6 +719,6 @@ mod tests {
         assert_eq!(snap.email(), Some("bob@example.invalid"));
         assert_eq!(snap.models, vec!["Gemini 4 Neon"]);
         assert!(snap.personal_email.is_ok());
-        assert!(snap.busy);
+        assert_eq!(snap.activity, Activity::Running);
     }
 }

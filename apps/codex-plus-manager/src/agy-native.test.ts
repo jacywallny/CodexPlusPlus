@@ -36,7 +36,9 @@ const status = (active: string, session: string, state = "ready") => ({
 function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
   const hooks: any[] = [];
   let cursor = 0;
-  let cleanup: (() => void) | undefined;
+  const effects = new Map<number, { deps: unknown[]; cleanup?: () => void }>();
+  let poll: (() => unknown) | undefined;
+  const focus = new Set<() => unknown>();
   const busy: Array<string | null> = [];
   const jsx = (type: string, props: any) => ({ type, props });
   const modules: Record<string, unknown> = {
@@ -48,15 +50,30 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
         return [hooks[i], (value: unknown) => { hooks[i] = value; }];
       },
       useRef(initial: unknown) { return hooks[cursor++] ??= { current: initial }; },
-      useEffect(effect: () => () => void) { cleanup ??= effect(); },
+      useEffect(effect: () => (() => void) | undefined, deps: unknown[]) {
+        const i = cursor++;
+        const previous = effects.get(i);
+        if (previous && deps.every((value, index) => previous.deps[index] === value)) return;
+        previous?.cleanup?.();
+        effects.set(i, { deps, cleanup: effect() });
+      },
     },
     "@tauri-apps/api/core": { invoke },
     "./i18n": { t: (value: string) => value },
     "./cx-layout": { CxRow: "row" },
     "./app-dialog": { appConfirm: async () => confirm },
+    "./window-visibility": { startVisiblePolling: (read: () => unknown, _ms: number, immediate: boolean) => {
+      assert.equal(immediate, false);
+      poll = read;
+      return () => { poll = undefined; };
+    } },
   };
   const exports: Record<string, any> = {};
-  vm.runInNewContext(compiled, { exports, require: (name: string) => modules[name] });
+  const window = {
+    addEventListener: (_key: string, read: () => unknown) => focus.add(read),
+    removeEventListener: (_key: string, read: () => unknown) => focus.delete(read),
+  };
+  vm.runInNewContext(compiled, { exports, require: (name: string) => modules[name], window });
   function render() {
     cursor = 0;
     const tree = exports.AgyNative({ busy: !!busy.at(-1), setBusy: (value: string | null) => busy.push(value) });
@@ -71,8 +88,37 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
     return { buttons, text: JSON.stringify(tree) };
   }
   render();
-  return { render, busy, unmount: () => cleanup?.() };
+  return {
+    render, busy, tick: () => poll?.(), focus: () => Promise.all([...focus].map((read) => read())),
+    unmount: () => effects.forEach(({ cleanup }) => cleanup?.()),
+  };
 }
+
+test("任务或窗口阻塞时只读复查，恢复空闲后可切换并停止复查", async () => {
+  for (const [state, reason] of [
+    ["busy", "任务运行中"], ["noWindow", "托盘"], ["multipleWindows", "多个 AGY 窗口"],
+    ["activityUnknown", "无法识别"], ["activityUnavailable", "读不到"], ["offline", "先启动"],
+  ]) {
+    let calls = 0;
+    const ui = mount(async (cmd, args) => {
+      assert.equal(cmd, "agy_native_accounts");
+      assert.equal(args.target, null);
+      return status("a", "old", ++calls === 1 ? state : "ready");
+    });
+    await flush();
+    const blocked = ui.render();
+    assert.ok(blocked.text.includes(reason));
+    assert.ok(blocked.buttons.get("切换并重启").disabled);
+    if (state === "noWindow") await ui.focus();
+    else await ui.tick();
+    assert.equal(ui.render().buttons.get("切换并重启").disabled, false);
+    await ui.tick();
+    await ui.focus();
+    assert.equal(calls, 2);
+    assert.deepEqual(ui.busy, []);
+    ui.unmount();
+  }
+});
 
 test("原生切号只接受新会话的目标身份，核验后才替换模型", async () => {
   for (const [active, session] of [["b", "new"], ["b", "old"], ["a", "new"]]) {
