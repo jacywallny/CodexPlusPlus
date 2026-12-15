@@ -199,7 +199,7 @@ test("忙碌和隔离不可切号，取消确认不发命令，离开页面取�
   assert.deepEqual(ui.busy, ["agy-native", null]);
 });
 
-test("Unified 个人身份未核实则提示原因并禁切，已保存的 Classic 账号不决定宿主身份", async () => {
+test("个人身份未核实则提示原因并禁切，已保存的账号类型不决定宿主身份", async () => {
   for (const [state, reason] of [
     ["invalidAuth", "有效的登录状态"], ["missingEmail", "有效的账号邮箱"],
     ["unconfirmedTier", "套餐信息不足"], ["identityConflict", "身份信息冲突"],

@@ -274,7 +274,7 @@ fn has_managed_identity(v: &Value) -> bool {
 }
 
 // 2.40 的个人 Pro 也返回 TEAMS_TIER_PRO。它与 planName 只能用于排除矛盾，不能证明身份。
-fn unified_personal_tier(user: &Value) -> Result<(), LoginIssue> {
+fn confirmed_personal_tier(user: &Value) -> Result<(), LoginIssue> {
     let tier = &user["userTier"];
     let expected = match tier.get("id").and_then(Value::as_str) {
         Some("g1-pro-tier") => "Google AI Pro",
@@ -319,10 +319,15 @@ pub(super) fn personal_email(auth: &Value, status: &Value) -> Result<String, Log
             }
         }
     }
-    if let (Some(a), Some(b)) = (auth.get("unified"), result.get("unified"))
-        && a != b
-    {
-        return Err(Conflict);
+    let mut unified = None;
+    for source in [auth, result, status, user] {
+        if let Some(flag) = source.get("unified") {
+            let flag = flag.as_bool().ok_or(Conflict)?;
+            if unified.is_some_and(|previous| previous != flag) {
+                return Err(Conflict);
+            }
+            unified = Some(flag);
+        }
     }
     let explicit = auth.get("authMode").is_some() || result.get("authMode").is_some();
     for v in sources {
@@ -351,14 +356,14 @@ pub(super) fn personal_email(auth: &Value, status: &Value) -> Result<String, Log
         }
     }
     if !explicit {
-        // 只有两个 RPC 均返回完整嵌套结构，才允许缺省 authMode 的 Unified 兼容路径。
+        // AGY 2.40.1 的 Classic 与 Unified 都可能省略 authMode。
+        // 两个 RPC 必须分别给出有效登录和可确认的个人套餐。
         if auth.pointer("/authResult/hasValidAuth") != Some(&Value::Bool(true))
-            || result["unified"] != true || status.pointer("/userStatus/email").is_none()
-            || [auth, status, user].iter().any(|v| v.get("unified").is_some_and(|flag| flag.as_bool() != Some(true)))
+            || status.pointer("/userStatus/email").is_none()
         {
             return Err(InvalidAuth);
         }
-        unified_personal_tier(user)?;
+        confirmed_personal_tier(user)?;
     }
     Ok(email)
 }
@@ -520,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_unified_240_pro_and_explicit_classic_are_personal() {
+    fn agy_native_240_pro_and_explicit_classic_are_personal() {
         let (auth, user) = unified_pro();
         assert_eq!(personal_email(&auth, &user).as_deref(), Ok("alice@example.invalid"));
         let mut ultra = user.clone();
@@ -532,6 +537,16 @@ mod tests {
             assert_eq!(personal_email(&classic, &minimal).as_deref(), Ok("alice@example.invalid"));
             assert!(personal_email(&json!({"authMode":mode}), &minimal).is_ok());
         }
+        let classic = json!({"authResult":{"hasValidAuth":true,"grantedScopes":[]}});
+        let minimal = json!({"userStatus":{"email":"alice@example.invalid"}});
+        assert_eq!(personal_email(&classic, &user).as_deref(), Ok("alice@example.invalid"));
+        assert_eq!(personal_email(&classic, &minimal), Err(LoginIssue::UnconfirmedTier));
+        let mut classic = classic;
+        classic["authResult"]["unified"] = json!(false);
+        assert_eq!(personal_email(&classic, &user).as_deref(), Ok("alice@example.invalid"));
+        let mut conflict = user.clone();
+        conflict["userStatus"]["unified"] = json!(true);
+        assert_eq!(personal_email(&classic, &conflict), Err(LoginIssue::Conflict));
     }
 
     #[test]
@@ -551,8 +566,7 @@ mod tests {
             json!({"authResult":{"authMode":"consumer","hasValidAuth":false}}),
             json!({"authResult":{"hasValidAuth":false,"unified":true}}),
             json!({"authResult":{"hasValidAuth":"true","unified":true}}),
-            json!({"authResult":{"hasValidAuth":true,"unified":false}}),
-            json!({"authResult":{"hasValidAuth":true}}),
+            json!({"authResult":{"hasValidAuth":true,"unified":null}}),
             json!({"authResult":{"unified":true}}),
             json!({"authResult":{"unified":true,"hasValidAuth":true},"unified":false}),
             json!({}),
