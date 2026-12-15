@@ -237,12 +237,12 @@ async fn switch(
         Ok(())
     })();
     let started = match commit {
-        Ok(()) => desktop.launch().await,
-        Err(e) => Err(e),
+        Ok(()) => desktop.launch().await.context("未能启动新的 AGY 窗口"),
+        Err(e) => Err(e.context("未能写入并核对 AGY 登录")),
     };
     let identity = match started {
         Ok(id) => id,
-        Err(_) => {
+        Err(error) => {
             desktop.closed().context("AGY 启动状态不确定，请检查当前登录")?;
             let actual = store.read_system_raw(slot)?;
             ensure!(actual == previous || actual.as_deref() == Some(payload.as_str()),
@@ -260,37 +260,60 @@ async fn switch(
                     .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
             }
             desktop.launch().await.context("已保留原登录，请手动启动 AGY")?;
-            bail!("未能切换，已恢复原登录配置，请核对 AGY");
+            bail!("{error}，已恢复原登录并重新打开 AGY");
         }
     };
+    // 启动中的第一次 RPC 可能只有缓存的用户资料。必须在同一桌面和同一
+    // 语言服务上连续两次读到目标，期间再核对系统登录，避免提前显示成功。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut confirmed_hub = None;
+    let mut reason = "未读到新的 AGY 登录状态";
     for i in 0..attempts {
-        if tokio::time::Instant::now() >= deadline { break; }
         if i != 0 { tokio::time::sleep(Duration::from_millis(900)).await; }
+        if tokio::time::Instant::now() >= deadline { break; }
+        let previous_hub = confirmed_hub.take();
         let Ok(Ok(Some(next))) = tokio::time::timeout_at(deadline, desktop.observe()).await else { continue };
-        if next.desktop != identity || next.desktop == current.desktop
-            || next.live.hub_pid == current.live.hub_pid { continue; }
+        if next.desktop == current.desktop || next.live.hub_pid == current.live.hub_pid {
+            continue;
+        }
+        ensure!(next.desktop == identity, "核验期间 AGY 又被重启，请在新窗口核对登录");
+        if next.windows == 0 {
+            reason = "AGY 新窗口尚未就绪";
+            continue;
+        }
         // 新服务能响应 RPC 时登录资料可能还没加载完。只重读，绝不重放切换。
         if matches!(next.live.personal_email, Err(super::host::LoginIssue::InvalidAuth
             | super::host::LoginIssue::MissingEmail | super::host::LoginIssue::UnconfirmedTier))
-            && i + 1 < attempts {
+        {
+            reason = "新窗口未报告个人登录";
             continue;
         }
         let verified = next.live.email().context("新窗口未报告个人登录，切换未核实。请在 AGY 检查账号")?;
-        if account_id(verified) == target {
-            // 仅凭用户在登录页重新登录后的邮箱相同，不足以认定本次切换成功。
-            ensure!(store.selection()? == after, "重启后的活动登录槽位不符，请在 AGY 核对");
-            let stored = store.read_system_raw(slot)?.context("重启后未找到目标槽位")?;
-            let live: serde_json::Value = serde_json::from_str(&stored).context("未能核实重启后的目标凭据")?;
-            ensure!(live["token"]["refresh_token"].as_str() == Some(cred.refresh_token.as_str())
-                && (slot != Slot::Unified || (live["unified"] == true
-                    && live["writer_id"].as_str() == Some(cred.metadata.writer_id.as_str()))),
-                "重启后登录来源已变化，请重新检测");
-            let _ = vault.mark_used(verified, now_ms());
-            return snapshot(vault, Some(&next));
+        if verified != email {
+            reason = if verified == current_email {
+                "重启后 AGY 仍报告原账号"
+            } else {
+                "重启后 AGY 报告了其他账号"
+            };
+            continue;
         }
+        ensure!(store.selection()? == after, "重启后的活动登录槽位不符，请在 AGY 核对");
+        let stored = store.read_system_raw(slot)?.context("重启后未找到目标槽位")?;
+        let live: serde_json::Value = serde_json::from_str(&stored).context("未能核实重启后的目标凭据")?;
+        ensure!(live["token"]["refresh_token"].as_str() == Some(cred.refresh_token.as_str())
+            && payload_email(&live).as_deref() == Some(verified)
+            && (slot != Slot::Unified || (live["unified"] == true
+                && live["writer_id"].as_str() == Some(cred.metadata.writer_id.as_str()))),
+            "重启后登录来源已变化，请重新检测");
+        if previous_hub != Some(next.live.hub_pid) {
+            confirmed_hub = Some(next.live.hub_pid);
+            reason = "AGY 目标账号尚未稳定";
+            continue;
+        }
+        let _ = vault.mark_used(verified, now_ms());
+        return snapshot(vault, Some(&next));
     }
-    bail!("重启后未核实目标账号。请在 AGY 检查登录并重新检测，未强制关闭新会话")
+    bail!("{reason}，切换未核实。请在 AGY 检查登录并重新检测")
 }
 
 pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: Option<&str>)
@@ -340,6 +363,8 @@ mod tests {
         home: tempfile::TempDir,
         login_page: AtomicBool,
         loading: AtomicBool,
+        launches_observed: AtomicU32,
+        stale_observation: AtomicU32,
         rewritten: AtomicBool,
         pid: AtomicU32,
         stops: AtomicU32,
@@ -359,6 +384,7 @@ mod tests {
             std::fs::create_dir(home.path().join(".gemini")).unwrap();
             Self {
                 home, unified: Mutex::new(None), login_page: false.into(), loading: false.into(), rewritten: false.into(),
+                launches_observed: 0.into(), stale_observation: 0.into(),
                 login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
                 multiple: false.into(), reject: false.into(), wrong_user: false.into(),
@@ -406,8 +432,9 @@ mod tests {
         async fn observe(&self) -> anyhow::Result<Option<Session>> {
             let pid = self.pid.load(SeqCst);
             if pid == 0 { return Ok(None); }
+            let stale = pid > 100 && self.launches_observed.fetch_add(1, SeqCst) + 1 == self.stale_observation.load(SeqCst);
             let is_b = self.data(self.selection()?.active()).lock().unwrap().as_deref().unwrap_or_default().contains(B)
-                && !self.wrong_host.load(SeqCst);
+                && !self.wrong_host.load(SeqCst) && !stale;
             Ok(Some(Session {
                 desktop: pid.to_string(), windows: if self.multiple.load(SeqCst) { 2 } else { 1 },
                 live: LiveHostSnapshot {
@@ -458,14 +485,29 @@ mod tests {
         f.observe().await.unwrap().unwrap().fingerprint()
     }
     #[tokio::test]
+    async fn agy_native_never_confirms_a_target_that_reverts_to_the_original_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        let f = Fixture::default();
+        f.stale_observation.store(2, SeqCst);
+        let a = session(&f).await;
+        let error = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.err().unwrap();
+        assert!(error.to_string().contains("原账号"));
+        assert_eq!(f.stops.load(SeqCst), 1);
+        assert_eq!(vault.find_by_id(&account_id(B)).unwrap().unwrap().last_used_at_ms, 0);
+    }
+
+    #[tokio::test]
     async fn agy_native_rechecks_loading_identity_without_repeating_switch() {
         let tmp = tempfile::tempdir().unwrap();
         let vault = seed(&tmp, now_ms() + 3600000);
         let f = Fixture::default();
         f.loading.store(true, SeqCst);
         let a = session(&f).await;
-        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.unwrap();
+        f.stale_observation.store(2, SeqCst);
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 4).await.unwrap();
         assert_eq!(b.active, account_id(B));
+        assert_eq!(f.launches_observed.load(SeqCst), 4);
         assert_eq!(f.stops.load(SeqCst), 1);
     }
 
@@ -475,12 +517,12 @@ mod tests {
         let vault = seed(&tmp, now_ms() + 3600000);
         let f = Fixture::default();
         let a = session(&f).await;
-        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.unwrap();
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.unwrap();
         assert_eq!(b.active, account_id(B));
         assert_eq!(b.models, ["Carbon"]);
         let raw = serde_json::to_string(&b).unwrap();
         assert!(!raw.contains(A) && !raw.contains(B) && !raw.contains("synthetic"));
-        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 1).await.unwrap();
+        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 2).await.unwrap();
         assert_eq!(back.active, account_id(A));
         assert_eq!(back.models, ["Neon"]);
         assert_ne!(back.session, a);
@@ -511,7 +553,7 @@ mod tests {
         assert_eq!(f.selection().unwrap().active(), Slot::Classic);
 
         let a = session(&f).await;
-        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.unwrap();
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.unwrap();
         assert_eq!(b.active, account_id(B));
         assert_eq!(f.selection().unwrap().active(), Slot::Unified);
         assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
@@ -520,7 +562,7 @@ mod tests {
         assert_eq!(v["writer_id"], writer);
         assert_eq!(v["auth_method"], "consumer_2");
         assert_eq!(v["unified"], true);
-        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 1).await.unwrap();
+        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 2).await.unwrap();
         assert_eq!(back.active, account_id(A));
         assert_eq!(f.selection().unwrap().active(), Slot::Classic);
         assert_eq!(f.read_system_raw(Slot::Unified).unwrap(), Some(written));
@@ -539,12 +581,12 @@ mod tests {
         let before = f.selection().unwrap();
         before.change_to(&before.target(Slot::Unified).unwrap()).unwrap();
         let a = session(&f).await;
-        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.unwrap();
+        let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.unwrap();
         let b_meta = vault.find_by_id(&account_id(B)).unwrap().unwrap().credential.metadata;
         assert_eq!(b_meta.writer_id.len(), 43);
         assert_ne!(b_meta.writer_id, writer);
         assert_eq!(b_meta.auth_method, "consumer");
-        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 1).await.unwrap();
+        let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 2).await.unwrap();
         assert_eq!(back.active, account_id(A));
         let v: serde_json::Value = serde_json::from_str(&f.read_system_raw(Slot::Unified).unwrap().unwrap()).unwrap();
         assert_eq!(v["writer_id"], writer);

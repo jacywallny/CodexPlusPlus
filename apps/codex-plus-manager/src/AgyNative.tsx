@@ -75,6 +75,8 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
           throw t("未核实目标账号，请在 AGY 检查登录状态。");
         }
         setNote(t("已核验 AGY 当前登录账号"));
+      } else if (action === "recheck" && snapshot?.session !== next.session) {
+        setNote("");
       }
       setSnapshot(next);
     } catch (error) {
@@ -110,20 +112,24 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     };
   }, []);
 
-  // AGY 刚启动、任务结束或关掉多余窗口后，旧快照不应一直锁住切换按钮。
-  // 只在页面可见且等待宿主就绪时复查，不在确认框中或写操作期间发请求。
+  // 普通重启和外部重开都会使旧会话失效。就绪时只监听事件，等待宿主时才轮询。
   useEffect(() => {
-    if (busy || !snapshot || !["busy", "offline", "noWindow", "multipleWindows", "activityUnknown", "activityUnavailable", "unknown"].includes(snapshot.state)) return;
+    if (busy) return;
     const recheck = () => {
       if (!working.current && !confirming.current) return run("recheck");
     };
-    const stop = startVisiblePolling(recheck, 5000, false);
+    const waitingForHost = snapshot && ["busy", "offline", "noWindow", "multipleWindows",
+      "activityUnknown", "activityUnavailable", "unknown", "invalidAuth", "missingEmail",
+      "unconfirmedTier"].includes(snapshot.state);
+    const stop = waitingForHost ? startVisiblePolling(recheck, 5000, false) : undefined;
     window.addEventListener("focus", recheck);
+    window.addEventListener("agy-desktop-changed", recheck);
     return () => {
-      stop();
+      stop?.();
       window.removeEventListener("focus", recheck);
+      window.removeEventListener("agy-desktop-changed", recheck);
     };
-  }, [snapshot?.state, busy]);
+  }, [snapshot?.state, snapshot?.session, busy]);
 
   async function confirm(action: "login" | "remove" | "switch", account?: Snapshot["accounts"][number]) {
     if (working.current || confirming.current || busy) return;

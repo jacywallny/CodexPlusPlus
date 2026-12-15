@@ -39,7 +39,7 @@ fn valid(s: &str) -> bool {
 }
 
 // 同一个管理器中，登录、移除、切号和读取列表不能交错。取消登录不排队。
-static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: Option<&str>)
     -> anyhow::Result<NativeStatus>

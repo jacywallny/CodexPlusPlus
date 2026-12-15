@@ -1558,12 +1558,25 @@ impl LaunchHooks for LauncherHooks {
         Ok(Some(ctx))
     }
 
+    fn injection_attempt_limit(&self) -> Duration {
+        if self.attach_only {
+            Duration::from_secs(40)
+        } else {
+            self.core.injection_attempt_limit()
+        }
+    }
+
     async fn inject_bridge(
         &self,
         debug_port: u16,
         helper_port: u16,
         ctx: BridgeContext,
     ) -> anyhow::Result<()> {
+        // 更新后附着到已有窗口时，外层已有 90 秒重试预算。避免一次调用内部
+        // 再重试 20 次，导致一个卡住的旧页面耗尽预算，无法重新发现新页面。
+        if self.attach_only {
+            return try_inject_with_context(debug_port, helper_port, ctx, self.runtime.clone()).await;
+        }
         inject_with_context(debug_port, helper_port, ctx, self.runtime.clone()).await
     }
 
@@ -2492,6 +2505,7 @@ mod tests {
             attach_only: true,
             ..Default::default()
         };
+        assert_eq!(hooks.injection_attempt_limit(), Duration::from_secs(40));
         assert_eq!(hooks.select_debug_port(port), port);
         assert_eq!(hooks.select_helper_port(port), port);
         // 路径不可执行也能附着，证明恢复不会走启动官方应用的分支。

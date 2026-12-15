@@ -139,6 +139,30 @@ fn resolve_target() -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
     Ok((exe, profile))
 }
 
+const LOCAL_BRIDGE: &str = "--remote-debugging-port=0";
+
+// 已安装 Prism 且用户的开始菜单入口已启用随机端口时，按同一方式打开宿主。
+// 只取该开关，禁止将快捷方式的其他参数或目标程序传给子进程。
+fn prism_bridge_enabled(exe: &Path, home: &Path, programs: &Path) -> bool {
+    if !home.join(".gemini/config/plugins/obsidian-prism/plugin.json").is_file() {
+        return false;
+    }
+    ["Antigravity.lnk", "Antigravity Prism.lnk"].iter().any(|name| {
+        let link = programs.join(name);
+        if !link.is_file() { return false; }
+        let Some((target, args)) = win::shortcut_command(&link) else { return false };
+        target.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
+            && args.iter().any(|arg| arg == LOCAL_BRIDGE)
+            && !args.iter().any(|arg| arg.starts_with("--user-data-dir"))
+    })
+}
+
+fn use_prism_bridge(exe: &Path) -> bool {
+    let Some(appdata) = std::env::var_os("APPDATA") else { return false };
+    let programs = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs");
+    prism_bridge_enabled(exe, &super::AgentEnv::current().home, &programs)
+}
+
 fn identity(process: &VerifiedStopProcess) -> String {
     format!("{}:{}", process.process_id, process.birth_id)
 }
@@ -217,6 +241,8 @@ fn spawn_and_wait(exe: &Path, scope: Option<&Path>) -> anyhow::Result<String> {
     cmd.creation_flags(crate::windows_create_no_window());
     if let Some(dir) = scope {
         cmd.arg(format!("--user-data-dir={}", dir.display()));
+    } else if use_prism_bridge(exe) {
+        cmd.arg(LOCAL_BRIDGE);
     }
     cmd.current_dir(exe.parent().context("安装目录无效")?)
         .env_remove("WEBVIEW2_USER_DATA_FOLDER")
@@ -225,9 +251,10 @@ fn spawn_and_wait(exe: &Path, scope: Option<&Path>) -> anyhow::Result<String> {
         .stderr(Stdio::null())
         .spawn()
         .context("启动 AGY 失败")?;
-    for _ in 0..40 {
+    for _ in 0..60 {
         std::thread::sleep(Duration::from_millis(250));
-        if let Some(handle) = running(exe, scope)? {
+        // Electron 启动期间子进程可能刚好退出。只复查进程，绝不重复启动。
+        if let Ok(Some(handle)) = running(exe, scope) {
             std::thread::sleep(Duration::from_millis(450));
             if handle.is_alive()? {
                 return Ok(identity(&handle));
@@ -239,6 +266,9 @@ fn spawn_and_wait(exe: &Path, scope: Option<&Path>) -> anyhow::Result<String> {
 
 /// 无 expected 只查询。启动和重启都校验页面最近一次观察到的进程身份。
 pub fn desktop(expected: Option<&str>) -> anyhow::Result<String> {
+    // 切号从关闭到核验之间也必须排斥普通重启，否则可能提前加载原登录。
+    let _action = expected.map(|_| super::native::ACTION.try_lock()
+        .map_err(|_| anyhow::anyhow!("AGY 账号操作正在进行中，请稍后再重启"))).transpose()?;
     let _guard = desktop_lock()
         .lock()
         .map_err(|_| anyhow::anyhow!("AGY 操作异常"))?;
@@ -273,6 +303,30 @@ pub fn desktop(expected: Option<&str>) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agy_native_prism_requires_installed_plugin_and_matching_start_menu_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = std::env::current_exe().unwrap();
+        let mut shortcut = win::ShortcutSpec {
+            path: root.join("Antigravity.lnk"),
+            target: exe.clone(),
+            arguments: format!("--ignore-certificate-errors {LOCAL_BRIDGE}"),
+            working_directory: None, description: String::new(), icon: None, show_minimized: false,
+        };
+        win::create_shortcut(&shortcut).unwrap();
+        assert!(!prism_bridge_enabled(&exe, root, root));
+        let plugin = root.join(".gemini/config/plugins/obsidian-prism");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), "{}").unwrap();
+        assert!(prism_bridge_enabled(&exe, root, root));
+        assert!(!prism_bridge_enabled(&root.join("different.exe"), root, root));
+        for args in ["--remote-debugging-port=9229", "--remote-debugging-port=0 --user-data-dir=other", ""] {
+            shortcut.arguments = args.to_string();
+            win::create_shortcut(&shortcut).unwrap();
+            assert!(!prism_bridge_enabled(&exe, root, root));
+        }
+    }
     #[test]
     fn agy_desktop_scope_is_exact() {
         let profile = Some(Path::new(r"D:\test"));

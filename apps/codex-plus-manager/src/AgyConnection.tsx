@@ -59,7 +59,7 @@ export function AgyLaunch({ busy, notify }: { busy: boolean; notify: Notify }) {
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   useEffect(() => {
-    if (working) return;
+    if (working || busy) return;
     let current = true;
     const read = () => invoke<string>("agy_desktop", { expected: null }).then((id) => {
       if (current) { setIdentity(id); setError(""); }
@@ -67,7 +67,7 @@ export function AgyLaunch({ busy, notify }: { busy: boolean; notify: Notify }) {
     void read();
     window.addEventListener("focus", read);
     return () => { current = false; window.removeEventListener("focus", read); };
-  }, [working]);
+  }, [working, busy]);
   const launch = async () => {
     if (identity === null || working || busy) return;
     if (identity && !await appConfirm(t("请先保存工作并等待任务结束。将正常关闭 AGY 桌面窗口，再用当前配置启动。CLI 不受影响。"),
@@ -77,7 +77,10 @@ export function AgyLaunch({ busy, notify }: { busy: boolean; notify: Notify }) {
       setIdentity(await invoke<string>("agy_desktop", { expected: identity }));
     } catch (err) {
       await notify(t("启动或重启 AGY 失败"), String(err), "failed");
-    } finally { setWorking(false); }
+    } finally {
+      setWorking(false);
+      window.dispatchEvent(new Event("agy-desktop-changed"));
+    }
   };
   return <TopbarActions><span className="codex-launch topbar-codex-launch" title={error || t("应用当前配置，CLI 请新开进程")}>
     <Button type="button" size="sm" className="codex-launch-button" disabled={identity === null || working || busy} onClick={() => void launch()}>

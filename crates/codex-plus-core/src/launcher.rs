@@ -516,9 +516,13 @@ pub trait LaunchHooks: Send + Sync {
     ) -> anyhow::Result<()> {
         self.inject(debug_port, helper_port).await
     }
+    fn injection_attempt_limit(&self) -> std::time::Duration {
+        INJECTION_TOTAL_BUDGET
+    }
     async fn ensure_injection(&self, debug_port: u16, helper_port: u16, app_dir: &Path) -> bool {
         let outcome = run_injection_attempts(
             INJECTION_TOTAL_BUDGET,
+            self.injection_attempt_limit(),
             INJECTION_RETRY_INTERVAL,
             INJECTION_LOG_EVERY_ATTEMPTS,
             |attempt, message| {
@@ -672,6 +676,7 @@ struct InjectionOutcome {
 /// 而不必去动进程级的诊断日志路径（那是全局状态，并发测试会互相干扰）。
 async fn run_injection_attempts<F, Fut, L>(
     budget: std::time::Duration,
+    attempt_limit: std::time::Duration,
     retry_interval: std::time::Duration,
     log_every_attempts: u32,
     mut log_failure: L,
@@ -700,7 +705,8 @@ where
             };
         }
         attempts += 1;
-        match tokio::time::timeout(remaining, attempt(attempts)).await {
+        let limit = remaining.min(attempt_limit);
+        match tokio::time::timeout(limit, attempt(attempts)).await {
             Ok(Ok(())) => {
                 return InjectionOutcome {
                     ready: true,
@@ -711,19 +717,11 @@ where
                 };
             }
             Ok(Err(error)) => last_error = Some(error.to_string()),
-            // 单次尝试把剩余预算耗光：算超时，不再往下重试。
             Err(_) => {
                 last_error = Some(format!(
-                    "injection attempt timed out after {} ms of the total budget",
-                    budget.as_millis()
+                    "injection attempt timed out after {} ms",
+                    limit.as_millis()
                 ));
-                return InjectionOutcome {
-                    ready: false,
-                    attempts,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    reason: InjectionStopReason::BudgetExhausted,
-                    last_error,
-                };
             }
         }
         // 首次失败立刻记一条，之后每隔 N 次记一条，避免 100+ 条同内容记录。
@@ -11242,6 +11240,7 @@ mod injection_budget_tests {
         // 每次尝试都卡住：总预算耗尽后必须返回，而不是跑满次数上限（issue #2681）。
         let outcome = run_injection_attempts(
             Duration::from_millis(120),
+            Duration::from_secs(40),
             Duration::from_millis(10),
             10,
             |_attempt, _message| {},
@@ -11272,10 +11271,33 @@ mod injection_budget_tests {
     }
 
     #[tokio::test]
+    async fn injection_retries_a_stalled_page_before_the_total_budget_expires() {
+        let outcome = run_injection_attempts(
+            Duration::from_secs(3),
+            Duration::from_millis(80),
+            Duration::from_millis(5),
+            10,
+            |attempt, message| {
+                assert_eq!(attempt, 1);
+                assert!(message.contains("timed out"));
+            },
+            |attempt| async move {
+                if attempt == 1 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            },
+        ).await;
+        assert!(outcome.ready);
+        assert_eq!(outcome.attempts, 2);
+    }
+
+    #[tokio::test]
     async fn injection_succeeds_on_later_attempt() {
         let mut calls = 0;
         let outcome = run_injection_attempts(
             Duration::from_secs(5),
+            Duration::from_secs(40),
             Duration::from_millis(1),
             10,
             |_attempt, _message| {},
@@ -11304,6 +11326,7 @@ mod injection_budget_tests {
 
         let outcome = run_injection_attempts(
             Duration::from_millis(400),
+            Duration::from_secs(40),
             Duration::from_millis(1),
             10,
             |attempt, message| {

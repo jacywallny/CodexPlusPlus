@@ -38,7 +38,7 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
   let cursor = 0;
   const effects = new Map<number, { deps: unknown[]; cleanup?: () => void }>();
   let poll: (() => unknown) | undefined;
-  const focus = new Set<() => unknown>();
+  const listeners = new Map<string, () => unknown>();
   const busy: Array<string | null> = [];
   const jsx = (type: string, props: any) => ({ type, props });
   const modules: Record<string, unknown> = {
@@ -70,8 +70,8 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
   };
   const exports: Record<string, any> = {};
   const window = {
-    addEventListener: (_key: string, read: () => unknown) => focus.add(read),
-    removeEventListener: (_key: string, read: () => unknown) => focus.delete(read),
+    addEventListener: (key: string, read: () => unknown) => listeners.set(key, read),
+    removeEventListener: (key: string) => listeners.delete(key),
   };
   vm.runInNewContext(compiled, { exports, require: (name: string) => modules[name], window });
   function render() {
@@ -89,7 +89,8 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
   }
   render();
   return {
-    render, busy, tick: () => poll?.(), focus: () => Promise.all([...focus].map((read) => read())),
+    render, busy, tick: () => poll?.(), focus: () => listeners.get("focus")?.(),
+    restart: () => listeners.get("agy-desktop-changed")?.(),
     unmount: () => effects.forEach(({ cleanup }) => cleanup?.()),
   };
 }
@@ -113,9 +114,29 @@ test("任务或窗口阻塞时只读复查，恢复空闲后可切换并停止�
     else await ui.tick();
     assert.equal(ui.render().buttons.get("切换并重启").disabled, false);
     await ui.tick();
-    await ui.focus();
     assert.equal(calls, 2);
+    await ui.focus();
+    assert.equal(calls, 3);
     assert.deepEqual(ui.busy, []);
+    ui.unmount();
+  }
+});
+
+test("普通重启或外部重开后切号使用重新核实的会话", async () => {
+  for (const event of ["restart", "focus"] as const) {
+    const calls: string[] = [];
+    const ui = mount(async (_cmd, args) => {
+      calls.push([args.session, args.target].join("/"));
+      if (args.target) return status("b", "switched");
+      return status("a", calls.length === 1 ? "old" : "restarted");
+    });
+    await flush();
+    ui.render();
+    await ui[event]();
+    ui.render().buttons.get("切换并重启").onClick();
+    await flush();
+    assert.deepEqual(calls, ["/", "/", "restarted/b"]);
+    assert.match(ui.render().text, /已核验 AGY 当前登录账号/);
     ui.unmount();
   }
 });

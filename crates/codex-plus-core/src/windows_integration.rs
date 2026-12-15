@@ -190,6 +190,28 @@ pub fn create_shortcut(spec: &ShortcutSpec) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 只读取快捷方式中保存的本地路径和参数，调用方自行比对预期程序。
+#[cfg(windows)]
+pub(crate) fn shortcut_command(path: &std::path::Path) -> Option<(PathBuf, Vec<String>)> {
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::UI::Shell::SLGP_RAWPATH;
+    let _com = ComApartment::init().ok()?;
+    let mut target = vec![0u16; 32768];
+    let mut arguments = vec![0u16; 32768];
+    // SAFETY: COM 在当前线程初始化，路径以 NUL 结尾，两个缓冲区均覆盖调用期间。
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(wide_null(path).as_ptr()), STGM_READ).ok()?;
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        link.GetArguments(&mut arguments).ok()?;
+    }
+    let target = PathBuf::from(nul_terminated_wide_to_string(&target));
+    let arguments = nul_terminated_wide_to_string(&arguments);
+    let argv = command_line_arguments(&format!("shortcut {arguments}"))?;
+    Some((target, argv.into_iter().skip(1).collect()))
+}
+
 #[cfg(windows)]
 pub fn desktop_dir() -> Option<PathBuf> {
     unsafe {
