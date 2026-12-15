@@ -1304,8 +1304,8 @@ async fn write_native(
     let mut observer = AnthropicSseObserver::default();
     let mut chunks = upstream.bytes_stream();
     let mut failure = None;
-    use futures_util::StreamExt;
-    while let Some(chunk) = chunks.next().await {
+    let idle = crate::launcher::upstream_stream_idle_timeout();
+    while let Some(chunk) = crate::launcher::next_upstream_chunk(&mut chunks, idle).await {
         match chunk {
             Ok(bytes) => {
                 if !bytes.is_empty() {
@@ -1319,7 +1319,7 @@ async fn write_native(
                 }
             }
             Err(error) => {
-                failure = Some(error.without_url().to_string());
+                failure = Some(error);
                 break;
             }
         }

@@ -1,3 +1,4 @@
+import { normalizeRetryTimeoutSettings } from "./retry-timeout-settings";
 import { agentPayload } from "./gateway-scope";
 import { displayWeixinWorkDir } from "./weixin-work-dir-display";
 import { buildCodexUnifiedProviders } from "./codex-unified-providers";
@@ -635,6 +636,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppActivityOverlayRight: boolean;
   /** 协议代理内部自动重试（与 Rust `protocol_proxy_auto_retry` 对应）。 */
   protocolProxyAutoRetry: boolean;
+  upstreamConnectTimeoutSecs: number;
+  upstreamStreamIdleTimeoutSecs: number;
   protocolProxyAutoRetryMaxAttempts: number;
   protocolProxyAutoRetryIntervalSeconds: number;
   /** 命中这些上游 HTTP 状态码时由代理退避重发；空数组表示不重试。与 Rust `protocol_proxy_auto_retry_status_codes` 对应。 */
@@ -774,6 +777,7 @@ export type RelayProfile = {
   localCompactionPromptAtEnd?: boolean;
   trustUpstreamCatalogLite?: boolean;
   strictResponsesReasoning?: boolean;
+  mergeToolSearchHistory?: boolean;
   /** #228：转发前移除托管生图工具（image_generation），默认关闭。 */
   stripImageGenerationTool?: boolean;
   /** #2870：转发前移除 Responses 图片 `detail`，默认关闭。 */
@@ -1754,6 +1758,8 @@ const defaultSettings: BackendSettings = {
   codexAppPetRealMouseLook: false,
   codexAppActivityOverlayRight: false,
   protocolProxyAutoRetry: true,
+  upstreamConnectTimeoutSecs: 5,
+  upstreamStreamIdleTimeoutSecs: 300,
   protocolProxyAutoRetryMaxAttempts: 5,
   protocolProxyAutoRetryIntervalSeconds: 2,
   protocolProxyAutoRetryStatusCodes: [],
@@ -7071,6 +7077,12 @@ function SharedServiceSettings({
 
       <CxSection title={<span title={sharedHint}>{t("请求避震")}</span>}>
         <CxCard>
+          <CxRow title={t("上游建连超时")} detail={t("仅影响经代理和网关转发的模型请求。0 表示不单独限制建连时间，响应头超时仍有效。")}>
+            {number(form.upstreamConnectTimeoutSecs, 0, 300, t("秒"), (next) => onFormChange({ ...form, upstreamConnectTimeoutSecs: next }))}
+          </CxRow>
+          <CxRow title={t("上游流式空闲超时")} detail={t("相邻数据块之间最多等待 30 至 3600 秒。网关另设更短时限时以较短值为准。")}>
+            {number(form.upstreamStreamIdleTimeoutSecs, 30, 3600, t("秒"), (next) => onFormChange({ ...form, upstreamStreamIdleTimeoutSecs: next }))}
+          </CxRow>
           <CxRow
             detail={retry
               ? t("在本地服务内消化上游过载与限流，尽量不把错误交给 Agent。作用于经过网关和旧版本地协议代理的请求。")
@@ -12683,6 +12695,7 @@ function RelayProfileEditor({
     profile.localCompactionPromptAtEnd === true,
     profile.trustUpstreamCatalogLite === true,
     profile.strictResponsesReasoning === true,
+    profile.mergeToolSearchHistory === true,
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
     profile.imageCompress === true,
@@ -12865,6 +12878,10 @@ function RelayProfileEditor({
   // 当前内置匹配条目的「全字段」基线：用来判断面板里的内容是否只是内置的复刻。
   // 与预填走同一管道（同行名、同 slug 文本），并保留窗口/压缩字段——窗口/
   // 压缩偏离内置值同样是用户编辑，保存应落自定义；写 map 仍走白名单过滤。
+  const builtinDocument = useMemo(() => {
+    if (!builtinMatch?.matched || !builtinMatch.entry || activeImportSlug !== builtinMatchSlug) return undefined;
+    return builtinEntryToImportDocument(builtinMatch.entry, modelSlugFromRowName(activeImportSlug));
+  }, [builtinMatch, activeImportSlug, builtinMatchSlug]);
   const builtinMetadata = useMemo(() => {
     if (!builtinMatch?.matched || !builtinMatch.entry) return null;
     const rowName = activeImportSlug || builtinMatchSlug || builtinMatch.entry.slug;
@@ -13867,11 +13884,11 @@ function RelayProfileEditor({
                                 <AppSelect value={metadataImportPreview?.metadata.use_responses_lite === true ? "supported" : metadataImportPreview?.metadata.use_responses_lite === false ? "unsupported" : "inherit"}
                                   options={[{ value: "inherit", label: t("继承模型默认能力") }, { value: "supported", label: t("明确支持 Lite") }, { value: "unsupported", label: t("标准 Responses") }]}
                                   onChange={(value) => {
-                                    const changed = synchronizeModelMetadataLiteSupport(metadataImportDocument, slug, value as "inherit" | "supported" | "unsupported");
+                                    const changed = synchronizeModelMetadataLiteSupport(metadataImportDocument, slug, value as "inherit" | "supported" | "unsupported", builtinDocument);
                                     if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
-                                    setMetadataImportDocument(changed.document); setMetadataImportPreview(changed.preview); setImportPrefillSource("existing"); setMetadataImportError("");
+                                    setMetadataImportDocument(changed.document); setMetadataImportPreview(changed.preview); setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing"); setMetadataImportError("");
                                   }} />
-                                <p className="field-hint">{t("只为已核实支持 Lite 的上游选择支持。")}</p>
+                                <p className="field-hint">{profile.relayMode === "pureApi" && metadataImportPreview?.metadata.use_responses_lite == null ? t("纯 API 供应商的受管目录默认使用标准 Responses。") : t("只为已核实支持 Lite 的上游选择支持。")}</p>
                               </Field>
                               <Field label={t("Multi Agent 协议")}>
                                 <AppSelect value={modelMultiAgentMode(metadataImportPreview?.metadata)}
@@ -14306,6 +14323,10 @@ function RelayProfileEditor({
                   <label className="switch-row compact relay-switch-row">
                     <input type="checkbox" checked={profile.trustUpstreamCatalogLite === true} onChange={(event) => updateDraft({ trustUpstreamCatalogLite: event.currentTarget.checked })} />
                     <span><strong>{t("保留外部目录的 Lite 声明")}</strong><small>{t("仅在已确认上游支持时启用；保留每个模型的显式声明，不会为全部模型开启 Lite。")}</small></span><ToggleVisual />
+                  </label>
+                  <label className="switch-row compact relay-switch-row">
+                    <input type="checkbox" checked={profile.mergeToolSearchHistory === true} onChange={(event) => updateDraft({ mergeToolSearchHistory: event.currentTarget.checked })} />
+                    <span><strong>{t("合并历史 MCP 工具")}</strong><small>{t("仅当中转明确拒绝重复命名空间时开启。合并工具可能使严格校验历史的上游拒绝续接。")}</small></span><ToggleVisual />
                   </label>
                   <label className="switch-row compact relay-switch-row">
                     <input type="checkbox" checked={profile.strictResponsesReasoning === true} onChange={(event) => updateDraft({ strictResponsesReasoning: event.currentTarget.checked })} />
@@ -18622,7 +18643,7 @@ function normalizeSettings(settings: BackendSettings): BackendSettings {
     protocolProxyAutoRetry: settings.protocolProxyAutoRetry !== false,
     // 默认关闭（opt-in），只有显式开启才生效。
     protocolProxyMapUnlistedModels: settings.protocolProxyMapUnlistedModels === true,
-    protocolProxyAutoRetryMaxAttempts: clampNumber(settings.protocolProxyAutoRetryMaxAttempts ?? 5, 0, 20),
+    ...normalizeRetryTimeoutSettings(settings),
     protocolProxyAutoRetryMode:
       settings.protocolProxyAutoRetryMode === "buffered"
         ? "buffered"
@@ -18630,7 +18651,6 @@ function normalizeSettings(settings: BackendSettings): BackendSettings {
           ? "streaming-legacy"
           : "streaming",
     protocolProxyAutoRetryCommitDelayMs: clampNumber(settings.protocolProxyAutoRetryCommitDelayMs ?? 1000, 0, 10000),
-    protocolProxyAutoRetryIntervalSeconds: clampNumber(settings.protocolProxyAutoRetryIntervalSeconds ?? 2, 0, 30),
     protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(settings.protocolProxyAutoRetryStatusCodes),
     helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
     codexAppDreamSkinPaused: settings.codexAppDreamSkinPaused === true,

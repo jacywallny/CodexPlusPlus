@@ -2524,11 +2524,18 @@ fn import_from_direct(source: &str, id: &str, skip: Option<&[String]>) -> anyhow
 
 /// 新建或编辑网关路由组。
 #[tauri::command]
-pub fn save_gateway_group(agent: Option<String>, group: GroupInput) -> CommandResult<Option<GatewayPayload>> {
+pub fn save_gateway_group(agent: Option<String>, group: GroupInput,
+    displayed_members: Option<Vec<codex_plus_core::gateway::store::GroupMember>>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let store = GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse));
+    let result = match (agent.as_ref(), displayed_members.as_deref()) {
+        (Some(_), Some(previous)) if !group.id.is_empty() => apply::save_visible_group(&store, &group, previous),
+        _ => apply::save_group(&store, &group),
+    };
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(apply::save_group(&GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)), &group)),
+        refresh_group_agents(result),
     )
 }
 

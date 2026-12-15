@@ -138,6 +138,7 @@ const RELAY_CLIENT_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration:
 /// 决定 client 行为的全部输入。任何一项变了就是另一个 client，旧的自然不再被取到。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RelayClientKey {
+    connect_timeout: Option<std::time::Duration>,
     user_agent: String,
     proxy: ProxyChoice,
     follow_redirects: bool,
@@ -152,7 +153,7 @@ struct RelayClientKey {
 }
 
 impl RelayClientKey {
-    fn current(user_agent: &str, proxy: ProxyChoice, follow_redirects: bool) -> Self {
+    fn current(user_agent: &str, proxy: ProxyChoice, follow_redirects: bool, connect_timeout: Option<std::time::Duration>) -> Self {
         let proxy_env = ["NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy"]
             .map(|name| std::env::var(name).ok());
         let ca_certificate = std::env::var_os("CODEX_CA_CERTIFICATE")
@@ -169,6 +170,7 @@ impl RelayClientKey {
             user_agent: user_agent.to_string(),
             proxy,
             follow_redirects,
+            connect_timeout,
             proxy_env,
             ca_certificate,
             runtime: tokio::runtime::Handle::try_current()
@@ -194,11 +196,12 @@ fn relay_client_cache() -> &'static std::sync::Mutex<RelayClientCache> {
 /// 连接池随之丢弃，每次都要重新 DNS + TCP + TLS 握手（经代理还要多一次 CONNECT），
 /// 还要重新加载系统根证书；复用后连续请求同一上游只握手一次（#2761）。
 fn cached_relay_client(
+    connect_timeout: Option<std::time::Duration>,
     user_agent: &str,
     proxy: ProxyChoice,
     follow_redirects: bool,
 ) -> anyhow::Result<reqwest::Client> {
-    let key = RelayClientKey::current(user_agent, proxy, follow_redirects);
+    let key = RelayClientKey::current(user_agent, proxy, follow_redirects, connect_timeout);
     let lock = || {
         relay_client_cache()
             .lock()
@@ -223,7 +226,7 @@ fn cached_relay_client(
             // 网关的重试由请求阶段和预算统一控制。
             disable_retries: !follow_redirects,
             // 关闭响应头超时仍须限制 TCP / TLS 建连时间。
-            connect_timeout: Some(crate::protocol_proxy::UPSTREAM_CONNECT_TIMEOUT),
+            connect_timeout: key.connect_timeout,
             pool_idle_timeout: Some(RELAY_CLIENT_POOL_IDLE_TIMEOUT),
             ..ClientOptions::default()
         },
@@ -344,10 +347,24 @@ pub(crate) fn relay_client_for_request(
     follow_redirects: bool,
 ) -> anyhow::Result<reqwest::Client> {
     cached_relay_client(
+        Some(crate::protocol_proxy::UPSTREAM_CONNECT_TIMEOUT),
         user_agent,
         resolve_relay_proxy_choice(relay, target_url),
         follow_redirects,
     )
+}
+
+pub(crate) fn protocol_proxy_client_for_relay(
+    user_agent: &str, relay: &crate::settings::RelayProfile,
+) -> anyhow::Result<reqwest::Client> {
+    model_client_for_request(user_agent, relay, &relay.base_url, true)
+}
+
+pub(crate) fn model_client_for_request(
+    user_agent: &str, relay: &crate::settings::RelayProfile, target_url: &str, follow_redirects: bool,
+) -> anyhow::Result<reqwest::Client> {
+    cached_relay_client(crate::settings::configured_upstream_connect_timeout(), user_agent,
+        resolve_relay_proxy_choice(relay, target_url), follow_redirects)
 }
 
 fn resolve_relay_proxy_choice(

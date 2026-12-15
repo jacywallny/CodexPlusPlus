@@ -712,6 +712,24 @@ fn codex_model_metadata(
             continue;
         };
         let mut fields = catalog_ui_fields(&entry);
+        let auto_members = if providers > 1 && upstream == model {
+            route::codex_model_members(gateway, binding, &model)
+        } else {
+            Vec::new()
+        };
+        // Astra 的 audio() 由 Code Mode 提供。混合路由不能强制第三方中转只接收 exec。
+        if upstream.eq_ignore_ascii_case("gpt-6.3-astra")
+            && crate::official_login::member_uses_official_login_transport(relay)
+            && auto_members.iter().all(|(member, slug)| {
+                slug.eq_ignore_ascii_case(&upstream)
+                    && crate::official_login::member_uses_official_login_transport(member)
+            })
+        {
+            fields.insert(
+                "tool_mode".into(),
+                entry.get("tool_mode").cloned().unwrap_or_else(|| json!("code_mode_only")),
+            );
+        }
         // 没有元数据的模型，成员目录的显示名就是原始 ID：换成规范写法（gpt-6.1-sol → GPT-6.1-Sol）。
         let display = fields
             .get("display_name")
@@ -736,7 +754,6 @@ fn codex_model_metadata(
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
                 // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集。
                 let mut fast_entry = None;
-                let auto_members = route::codex_model_members(gateway, binding, &model);
                 let member_fields: Vec<Map<String, Value>> =
                     auto_members
                         .iter()
@@ -4744,6 +4761,41 @@ pub fn save_group(
     store.update_routes(|gateway| save_group_in(gateway, input))
 }
 
+/// 编辑分池视图时仅替换此前可见的成员，保留隐藏成员槽位、权重和禁用状态。
+pub fn save_visible_group(store: &GatewayStore, input: &GroupInput, displayed: &[GroupMember])
+    -> anyhow::Result<(GatewaySettings, String)> {
+    store.update_routes(|gateway| {
+        let group = gateway.group(&input.id)
+            .ok_or_else(|| anyhow::anyhow!("模型组已变更，请刷新后重试"))?;
+        let mut next = input.clone();
+        next.members = merge_visible_members(&group.members, displayed, &input.members)?;
+        save_group_in(gateway, &next)
+    })
+}
+
+fn merge_visible_members(original: &[GroupMember], displayed: &[GroupMember], edited: &[GroupMember])
+    -> anyhow::Result<Vec<GroupMember>> {
+    let visible = |m: &GroupMember| displayed.iter().any(|v| v.model == m.model);
+    let previous: Vec<_> = original.iter().filter(|m| visible(m)).cloned().collect();
+    if displayed.is_empty() || previous.as_slice() != displayed {
+        bail!("模型组成员已变更，请刷新后重试");
+    }
+    if original.iter().any(|m| !visible(m) && edited.iter().any(|e| e.model.trim() == m.model)) {
+        bail!("与当前不可见的模型组成员重名，请刷新后重试");
+    }
+    let mut replacements = edited.iter().cloned();
+    let mut merged = Vec::new();
+    for member in original {
+        if visible(member) {
+            if let Some(next) = replacements.next() { merged.push(next); }
+        } else {
+            merged.push(member.clone());
+        }
+    }
+    merged.extend(replacements);
+    Ok(merged)
+}
+
 /// 只修改当前成员顺序。成员增删时让界面刷新后再拖动。
 pub fn reorder_group_members(
     store: &GatewayStore,
@@ -5086,6 +5138,19 @@ mod tests {
     }
 
     #[test]
+    fn editing_visible_members_preserves_excluded_slots_and_rejects_stale_weights() {
+        let member = |model: &str, weight| GroupMember { model: model.into(), weight, disabled: weight == 9 };
+        let full = vec![member("a/m", 1),member("b/m",9),member("c/m",2)];
+        let visible = vec![full[0].clone(),full[2].clone()];
+        assert_eq!(merge_visible_members(&full,&visible,&visible).unwrap(), full);
+        let edited = vec![member("c/m",7),member("a/m",3)];
+        let merged = merge_visible_members(&full,&visible,&edited).unwrap();
+        assert_eq!(merged, vec![edited[0].clone(),full[1].clone(),edited[1].clone()]);
+        assert!(merge_visible_members(&merged,&visible,&edited).is_err());
+        assert!(merge_visible_members(&full,&visible,&full).is_err());
+    }
+
+    #[test]
     fn group_switches_preserve_latest_settings() {
         let temp = tempfile::tempdir().unwrap();
         let store = GatewayStore::at(temp.path().join("gateway.json"));
@@ -5237,6 +5302,8 @@ mod tests {
 
         let metadata = catalog(&gateway);
         assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"][0]["id"], "priority");
+        assert_eq!(metadata["gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(metadata["gpt-6.3-astra"]["tool_mode"], "code_mode_only");
         assert_eq!(
             metadata["gpt-6.3-astra"]["additional_speed_tiers"],
             json!(["fast"])
@@ -5252,6 +5319,23 @@ mod tests {
         relay.relay_mode = RelayMode::PureApi;
         relay.model_metadata.clear();
         assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["service_tiers"], json!([]));
+        assert!(catalog(&gateway)["gpt-6.3-astra"].get("tool_mode").is_none());
+
+        gateway.providers[0].relay.relay_mode = RelayMode::Official;
+        let mut second = gateway.providers[0].clone();
+        second.relay.id = "second".into();
+        gateway.providers.push(second);
+        assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["tool_mode"], "code_mode_only");
+
+        gateway.providers[1].relay.relay_mode = RelayMode::PureApi;
+        gateway.providers[1].relay.model_metadata =
+            r#"{"gpt-6.3-astra":{"input_modalities":["text","image"]}}"#.into();
+        let mixed = catalog(&gateway);
+        assert_eq!(mixed["official/gpt-6.3-astra"]["tool_mode"], "code_mode_only");
+        assert_eq!(mixed["official/gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(mixed["second/gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(mixed["gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert!(mixed["gpt-6.3-astra"].get("tool_mode").is_none());
     }
 
     #[test]

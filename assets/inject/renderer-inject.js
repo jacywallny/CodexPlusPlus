@@ -25532,6 +25532,11 @@ ${key} = ${value}`]);
 
   const codexColdResumeContexts = new WeakMap();
 
+  function codexThreadContextConfig(config, context) {
+    // 只在受管线程首次加载时设定。已有显式值（包括远端策略）优先。
+    return { thread_unload_delay_secs: 0, ...config, ...context.config };
+  }
+
   async function prepareCodexThreadContextStart(method, params, hostId, originalSendRequest) {
     if (hostId !== "local" || !window.__codexSessionDeleteBridge) return params;
     if (method === "send-cli-request-for-host" && params?.method) {
@@ -25546,7 +25551,7 @@ ${key} = ${value}`]);
       if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       if (!codexPerModelContextEnabled()) return params;
       const context = await codexThreadRuntimeContext(params);
-      return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+      return context ? { ...params, config: codexThreadContextConfig(params.config, context) } : params;
     }
     // 点开旧会话就可能加载原生线程。把配置放进这次冷恢复，首轮发送无需再等待卸载。
     // 新版桌面的分页打开会带 excludeTurns，仍会把线程加载进原生进程。
@@ -25570,7 +25575,7 @@ ${key} = ${value}`]);
       if (!context || (context.override !== null
           && !await codexNativeContextModelAvailable(originalSendRequest, context.model, options))) return params;
       const next = { ...params, model: params.model || context.model,
-        config: { ...params.config, ...context.config } };
+        config: codexThreadContextConfig(params.config, context) };
       codexColdResumeContexts.set(next, { threadId, model: context.model, signature: context.signature });
       return next;
     } catch {
@@ -25677,7 +25682,7 @@ ${key} = ${value}`]);
       }
       let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
       if (current.modelProvider !== undefined) resumeParams.modelProvider = current.modelProvider;
-      resumeParams.config = { ...resumeParams.config, ...context.config };
+      resumeParams.config = codexThreadContextConfig(resumeParams.config, context);
       resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
       resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
       contexts.delete(threadId);
@@ -25821,9 +25826,25 @@ ${key} = ${value}`]);
     try {
       wanted = codexPlusExtensionInterceptors.has("codex/exchange");
     } catch {}
-    if (!wanted) return send();
-    const exchange = await codexPlusRunWaterfall("codex/exchange", { method, params, hostId: client.hostId, send });
-    return typeof exchange?.send === "function" ? exchange.send() : send();
+    try {
+      if (!wanted) return await send();
+      const exchange = await codexPlusRunWaterfall("codex/exchange", { method, params, hostId: client.hostId, send });
+      return await (typeof exchange?.send === "function" ? exchange.send() : send());
+    } catch (error) {
+      const id = params?.threadId;
+      // 重连后旧轮次可能已经被终止。保留原始错误和草稿，不把追加消息改成新任务。
+      if (method === "turn/steer" && client?.hostId === "local" && typeof id === "string" && id &&
+          String(error?.message || error).trim().toLowerCase() === ("thread not found: " + id).toLowerCase()) {
+        window.__codexPlusThreadContexts?.delete(id);
+        window.__codexPlusObservedContextWindows?.delete(id);
+        client.__codexPlusThreadModels?.delete(id);
+        try {
+          sendCodexPlusDiagnostic("steer_thread_missing", { reason: "thread_not_loaded" });
+          showToast("本次追加没有提交。请重新打开该会话，核对最后一条消息后再发送。", { type: "warn" });
+        } catch {}
+      }
+      throw error;
+    }
   }
 
   // issue #2177：Codex 26.908 把 AppServerRequestClient 类藏进模块闭包且不再导出，

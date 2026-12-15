@@ -93,7 +93,8 @@ pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> boo
         return false;
     }
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
-    text.contains("encrypted_agent_recovery_owner_conflict")
+    text.contains("codex_cli_continuation_conflict")
+        || text.contains("encrypted_agent_recovery_owner_conflict")
         || text.contains("encrypted agent items have conflicting compatible owners")
 }
 
@@ -1677,4 +1678,12 @@ mod tests {
                 .all(|view| view.relay_id != "kp-limit-health")
         );
     }
+}
+
+#[test]
+fn continuation_conflict_is_not_a_failover_or_retry_signal() {
+    let body = br#"{"error":{"code":"codex_cli_continuation_conflict"}}"#;
+    assert!(is_encrypted_agent_owner_conflict(409, body));
+    assert!(!classify_failure(409, &reqwest::header::HeaderMap::new(), body).should_failover());
+    assert!(!is_encrypted_agent_owner_conflict(409, b"other"));
 }

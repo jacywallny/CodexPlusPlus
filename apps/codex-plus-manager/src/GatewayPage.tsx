@@ -313,6 +313,7 @@ function AgentRoutes({ agent, payload, busy, run }: { agent: string; payload: Ga
   const saveMine = (group: GatewayGroupEntry, patch: Partial<GatewayGroupEntry>) => {
     const next = { ...group, ...patch };
     void run(`group:${group.id}`, "save_gateway_group", {
+      displayedMembers: group.members,
       group: { id: next.id, name: next.name, mode: next.mode, sticky: next.sticky ?? "cache", members: next.members, hideMembers: next.hideMembers ?? false, pick: next.pick ?? "", imageInputModel: next.imageInputModel ?? "" },
     }, t("保存组"), true);
   };
@@ -436,7 +437,7 @@ function AgentRoutes({ agent, payload, busy, run }: { agent: string; payload: Ga
             // 编辑器不管「隐藏成员」和手动选中的成员：沿用卡片上已有的。
             const previous = editing === "new" ? null : editing;
             const group = { ...input, hideMembers: previous?.hideMembers ?? false, pick: previous?.pick ?? "" };
-            if (await run("group:save", "save_gateway_group", { group }, t("保存组"))) setEditing(null);
+            if (await run("group:save", "save_gateway_group", { group, displayedMembers: previous?.members }, t("保存组"))) setEditing(null);
           }}
           payload={payload}
         />

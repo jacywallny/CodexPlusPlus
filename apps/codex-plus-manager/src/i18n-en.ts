@@ -5,6 +5,13 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "上游建连超时": "Upstream connect timeout",
+  "仅影响经代理和网关转发的模型请求。0 表示不单独限制建连时间，响应头超时仍有效。": "Applies to proxied model requests. Zero disables the separate connect timeout. The response header timeout still applies.",
+  "上游流式空闲超时": "Upstream stream idle timeout",
+  "相邻数据块之间最多等待 30 至 3600 秒。网关另设更短时限时以较短值为准。": "Wait 30 to 3600 seconds between chunks. A shorter gateway deadline takes precedence.",
+  "合并历史 MCP 工具": "Merge previous MCP tools",
+  "仅当中转明确拒绝重复命名空间时开启。合并工具可能使严格校验历史的上游拒绝续接。": "Enable only for relays that reject duplicate namespaces. Strict upstreams may reject the modified history.",
+  "纯 API 供应商的受管目录默认使用标准 Responses。": "Managed catalogs for API-only providers use standard Responses by default.",
   "仅切换已单独授权的 Google 账号。供应商池中的网关订阅不参与切换。": "Switch between separately authorized Google accounts. Gateway subscriptions in the provider pool are managed separately.",
   "AGY 未报告有效的登录状态。请核对登录并重新检测。": "AGY did not confirm a valid sign-in. Check your session and try again.",
   "AGY 未返回有效的账号邮箱，已暂停切换。": "AGY did not return a valid account email. Switching is paused.",

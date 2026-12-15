@@ -571,6 +571,17 @@ struct ProxyAutoRetry {
     gateway: Option<GatewayRetryScope>,
 }
 
+fn jittered_retry_delay(base: Duration, retry_index: u32) -> Duration {
+    use std::hash::{BuildHasher, Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    retry_index.hash(&mut hasher);
+    let spread = base / 2;
+    let jitter_nanos = spread.as_nanos().max(1);
+    let jitter = Duration::from_nanos((hasher.finish() as u128 % jitter_nanos) as u64);
+    (base / 2).saturating_add(jitter)
+}
+
 impl ProxyAutoRetry {
     fn from_settings(settings: &crate::settings::BackendSettings) -> Option<Self> {
         if !settings.protocol_proxy_auto_retry {
@@ -595,6 +606,10 @@ impl ProxyAutoRetry {
         self.status_codes.contains(&status_code)
     }
 
+    fn has_budget(&self) -> bool {
+        self.remaining > 0 && self.waited.saturating_add(PROXY_AUTO_RETRY_MIN_DELAY) <= PROXY_AUTO_RETRY_TOTAL_BUDGET
+    }
+
     fn blocked(&self) -> bool {
         self.gateway.as_ref().is_some_and(|scope| {
             crate::gateway::key_pool::blocks_local_retry(&scope.key, &scope.upstream_model, Instant::now())
@@ -607,7 +622,7 @@ impl ProxyAutoRetry {
         if self.remaining == 0 || self.blocked() {
             return None;
         }
-        let delay = self.next_delay.max(retry_after.unwrap_or_default());
+        let delay = jittered_retry_delay(self.next_delay, self.remaining).max(retry_after.unwrap_or_default());
         if delay > PROXY_AUTO_RETRY_MAX_DELAY {
             return None;
         }
@@ -947,6 +962,7 @@ impl StreamStartCommitPolicy {
     fn without_retry_budget(self) -> Self {
         Self {
             mode: StreamCommitMode::Immediate,
+            first_visible_grace: Duration::ZERO,
             ..self
         }
     }
@@ -957,6 +973,17 @@ impl StreamStartCommitPolicy {
             mode: StreamCommitMode::PreOutputOnly,
             first_visible_grace: Duration::ZERO,
         }
+    }
+}
+
+fn attempt_commit_policy(
+    configured: StreamStartCommitPolicy,
+    auto_retry: Option<&ProxyAutoRetry>,
+) -> StreamStartCommitPolicy {
+    match auto_retry {
+        Some(retry) if retry.has_budget() => configured,
+        Some(_) => configured.without_retry_budget(),
+        None => StreamStartCommitPolicy::pre_output_only(),
     }
 }
 
@@ -2645,7 +2672,7 @@ pub fn upstream_stream_header_timeout() -> Option<Duration> {
 
 /// 流式模型请求等上游响应头的上限（#3130 / #3637）：
 /// - 未配置（`None`）：默认 120s（[`UPSTREAM_STREAM_HEADER_TIMEOUT`]）；
-/// - 显式设为 `0`：返回 `None`（不限制响应头等待时长，仍保留 5s 底层建连兜底）；
+/// - 显式设为 `0`：返回 `None`（不限制响应头等待时长）；建连阶段由 `upstreamConnectTimeoutSecs` 单独控制，默认 5s、设为 0 可关闭；
 /// - 正数：按 `120..=86400` 秒夹取。
 pub fn stream_header_timeout() -> Option<Duration> {
     model_response_header_timeout(true)
@@ -2657,9 +2684,11 @@ pub fn model_response_header_timeout(is_stream: bool) -> Option<Duration> {
 }
 
 pub fn upstream_http_client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .user_agent("CodexPlusPlus/ProtocolProxy")
+    let mut builder = reqwest::Client::builder().user_agent("CodexPlusPlus/ProtocolProxy");
+    if let Some(timeout) = crate::settings::configured_upstream_connect_timeout() {
+        builder = builder.connect_timeout(timeout);
+    }
+    builder
         .build()
         .context("failed to build upstream HTTP client")
 }
@@ -5664,7 +5693,7 @@ async fn open_responses_proxy_request_once(
             // 其他网关候选优先；429 交给单模型冷却，额度耗尽和认证失败交回原响应。
             if !owner_conflict && auto_retry.as_ref().is_some_and(|retry| {
                 retry.retries_status(status_code)
-                    && retry.remaining > 0
+                    && retry.has_budget()
                     && !retry.blocked()
                     && !(gateway_forced && status_code == 429)
                     && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
@@ -5864,11 +5893,9 @@ async fn open_responses_proxy_request_once(
             // 重试预算已用尽时再缓冲没有收益，直接退回旧提交时机，
             // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容预读时，
             // 只按住生命周期事件。
-            let attempt_commit_policy = match auto_retry.as_ref().filter(|_| !pre_output_failover) {
-                Some(retry) if retry.remaining > 0 => commit_policy,
-                Some(_) => commit_policy.without_retry_budget(),
-                None => StreamStartCommitPolicy::pre_output_only(),
-            };
+            let attempt_commit_policy = attempt_commit_policy(
+                commit_policy, auto_retry.as_ref().filter(|_| !pre_output_failover),
+            );
             match peek_responses_stream_start(
                 &mut upstream,
                 attempt_commit_policy,
@@ -6425,7 +6452,7 @@ pub async fn open_models_proxy_request(
             "wireApi": UpstreamWireApi::Responses
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let request = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?
@@ -6488,7 +6515,7 @@ pub async fn open_audio_transcriptions_proxy_request(
             "bodyBytes": body.len()
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let request = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?
@@ -6664,7 +6691,7 @@ async fn open_image_request_with_relay(
             "endpointKind": endpoint_kind.name()
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let request = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?
@@ -6749,7 +6776,7 @@ async fn open_official_image_proxy_request(
             "officialLogin": true
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(
+    let request = crate::http_client::protocol_proxy_client_for_relay(
         &effective_user_agent(&relay.user_agent, original_user_agent),
         &relay
     )?
@@ -6834,7 +6861,7 @@ pub async fn open_chat_completions_proxy_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let client = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let client = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?;
@@ -7208,7 +7235,8 @@ async fn upstream_request_parts(
                 }),
             );
         }
-        dedupe_responses_tool_search_outputs(&mut body);
+        // 严格校验续接历史的上游要求先前发送过的工具输出原样保留（#3745）。
+        apply_tool_search_history_policy(&mut body, relay.merge_tool_search_history);
         if !crate::responses_websocket::active() {
             normalize_responses_item_ids(&mut body);
         }
@@ -7570,7 +7598,7 @@ fn build_responses_upstream_request_with_zstd(
     let follow_redirects = relay.protocol != crate::settings::RelayProtocol::GeminiNative
         && crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|_| ()).is_err();
     let (mut builder, compressed) = upstream_request_builder_with_zstd(
-        crate::http_client::relay_client_for_request(&user_agent, relay, endpoint, follow_redirects)?,
+        crate::http_client::model_client_for_request(&user_agent, relay, endpoint, follow_redirects)?,
         endpoint,
         relay,
         is_stream,
@@ -9409,7 +9437,11 @@ fn downgrade_callless_function_outputs(body: &mut Value) -> Vec<String> {
     names
 }
 
-/// Responses 上游要求同一请求里的 namespace 名称唯一。
+fn apply_tool_search_history_policy(body: &mut Value, merge: bool) {
+    if merge { dedupe_responses_tool_search_outputs(body); }
+}
+
+/// 部分 Responses 上游要求同一请求里的 namespace 名称唯一。
 /// Codex 客户端在多轮 tool_search 后可能把多个历史 `tool_search_output` 都回放到
 /// 下一请求（#2156 / #2166）。同名工具/namespace 只在**第一次声明它的 output** 里
 /// 保留一份，并合并后续检索新增的子工具；后面的 output 去掉重复项但**本身保留**，
@@ -12981,7 +13013,10 @@ mod response_compatibility_tests {
             ]
         });
 
-        dedupe_responses_tool_search_outputs(&mut body);
+        let original = body.clone();
+        apply_tool_search_history_policy(&mut body, false);
+        assert_eq!(body, original);
+        apply_tool_search_history_policy(&mut body, true);
 
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 3, "每个 tool_search_output 都要保留，否则对应调用失去配对");
@@ -14252,9 +14287,10 @@ mod proxy_auto_retry_tests {
         settings.protocol_proxy_auto_retry_interval_seconds = 1;
         settings.protocol_proxy_auto_retry_max_attempts = 3;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(1)));
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(2)));
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(4)));
+        for upper in [1u64,2,4] {
+            let delay = state.schedule(None).unwrap();
+            assert!(delay >= Duration::from_millis(upper * 500) && delay <= Duration::from_secs(upper));
+        }
         assert_eq!(state.schedule(None), None);
     }
 
@@ -14266,7 +14302,7 @@ mod proxy_auto_retry_tests {
         assert_eq!(state.schedule(Some(Duration::from_secs(120))), None);
         assert_eq!(state.schedule(Some(Duration::from_secs(12))), Some(Duration::from_secs(12)));
         // Retry-After 不参与指数序列：下一次仍按设置的基数退避。
-        assert_eq!(state.schedule(Some(Duration::from_secs(1))), Some(Duration::from_secs(4)));
+        assert!((Duration::from_secs(2)..=Duration::from_secs(4)).contains(&state.schedule(Some(Duration::from_secs(1))).unwrap()));
     }
 
     #[test]
@@ -14275,9 +14311,13 @@ mod proxy_auto_retry_tests {
         settings.protocol_proxy_auto_retry_interval_seconds = 30;
         settings.protocol_proxy_auto_retry_max_attempts = 20;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        for _ in 0..4 {
-            assert_eq!(state.schedule(None), Some(PROXY_AUTO_RETRY_MAX_DELAY));
+        while let Some(delay) = state.schedule(None) {
+            assert!(delay <= PROXY_AUTO_RETRY_MAX_DELAY);
+            assert!(state.waited <= PROXY_AUTO_RETRY_TOTAL_BUDGET);
         }
+        assert!(state.waited >= Duration::from_secs(90));
+        state.waited = PROXY_AUTO_RETRY_TOTAL_BUDGET;
+        assert!(!state.has_budget());
         assert_eq!(state.schedule(None), None);
     }
 

@@ -164,6 +164,20 @@ fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
 }
 
 #[test]
+fn metadata_only_capture_survives_query_eviction_without_granting_raw_access() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, _) = fixture();
+    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+    sync_provider_capture(&home, &settings).unwrap();
+    clear_query_cache(&home);
+    assert!(collectors().lock().unwrap().contains_key(&home));
+    assert!(require_history_grant(&settings, true).is_err());
+    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
+    sync_provider_capture(&home, &settings).unwrap();
+    assert!(!collectors().lock().unwrap().contains_key(&home));
+}
+
+#[test]
 fn enabled_recording_captures_without_a_history_query_and_stops_when_disabled() {
     use fs2::FileExt;
     use std::io::Write;

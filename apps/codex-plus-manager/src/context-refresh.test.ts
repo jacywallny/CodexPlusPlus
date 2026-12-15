@@ -329,10 +329,27 @@ describe("runtime context refresh", () => {
     const params = await env.api.prepare("thread/start", { model: "selected", config: { unrelated: true } }, "local");
     assert.equal(params.config.unrelated, true);
     assert.equal(params.config.model_context_window, 131072);
+    assert.equal(params.config.thread_unload_delay_secs, 0);
+    assert.equal(env.api.session.read().config.thread_unload_delay_secs, undefined);
     env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
     env.state.turns = 0;
     assert.equal(await env.refresh(), null);
     assert.equal(env.calls.length, 0);
+  });
+
+  it("preserves explicit unload delays and leaves unmanaged starts untouched", async () => {
+    const env = runtime();
+    const params = { model: "selected", config: { thread_unload_delay_secs: 12 } };
+    const prepared = await env.api.prepare("thread/start", params, "local");
+    assert.equal(prepared.config.thread_unload_delay_secs, 12);
+    assert.equal(prepared.config.model_context_window, 131072);
+    const raw = { model: "selected" };
+    assert.equal(await env.api.prepare("thread/start", raw, "remote"), raw);
+    const unknown = { model: "unmanaged" };
+    assert.equal(await env.api.prepare("thread/start", unknown, "local"), unknown);
+    env.state.runtime = null;
+    env.state.relayMode = "official";
+    assert.equal(await env.api.prepare("thread/start", raw, "local"), raw);
   });
 
   it("applies same-model increases, decreases and compact-only changes once", async () => {
@@ -345,6 +362,8 @@ describe("runtime context refresh", () => {
         ["thread/read", "thread/turns/list", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume"]);
       assert.equal(env.calls.at(-1)!.params.config.model_context_window, window);
       assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, compact);
+      assert.equal(env.calls.at(-1)!.params.config.thread_unload_delay_secs, 0);
+      assert.equal(env.calls[2].params.config, undefined, "the warm snapshot must stay read-only");
       env.calls.length = 0;
       assert.equal(await env.refresh(), null);
       assert.equal(env.calls.length, 0);
@@ -501,6 +520,7 @@ describe("runtime context refresh", () => {
     env.state.unloadPolls = Infinity;
     const forkParams = await env.api.prepare("thread/fork", { threadId: "parent-thread", model: "selected" }, "local");
     assert.equal(forkParams.config?.model_context_window, 131072);
+    assert.equal(forkParams.config.thread_unload_delay_secs, 0);
     env.api.note("thread/fork", forkParams, { thread: { id: "side-thread" } }, "local");
     assert.equal(env.context.window.__codexPlusThreadContexts?.get("side-thread"), '["native",131072,117964]');
     assert.equal(env.context.window.__codexPlusThreadContexts?.has("parent-thread"), false);
@@ -531,4 +551,22 @@ describe("runtime context refresh", () => {
     env.api.note("thread/fork", forkParams, { thread: { id: "side-pred" } }, "local");
     assert.equal(env.context.window.__codexPlusThreadContexts.get("side-pred"), '["native",131072,117964]');
   });
+});
+
+it("steering a missing local turn never replays the message or touches other threads", async () => {
+  const source = catalog.match(/^  async function sendAppServerRequestThroughExchange\([^]*?^  }/m)![0];
+  const installed = new Map([["old",1],["active",2]]);
+  const notice: string[] = [];
+  const request = new Function("window","sendCodexPlusDiagnostic","showToast",
+    source + "\nreturn sendAppServerRequestThroughExchange;")(
+    { __codexPlusThreadContexts:installed }, () => {}, (text:string) => notice.push(text));
+  let sends = 0;
+  for (const [hostId, method, threadId] of [["remote","turn/steer","old"],["local","turn/start","old"],
+    ["local","turn/steer","active"],["local","turn/steer","old"]]) {
+    const error = Error("thread not found: old");
+    await assert.rejects(request({hostId},method,{threadId},async () => {sends++; throw error;}), (e:unknown) => e === error);
+  }
+  assert.equal(sends,4);
+  assert.equal(notice.length,1);
+  assert.deepEqual([...installed.keys()],["active"]);
 });

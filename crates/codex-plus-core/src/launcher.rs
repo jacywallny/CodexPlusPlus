@@ -3506,7 +3506,8 @@ async fn forward_protocol_proxy_request(
             let mut anthropic_bridge = is_anthropic_upstream
                 .then(crate::anthropic_bridge::AnthropicSseToChatSse::default);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
-            while let Some(chunk) = bytes_stream.next().await {
+            let idle = upstream_stream_idle_timeout();
+            while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle).await {
                 match chunk {
                     Ok(bytes) => {
                         let payload = match anthropic_bridge.as_mut() {
@@ -3517,8 +3518,8 @@ async fn forward_protocol_proxy_request(
                             converter.push_upstream_bytes(&payload);
                         }
                     }
-                    Err(error) => {
-                        converter.fail(format!("Stream error: {error}"), None);
+                    Err(reason) => {
+                        converter.fail(reason, Some("stream_error".to_string()));
                         break;
                     }
                 }
@@ -3559,7 +3560,8 @@ async fn forward_protocol_proxy_request(
             // exec 兼容链路同样过拓展的网关响应流中间件。
             let mut extension_filter =
                 crate::extension_gateway::ResponseFilter::start(path, request_json.as_ref()).await;
-            while let Some(chunk) = bytes_stream.next().await {
+            let idle = upstream_stream_idle_timeout();
+            while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle).await {
                 let converted = match chunk {
                     Ok(bytes) => match converter.push_bytes(&bytes) {
                         Ok(converted) => converted,
@@ -5562,8 +5564,22 @@ async fn handle_chat_completions_proxy_connection(
     if upstream.is_stream && is_success {
         write_http_stream_headers(stream, &status, &content_type).await?;
         let mut bytes_stream = upstream.take_response()?.bytes_stream();
-        while let Some(chunk) = bytes_stream.next().await {
-            stream.write_all(&chunk?).await?;
+        let idle_timeout = upstream_stream_idle_timeout();
+        while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle_timeout).await {
+            match chunk {
+                Ok(bytes) => stream.write_all(&bytes).await?,
+                Err(reason) => {
+                    log_helper_proxy_failure(
+                        "helper.chat_completions_proxy_stream_failed",
+                        method,
+                        path,
+                        &reason,
+                        remote_addr_text,
+                    );
+                    stream.shutdown().await?;
+                    return Ok(());
+                }
+            }
         }
         log_helper_response(
             "helper.chat_completions_proxy_stream_ok",
@@ -5785,6 +5801,42 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     .await
 }
 
+pub(crate) fn upstream_stream_idle_timeout() -> std::time::Duration {
+    let settings = crate::settings::SettingsStore::default()
+        .load()
+        .unwrap_or_default();
+    upstream_stream_idle_timeout_for_settings(&settings)
+}
+fn upstream_stream_idle_timeout_for_settings(
+    settings: &crate::settings::BackendSettings,
+) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        crate::settings::clamp_upstream_stream_idle_timeout_secs(
+            settings.upstream_stream_idle_timeout_secs,
+        ),
+    )
+}
+
+pub(crate) async fn next_upstream_chunk<T, S>(
+    chunks: &mut S, idle: std::time::Duration,
+) -> Option<Result<T, String>>
+where S: futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin {
+    match tokio::time::timeout(idle, futures_util::StreamExt::next(chunks)).await {
+        Ok(next) => next.map(|result| result.map_err(|error| error.without_url().to_string())),
+        Err(_) => Some(Err(format!("上游响应流空闲超时（{} 秒没有任何数据）", idle.as_secs()))),
+    }
+}
+
+#[tokio::test]
+async fn model_idle_timeout_preserves_eof_and_reports_missing_chunk() {
+    use std::time::Duration;
+    let mut pending = futures_util::stream::pending::<Result<u8, reqwest::Error>>();
+    assert!(next_upstream_chunk(&mut pending, Duration::from_millis(10)).await.unwrap().unwrap_err().contains("空闲"));
+    let mut ready = futures_util::stream::iter([Ok(1u8)]);
+    assert_eq!(next_upstream_chunk(&mut ready, Duration::from_secs(1)).await, Some(Ok(1)));
+    assert!(next_upstream_chunk(&mut ready, Duration::from_secs(1)).await.is_none());
+}
+
 // 保持网关等现有调用者的接口；Codex 代理额外传入进行中日志 id。
 async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     stream: &mut S,
@@ -5815,6 +5867,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         None
     };
     let mut health = StreamHealth::take(&mut response);
+    let idle = upstream_stream_idle_timeout();
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
@@ -5861,7 +5914,9 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         }
         let mut interruption = None;
         while !stop_codex_replay || !transformer.has_completed() {
-            let deadline = health.as_ref().and_then(StreamHealth::deadline);
+            let default_deadline = (std::time::Instant::now() + idle, End::BodyIdleTimeout);
+            let deadline = health.as_ref().and_then(StreamHealth::deadline)
+                .filter(|(at, _)| *at <= default_deadline.0).or(Some(default_deadline));
             let next = tokio::select! {
                 biased;
                 () = stream.wait_for_disconnect(), if continuation.is_some() => {
@@ -5980,7 +6035,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let mut converter = request
             .map(crate::anthropic_bridge::AnthropicSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(chunk) = chunks.next().await {
+        while let Some(chunk) = next_upstream_chunk(&mut chunks, idle).await {
             match chunk {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6009,7 +6064,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                     );
                     stream.send(&failed).await?;
                     return Ok((
-                        Some(error.without_url().to_string()),
+                        Some(error),
                         converter.request_usage(),
                         None,
                         first_output_at_ms,
@@ -6038,7 +6093,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     let mut converter = request
         .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
         .unwrap_or_default();
-    while let Some(chunk) = chunks.next().await {
+    while let Some(chunk) = next_upstream_chunk(&mut chunks, idle).await {
         match chunk {
             Ok(bytes) => {
                 observe_protocol_proxy_output(
@@ -6065,7 +6120,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 );
                 stream.send(&failed).await?;
                 return Ok((
-                    Some(error.without_url().to_string()),
+                    Some(error),
                     converter.request_usage(),
                     None,
                     first_output_at_ms,
