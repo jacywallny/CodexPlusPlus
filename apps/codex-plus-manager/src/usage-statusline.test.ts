@@ -714,7 +714,7 @@ test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面",
     ...["codexPlusUsageState", "codexPlusUsageTurnUsageCacheMs", "codexPlusUsageValidThreadId",
       "codexPlusUsageFinalTurnUsage", "codexPlusUsageMessageUsage",
       "codexPlusUsageRememberTurnUsage",
-      "codexPlusUsageRefreshTurnUsage"].map(declaration),
+      "codexPlusUsageHistoryFresh", "codexPlusUsageHistoryFailed","codexPlusUsageRefreshTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshTurnUsage };",
   ].join("\n");
   let calls = 0;

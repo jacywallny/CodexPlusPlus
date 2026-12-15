@@ -88,6 +88,33 @@ function harness(dir: string, files: string[], exportNames: string[], callImpl: 
   return { ...env, calls, slots, services, listeners, scans, scope, dispose };
 }
 
+test("切换会话时用量栏先挂在输入框根节点，插槽就绪后复用同一节点", () => {
+  const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState", "codexPlusUsageEnsureNode"], async () => ({}));
+  const parents: unknown[] = [];
+  const node = { isConnected: true, parentElement: {} as unknown, remove() {}, dataset: {} };
+  h.scope.codexPlusUsageState.node = node;
+  const slot = { isConnected: true, appendChild() { parents.push(slot); node.parentElement = slot; } };
+  const root = {
+    contains: (item: unknown) => item === slot,
+    appendChild() { parents.push(root); node.parentElement = root; },
+  };
+  const card = { parentElement: {}, closest: () => root };
+  const mount = h.scope.codexPlusUsageEnsureNode;
+  assert.equal(mount(card), node);
+  mount(card);
+  h.slots[0].render({ container: slot });
+  assert.equal(mount(card), node);
+  assert.deepEqual([...parents], [root, slot]);
+  const legacy = { parentElement: {}, closest: () => null, insertAdjacentElement: (where: string, child: unknown) => {
+    assert.equal(where, "afterend");
+    assert.equal(child, node);
+    parents.push(legacy);
+  } };
+  mount(legacy);
+  assert.equal(parents.at(-1), legacy);
+  h.dispose();
+});
+
 test("用量状态栏：经 composer.below 插槽挂载、提供 codexpp.usage，取数只走清单里的只读路由", async () => {
   const live = { status: "ok", events: [] };
   const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState", "codexPlusUsageHost"], async () => live);
@@ -185,4 +212,29 @@ test("请求状态条空闲时不找输入框、不读布局（#2883 跟进）",
   api.state.requests = [{ threadId: "t1", phase: "requesting" }];
   api.render();
   assert.equal(cardLookups, 1);
+});
+
+test("history retries are bounded after cold and stale misses and capped at 32 threads", async () => {
+  let time = 1000000, calls = 0, fail = true;
+  const src = packageSource("usage-statusline", ["statusline.js"]);
+  const state = { running: true, turnUsage: new Map(), turnUsageInFlight: new Map() };
+  const host = { call: async () => {
+    calls++;
+    if (fail) throw Error("index not ready");
+    return { status:"ok", history:[] };
+  }, diagnose() {} };
+  const read = new Function("codexPlusUsageState","codexPlusUsageHost","Date",
+    [src.match(/const codexPlusUsageTurnUsageCacheMs = \d+;/)![0],
+     ...["ValidThreadId","RefreshTurnUsage","HistoryFresh","HistoryFailed","RememberTurnUsage"].map(n =>
+       src.match(new RegExp("^  function codexPlusUsage"+n+"\\([^]*?^  }","m"))![0]),
+     "function codexPlusUsageFinalTurnUsage(){return new Map()} return codexPlusUsageRefreshTurnUsage;"
+    ].join("\n"))(state, host, { now: () => time });
+  await read("demo-1234");
+  fail = false;
+  time += 2999; await read("demo-1234"); assert.equal(calls,1);
+  time++; await read("demo-1234"); assert.equal(calls,2);
+  fail = true;
+  time += 300001; await read("demo-1234"); await read("demo-1234"); assert.equal(calls,3);
+  for (let i=0; i<42; i++) await read("synthetic-"+i);
+  assert.equal(state.turnUsage.size,32);
 });

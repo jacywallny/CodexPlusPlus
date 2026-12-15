@@ -13,8 +13,8 @@
    * 完整 turn 记录，只在进入会话和收到 `turn/completed` 时读取一次 `/thread-usage-history`，
    * 不参与秒级轮询。
    *
-   * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；没有插槽容器时紧跟在
-   * 输入卡片（[data-composer-surface-variant]）之后。旧版 Codex 没有这个属性，退回旧类名或输入框所在的 form，
+   * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；插槽就绪前挂在同一输入框根节点。
+   * 旧版 Codex 没有 [data-composer-surface-variant]，退回旧类名或输入框所在的 form，
    * 会话 id 退回 Codex++ 认的当前会话，挂不上时写诊断日志（issue #2753）。
    * 节点带 data-codex-plus-ext，扫描调度器会把它排除在
    * 自喂循环之外（issue #1960）。
@@ -464,7 +464,7 @@
 
   /**
    * 状态栏放在哪：main.js 经公开的 composer.below 插槽登记了容器时放进卡片所在输入框的那个容器，
-   * 否则（插槽还没画出来、旧版页面）紧跟在输入卡片后面。
+   * 插槽尚未挂载时也留在其父层，避免临时撑高原生输入卡片、触发消息区重新测量。
    */
   function codexPlusUsageSlotHost(card) {
     const root = card?.closest?.("[data-codex-composer-root]");
@@ -472,7 +472,7 @@
     for (const container of codexPlusUsageState.slotHosts || []) {
       if (container.isConnected && root.contains(container)) return container;
     }
-    return null;
+    return root;
   }
 
   function codexPlusUsageNodePlaced(node, card) {
@@ -870,9 +870,24 @@
     }
   }
 
+  function codexPlusUsageHistoryFresh(bundle) {
+    if (bundle.retryAt) return Date.now() < bundle.retryAt;
+    return Date.now() - Number(bundle.loadedAt || 0) < codexPlusUsageTurnUsageCacheMs;
+  }
+
+  function codexPlusUsageHistoryFailed(id) {
+    const previous = codexPlusUsageState.turnUsage.get(id);
+    const misses = Math.min(3, (previous?.misses || 0) + 1);
+    codexPlusUsageRememberTurnUsage(id, {
+      byTurn: new Map(), loadedAt: 0, ...previous,
+      failed: !previous?.byTurn?.size, misses,
+      retryAt: Date.now() + [3000, 10000, 30000][misses - 1],
+    });
+  }
+
   function codexPlusUsageTurnUsageCurrent(threadId) {
     const bundle = codexPlusUsageState.turnUsage.get(threadId);
-    return bundle && Date.now() - Number(bundle.loadedAt || 0) < codexPlusUsageTurnUsageCacheMs
+    return bundle && codexPlusUsageHistoryFresh(bundle)
       ? bundle
       : null;
   }
@@ -900,6 +915,7 @@
     const bundle = {
       byTurn,
       loadedAt: Number(current?.loadedAt || 0),
+      retryAt: current?.retryAt, misses: current?.misses,
       liveUpdatedAt: Date.now(),
       failed: false,
     };
@@ -940,7 +956,7 @@
     const id = codexPlusUsageValidThreadId(threadId);
     if (!id || !codexPlusUsageState.running) return Promise.resolve(null);
     const cached = codexPlusUsageState.turnUsage.get(id);
-    if (cached && Date.now() - Number(cached.loadedAt || 0) < codexPlusUsageTurnUsageCacheMs) {
+    if (cached && codexPlusUsageHistoryFresh(cached)) {
       if (codexPlusUsageState.threadId === id) codexPlusUsageRenderTurnUsage(id);
       return Promise.resolve(cached);
     }
@@ -956,13 +972,7 @@
             status,
             message: String(result?.message || "").slice(0, 200),
           });
-          if (!cached) {
-            codexPlusUsageState.turnUsage.set(id, {
-              byTurn: new Map(),
-              loadedAt: Date.now(),
-              failed: true,
-            });
-          }
+          codexPlusUsageHistoryFailed(id);
           return null;
         }
         const bundle = {
@@ -979,13 +989,7 @@
             errorName: error?.name || "",
             errorMessage: error?.message || String(error),
           });
-          if (!cached) {
-            codexPlusUsageState.turnUsage.set(id, {
-              byTurn: new Map(),
-              loadedAt: Date.now(),
-              failed: true,
-            });
-          }
+          codexPlusUsageHistoryFailed(id);
         }
         return null;
       } finally {

@@ -237,3 +237,19 @@ test("个人身份未核实则提示原因并禁切，已保存的账号类型�
     ui.unmount();
   }
 });
+
+test("重启后状态读取失败立即撤销旧身份，复查成功后才恢复切号", async () => {
+  let calls = 0;
+  const ui = mount(async () => {
+    if (++calls === 2) throw Error("busy");
+    return calls === 1 ? status("a","old") : status("b","new");
+  });
+  await flush(); ui.render(); await ui.restart(); await flush();
+  const pending = ui.render();
+  assert.ok(!pending.text.includes("model-a"));
+  assert.equal(pending.buttons.get("切换并重启").disabled, true);
+  await ui.tick();
+  assert.ok(ui.render().text.includes("model-b"));
+  assert.equal(calls, 3);
+  ui.unmount();
+});

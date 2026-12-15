@@ -81,7 +81,13 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
       setSnapshot(next);
     } catch (error) {
       if (seq !== generation.current) return;
-      if (action === "recheck") return;
+      if (action === "recheck") {
+        // 读取失败后旧身份不再有效。保留已保存的账号供显示，但必须等下一次复核才能切换。
+        setSnapshot({ state: "unknown", active: "", session: "", models: [],
+          accounts: snapshot?.accounts.filter(account => account.saved) ?? [] });
+        setNote("");
+        return;
+      }
       const cancelled = action === "login" && !waiting.current;
       setNote(cancelled ? t("已取消登录") : String(error));
       if (action === "switch") {

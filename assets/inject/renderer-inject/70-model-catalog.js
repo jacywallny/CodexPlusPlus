@@ -223,7 +223,11 @@
   // 只有新建聊天读运行时上下文（读不到就开不了聊天，#3137）才显式放宽到 codexBridgePreparationReadTimeoutMs。
   async function loadCodexModelCatalog(force = false, timeoutMs) {
     if (window.__codexPlusModelCatalogRuntime !== codexModelCatalogRuntime) return codexModelCatalog;
-    if (!force && codexModelCatalogPromise) return codexModelCatalogPromise;
+    // 同配置和超时预算只发起一次读取。不同供应商或预算不可复用旧请求。
+    const requestKey = codexPlusBackendSettingsLoaded
+      ? JSON.stringify([codexModelCatalogIdentity(codexPlusBackendSettings), timeoutMs ?? null]) : null;
+    if (codexModelCatalogPromise && (!force || (requestKey !== null &&
+        codexModelCatalogRuntime.inFlightKey === requestKey))) return codexModelCatalogPromise;
     if (!force && Date.now() < codexModelCatalogRuntime.retryAt) return codexModelCatalogRuntime.failure || codexModelCatalog;
     if (!force && codexModelCatalogLoadedAt && Date.now() - codexModelCatalogLoadedAt < 10000) return codexModelCatalog;
     const revision = ++codexModelCatalogRevision;
@@ -236,9 +240,17 @@
       identity = codexModelCatalogIdentity(codexPlusBackendSettings);
     }
     let failedCatalog = null;
+    const superseded = () => {
+      if (window.__codexPlusModelCatalogRuntime !== codexModelCatalogRuntime ||
+          (identity && (!codexPlusBackendSettingsLoaded || identity !== codexModelCatalogIdentity(codexPlusBackendSettings)))) {
+        return { status: "failed", models: [], message: "模型配置已变更，请重试" };
+      }
+      return codexModelCatalogPromise && codexModelCatalogPromise !== request
+        ? codexModelCatalogPromise : (codexModelCatalogRuntime.failure || codexModelCatalog);
+    };
     const request = readCodexAppServerPreparation("/codex-model-catalog", {}, timeoutMs)
       .then(async (result) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return superseded();
         const nextCatalog = result && typeof result === "object" ? result : { status: "failed", models: [] };
         if (!["ok", "not_applied", "not_configured"].includes(nextCatalog.status) || !Array.isArray(nextCatalog.models)) {
           failedCatalog = nextCatalog;
@@ -263,7 +275,7 @@
             sendCodexPlusDiagnostic("model_catalog_fallback_error", { error: String(fallbackError?.message || fallbackError) });
           }
         }
-        if (!current()) return codexModelCatalog;
+        if (!current()) return superseded();
         const previousCatalog = codexModelCatalog;
         const changed = JSON.stringify(previousCatalog) !== JSON.stringify(nextCatalog);
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
@@ -298,7 +310,7 @@
         return codexModelCatalog;
       })
       .catch((error) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return superseded();
         const failure = { status: "failed", message: String(error?.message || error),
           model: typeof failedCatalog?.model === "string" ? failedCatalog.model : "",
           default_model: typeof failedCatalog?.default_model === "string" ? failedCatalog.default_model : "",
@@ -315,6 +327,7 @@
       .finally(() => {
         if (codexModelCatalogPromise === request) codexModelCatalogPromise = null;
       });
+    codexModelCatalogRuntime.inFlightKey = requestKey;
     codexModelCatalogPromise = request;
     return codexModelCatalogPromise;
   }
@@ -1871,6 +1884,12 @@
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例，由原型补丁接管；只停掉这一层，不算失败、不重试。
+          appServerModelRequestPatchDisabled = true;
+          sendCodexPlusDiagnostic("model_app_server_request_patch_skipped", { reason: "rspack_prototype_patch_only" });
+          return;
+        }
         if (modules.length === 0) {
           noteAppServerModelRequestPatchMiss("model_app_server_request_patch_skipped", {
             reason: "app_server_request_assets_missing",

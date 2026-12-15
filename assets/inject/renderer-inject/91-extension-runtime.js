@@ -332,20 +332,7 @@
   async function codexPlusResolveAppServerManager(managerFrom) {
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
-      // 优先按能力识别：遍历 ESM 块导出，认 scope.get 出来带 forHost 的值。
-      const found = await codexPlusFindManagerByCapability(managerFrom);
-      if (found.manager) {
-        manager = found.manager;
-        codexPlusManagerAtom = found.atom;
-      } else {
-        sendCodexPlusDiagnostic("app_server_client_atom_missing", {
-          scannedModules: found.scanned,
-          candidateUrls: codexAppAssetCandidateUrls().length,
-        });
-      }
-    }
-    if (!manager) {
-      // 回退：旧版 webpack 数字分块（兼容 2.6.2 及更早）。
+      // 优先查询 webpack 数字分块（兼容 2.6.2 及更早）。
       const entries = Array.from(document.scripts || []).map((script) => script.src)
         .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
       for (const url of entries) {
@@ -361,7 +348,7 @@
           const source = Function.prototype.toString.call(factory);
           if (!source.includes("AppServerManager RPC is unavailable for hostId:") || !source.includes(".forHost(")) continue;
           for (const value of Object.values(runtime.c[key].exports || {})) {
-            if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
+            if (!value || typeof value !== "object") continue;
             manager = managerFrom(value);
             if (manager) {
               codexPlusManagerAtom = value;
@@ -374,6 +361,19 @@
       }
     }
     if (!manager) {
+      // 旧版 ESM 块导出，认 scope.get 出来带 forHost 的值。
+      const found = await codexPlusFindManagerByCapability(managerFrom);
+      if (found.manager) {
+        manager = found.manager;
+        codexPlusManagerAtom = found.atom;
+      } else {
+        sendCodexPlusDiagnostic("app_server_client_atom_missing", {
+          scannedModules: found.scanned,
+          candidateUrls: codexAppAssetCandidateUrls().length,
+        });
+      }
+    }
+    if (!manager && !(typeof codexRspackRuntime === "function" && await codexRspackRuntime())) {
       // 最后回退：只试 app-initial-（旧版 ESM 布局）。
       const module = await loadOptionalCodexAppModule("app-initial-");
       for (const value of Object.values(module || {})) {

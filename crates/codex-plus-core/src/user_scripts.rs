@@ -205,6 +205,11 @@ pub struct UserScriptManager {
     bundled_dir: Option<PathBuf>,
 }
 
+struct ConfigUpdateGuard<'a> {
+    _process: std::sync::MutexGuard<'a, ()>,
+    _file: fs::File,
+}
+
 impl UserScriptManager {
     pub fn new(
         builtin_dir: impl Into<PathBuf>,
@@ -252,8 +257,8 @@ impl UserScriptManager {
 
     /// 官方拓展包的一次性迁移：配置与开关里都还没有它时写入；返回是否写了。
     fn migrate_bundled(&self, key: &str, values: Map<String, Value>, enabled: bool) -> anyhow::Result<bool> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         if config.configs.contains_key(key) || config.scripts.contains_key(key) {
             return Ok(false);
         }
@@ -295,7 +300,72 @@ impl UserScriptManager {
         let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(&text) else {
             return UserScriptConfig::default();
         };
-        let mut config = config_from_object(&raw);
+        self.config_from_raw(&raw)
+    }
+
+    fn lock_for_update(&self) -> anyhow::Result<ConfigUpdateGuard<'_>> {
+        let process = self.config_lock.lock().unwrap();
+        let mut path = self.config_path.clone().into_os_string();
+        path.push(".lock");
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create user script config directory {}", parent.display())
+            })?;
+        }
+        let path = PathBuf::from(path);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("failed to open user script config lock {}", path.display()))?;
+        fs2::FileExt::lock_exclusive(&file)
+            .with_context(|| format!("failed to acquire user script config lock {}", path.display()))?;
+        Ok(ConfigUpdateGuard { _process: process, _file: file })
+    }
+
+    /// 读改写用的加载。只读的地方读不出来可以先按默认值看（[`Self::load_config_unlocked`]），
+    /// 但读改写不行：按默认值改完写回去，停用标记、拓展配置（含密钥）、市场安装记录就全没了。
+    ///
+    /// - 文件不存在（第一次用）：从默认值开始；
+    /// - 读不出来（文件正被占用、权限问题）：报错，这次改动不保存，文件原样留着；
+    /// - 内容不是合法的配置（写坏了、被手改坏了）：先把原文件另存为 `<文件名>.corrupt-<时间戳>` 再从默认值开始，
+    ///   这样既不卡死后续的启停操作，原来的内容也还找得回来。
+    fn load_config_for_update(&self) -> anyhow::Result<UserScriptConfig> {
+        let text = match fs::read_to_string(&self.config_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UserScriptConfig::default()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("读取拓展配置 {} 失败，这次改动没有保存，请稍后重试", self.config_path.display())
+                });
+            }
+        };
+        if let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(&text) {
+            return Ok(self.config_from_raw(&raw));
+        }
+        if !text.trim().is_empty() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
+            let mut backup = self.config_path.clone().into_os_string();
+            backup.push(format!(".corrupt-{stamp}"));
+            let backup = PathBuf::from(backup);
+            fs::copy(&self.config_path, &backup).with_context(|| {
+                format!("拓展配置 {} 已损坏，另存备份失败，这次改动没有保存", self.config_path.display())
+            })?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "user_scripts.config_corrupt",
+                json!({ "path": self.config_path.display().to_string(), "backup": backup.display().to_string() }),
+            );
+        }
+        Ok(UserScriptConfig::default())
+    }
+
+    fn config_from_raw(&self, raw: &Map<String, Value>) -> UserScriptConfig {
+        let mut config = config_from_object(raw);
         if !raw.contains_key("claude_scripts") {
             config.claude_scripts = config.scripts.clone();
             // 旧版的整体开关也约束 Claude；迁移后保留当时各项的关闭状态。
@@ -313,7 +383,7 @@ impl UserScriptManager {
     }
 
     pub fn save_config(&self, config: &UserScriptConfig) -> anyhow::Result<()> {
-        let _guard = self.config_lock.lock().unwrap();
+        let _guard = self.lock_for_update()?;
         self.save_config_unlocked(config)
     }
 
@@ -334,16 +404,16 @@ impl UserScriptManager {
     }
 
     pub fn set_global_enabled(&self, enabled: bool) -> anyhow::Result<UserScriptConfig> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         config.enabled = enabled;
         self.save_config_unlocked(&config)?;
         Ok(config)
     }
 
     pub fn set_skip_next_start(&self, skip: bool) -> anyhow::Result<UserScriptConfig> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         config.skip_next_start = skip;
         self.save_config_unlocked(&config)?;
         Ok(config)
@@ -352,8 +422,8 @@ impl UserScriptManager {
     /// Consume the one-shot safe-start marker before building the first-page bundle.
     /// The marker is cleared only after the updated configuration is persisted.
     pub fn consume_skip_next_start(&self) -> anyhow::Result<bool> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         if !config.skip_next_start {
             return Ok(false);
         }
@@ -363,8 +433,8 @@ impl UserScriptManager {
     }
 
     pub fn set_script_enabled(&self, key: &str, enabled: bool) -> anyhow::Result<UserScriptConfig> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         // 有设置字段的内置拓展：开关就是那个设置项，写设置，不在用户脚本配置里另记一份
         // （顺手清掉旧版本记下的停用标记，免得它在没有入口的地方一直压着功能）。
         let setting = key
@@ -388,8 +458,8 @@ impl UserScriptManager {
 
     /// Claude 只接受显式适配的拓展包；不改 Codex 的单项开关或设置字段。
     pub fn set_claude_script_enabled(&self, key: &str, enabled: bool) -> anyhow::Result<UserScriptConfig> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         let script = self.scan_script_files(&config)?
             .into_iter()
             .find(|script| script.key == key)
@@ -458,8 +528,8 @@ impl UserScriptManager {
             }
         }
 
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         config.scripts.remove(key);
         config.claude_scripts.remove(key);
         config.market.remove(key);
@@ -472,8 +542,8 @@ impl UserScriptManager {
     }
 
     pub fn record_market_install(&self, script: &MarketScript) -> anyhow::Result<UserScriptConfig> {
-        let _guard = self.config_lock.lock().unwrap();
-        let mut config = self.load_config_unlocked();
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         let key = format!("user:{}", market_script_filename(&script.id));
         config.scripts.entry(key.clone()).or_insert(true);
         config.market.insert(
@@ -653,6 +723,15 @@ impl UserScriptManager {
     }
 
     pub fn set_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
+        self.save_extension_config(key, values, false)
+    }
+
+    /// 只覆盖给出的键，保留其他窗口刚写入的值和传回打码占位符的密钥。
+    pub fn update_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
+        self.save_extension_config(key, values, true)
+    }
+
+    fn save_extension_config(&self, key: &str, values: &Map<String, Value>, merge: bool) -> anyhow::Result<Value> {
         let config = self.load_config();
         let package = self
             .scan_script_files(&config)?
@@ -663,23 +742,31 @@ impl UserScriptManager {
         if let Some(error) = &package.error {
             anyhow::bail!("拓展包清单有误，不能保存配置：{error}");
         }
-        let mut stored = Map::new();
+        let _guard = self.lock_for_update()?;
+        let mut latest = self.load_config_for_update()?;
+        let stored = latest.configs.entry(key.to_string()).or_default();
+        if merge {
+            stored.retain(|name, _| package.config_schema.iter().any(|field| &field.key == name));
+        } else {
+            stored.clear();
+        }
         for (name, value) in values {
             let field = package
                 .config_schema
                 .iter()
                 .find(|field| &field.key == name)
                 .with_context(|| format!("拓展没有声明配置项 {name}"))?;
+            if merge && field.secret && value.as_str() == Some(SECRET_MASK) {
+                continue;
+            }
             if !field.accepts(value) {
                 anyhow::bail!("配置项 {name} 的值与类型 {} 不符", field.kind);
             }
             stored.insert(name.clone(), value.clone());
         }
-        let _guard = self.config_lock.lock().unwrap();
-        let mut latest = self.load_config_unlocked();
-        latest.configs.insert(key.to_string(), stored.clone());
+        let effective = resolve_extension_config(&package.config_schema, Some(stored));
         self.save_config_unlocked(&latest)?;
-        Ok(resolve_extension_config(&package.config_schema, Some(&stored)))
+        Ok(effective)
     }
 
     /// 一个拓展包的生效配置（默认值叠加已保存且类型正确的值）。
@@ -692,29 +779,6 @@ impl UserScriptManager {
             .and_then(|script| script.package)
             .with_context(|| format!("没有找到拓展包 {key}"))?;
         Ok(resolve_extension_config(&package.config_schema, config.configs.get(key)))
-    }
-
-    /// 对话里改配置：只覆盖给出的键，其余沿用已存值；secret 项传回打码值时保留原值。
-    pub fn update_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
-        let config = self.load_config();
-        let schema = self
-            .scan_script_files(&config)?
-            .into_iter()
-            .find(|script| script.key == key)
-            .and_then(|script| script.package)
-            .map(|package| package.config_schema)
-            .unwrap_or_default();
-        let mut merged = config.configs.get(key).cloned().unwrap_or_default();
-        // 已存值里已不在声明中的键丢掉，免得校验报「未声明」；新给的未声明键照常报错。
-        merged.retain(|name, _| schema.iter().any(|field| &field.key == name));
-        for (name, value) in values {
-            let secret = schema.iter().any(|field| &field.key == name && field.secret);
-            if secret && value.as_str() == Some(SECRET_MASK) {
-                continue;
-            }
-            merged.insert(name.clone(), value.clone());
-        }
-        self.set_extension_config(key, &merged)
     }
 
     /// 启用中、清单无误的拓展包的常驻后台：(拓展 id, 后台脚本, 生效配置)。

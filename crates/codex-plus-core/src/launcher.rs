@@ -7899,11 +7899,10 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
     {
         scripts.push(preload);
     }
-    let ctx = crate::routes::BridgeContext::core(Arc::new(crate::routes::CoreRuntimeService::new(
-        debug_port,
-        StatusStore::default(),
-    )))
-    .with_helper_port(helper_port);
+    let runtime = crate::routes::CoreRuntimeService::new(debug_port, StatusStore::default())
+        .with_user_scripts(crate::user_scripts::default_user_script_manager())
+        .with_websocket_url(websocket_url);
+    let ctx = crate::routes::BridgeContext::core(Arc::new(runtime)).with_helper_port(helper_port);
     crate::bridge::install_bridge(
         websocket_url,
         crate::bridge::BRIDGE_BINDING_NAME,

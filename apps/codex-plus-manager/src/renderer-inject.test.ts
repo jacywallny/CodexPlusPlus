@@ -154,7 +154,7 @@ describe("session more menu lifecycle", () => {
       "codexDeleteVersion", "codexActionGroupVersion", "actionGroupFromRow", "sessionRefFromRow",
       "codexPlusRegistry", "codexPlusExtensionItems", "HTMLElement", "actionButtonClass",
       "appendCodexPlusExtensionRowActions", "syncActionGroupLayout", "setTimeout",
-      `${source.split("  function tryAttachButton(row)")[0]}
+      `${source.split("  function tryAttachButton(row,")[0]}
        return { pruneSessionMoreMenus, pruneRemovedSessionActions, attachButton, closeSessionMoreMenus, installSessionMoreMenuAutoClose };`,
     )(
       {
@@ -453,7 +453,7 @@ describe("session row action buttons", () => {
       "codexDeleteVersion", "codexActionGroupVersion", "actionGroupFromRow", "sessionRefFromRow",
       "codexPlusRegistry", "codexPlusExtensionItems", "appendCodexPlusExtensionRowActions", "syncActionGroupLayout",
       "runCodexPlusExtensionCallback", "releaseDeleteFocus", "actionTooltipClass",
-      `${source.split("  function tryAttachButton(row)")[0]}
+      `${source.split("  function tryAttachButton(row,")[0]}
        return { attachButton, trashIconSvg };`,
     )(
       document, { setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: () => 0 }, FakeElement,
@@ -2283,7 +2283,7 @@ function marketplacePatchRuntime(renderer: string, patchSucceeds: boolean): Mark
 }
 
 /** 取出共用的 module loader，用假时钟驱动它的失败冷却。 */
-function moduleLoaderRuntime(renderer: string) {
+function moduleLoaderRuntime(renderer: string, rspackRuntime: unknown = null) {
   const start = renderer.indexOf("  // issue #1960：失败必须被记住。");
   const end = renderer.indexOf("\n  async function loadOptionalCodexAppModule(", start);
   assert.ok(start >= 0 && end > start, "loadCodexAppModule not found in renderer-inject.js");
@@ -2299,6 +2299,8 @@ function moduleLoaderRuntime(renderer: string) {
     "codexAppAssetUrl",
     "codexAppAssetUrlFromScriptText",
     "Date",
+    "codexRspackRuntime",
+    "codexRspackModuleBag",
     `${source}\nreturn loadCodexAppModule;`,
   );
   const load = factory(
@@ -2313,6 +2315,8 @@ function moduleLoaderRuntime(renderer: string) {
       return "";
     },
     { now: () => clock },
+    async () => rspackRuntime,
+    (runtime: { bag: unknown }) => runtime.bag,
   ) as (namePart: string) => Promise<unknown>;
 
   const attempt = async (namePart = "vscode-api-") => {
@@ -2322,7 +2326,7 @@ function moduleLoaderRuntime(renderer: string) {
       /* 预期失败 */
     }
   };
-  return { attempt, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
+  return { attempt, load, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
 }
 
 describe("renderer injection codex app module loader", () => {
@@ -2360,6 +2364,17 @@ describe("renderer injection codex app module loader", () => {
 
     // 两个前缀各自试了一次；第三次命中 vscode-api- 自己的冷却。
     assert.equal(loader.sweeps(), 2);
+  });
+
+  // Codex 26.1201 换成 rspack：前缀全部落空时改用运行时模块缓存拼成的模块袋，
+  // 不再扫 asset 文本，也不记失败（异步分块加载后要能看到新模块）。
+  it("falls back to the rspack module bag without sweeping assets or recording failures", async () => {
+    const bag = { "TL6G:O1": { dispatchMessage() {}, subscribe() {} } };
+    const loader = moduleLoaderRuntime(await readFile(rendererPath, "utf8"), { bag });
+
+    for (let i = 0; i < 5; i += 1) assert.equal(await loader.load("app-shared-"), bag);
+    assert.equal(await loader.load("setting-storage-"), bag);
+    assert.equal(loader.sweeps(), 0);
   });
 });
 
@@ -4592,6 +4607,7 @@ describe("拓展运行时内核", () => {
   it("异步内容挂载前隐藏空插槽，不使用浏览器无效的嵌套 :has", async () => {
     const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
     assert.ok(slots.includes('.codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}'));
+    assert.ok(slots.includes('.codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}'));
     assert.ok(!slots.includes(':not(:has(> [data-hidden="true"]:only-child))'), "嵌套 :has 会使整条空容器隐藏规则失效");
     assert.ok(slots.includes('.codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}'), "保留现有单项隐藏行为");
   });
@@ -4704,6 +4720,23 @@ describe("拓展运行时内核", () => {
       load();
       return { get api() { return api; }, get registry() { return registry; }, load, body, anchor, window, timers, failures, document };
     }
+
+    it("切换会话后在延迟扫描前恢复输入框插槽", async () => {
+      const h = await slotRuntime();
+      let renders = 0;
+      h.api.register({ slot: "composer.below", render: () => { renders++; } });
+      const old = h.anchor.firstChild!;
+      old.remove();
+      const card = h.anchor.appendChild(new SlotNode());
+      card.setAttribute("data-composer-surface-variant", "default");
+      const status = h.anchor.appendChild(new SlotNode());
+      status.setAttribute("data-codex-plus-ext", "user:slot-test");
+      h.api.prune([{ target: h.anchor, previousSibling: card, addedNodes: [status] }]);
+      assert.equal(renders, 2);
+      assert.notEqual(h.anchor.firstChild, old);
+      h.api.refresh();
+      assert.equal(renders, 2);
+    });
 
     it("父树脱离后清理一次，已清理 DOM 再插回会重新渲染", async () => {
       const h = await slotRuntime();

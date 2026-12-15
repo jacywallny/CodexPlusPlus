@@ -182,7 +182,7 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
   const source = includeBuiltins ? installed : prefix;
   const pickerInstall = `  registerCodexPlusExtensionSelector('[data-codex-plus-ext="builtin-model-picker-groups"]');`;
   vm.runInNewContext(`${loadEarly ? source.replace(pickerInstall, `window.earlyCatalogLoad = loadCodexModelCatalog(true);\n${pickerInstall}`) : source}
-    ${includeBuiltins ? "" : "function findCodexQueryClient() { return null; }"}
+    ${includeBuiltins ? "" : "function findCodexQueryClient() { return null; } function codexPlusEmitExtensionEvent() {}"}
     function syncOfficialUsagePolicy() {}
     function refreshConversationViewControls() {}
     window.renameHarness = {
@@ -526,6 +526,7 @@ for (const staleFails of [false, true]) {
     app.setCatalogRead(() => ++calls === 1 ? old : Promise.resolve(catalog({ "group/stable": "After rename" })));
     const older = app.api.loadModelCatalog(true);
     await Promise.resolve();
+    app.api.setBackendSettings({modelCatalogFingerprint:"renamed"});
     await app.api.loadModelCatalog(true);
     if (staleFails) rejectOld(new Error("old request failed"));
     else resolveOld(catalog({ "group/stable": "Before rename" }));
@@ -533,3 +534,14 @@ for (const staleFails of [false, true]) {
     assert.equal(app.api.modelDescriptor("group/stable").displayName, "After rename");
   });
 }
+
+test("same catalog and deadline share concurrent forced reads but allow a later refresh", async () => {
+  const app = runtime();
+  let calls = 0;
+  app.setCatalogRead(async () => { calls++; return catalog({ "group/stable": "current" }); });
+  const replies = await Promise.all(Array.from({length:10}, () => app.api.loadModelCatalog(true)));
+  assert.equal(calls, 1);
+  assert.ok(replies.every(r => r.status === "ok" && r === replies[0]), JSON.stringify(replies[0]));
+  await app.api.loadModelCatalog(true);
+  assert.equal(calls, 2);
+});

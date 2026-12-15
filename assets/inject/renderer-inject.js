@@ -4853,6 +4853,109 @@
     return "";
   }
 
+  // Codex 26.1201 起前端从 Vite 换成 rspack：分块名变成纯数字（assets/<id>.<hash>.js、
+  // assets/async/<id>.<hash>.js），每个分块只导出 __rspack_esm_ids / __webpack_modules__，
+  // 不再有具名导出，上面按前缀找 asset 全部落空。入口里的运行时脚本导出 __webpack_require__，
+  // 它的 c 是已初始化的模块缓存（id -> { id, exports }）。前缀找不到时改从这里取模块。
+  // 只读已初始化的缓存，从不调用 __webpack_require__ 去运行还没跑过的模块工厂：
+  // 那样会提前触发 Codex 自己的初始化副作用。
+  let codexRspackRuntimeFound = null;
+  async function codexRspackRuntime() {
+    if (codexRspackRuntimeFound) return codexRspackRuntimeFound;
+    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
+      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
+      try {
+        const runtime = (await import(src)).__webpack_require__;
+        if (runtime && typeof runtime.c === "object" && typeof runtime.m === "object") {
+          codexRspackRuntimeFound = runtime;
+          return runtime;
+        }
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  // 已初始化模块的 exports 列表。exports 上的导出是活绑定 getter，模块还在求值时读会落进暂时性死区，
+  // 由读取方逐个 try。
+  function codexRspackModuleExports(runtime) {
+    const list = [];
+    for (const record of Object.values(runtime?.c || {})) {
+      const exports = record?.exports;
+      if (exports && (typeof exports === "object" || typeof exports === "function")) list.push(exports);
+    }
+    return list;
+  }
+
+  // 已初始化、且工厂源码满足 test 的模块：[{ id, exports, source }]。源码只做识别，不执行。
+  function codexRspackModulesWithSource(runtime, test) {
+    const found = [];
+    for (const [id, record] of Object.entries(runtime?.c || {})) {
+      const factory = runtime.m?.[id];
+      if (typeof factory !== "function" || !record?.exports) continue;
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(factory);
+      } catch {
+        continue;
+      }
+      if (test(source)) found.push({ id, exports: record.exports, source });
+    }
+    return found;
+  }
+
+  // RPC stub（如 appHost）这类代理对任何属性都返回值，会冒充调用方要找的每一种能力；
+  // 有的连 Function.prototype.toString 都会抛错。用一个不存在的属性名试一下，有值就是代理，不放进模块袋。
+  function codexRspackLooksLikeRpcStub(value) {
+    try {
+      return value.__codexPlusRpcStubProbe__ !== undefined;
+    } catch {
+      return true;
+    }
+  }
+
+  // 「模块袋」：把全部已初始化模块的导出摊平成一个对象，代替旧版的 app-shared-* / app-initial-* 等大分块。
+  // 调用方本来就按形状 / 源码特征识别（导出名每次构建都会重排），所以只需要 Object.values 能遍历到同样的值。
+  // 同一个值被多个模块重新导出时只保留一份：有调用方要求候选唯一。
+  // 异步分块加载后缓存里的模块会变多，所以按模块数判断要不要重建。读到暂时性死区的导出（模块还在求值，
+  // 或求值失败后永远停在死区）时最多每 5 秒重建一次，不让每轮扫描都重新摊平几万个导出。
+  const codexRspackModuleBagCache = new WeakMap();
+  const codexRspackIncompleteBagTtlMs = 5000;
+  function codexRspackModuleBag(runtime) {
+    const size = Object.keys(runtime.c).length;
+    const cached = codexRspackModuleBagCache.get(runtime);
+    if (cached && cached.size === size
+        && (cached.complete || Date.now() - cached.at < codexRspackIncompleteBagTtlMs)) return cached.bag;
+    const bag = Object.create(null);
+    const seen = new Set();
+    let complete = true;
+    for (const [id, record] of Object.entries(runtime.c)) {
+      const exports = record?.exports;
+      if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
+      let keys = [];
+      try {
+        keys = Object.keys(exports);
+      } catch {
+        continue;
+      }
+      for (const key of keys) {
+        let value;
+        try {
+          value = exports[key];
+        } catch {
+          complete = false;
+          continue;
+        }
+        if (!value || (typeof value !== "object" && typeof value !== "function") || seen.has(value)) continue;
+        seen.add(value);
+        if (codexRspackLooksLikeRpcStub(value)) continue;
+        bag[`${id}:${key}`] = value;
+      }
+    }
+    codexRspackModuleBagCache.set(runtime, { size, complete, at: Date.now(), bag });
+    return bag;
+  }
+
   // issue #1960：失败必须被记住。之前失败只是把 promise 从 map 里删掉，
   // 于是任何调用方下一次重试都会重新走 codexAppAssetUrlFromScriptText()，
   // 把全部 app asset（实测 121 个）重新 fetch 一遍再跑三条正则。
@@ -4878,6 +4981,12 @@
   }
 
   async function loadCodexAppModule(namePart) {
+    // 旧版按前缀能直接找到 asset 时照旧；新版 rspack 上前缀全部落空，改用模块袋。
+    // 模块袋不进下面的 promise 缓存（异步分块加载后要能看到新模块），也不记失败。
+    if (!codexServiceTierModulePromises.has(namePart) && !codexAppAssetUrl(namePart)) {
+      const runtime = await codexRspackRuntime();
+      if (runtime) return codexRspackModuleBag(runtime);
+    }
     if (!codexServiceTierModulePromises.has(namePart)) {
       const failure = codexAppModuleFailures.get(namePart);
       if (failure
@@ -4991,6 +5100,10 @@
   }
 
   async function loadAppServerRequestCandidates() {
+    // rspack 版（26.1201+）的 AppServerRequestClient 类和实例都不导出，模块袋里找不到；
+    // 这里也不能拿整袋导出去试（下面会对每个带 get 的对象调用 get()）。
+    // 新版的请求补丁全靠启动器断点捕获类后挂在原型上（installCodexAppServerClientPrototypePatch）。
+    if (await codexRspackRuntime()) return { modules: [], candidates: [], sources: [], discovery: "rspack" };
     const { modules, sources } = await loadAppServerRequestModules();
     const candidates = [];
     const seen = new Set();
@@ -21767,6 +21880,11 @@ ${key} = ${value}`]);
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例；插件请求改写在原型补丁的 sendRequest 里一并处理。
+          pluginMarketplaceRequestPatchDisabled = true;
+          return;
+        }
         let patchedCount = 0;
         for (const candidate of candidates) {
           if (patchPluginMarketplaceRequestClient(candidate)) patchedCount += 1;
@@ -22037,8 +22155,18 @@ ${key} = ${value}`]);
     const values = Object.values(module || {});
     const getters = values.filter((value) => {
       if (typeof value !== "function") return false;
-      const source = Function.prototype.toString.call(value);
-      return source.includes("AppServerManager RPC is not connected") && /\.forHost\(/.test(source);
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(value);
+      } catch {
+        return false;
+      }
+      if (!/\.forHost\(/.test(source)) return false;
+      if (source.includes("AppServerManager RPC is not connected")) return true;
+      // 26.1201（rspack）：getter(scope, hostId) 先 forHost，失败时报 unavailable for hostId，返回跨进程 RPC stub。
+      // 模块袋里还有别的大函数带这句报错，按参数个数和体量收窄，避免盲调。
+      return value.length === 2 && source.length < 4000
+        && source.includes("AppServerManager RPC is unavailable for hostId:");
     });
     if (!getters.length) return null;
     for (const row of sessionRows(true)) {
@@ -23279,6 +23407,39 @@ ${key} = ${value}`]);
     }) || null;
   }
 
+  // 把宿主服务包成旧版状态 API 的调用形状：call(method, { params: { key, value } })。
+  // 宿主服务的成员是 RPC stub，返回的操作对象可能带 Symbol.dispose，用完释放。
+  function codexStateCallFromHostServices(host) {
+    const state = host?.applicationState;
+    const settings = host?.settings;
+    if (typeof state?.read !== "function" || typeof state?.write !== "function") return null;
+    const settle = async (operation) => {
+      try {
+        return await operation;
+      } finally {
+        try { operation?.[Symbol.dispose]?.(); } catch {}
+      }
+    };
+    return async (method, request) => {
+      const key = request?.params?.key;
+      const value = request?.params?.value;
+      switch (method) {
+        case "get-global-state":
+          return await settle(state.read(key));
+        case "set-global-state":
+          return await settle(state.write(key, value));
+        case "get-setting": {
+          const all = await settle(settings.readAll());
+          return { value: all?.values?.[key] };
+        }
+        case "set-setting":
+          return await settle(settings.write(key, value));
+        default:
+          throw new Error(`Codex 宿主服务不支持状态方法 ${method}`);
+      }
+    };
+  }
+
   async function codexStateApi() {
     codexStateApiPromise = codexStateApiPromise || (async () => {
       const errors = [];
@@ -23293,6 +23454,15 @@ ${key} = ${value}`]);
         } catch (error) {
           errors.push(`${assetPrefix}: ${error?.message || String(error)}`);
         }
+      }
+      // rspack 版（26.1201+）不再有 get-global-state 状态函数，全局状态改由宿主服务
+      // applicationState 读写（原生同样是 read(key) -> { value }、write(key, value) -> { success }）。
+      try {
+        const call = codexStateCallFromHostServices(await codexHostServices());
+        if (call) return call;
+        errors.push("host services: applicationState unavailable");
+      } catch (error) {
+        errors.push(`host services: ${error?.message || String(error)}`);
       }
       throw new Error(`Codex 状态 API 不可用 (${errors.join("; ")})`);
     })();
@@ -24315,7 +24485,11 @@ ${key} = ${value}`]);
   // 只有新建聊天读运行时上下文（读不到就开不了聊天，#3137）才显式放宽到 codexBridgePreparationReadTimeoutMs。
   async function loadCodexModelCatalog(force = false, timeoutMs) {
     if (window.__codexPlusModelCatalogRuntime !== codexModelCatalogRuntime) return codexModelCatalog;
-    if (!force && codexModelCatalogPromise) return codexModelCatalogPromise;
+    // 同配置和超时预算只发起一次读取。不同供应商或预算不可复用旧请求。
+    const requestKey = codexPlusBackendSettingsLoaded
+      ? JSON.stringify([codexModelCatalogIdentity(codexPlusBackendSettings), timeoutMs ?? null]) : null;
+    if (codexModelCatalogPromise && (!force || (requestKey !== null &&
+        codexModelCatalogRuntime.inFlightKey === requestKey))) return codexModelCatalogPromise;
     if (!force && Date.now() < codexModelCatalogRuntime.retryAt) return codexModelCatalogRuntime.failure || codexModelCatalog;
     if (!force && codexModelCatalogLoadedAt && Date.now() - codexModelCatalogLoadedAt < 10000) return codexModelCatalog;
     const revision = ++codexModelCatalogRevision;
@@ -24328,9 +24502,17 @@ ${key} = ${value}`]);
       identity = codexModelCatalogIdentity(codexPlusBackendSettings);
     }
     let failedCatalog = null;
+    const superseded = () => {
+      if (window.__codexPlusModelCatalogRuntime !== codexModelCatalogRuntime ||
+          (identity && (!codexPlusBackendSettingsLoaded || identity !== codexModelCatalogIdentity(codexPlusBackendSettings)))) {
+        return { status: "failed", models: [], message: "模型配置已变更，请重试" };
+      }
+      return codexModelCatalogPromise && codexModelCatalogPromise !== request
+        ? codexModelCatalogPromise : (codexModelCatalogRuntime.failure || codexModelCatalog);
+    };
     const request = readCodexAppServerPreparation("/codex-model-catalog", {}, timeoutMs)
       .then(async (result) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return superseded();
         const nextCatalog = result && typeof result === "object" ? result : { status: "failed", models: [] };
         if (!["ok", "not_applied", "not_configured"].includes(nextCatalog.status) || !Array.isArray(nextCatalog.models)) {
           failedCatalog = nextCatalog;
@@ -24355,7 +24537,7 @@ ${key} = ${value}`]);
             sendCodexPlusDiagnostic("model_catalog_fallback_error", { error: String(fallbackError?.message || fallbackError) });
           }
         }
-        if (!current()) return codexModelCatalog;
+        if (!current()) return superseded();
         const previousCatalog = codexModelCatalog;
         const changed = JSON.stringify(previousCatalog) !== JSON.stringify(nextCatalog);
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
@@ -24390,7 +24572,7 @@ ${key} = ${value}`]);
         return codexModelCatalog;
       })
       .catch((error) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return superseded();
         const failure = { status: "failed", message: String(error?.message || error),
           model: typeof failedCatalog?.model === "string" ? failedCatalog.model : "",
           default_model: typeof failedCatalog?.default_model === "string" ? failedCatalog.default_model : "",
@@ -24407,6 +24589,7 @@ ${key} = ${value}`]);
       .finally(() => {
         if (codexModelCatalogPromise === request) codexModelCatalogPromise = null;
       });
+    codexModelCatalogRuntime.inFlightKey = requestKey;
     codexModelCatalogPromise = request;
     return codexModelCatalogPromise;
   }
@@ -25963,6 +26146,12 @@ ${key} = ${value}`]);
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例，由原型补丁接管；只停掉这一层，不算失败、不重试。
+          appServerModelRequestPatchDisabled = true;
+          sendCodexPlusDiagnostic("model_app_server_request_patch_skipped", { reason: "rspack_prototype_patch_only" });
+          return;
+        }
         if (modules.length === 0) {
           noteAppServerModelRequestPatchMiss("model_app_server_request_patch_skipped", {
             reason: "app_server_request_assets_missing",
@@ -29655,6 +29844,8 @@ ${key} = ${value}`]);
     const module = await loadOptionalCodexAppModule("app-initial-");
     if (!module) return null;
     const url = codexAppAssetUrl("app-initial-") || await codexAppAssetUrlFromScriptText("app-initial-");
+    // rspack 版（26.1201+）拿到的是模块袋，没有 app-initial 源码可解析；管理器也已挪到主进程，不在这里接管。
+    if (!url) return null;
     const parsed = new URL(url);
     if (parsed.protocol !== "app:" || parsed.hostname !== "-" || !/^\/assets\/app-initial-[^/]+\.js$/.test(parsed.pathname)) return null;
     const controller = new AbortController();
@@ -31329,7 +31520,7 @@ ${key} = ${value}`]);
     };
   }
 
-  function attachButton(row) {
+  function attachButton(row, pendingLayouts) {
     const ref = sessionRefFromRow(row);
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
     const items = sessionRowActionItems().filter((item) => ref.session_id
@@ -31423,12 +31614,13 @@ ${key} = ${value}`]);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。
     syncNativeSessionActionStyle(row);
     installNativeSessionActionStyleSync(row);
-    syncActionGroupLayout(row, group);
+    if (pendingLayouts) pendingLayouts.push({ row, group });
+    else syncActionGroupLayout(row, group);
   }
 
-  function tryAttachButton(row) {
+  function tryAttachButton(row, pendingLayouts) {
     try {
-      attachButton(row);
+      attachButton(row, pendingLayouts);
     } catch (error) {
       window.__codexSessionDeleteAttachButtonFailures = window.__codexSessionDeleteAttachButtonFailures || [];
       window.__codexSessionDeleteAttachButtonFailures.push(String(error?.stack || error));
@@ -32338,16 +32530,17 @@ ${key} = ${value}`]);
     if (typeof refreshCodexPlusSettingsNav === "function") refreshCodexPlusSettingsNav();
   }
 
-  /** 会话行按钮重画：让扫描在下一轮把这些行重建，从而带上拓展的项。 */
+  /** 会话行按钮重画：按最新行操作指纹批量重建（或摘掉）按钮组并合并测量布局。 */
   function refreshExtensionSessionRows() {
     try {
-      sessionRows().forEach((row) => {
-        const group = actionGroupFromRow(row);
-        if (group) delete group.dataset.codexActionLayoutStable;
+      const layouts = [];
+      for (const row of sessionRows()) {
         // 「…」按钮只在有菜单项时出现：拓展注册 / 注销会话行操作后立刻按新指纹
-        // 重建（或摘掉）这一行的按钮组，不用等下一次扫描。
-        tryAttachButton(row);
-      });
+        // 重建（或摘掉）这一行的按钮组，不用等下一次扫描；布局统一入队批量测量，
+        // 避免逐行读写样式触发布局抖动（#3686）。
+        tryAttachButton(row, layouts);
+      }
+      if (layouts.length) syncActionGroupLayouts(layouts);
       archivedPageRows().forEach(attachArchivedPageDeleteButton);
     } catch {}
   }
@@ -32923,20 +33116,7 @@ ${key} = ${value}`]);
   async function codexPlusResolveAppServerManager(managerFrom) {
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
-      // 优先按能力识别：遍历 ESM 块导出，认 scope.get 出来带 forHost 的值。
-      const found = await codexPlusFindManagerByCapability(managerFrom);
-      if (found.manager) {
-        manager = found.manager;
-        codexPlusManagerAtom = found.atom;
-      } else {
-        sendCodexPlusDiagnostic("app_server_client_atom_missing", {
-          scannedModules: found.scanned,
-          candidateUrls: codexAppAssetCandidateUrls().length,
-        });
-      }
-    }
-    if (!manager) {
-      // 回退：旧版 webpack 数字分块（兼容 2.6.2 及更早）。
+      // 优先查询 webpack 数字分块（兼容 2.6.2 及更早）。
       const entries = Array.from(document.scripts || []).map((script) => script.src)
         .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
       for (const url of entries) {
@@ -32952,7 +33132,7 @@ ${key} = ${value}`]);
           const source = Function.prototype.toString.call(factory);
           if (!source.includes("AppServerManager RPC is unavailable for hostId:") || !source.includes(".forHost(")) continue;
           for (const value of Object.values(runtime.c[key].exports || {})) {
-            if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
+            if (!value || typeof value !== "object") continue;
             manager = managerFrom(value);
             if (manager) {
               codexPlusManagerAtom = value;
@@ -32965,6 +33145,19 @@ ${key} = ${value}`]);
       }
     }
     if (!manager) {
+      // 旧版 ESM 块导出，认 scope.get 出来带 forHost 的值。
+      const found = await codexPlusFindManagerByCapability(managerFrom);
+      if (found.manager) {
+        manager = found.manager;
+        codexPlusManagerAtom = found.atom;
+      } else {
+        sendCodexPlusDiagnostic("app_server_client_atom_missing", {
+          scannedModules: found.scanned,
+          candidateUrls: codexAppAssetCandidateUrls().length,
+        });
+      }
+    }
+    if (!manager && !(typeof codexRspackRuntime === "function" && await codexRspackRuntime())) {
       // 最后回退：只试 app-initial-（旧版 ESM 布局）。
       const module = await loadOptionalCodexAppModule("app-initial-");
       for (const value of Object.values(module || {})) {
@@ -36036,6 +36229,7 @@ ${key} = ${value}`]);
       .codex-plus-ui-slot{display:flex;flex-direction:column;gap:6px;min-width:0}
       /* 异步渲染前的空插槽不占间距；:has() 不能嵌套。 */
       .codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}
+      .codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:empty{display:none}
       [data-codex-plus-ui-slot="composer.above"]{margin:0 0 8px}
@@ -36443,7 +36637,11 @@ ${key} = ${value}`]);
   function pruneRemovedCodexPlusUiSlots(mutations) {
     if (!codexPlusUiSlotsRendered && !codexPlusUiSlotCleanups.size) return false;
     const repairs = new Map();
+    let composerFallback = false;
     for (const mutation of mutations || []) {
+      // 回切缓存的会话不会新增输入框。拓展暂挂在原生卡片后时，首帧前恢复上下插槽。
+      composerFallback ||= !document.hidden && mutation.previousSibling?.hasAttribute?.("data-composer-surface-variant")
+        && mutation.addedNodes[0]?.hasAttribute?.("data-codex-plus-ext");
       for (const node of mutation.removedNodes || []) {
         if (node.nodeType !== 1 || node.isConnected) continue;
         const containers = node.matches?.("[data-codex-plus-slot-item]") ? [node] : [];
@@ -36460,6 +36658,7 @@ ${key} = ${value}`]);
         }
       }
     }
+    if (composerFallback) refreshCodexPlusUiSlots(["composer.above", "composer.below"]);
     for (const [slot, parents] of repairs) {
       if (!codexPlusExtensionItems(codexPlusRegistry.slots).some((item) => item.slot === slot)) continue;
       if (codexPlusUiSlotAnchors(slot).some((anchor) => parents.has(anchor.parent))) return true;
@@ -36469,7 +36668,7 @@ ${key} = ${value}`]);
 
   let codexPlusUiSlotsRendered = false;
 
-  function refreshCodexPlusUiSlots() {
+  function refreshCodexPlusUiSlots(slots = codexPlusUiSlotNames) {
     for (const [node, item] of [...codexPlusUiSlotCleanups]) {
       if (!node.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(node);
     }
@@ -36486,7 +36685,7 @@ ${key} = ${value}`]);
     }
     codexPlusUiSlotsRendered = true;
     installCodexPlusSlotStyle();
-    for (const slot of codexPlusUiSlotNames) {
+    for (const slot of slots) {
       const slotItems = items.filter((item) => item.slot === slot);
       const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));
@@ -37223,13 +37422,19 @@ ${key} = ${value}`]);
     codexPlusDictation.nativeApiPromise = loadOptionalCodexAppModule("app-initial-").then((module) => {
       // 构建间压缩导出名会变化，只按能力识别函数；从不写 ESM namespace。
       const functions = Object.values(module || {}).filter((value) => typeof value === "function");
+      // 有的导出是代理，Function.prototype.toString 会抛错，按空源码处理。
+      const sourceOf = (fn) => {
+        try { return Function.prototype.toString.call(fn); } catch { return ""; }
+      };
       const append = functions.find((fn) => {
-        const source = String(fn);
-        return source.length < 3000 && source.includes(".composerId===") && source.includes(".appendPromptText")
+        const source = sourceOf(fn);
+        // 26.1201（rspack）把判断写成 composerId!==，两种都认。
+        return source.length < 3000 && (source.includes(".composerId===") || source.includes(".composerId!=="))
+          && source.includes(".appendPromptText")
           && source.includes(".isDictationInProgress") && source.includes("[readonly]") && source.includes(".focus()");
       });
       const context = functions.find((fn) => {
-        const source = String(fn);
+        const source = sourceOf(fn);
         return source.length < 3000 && source.includes("document.activeElement?.closest")
           && source.includes("[data-codex-composer-root]") && source.includes("composerId:") && source.includes("root:");
       });
@@ -38400,7 +38605,9 @@ ${key} = ${value}`]);
     // 已删会话的行过滤（会话删除）、对话宽度、滚动位置恢复也都是内置拓展经公开的 ctx.onScan 登记的步骤。
     runCodexPlusScanSteps();
     // 会话行的操作按钮组、归档页的行按钮是删除、导出与第三方拓展 rowAction 共用的宿主，留在内核里扫描。
-    sessionRows().forEach(tryAttachButton);
+    const layouts = [];
+    for (const row of sessionRows()) tryAttachButton(row, layouts);
+    syncActionGroupLayouts(layouts);
     updateDeleteButtonOffsets();
     archivedPageRows().forEach(attachArchivedPageDeleteButton);
     removeLegacyCodexServiceTierBadges();
@@ -41703,10 +41910,12 @@ ${key} = ${value}`]);
 
   /**
    * 按设置开关注册 / 撤销一项会话行操作（只用公开 ctx 接口）：读到、改了设置时重新判断，开着就注册、关了就撤销。
+   * 后端设置尚未返回时不提前按本地默认值注册，避免后台已关闭时启动 / 重注入先装再撤（#3686）。
    */
   function codexPlusRowActionWhen(ctx, enabled, definition) {
     let dispose = null;
     const sync = () => {
+      if (typeof codexPlusBackendSettingsLoaded === "undefined" || codexPlusBackendSettingsLoaded !== true) return;
       const wanted = !!enabled();
       if (wanted && !dispose) dispose = ctx.registerRowAction(definition, { id: definition.id });
       else if (!wanted && dispose) {
@@ -41961,8 +42170,7 @@ ${key} = ${value}`]);
     }
   }
   /**
-   * 内置拓展「粘贴修复」：在 document 捕获阶段拦截 paste，text/plain 非空时阻止默认行为并用
-   * execCommand('insertText') 插入纯文本，避免 Codex 把 Word 复制的内容识别为附件。
+   * 内置拓展「粘贴修复」：在 document 捕获阶段提取纯文本，避免 Codex 把 Word 复制的内容识别为附件。
    *
    * 监听经 ctx.listen 挂上，拓展停用 / 被顶替时随卸载摘掉；热重注入时旧实例先卸载，不会重复挂。
    * 开关：读到后端设置前按启动时注入的 window.__CODEX_PLUS_PASTE_FIX__（settings.codexAppPasteFix），
@@ -41978,6 +42186,25 @@ ${key} = ${value}`]);
       : window.__CODEX_PLUS_PASTE_FIX__?.enabled === true;
   }
 
+  function codexPlusPasteController(editor) {
+    // ProseMirror 节点由编辑器挂载，从最近的 React 宿主向上找当前输入框的控制器。
+    let host = editor;
+    while (host) {
+      const key = Object.keys(host).find(name => name.startsWith("__reactFiber$"));
+      if (key) {
+        for (let fiber = host[key]; fiber; fiber = fiber.return) {
+          const props = fiber.memoizedProps;
+          const controller = props?.composerController ?? props?.editor;
+          if (controller?.view?.dom === editor && !controller.view.isDestroyed &&
+              typeof controller.insertTextAtSelection === "function") return controller;
+        }
+        break;
+      }
+      host = host.parentElement;
+    }
+    return null;
+  }
+
   function codexPlusPasteFixHandler(event) {
     if (!codexPlusPasteFixEnabled()) return;
     const text = event.clipboardData?.getData("text/plain");
@@ -41987,15 +42214,31 @@ ${key} = ${value}`]);
       console.log("[PasteFix]", `text too long (${text.length} chars); letting Codex handle it`);
       return;
     }
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    const editor = event.target?.closest?.('.ProseMirror[contenteditable="true"]');
+    if (editor) {
+      const controller = codexPlusPasteController(editor);
+      // Chromium 的 insertText 会逐行拆分 DOM。新版输入框用一次事务替换选区。
+      if (!controller || !controller.view.editable || controller.view.composing) return;
+      const before = controller.view.state?.doc;
+      try {
+        if (controller.insertTextAtSelection(text.replace(/\r\n?/g, "\n")) === false &&
+            before === controller.view.state?.doc) return;
+      } catch {
+        if (before === controller.view.state?.doc) return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     let ok = false;
     try {
       ok = document.execCommand("insertText", false, text);
     } catch (error) {
       console.warn("[PasteFix]", "execCommand threw:", error && error.message);
     }
-    if (!ok) console.warn("[PasteFix]", "execCommand failed; please paste again");
+    if (!ok) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }
 
   function codexPlusPasteFixExtension(ctx) {
@@ -42245,6 +42488,21 @@ ${key} = ${value}`]);
       const urls = codexAppAssetCandidateUrls().filter((url) => /\.js(\?|$)/.test(url));
       urls.sort((left, right) => Number(right.includes("app-shared")) - Number(left.includes("app-shared")));
       const found = {};
+      const classify = (exports) => {
+        if (!exports || (typeof exports !== "object" && typeof exports !== "function")) return;
+        try {
+          if (!found.react && typeof exports.createElement === "function" && typeof exports.useState === "function") found.react = exports;
+          else if (!found.reactDomClient && typeof exports.createRoot === "function") found.reactDomClient = exports;
+          else if (!found.reactDom && typeof exports.createPortal === "function" && typeof exports.flushSync === "function") found.reactDom = exports;
+          else if (!found.jsxRuntime && typeof exports.jsx === "function" && typeof exports.jsxs === "function") found.jsxRuntime = exports;
+        } catch {}
+      };
+      // rspack 版（26.1201+）：React 这些 CJS 依赖就在已初始化模块缓存里，exports 即模块本身。
+      const runtime = await codexRspackRuntime();
+      if (runtime) {
+        for (const exports of codexRspackModuleExports(runtime)) classify(exports);
+        if (found.react && found.reactDomClient && found.reactDom && found.jsxRuntime) return found;
+      }
       for (const url of urls) {
         let module;
         try {
@@ -42265,11 +42523,7 @@ ${key} = ${value}`]);
           } catch {
             continue;
           }
-          if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
-          if (!found.react && typeof exports.createElement === "function" && typeof exports.useState === "function") found.react = exports;
-          else if (!found.reactDomClient && typeof exports.createRoot === "function") found.reactDomClient = exports;
-          else if (!found.reactDom && typeof exports.createPortal === "function" && typeof exports.flushSync === "function") found.reactDom = exports;
-          else if (!found.jsxRuntime && typeof exports.jsx === "function" && typeof exports.jsxs === "function") found.jsxRuntime = exports;
+          classify(exports);
         }
         if (found.react && found.reactDomClient && found.reactDom && found.jsxRuntime) return found;
       }
