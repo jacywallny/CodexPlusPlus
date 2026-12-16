@@ -2,7 +2,7 @@ name: Release assets
 
 # 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
 #   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     Windows / macOS 并行构建，附件传到草稿
+#   构建     个人版默认只构建 Windows，其他平台手动选择
 #   收尾     生成 SHA256SUMS.txt 与 latest.json，附件齐了才公开发布
 # 草稿期间用户看不到这一版，某个平台失败也不会让「检查更新」读到缺附件的 Latest。
 # 手动在网页上发布 Release 不再触发构建；补跑某个平台用 workflow_dispatch。
@@ -19,7 +19,7 @@ on:
         type: string
       platform:
         description: "需要重新构建的平台"
-        default: all
+        default: windows
         type: choice
         options:
           - all
@@ -38,8 +38,8 @@ on:
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  RELEASE_PLATFORM: ${{ inputs.platform || 'all' }}
-  RELEASE_TITLE_SUFFIX: ${{ inputs.platform == 'windows' && ' — Windows x64' || '' }}
+  RELEASE_PLATFORM: ${{ inputs.platform || 'windows' }}
+  RELEASE_TITLE_SUFFIX: ${{ (inputs.platform || 'windows') == 'windows' && ' — Windows x64' || '' }}
 
 permissions:
   contents: write
@@ -136,7 +136,7 @@ jobs:
           cat notes.md
 
       - name: Describe Windows release scope
-        if: inputs.platform == 'windows'
+        if: env.RELEASE_PLATFORM == 'windows'
         env:
           SOURCE_RUN_ID: ${{ inputs.windows_build_run_id }}
         shell: bash
@@ -204,6 +204,13 @@ jobs:
         with:
           shared-key: windows-release
           save-if: false
+
+      - name: Check sherpa-onnx prebuilt cache
+        if: inputs.windows_build_run_id == '' && hashFiles('scripts/prepare-sherpa-cache.mjs') != ''
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --package sherpa-onnx-sys --release
 
       - name: Install NSIS
         shell: pwsh
@@ -350,7 +357,7 @@ jobs:
   # 现在各占一台 runner 并行编，产物交给 macos-dmg 合并、签名、公证。
   macos-build:
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')
     name: macOS build (${{ matrix.target }})
     runs-on: macos-15
     strategy:
@@ -406,7 +413,7 @@ jobs:
 
   macos-dmg:
     needs: [prepare, macos-build]
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')
     # 单个通用包（universal）同时支持 Intel 与 Apple Silicon，
     # 用户不必再自己判断架构，Release 也只多一个而不是两个产物。
     name: macOS DMG (universal)
@@ -561,7 +568,7 @@ jobs:
   # Linux .deb（#2820）。不参与发布门槛：失败只少这一个附件，Windows / macOS 照常发布。
   linux-deb:
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'linux')
     name: Linux DEB (Ubuntu 24.04, amd64)
     runs-on: ubuntu-24.04
     steps:
@@ -762,8 +769,8 @@ jobs:
         run: gh release upload "$TAG" latest.json --clobber --repo "$REPO"
 
       - name: Publish Release
-        # 默认仍要求双平台成功；显式选 Windows 时只发布已校验齐全的 Windows 附件。
-        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success' && (needs.macos-dmg.result == 'success' || inputs.platform == 'windows')
+        # 个人版默认发布 Windows，手动多平台发布仍要求 macOS 同时成功。
+        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success' && (needs.macos-dmg.result == 'success' || env.RELEASE_PLATFORM == 'windows')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ env.RELEASE_TAG }}

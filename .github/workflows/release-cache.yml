@@ -15,6 +15,12 @@ on:
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
+    inputs:
+      platform:
+        description: "预热依赖的平台"
+        type: choice
+        default: windows
+        options: [windows, macos, all]
 
 permissions:
   contents: read
@@ -25,6 +31,7 @@ concurrency:
 
 jobs:
   windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'windows' || inputs.platform == 'all'
     name: Windows release deps
     runs-on: windows-latest
     steps:
@@ -47,6 +54,12 @@ jobs:
           shared-key: windows-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --package sherpa-onnx-sys --release
+
       # 统一应用会把前端 dist 嵌进二进制，和发版一样先构建前端再编。
       - name: Install frontend dependencies
         working-directory: apps/codex-plus-manager
@@ -60,6 +73,7 @@ jobs:
         run: cargo build --release --locked -p codex-plus-manager
 
   macos:
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')
     name: macOS release deps (${{ matrix.target }})
     runs-on: macos-15
     strategy:

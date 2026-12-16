@@ -1255,6 +1255,15 @@ pub async fn codex_app_running() -> Option<bool> {
     .ok()
 }
 
+/// 启动和重启的短间隔轮询只读状态文件，避免重复探测进程、快捷方式和端口。
+#[tauri::command]
+pub async fn load_latest_launch_status() -> Result<Option<LaunchStatus>, String> {
+    tauri::async_runtime::spawn_blocking(|| StatusStore::default().load_latest())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn load_overview() -> CommandResult<OverviewPayload> {
     let payload = tauri::async_runtime::spawn_blocking(load_overview_payload).await;

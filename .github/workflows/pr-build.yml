@@ -14,7 +14,7 @@ on:
     inputs:
       platform:
         description: "windows 并行验证与打包；windows-serial 串行；windows-preview 只打自测包"
-        default: all
+        default: windows
         type: choice
         options: [all, windows, windows-serial, windows-preview, macos, linux]
       rust_test_filter:
@@ -174,9 +174,8 @@ jobs:
           overwrite: true
 
   macos-dmg:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
-    # PR / 推送 main 只做 cargo check：Windows、Linux 编不到 macOS 专属代码（录屏、objc 等），
-    # 这里是唯一的编译检查。双架构通用包（ad-hoc 签名）只在手动触发时打，发版走 release-assets.yml。
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')
+    # 保留上游跨平台打包能力，仅在手动选择 macos 或 all 时运行。
     name: macOS DMG (universal)
     # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
     runs-on: macos-15
@@ -227,10 +226,6 @@ jobs:
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
 
-      - name: Check macOS build
-        if: github.event_name != 'workflow_dispatch'
-        run: cargo check --workspace --all-targets
-
       - name: Build universal macOS DMG
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -279,7 +274,7 @@ jobs:
           if-no-files-found: error
 
   linux-deb:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'linux')
     name: Linux DEB (Ubuntu 24.04, amd64)
     runs-on: ubuntu-24.04
     steps:
@@ -378,7 +373,7 @@ jobs:
         # 与 Windows 一致，只串行化共用全局缓冲预算的 data 测试。
         run: cargo test -p codex-plus-data -- --test-threads=1
 
-      # 以下打 DEB 的步骤只在手动触发时跑；PR 和推送 main 只跑测试。
+      # 仅在手动选择 linux 或 all 时运行。
       - name: Build Linux application
         if: github.event_name == 'workflow_dispatch'
         run: cargo build --release -p codex-plus-manager

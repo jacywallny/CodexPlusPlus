@@ -667,6 +667,16 @@ test("侧栏一级分组标题比子项醒目，快速跳转的快捷键按平�
   assert.match(styles, /\.side-search kbd \{[^}]*font-size: 9\.5px/);
 });
 
+test("启动和重启轮询只读最新状态，等待结束才异步刷新概览", () => {
+  const entry = functionSource("App");
+  const wait = entry.slice(entry.indexOf("const waitForLaunchCompletion ="), entry.indexOf("const showLaunchCompletionNotice ="));
+  assert.equal(entry.match(/await waitForLaunchCompletion\(result\.launchStartedAtMs\)/g)?.length, 2);
+  assert.match(wait, /await pollLaunchCompletion[\s\S]*"load_latest_launch_status"[\s\S]*void refreshOverview\(true\)/);
+  assert.equal(wait.match(/refreshOverview/g)?.length, 1);
+  assert.doesNotMatch(wait, /load_overview|setOverview/);
+  assert.match(entry, /!launchPendingRef\.current && typeof running/);
+});
+
 test("Codex 在它自己的窗口里退出后，侧栏 / 顶栏的运行状态能跟上（#2778）", () => {
   const entry = functionSource("App");
   assert.match(entry, /invoke<boolean \| null>\("codex_app_running"\)/);

@@ -305,7 +305,7 @@ import {
   type ProviderSyncStreamProgress,
 } from "./provider-sync-flow";
 import { isProviderSyncTargetSelectable, preferredProviderSyncTarget } from "./provider-sync-target";
-import { resolveLaunchStatus, launchCompletionNotice } from "./launch-status";
+import { resolveLaunchStatus, launchCompletionNotice, pollLaunchCompletion } from "./launch-status";
 import {
   defaultDreamSkinTheme,
   defaultDreamSkinColors,
@@ -3433,7 +3433,7 @@ export function App() {
       showLaunchCompletionNotice(t("启动任务"), completion, result.launchStartedAtMs);
       return Boolean(
         completion
-        && resolveLaunchStatus(completion.latest_launch, result.launchStartedAtMs ?? 0) === "success",
+        && resolveLaunchStatus(completion, result.launchStartedAtMs ?? 0) === "success",
       );
     } finally {
       launchPendingRef.current = false;
@@ -3463,7 +3463,7 @@ export function App() {
       showLaunchCompletionNotice(t("重启 Codex"), completion, result.launchStartedAtMs);
       const succeeded = Boolean(
         completion
-        && resolveLaunchStatus(completion.latest_launch, result.launchStartedAtMs ?? 0) === "success",
+        && resolveLaunchStatus(completion, result.launchStartedAtMs ?? 0) === "success",
       );
       if (succeeded) setPendingDreamSkinRestart(null);
       return succeeded;
@@ -3504,26 +3504,17 @@ export function App() {
   };
 
   const waitForLaunchCompletion = async (requestStartedAtMs?: number) => {
-    if (!requestStartedAtMs) {
-      await refreshOverview(true);
-      return null;
-    }
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      const result = await run(() => call<OverviewResult>("load_overview"));
-      if (result) {
-        setOverview(result);
-        const resolution = resolveLaunchStatus(result.latest_launch, requestStartedAtMs);
-        if (resolution === "success" || resolution === "failed") return result;
-      }
-      await new Promise((resolve) => window.setTimeout(resolve, 400));
-    }
-    await refreshOverview(true);
-    return null;
+    const completion = requestStartedAtMs
+      ? await pollLaunchCompletion(requestStartedAtMs, () =>
+        call<LaunchStatus | null>("load_latest_launch_status"))
+      : null;
+    // 轮询结束后再查路径和服务健康状态，避免拖慢启动结果提示。
+    void refreshOverview(true);
+    return completion;
   };
 
-  const showLaunchCompletionNotice = (title: string, result: OverviewResult | null, requestedAt?: number) => {
-    const notice = launchCompletionNotice(result?.latest_launch ?? null, requestedAt ?? 0);
+  const showLaunchCompletionNotice = (title: string, result: LaunchStatus | null, requestedAt?: number) => {
+    const notice = launchCompletionNotice(result, requestedAt ?? 0);
     showNotice(title, t(notice.message), notice.status);
   };
 
@@ -4767,7 +4758,7 @@ export function App() {
   }
 
   useEffect(() => {
-    const refresh = () => { void refreshOverview(true); };
+    const refresh = () => { if (!launchPendingRef.current) void refreshOverview(true); };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, []);
@@ -5160,7 +5151,7 @@ export function App() {
     const stop = startVisiblePolling(() =>
       invoke<boolean | null>("codex_app_running")
         .then((running) => {
-          if (!disposed && typeof running === "boolean" && running !== codexAppRunning) void refreshOverview(true);
+          if (!disposed && !launchPendingRef.current && typeof running === "boolean" && running !== codexAppRunning) void refreshOverview(true);
         })
         .catch(() => undefined),
     codexRunningPollMs, false);

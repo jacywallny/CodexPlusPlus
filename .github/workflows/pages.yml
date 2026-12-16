@@ -1,12 +1,7 @@
 name: Deploy site
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "site/**"
-      - "CHANGELOG.md"
-      - ".github/workflows/pages.yml"
+  # 个人仓库默认不部署网站。配置好 Pages 后可手动运行。
   workflow_dispatch:
 
 permissions:

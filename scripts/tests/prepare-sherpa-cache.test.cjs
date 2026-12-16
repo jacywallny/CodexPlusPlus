@@ -124,3 +124,38 @@ test("both CI jobs repair caches and invalidate build scripts before Rust tests"
     assert.doesNotMatch(step, /\n        if:/, "cache recovery also runs when only build-script outputs were restored");
   }
 });
+
+// The three Windows release paths share the same cache, even on a partial hit.
+test("Windows release cache, packaging and source builds all repair sherpa before compiling", () => {
+  for (const [file, job] of [["release-cache", "windows"], ["windows-packaging", "windows-build"], ["release-assets", "windows-installer"]]) {
+    const workflow = fs.readFileSync(path.join(__dirname, "../../.github/workflows", file + ".yml"), "utf8");
+    const body = workflow.split("\n  " + job + ":")[1].split(/\n  [a-z][\w-]*:/)[0];
+    const cache = body.indexOf("shared-key: windows-release");
+    const prepare = body.indexOf("node scripts/prepare-sherpa-cache.mjs");
+    const invalidate = body.indexOf("cargo clean --package sherpa-onnx-sys --release");
+    const build = body.indexOf("cargo build --release");
+    assert.ok(cache >= 0 && prepare > cache && invalidate > prepare && build > invalidate, file);
+    if (file === "release-assets") {
+      assert.match(body.slice(cache, prepare), /if: inputs.windows_build_run_id == ''/);
+    }
+  }
+});
+
+test("personal CI defaults to Windows and never deploys the website automatically", () => {
+  const read = (name) => fs.readFileSync(path.join(__dirname, "../../.github/workflows", name + ".yml"), "utf8");
+  const pages = read("pages").split("\npermissions:")[0];
+  assert.match(pages, /workflow_dispatch:/);
+  assert.doesNotMatch(pages, /^  (push|schedule|pull_request):/m);
+  for (const file of ["pr-build", "release-cache", "release-assets"]) {
+    const yaml = read(file);
+    assert.match(yaml, /platform:\s+[\s\S]*?default: windows\s/);
+    const jobs = yaml.split(/\n  [\w-]+:\s*\n/).filter(job => /runs-on: (macos-|ubuntu-24\.04)/.test(job));
+    assert.equal(jobs.length, file === "release-assets" ? 3 : file === "pr-build" ? 2 : 1);
+    for (const job of jobs) {
+      assert.match(job, /if: github\.event_name == 'workflow_dispatch' && \(inputs\.platform == 'all' \|\| inputs\.platform == '(macos|linux)'\)/);
+    }
+  }
+  const release = read("release-assets");
+  assert.match(release, /RELEASE_PLATFORM: .*inputs\.platform \|\| 'windows'/);
+  assert.match(release, /needs\.windows-installer\.result == 'success' && \(needs\.macos-dmg\.result == 'success' \|\| env\.RELEASE_PLATFORM == 'windows'\)/);
+});
