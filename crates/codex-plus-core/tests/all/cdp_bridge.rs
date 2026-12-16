@@ -3438,7 +3438,9 @@ fn injection_script_unlocks_custom_model_catalog() {
     assert!(script.contains("loadAppServerRequestCandidates"));
     assert!(script.contains("appServerFallbackAssetUrls"));
     assert!(script.contains("collectAppServerRequestCandidatesFromModule"));
-    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"52\""));
+    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"53\""));
+    assert!(script.contains("resumeCodexThreadAfterClose"));
+    assert!(script.contains("thread_resume_closing"));
     assert!(script.contains("settings_thread_missing"));
     assert!(script.contains("steer_thread_missing"));
 
