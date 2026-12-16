@@ -4757,7 +4757,8 @@
         label = document.createElement("span");
         label.dataset.codexPlusProfileLabel = "true";
         label.dataset.codexPlusExt = "profile-label";
-        row.appendChild(label);
+        // 可切换工作区的账号行最后有一个箭头，保留在最右侧。
+        row.insertBefore(label, row.querySelector(":scope > svg:last-child"));
       }
       if (label.textContent !== text) label.textContent = label.title = text;
     }
@@ -8398,7 +8399,8 @@
       `;
     }).join("");
     const empty = codexPlusExtensionsQuery.trim() ? "没有匹配的已安装拓展。" : codexPlusUserScriptsLoaded ? "未发现已安装的拓展。" : "正在读取用户拓展…";
-    return `
+    // 放在导航列表内，旧版侧栏拓展也能识别已有的返回入口，避免重复添加。
+    return `${typeof codexPlusSidebarPageLink === "function" ? codexPlusSidebarPageLink("home") : ""}
       <button type="button" class="codex-plus-page-nav-item codex-plus-extensions-nav-entry" data-codex-extensions-browse="market" data-active="${String(!codexPlusExtensionsSelected && codexPlusExtensionsFilter === "market")}" title="浏览拓展" aria-label="浏览拓展">
         <span class="codex-plus-page-nav-item-icon" aria-hidden="true">${extensionIconSvg()}</span>
         <span class="codex-plus-page-nav-item-text"><span class="codex-plus-page-nav-item-name">浏览拓展</span></span>
@@ -8804,7 +8806,6 @@
       nav.className = "codex-plus-page-nav";
       nav.innerHTML = `
         <div class="codex-plus-page-nav-header"><div class="codex-plus-page-nav-title">${codexPlusPageTitle(tab)}</div></div>
-        ${codexPlusSidebarPageLink("home")}
         <div class="codex-plus-page-nav-body" data-codex-plus-page-nav-body="true">${renderCodexPlusPageNavItems(tab)}</div>
       `;
       layout.appendChild(nav);

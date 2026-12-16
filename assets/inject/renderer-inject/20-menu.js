@@ -42,7 +42,8 @@
         label = document.createElement("span");
         label.dataset.codexPlusProfileLabel = "true";
         label.dataset.codexPlusExt = "profile-label";
-        row.appendChild(label);
+        // 可切换工作区的账号行最后有一个箭头，保留在最右侧。
+        row.insertBefore(label, row.querySelector(":scope > svg:last-child"));
       }
       if (label.textContent !== text) label.textContent = label.title = text;
     }

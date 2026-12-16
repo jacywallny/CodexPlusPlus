@@ -166,9 +166,13 @@ it("links settings and extensions in both directions only without a visible rail
 
 it("labels only the matching profile menu and refreshes its single text node", () => {
   const labels: { textContent: string; title: string }[] = [];
+  const arrow = {};
   const row = {
-    querySelector: () => labels[0],
-    appendChild: (label: typeof labels[number]) => labels.push(label),
+    querySelector: (selector: string) => selector === ":scope > svg:last-child" ? arrow : labels[0],
+    insertBefore(label: typeof labels[number], anchor: unknown) {
+      assert.equal(anchor, arrow);
+      labels.push(label);
+    },
   };
   const menu = {
     getAttribute: () => "profile",
