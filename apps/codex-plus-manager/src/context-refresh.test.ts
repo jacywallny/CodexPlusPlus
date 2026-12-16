@@ -7,14 +7,16 @@ const catalog = readFileSync(new URL("../../../assets/inject/renderer-inject/70-
 const helpers = catalog.slice(catalog.indexOf("  function codexPerModelContextEnabled("),
   catalog.indexOf("  function patchAppServerModelRequestClient("));
 const service = readFileSync(new URL("../../../assets/inject/renderer-inject/30-service-tier.js", import.meta.url), "utf8");
-const reload = service.slice(service.indexOf("  function codexThreadReloadParams("),
+const reload = service.slice(service.indexOf("  async function resumeCodexThreadAfterClose("),
+  service.indexOf("  function codexManagedSessionConnection("))
+  + service.slice(service.indexOf("  function codexThreadReloadParams("),
   service.indexOf("  async function reloadCodexManagedSessionConnection("));
 
 function runtime() {
   const calls: { method: string; params: any; options: any }[] = [];
   const state = {
     relayMode: "aggregate", profileEnabled: true, hostId: "local", status: "idle", turns: 1, fail: "", unloaded: false, ephemeral: false,
-    unloadPolls: 0, unsubscribed: false, nativeWindow: 131072, sentWindows: [] as number[],
+    unloadPolls: 0, unsubscribed: false, closing: 0, nativeWindow: 131072, sentWindows: [] as number[],
     nativeCatalog: ["selected", "other"],
     runtime: { status: "ok", models: {
       selected: { model_context_window: 131072, model_auto_compact_token_limit: 117964 },
@@ -58,6 +60,10 @@ function runtime() {
       return { data: state.unloaded ? [] : ["thread"] };
     }
     if (method === "thread/resume") {
+      if (params.config && state.closing > 0) {
+        state.closing--;
+        throw new Error("thread thread is closing; retry thread/resume after the thread is closed");
+      }
       if (state.unloaded && params.config) state.nativeWindow = params.config.model_context_window;
       state.unsubscribed = state.unloaded = false;
       return snapshot;
@@ -102,6 +108,45 @@ function runtime() {
 }
 
 describe("runtime context refresh", () => {
+  it("handles closing even after the loaded list has dropped the thread", async () => {
+    const env = runtime();
+    env.state.closing = 2;
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.calls.filter(c => c.method === "thread/unsubscribe").length, 1);
+    assert.equal(env.calls.filter(c => c.method === "thread/resume" && c.params.config).length, 3);
+    assert.equal(env.calls.some(c => c.method === "turn/start"), false);
+    assert.equal(env.context.window.__codexPlusContextRefreshPending.size, 0);
+  });
+
+  it("bounds repeated closing, preserves the last error and allows a later refresh", async () => {
+    const env = runtime();
+    env.state.closing = Infinity;
+    const before = env.context.Date.now();
+    await assert.rejects(env.refresh(), /is closing; retry thread\/resume/);
+    assert.equal(env.context.Date.now() - before, 1850);
+    assert.equal(env.calls.filter(c => c.method === "thread/resume" && c.params.config).length, 5);
+    assert.equal(env.context.window.__codexPlusContextRefreshPending.size, 0);
+    env.state.closing = 0;
+    assert.equal(await env.refresh(), true);
+  });
+
+  it("stops during backoff if cancellation or a new context invalidates the request", async () => {
+    for (const cancel of [true, false]) {
+      const env = runtime();
+      const controller = new AbortController();
+      env.state.closing = 1;
+      env.context.setTimeout = (callback: () => void) => {
+        if (cancel) controller.abort(new Error("cancelled"));
+        else env.state.runtime.models.selected.model_context_window *= 2;
+        callback();
+      };
+      await assert.rejects(env.api.refresh(env.client, env.send, "turn/start", env.turn,
+        { signal: controller.signal }), cancel ? /cancelled/ : /上下文配置已变化/);
+      assert.equal(env.calls.filter(c => c.method === "thread/resume" && c.params.config).length, 1);
+      assert.equal(env.context.window.__codexPlusContextRefreshPending.size, 0);
+    }
+  });
+
   it("applies a saved context while opening an old conversation after restart", async () => {
     const env = runtime();
     env.state.unloaded = true;

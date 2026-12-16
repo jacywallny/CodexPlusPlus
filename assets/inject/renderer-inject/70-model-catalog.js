@@ -1413,8 +1413,15 @@
         return null;
       }
       const alreadyUnloaded = read.thread.status.type === "notLoaded";
+      const resume = request => resumeCodexThreadAfterClose(originalSendRequest, request, recoveryOptions,
+        "context", options?.signal, async () => {
+          const latest = await codexThreadRuntimeContext(params, true);
+          if (!latest || latest.model !== context.model || latest.signature !== context.signature) {
+            throw new Error("上下文配置已变化，请重新发送");
+          }
+        });
       const current = alreadyUnloaded ? { ...read, ...read.thread }
-        : await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
+        : await resume({ threadId, excludeTurns: true });
       if (!alreadyUnloaded && !["idle", "systemError"].includes(current.thread.status.type)) {
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
@@ -1441,7 +1448,7 @@
           await new Promise((resolve) => setTimeout(resolve, 500));
         }
       }
-      const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
+      const resumed = await resume(resumeParams);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
       contexts.set(threadId, context.signature);
       if (contexts.size > 256) contexts.delete(contexts.keys().next().value);

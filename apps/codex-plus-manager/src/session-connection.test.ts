@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const renderer = readFileSync(new URL("../../../assets/inject/renderer-inject/30-service-tier.js", import.meta.url), "utf8");
 const source = renderer.slice(
-  renderer.indexOf("  function codexManagedSessionConnection()"),
+  renderer.indexOf("  async function resumeCodexThreadAfterClose("),
   renderer.indexOf("  function codexRemoteSessionStartedThreadId("),
 );
 
@@ -52,6 +52,50 @@ function runtime() {
 }
 
 describe("managed aggregate session connection", () => {
+  it("retries only a rejected resume during shutdown and sends the original turn once", async () => {
+    const api = runtime();
+    api.state.path = "rollout.jsonl";
+    api.observeError({ method: "error", params: { threadId: "thread", error: { message: "network" } } });
+    const turn = { threadId: "thread", input: [{ text: "hello" }] };
+    const attempts: any[] = [];
+    await api.send({ hostId: "local" }, async (method: string, params: any) => {
+      if (method === "thread/resume" && params.config) {
+        attempts.push(params);
+        if (attempts.length === 1) throw new Error("thread thread is closing; retry thread/resume after the thread is closed");
+      }
+      return api.client.sendRequest(method, params);
+    }, "turn/start", turn);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0], attempts[1]);
+    assert.deepEqual(api.calls.map((c: any) => c.method),
+      ["thread/read", "thread/resume", "thread/unsubscribe", "thread/resume", "turn/start"]);
+    assert.equal(api.calls.at(-1).params, turn);
+    assert.equal(api.window.__codexPlusConnectionRecoveryPending.size, 0);
+  });
+
+  it("never retries a different thread, ambiguous RPC failure or a rejected user turn", async () => {
+    for (const [stage, message] of [
+      ["thread/resume", "thread other is closing; retry thread/resume after the thread is closed"],
+      ["thread/resume", "connection lost"],
+      ["turn/start", "thread thread is closing; retry thread/resume after the thread is closed"],
+    ]) {
+      const api = runtime();
+      api.state.path = "rollout.jsonl";
+      api.observeError({ method: "error", params: { threadId: "thread", error: { message: "network" } } });
+      const failure = new Error(message);
+      let rejected = 0;
+      await assert.rejects(api.send({ hostId: "local" }, async (method: string, params: any) => {
+        if (method === stage && (method === "turn/start" || params.config)) {
+          rejected++;
+          throw failure;
+        }
+        return api.client.sendRequest(method, params);
+      }, "turn/start", { threadId: "thread" }), (error: unknown) => error === failure);
+      assert.equal(rejected, 1);
+      assert.equal(api.window.__codexPlusConnectionRecoveryPending.size, 0);
+    }
+  });
+
   it("pins direct prewarm requests and records only confirmed protected starts", async () => {
     const api = runtime();
     const options = { priority: "critical" };

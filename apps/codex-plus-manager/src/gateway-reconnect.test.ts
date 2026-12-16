@@ -13,7 +13,7 @@ function runtime(firstRead?: Promise<any>, active = true) {
   const calls: { method: string; params: any }[] = [];
   const state = {
     active, generation: "one", status: "idle", provider: "custom", target: "custom",
-    turns: 1, ephemeral: false, failResume: false, changeDuringResume: false, changeDuringStart: false,
+    turns: 1, ephemeral: false, failResume: false, closing: false, changeDuringResume: false, changeDuringStart: false,
     readFailure: "", preflightFailure: "", pendingDuringRead: false, failUnsubscribe: false, missingMode: false,
     waitingRead: null as Promise<any> | null, failAfterResume: false,
   };
@@ -81,6 +81,10 @@ function runtime(firstRead?: Promise<any>, active = true) {
     }
     if (method === "thread/resume") {
       if (state.failResume) throw new Error("resume failed");
+      if (state.closing) {
+        state.closing = false;
+        throw new Error("thread thread is closing; retry thread/resume after the thread is closed");
+      }
       state.status = "idle";
       if (state.changeDuringResume) state.generation = "two";
       if (state.failAfterResume) state.readFailure = "post-resume read failed";
@@ -101,6 +105,17 @@ function runtime(firstRead?: Promise<any>, active = true) {
 }
 
 describe("gateway reconnect on the next turn", () => {
+  it("recovers from a closing thread without repeating the gateway switch", async () => {
+    const env = runtime();
+    await env.baseline;
+    env.state.generation = "two";
+    env.state.closing = true;
+    await env.run();
+    await env.run();
+    assert.equal(env.calls.filter(c => c.method === "thread/unsubscribe").length, 1);
+    assert.equal(env.calls.filter(c => c.method === "thread/resume").length, 2);
+  });
+
   it("establishes the page baseline without reloading unchanged existing sessions", async () => {
     const env = runtime();
     await env.run();

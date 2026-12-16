@@ -465,6 +465,23 @@ describe("provider preparation", () => {
     assert.equal(unloadAttempts, 1);
   });
 
+  it("retries a closing provider resume without repeating the migration", async () => {
+    const env = runtime();
+    env.subscribe();
+    env.state.status = "idle";
+    let resumes = 0;
+    const send = async (method: string, params: any, options: any) => {
+      if (method === "thread/resume" && ++resumes === 1) {
+        throw new Error("thread thread is closing; retry thread/resume after the thread is closed");
+      }
+      return env.client.sendRequest(method, params, options);
+    };
+    await env.api.align({ threadId: "thread" }, "local", send, null, null, undefined, true);
+    assert.equal(resumes, 2);
+    assert.equal(env.calls.filter(c => c.route === "/thread-provider/prepare").length, 1);
+    assert.equal(env.calls.filter(c => c.method === "thread/unsubscribe").length, 1);
+  });
+
   it("polls thread/read until the old provider connection reports unloaded", async () => {
     const env = runtime();
     env.subscribe();
