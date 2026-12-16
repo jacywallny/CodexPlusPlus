@@ -5051,7 +5051,15 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
 /// 系统默认账号导入时会把当时选中的模型复制到 model_list。仅有模型名不代表
 /// 要锁定官方目录，否则 Codex 无法再从当前登录账号获取新模型（#3734）。
 fn uses_native_official_catalog(profile: &RelayProfile) -> bool {
+    // 仅忽略导入时复制的单个默认名。用户列出多个模型或另选一个模型时，
+    // 保留原有的目录构建和能力覆盖，不能把自定义列表当作旧快照。
+    let mut listed = profile.model_list.split(['\r', '\n', ',']).map(str::trim).filter(|s| !s.is_empty());
+    let default_only = listed.next().is_none_or(|first| {
+        listed.next().is_none()
+            && (profile.model.trim().is_empty() || first.eq_ignore_ascii_case(profile.model.trim()))
+    });
     crate::official_login::is_official_login_profile(profile)
+        && default_only
         && profile.model_insert_mode == crate::settings::RelayModelInsertMode::Patch
         && !profile.has_model_routes()
         && !profile.disable_tool_search

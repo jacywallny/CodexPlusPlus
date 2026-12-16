@@ -829,7 +829,7 @@ fn official_model_name_alone_does_not_freeze_the_account_catalog() {
         relay_mode: RelayMode::Official,
         model: "gpt-5.6-sol".into(),
         model_list: "gpt-5.6-sol".into(),
-        auth_contents: r#"{"tokens":{"account_id":"fixture"}}"#.into(),
+        auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"account_id":"fixture","access_token":"fixture-oauth"}}"#.into(),
         config_contents: "approval_policy = 'on-request'\n".into(),
         ..RelayProfile::default()
     };
@@ -857,6 +857,13 @@ fn official_model_name_alone_does_not_freeze_the_account_catalog() {
     assert!(!migrate_managed_model_catalog_pointer_in_home(home.path(), &settings).unwrap());
     sync_official_profile_on_restart(home.path(), &profile).unwrap();
     assert_eq!(read()["model_catalog_json"].as_str(), Some("external.json"));
+    let mut selected = settings.clone();
+    selected.relay_profiles[0].model_list = "gpt-5.6-sol\ngpt-5.6-terra".into();
+    apply_relay_profile_to_home_with_switch_rules(home.path(), &selected.relay_profiles[0], "").unwrap();
+    let models: serde_json::Value = serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+    assert_eq!(models["models"].as_array().unwrap().len(), 2);
+    assert!(!migrate_managed_model_catalog_pointer_in_home(home.path(), &selected).unwrap());
+    assert!(read().get("model_catalog_json").is_some());
     let custom = RelayProfile {
         model_list: "gpt-5.6-sol[1M]".into(), ..profile
     };
@@ -869,7 +876,7 @@ fn switching_from_managed_gateway_preserves_each_direct_identity() {
     let home = tempfile::tempdir().unwrap();
     let gateway_url = "http://127.0.0.1:57321/gw/codex/v1";
     let overrides = format!("openai_base_url = '{gateway_url}/'\nchatgpt_base_url = '{gateway_url}'\n");
-    let auth = r#"{"tokens":{"account_id":"signed-in","access_token":"fixture"}}"#;
+    let auth = r#"{"auth_mode":"chatgpt","tokens":{"account_id":"signed-in","access_token":"fixture"}}"#;
     let official = RelayProfile {
         id: "native".into(), relay_mode: RelayMode::Official,
         config_contents: format!("{overrides}approval_policy = 'on-request'\n"),
