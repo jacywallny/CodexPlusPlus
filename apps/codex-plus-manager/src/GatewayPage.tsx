@@ -67,7 +67,7 @@ import { TopbarActions } from "./TopbarActions";
 import { GatewayNavContext } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { gatewayGeneration, publishGatewayPayload, subscribeGatewayPayload } from "./gateway-store";
-import { routingPayload } from "./gateway-scope";
+import { connectedGatewayAgents, routingPayload } from "./gateway-scope";
 import { visibleAgents } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
 import "./GatewayPage.css";
@@ -256,7 +256,7 @@ export function GatewayPage({
         {tab === "agents" ? <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={() => setTab("providers")} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} /> : null}
         {tab === "sessions" ? <SessionsView notify={notify} /> : null}
         {tab === "providers" ? <ProvidersView busy={busy} notify={notify} payload={payload} run={run} showPoolSelector agentScope={poolAgent} onPoolChange={onPoolChange} /> : null}
-        {tab === "routing" ? <RoutingView busy={busy} payload={payload} run={run} /> : null}
+        {tab === "routing" ? <RoutingView busy={busy} payload={payload} run={run} onConnect={() => setTab("agents")} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" ? <GatewayView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && extraSettings ? extraSettings : null}
@@ -273,15 +273,21 @@ const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fa
 const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
 
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
-function RoutingView({ payload, busy, run }: { payload: GatewayPayload | null; busy: string | null; run: Run }) {
+function RoutingView({ payload, busy, run, onConnect }: { payload: GatewayPayload | null; busy: string | null; run: Run; onConnect: () => void }) {
   const focus = useAgentFocus();
   const [selected, setSelected] = useState("codex");
-  const agents = visibleAgents(focus, payload?.agents ?? []);
+  const agents = visibleAgents(focus, connectedGatewayAgents(payload));
   const rank = (id: string) => id === "codex" ? 0 : id === "agy" ? 1 : 2;
   const choices = [...agents].sort((a, b) => rank(a.agent) - rank(b.agent));
   const agent = choices.find((a) => a.agent === selected)?.agent ?? choices[0]?.agent;
   const scoped = useMemo(() => agent ? routingPayload(payload, agent) : null, [payload, agent]);
-  if (!agent) return <div className="gw-card gw-empty">{t("正在读取…")}</div>;
+  if (!payload) return <div className="gw-card gw-empty">{t("正在读取…")}</div>;
+  if (!agent) return (
+    <div className="gw-card gw-empty">
+      <strong>{t("还没有 Agent 接入")}</strong>
+      <button className="gw-text-button" type="button" onClick={onConnect}>{t("服务与接入")}</button>
+    </div>
+  );
   // 编辑器、搜索、拖动和未保存的权重均绑定当前 Agent，不能跨页复用。
   const scopedRun: Run = (key, command, args, ...rest) => run(key, command,
     command === "save_gateway_stream_health_routing" ? args : { ...args, agent }, ...rest);

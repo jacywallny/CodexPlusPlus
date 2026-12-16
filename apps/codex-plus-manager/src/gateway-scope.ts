@@ -46,6 +46,8 @@ export function routingPayload(payload: GatewayPayload | null, agent: string): G
   return agentPayload({ ...payload, pool: payload.pool.filter((p) => !excluded.has(p.id)) }, agent);
 }
 
-export function trayAgents(payload: GatewayPayload | null) {
+export function connectedGatewayAgents(payload: GatewayPayload | null) {
   return (payload?.agents ?? []).filter((item) => item.enabled);
 }
+
+export const trayAgents = connectedGatewayAgents;
