@@ -128,6 +128,12 @@ it("starts at the window top under the transparent titlebar when the native pane
     assert.equal(h.overlay.dataset.codexPlusSidebar, "floating", "sidebar collapsed: left column floats like the native peek");
     assert.equal(h.overlay.style.values.get("--codex-plus-native-sidebar-width"), undefined);
     assert.equal(h.overlay.style.values.get("--codex-plus-native-peek-width"), `${258 / zoom - 4}px`);
+    const rail = h.nodes["nav[data-app-navigation-rail]"];
+    delete h.nodes["nav[data-app-navigation-rail]"];
+    h.position(h.overlay);
+    assert.equal(h.overlay.dataset.codexPlusSidebar, undefined, "no rail means no hidden hover-only navigation");
+    assert.equal(h.overlay.style.values.get("--codex-plus-native-peek-width"), undefined);
+    h.nodes["nav[data-app-navigation-rail]"] = rail;
     (h.nodes["[data-app-shell-surface-backing]"] as unknown as { background: string }).background = "rgba(0, 0, 0, 0)";
     h.position(h.overlay);
     assert.equal(h.overlay.dataset.codexPlusSurface, undefined, "a skin-cleared panel never makes the page see-through");
@@ -140,6 +146,69 @@ it("starts at the window top under the transparent titlebar when the native pane
     assert.equal(h.overlay.dataset.codexPlusSidebar, undefined, "older shells have no floating sidebar");
     assert.equal(h.overlay.style.values.get("--codex-plus-native-peek-width"), undefined);
   }
+});
+
+it("links settings and extensions in both directions only without a visible rail", () => {
+  const render = new Function("document", `
+    const codexPlusRailSelector = "nav[data-app-navigation-rail]";
+    function codexPlusPageIcons() { return { home: "", extensions: "" }; }
+    ${functionSource("codexPlusSidebarPageLink")}
+    return codexPlusSidebarPageLink;
+  `);
+  for (const width of [null, 0, 42]) {
+    const link = render({ querySelector: () => width === null ? null : { getBoundingClientRect: () => ({ width }) } });
+    for (const entry of ["extensions", "home"]) {
+      if (width) assert.equal(link(entry), "");
+      else assert.ok(link(entry).includes(`data-codex-plus-page-link="${entry}"`));
+    }
+  }
+});
+
+it("labels only the matching profile menu and refreshes its single text node", () => {
+  const labels: { textContent: string; title: string }[] = [];
+  const row = {
+    querySelector: () => labels[0],
+    appendChild: (label: typeof labels[number]) => labels.push(label),
+  };
+  const menu = {
+    getAttribute: () => "profile",
+    querySelector: () => ({ querySelector: () => row }),
+  };
+  const document = {
+    querySelectorAll: () => [menu, { getAttribute: () => "unrelated" }],
+    getElementById: (id: string) => ({ matches: () => id === "profile" }),
+    createElement: () => ({ dataset: {}, remove: () => labels.pop() }),
+  };
+  const settings = { relayProfilesEnabled: true, activeRelayProfilePublic: { name: "Alpha" } };
+  const sync = new Function("document", "codexPlusBackendSettings", `
+    ${functionSource("codexPlusProfileLabel")}
+    ${functionSource("syncCodexPlusProfileLabel")}
+    return syncCodexPlusProfileLabel;
+  `)(document, settings);
+  sync();
+  sync();
+  assert.equal(labels.length, 1);
+  assert.equal(labels[0].textContent, "直连 · Alpha");
+  settings.activeRelayProfilePublic.name = "<Beta>";
+  sync();
+  assert.equal(labels[0].textContent, "直连 · <Beta>");
+  assert.equal(labels[0].title, labels[0].textContent);
+  settings.relayProfilesEnabled = false;
+  sync();
+  assert.equal(labels.length, 0);
+});
+
+it("shows the active provider independently of login mode and prediction provider", () => {
+  const format = new Function(`${functionSource("codexPlusProfileLabel")} return codexPlusProfileLabel;`)();
+  const profile = { id: "relay-a", name: "Example", relayMode: "official" };
+  const settings = { relayProfilesEnabled: true, composerPredictionRelayId: "other", activeRelayProfilePublic: profile };
+  for (const variant of [{}, { officialMixApiKey: true }, { relayMode: "pureApi" }]) {
+    assert.equal(format({ ...settings, activeRelayProfilePublic: { ...profile, ...variant } }), "直连 · Example");
+  }
+  assert.equal(format({ ...settings, activeRelayProfilePublic: { ...profile, aggregate: true } }), "聚合 · Example");
+  assert.equal(format({ ...settings, activeRelayProfilePublic: { ...profile, id: "codex-plus-gateway" } }), "网关 · Example");
+  assert.equal(format({ ...settings, relayProfilesEnabled: false }), "");
+  assert.equal(format({ relayProfilesEnabled: true }), "");
 });
 
 it("floats each rail entry's own sidebar card like the native sidebar peek while the sidebar is collapsed", async () => {

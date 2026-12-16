@@ -870,6 +870,7 @@
       nav.className = "codex-plus-page-nav";
       nav.innerHTML = `
         <div class="codex-plus-page-nav-header"><div class="codex-plus-page-nav-title">${codexPlusPageTitle(tab)}</div></div>
+        ${codexPlusSidebarPageLink("home")}
         <div class="codex-plus-page-nav-body" data-codex-plus-page-nav-body="true">${renderCodexPlusPageNavItems(tab)}</div>
       `;
       layout.appendChild(nav);
@@ -1645,11 +1646,12 @@
       delete overlay.dataset.codexPlusSurface;
     }
     // 侧栏展开时原生面板从侧栏右边起：记下侧栏宽度，CSS 让有左栏的页面照原生「左灰右黑带圆角」画。
-    if (underTitlebar && backingRect.left > left + 1) {
+    // 无图标栏时 overlay 已经从会话列表右侧开始。设置导航须留在文档流中，没有悬停入口可展开它。
+    if (underTitlebar && railRect?.width > 0 && backingRect.left > left + 1) {
       overlay.dataset.codexPlusSidebar = "open";
       const sidebarWidth = backingRect.left - left;
       overlay.style.setProperty("--codex-plus-native-sidebar-width", `${zoom === 1 ? sidebarWidth : sidebarWidth / zoom}px`);
-    } else if (underTitlebar) {
+    } else if (underTitlebar && railRect?.width > 0) {
       // 侧栏收起时原生侧栏是悬浮的：鼠标移到图标栏入口上才浮出一张卡片，宽 = 侧栏宽 − 左边 4px 的缝。
       // 收起后原生侧栏仍按原宽排着（只是被裁掉），量它；左栏照着浮（installCodexPlusNavPeek）。
       overlay.dataset.codexPlusSidebar = "floating";
@@ -2281,7 +2283,13 @@
         : "";
       return `
       <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ' data-expanded="true"' : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
-    }).join("")}`;
+    }).join("")}${codexPlusSidebarPageLink("extensions")}`;
+  }
+
+  function codexPlusSidebarPageLink(entry) {
+    if (document.querySelector(codexPlusRailSelector)?.getBoundingClientRect().width > 0) return "";
+    const label = entry === "home" ? "返回 Codex++" : "拓展";
+    return `<button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${entry}" title="${label}" aria-label="${label}"><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${codexPlusPageIcons()[entry]}</span><span class="codex-plus-page-nav-item-name">${label}</span></button>`;
   }
 
   function renderCodexPlusSettingsNavItems(root = document) {
@@ -3660,6 +3668,8 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
   }
 
   function openCodexPlusFoldedPage(entry) {
+    if (entry === "extensions") return openCodexPlusExtensions();
+    if (entry === "home") return openCodexPlusPage();
     codexPlusFoldedPages().find((page) => page.entry === entry)?.open();
   }
 

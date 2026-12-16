@@ -9,11 +9,45 @@
       button.disabled = waitsForBackend || button.dataset.relayUnneeded === "true";
     });
     refreshConversationViewControls();
+    if (typeof syncCodexPlusProfileLabel === "function") syncCodexPlusProfileLabel();
     if (typeof syncCodexAmbientSuggestionsToggles === "function") syncCodexAmbientSuggestionsToggles();
   }
 
   let codexPlusBackendSettings = { providerSyncEnabled: false, enhancementsEnabled: true, codexAppVersion: "" };
   let codexPlusBackendSettingsSeq = 0;
+  // 官方登录和官方混用 API 都保留自己的档案名。只取公开投影，不从头像、账户名或预测配置猜供应商。
+  function codexPlusProfileLabel(settings) {
+    const profile = settings?.activeRelayProfilePublic;
+    const name = String(profile?.name || "").trim();
+    if (!settings?.relayProfilesEnabled || !name) return "";
+    const mode = profile.id === "codex-plus-gateway" ? "网关" : profile.aggregate ? "聚合" : "直连";
+    return `${mode} · ${name}`;
+  }
+
+  function syncCodexPlusProfileLabel() {
+    // Radix 把菜单挂在 body 下。用触发按钮的 ID 配对，避免改到会话菜单或二级菜单。
+    for (const menu of document.querySelectorAll('[role="menu"][aria-labelledby][data-state="open"]')) {
+      const trigger = document.getElementById(menu.getAttribute("aria-labelledby"));
+      if (!trigger?.matches('button[aria-haspopup="menu"][class*="data-profile-label-with-subtitle"]')) continue;
+      const item = menu.querySelector('[role="menuitem"]');
+      const row = item?.querySelector("[data-menu-row-content]") || item;
+      if (!row) continue;
+      const text = codexPlusProfileLabel(codexPlusBackendSettings);
+      let label = row.querySelector("[data-codex-plus-profile-label]");
+      if (!text) {
+        label?.remove();
+        continue;
+      }
+      if (!label) {
+        label = document.createElement("span");
+        label.dataset.codexPlusProfileLabel = "true";
+        label.dataset.codexPlusExt = "profile-label";
+        row.appendChild(label);
+      }
+      if (label.textContent !== text) label.textContent = label.title = text;
+    }
+  }
+
   const codexPluginLegacyEntryUnlockBeforeVersion = "26.601.2237";
   const codexPluginBridgeRequestUnlockFromVersion = "26.616.0";
   const codexPluginBroadCatalogKindsFromVersion = "26.803.0";

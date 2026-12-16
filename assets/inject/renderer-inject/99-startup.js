@@ -17,6 +17,11 @@
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
     runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
+    // 个人资料菜单是独立浮层，不会触发会话扫描。首次挂载和菜单内容重建时就地更新。
+    if (mutations.some(({ target, type }) => type === "childList" &&
+        (target === document.body || target.closest?.('[role="menu"][aria-labelledby], [data-radix-popper-content-wrapper]')))) {
+      runScanStep(syncCodexPlusProfileLabel);
+    }
     scheduleScan(mutations);
   });
   const startSessionDeleteObserver = () => {

@@ -771,6 +771,17 @@
   function installStyle() {
     if (!installStyle.sheet) {
       const text = `
+      [data-codex-plus-profile-label] {
+        flex: 0 1 auto;
+        max-width: 50%;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: var(--text-sm, 12px);
+        color: var(--color-text-secondary, currentColor);
+        margin-inline-start: auto;
+      }
       .${actionGroupClass} {
         position: absolute;
         right: var(--codex-session-actions-right, 28px);
@@ -4713,11 +4724,45 @@
       button.disabled = waitsForBackend || button.dataset.relayUnneeded === "true";
     });
     refreshConversationViewControls();
+    if (typeof syncCodexPlusProfileLabel === "function") syncCodexPlusProfileLabel();
     if (typeof syncCodexAmbientSuggestionsToggles === "function") syncCodexAmbientSuggestionsToggles();
   }
 
   let codexPlusBackendSettings = { providerSyncEnabled: false, enhancementsEnabled: true, codexAppVersion: "" };
   let codexPlusBackendSettingsSeq = 0;
+  // 官方登录和官方混用 API 都保留自己的档案名。只取公开投影，不从头像、账户名或预测配置猜供应商。
+  function codexPlusProfileLabel(settings) {
+    const profile = settings?.activeRelayProfilePublic;
+    const name = String(profile?.name || "").trim();
+    if (!settings?.relayProfilesEnabled || !name) return "";
+    const mode = profile.id === "codex-plus-gateway" ? "网关" : profile.aggregate ? "聚合" : "直连";
+    return `${mode} · ${name}`;
+  }
+
+  function syncCodexPlusProfileLabel() {
+    // Radix 把菜单挂在 body 下。用触发按钮的 ID 配对，避免改到会话菜单或二级菜单。
+    for (const menu of document.querySelectorAll('[role="menu"][aria-labelledby][data-state="open"]')) {
+      const trigger = document.getElementById(menu.getAttribute("aria-labelledby"));
+      if (!trigger?.matches('button[aria-haspopup="menu"][class*="data-profile-label-with-subtitle"]')) continue;
+      const item = menu.querySelector('[role="menuitem"]');
+      const row = item?.querySelector("[data-menu-row-content]") || item;
+      if (!row) continue;
+      const text = codexPlusProfileLabel(codexPlusBackendSettings);
+      let label = row.querySelector("[data-codex-plus-profile-label]");
+      if (!text) {
+        label?.remove();
+        continue;
+      }
+      if (!label) {
+        label = document.createElement("span");
+        label.dataset.codexPlusProfileLabel = "true";
+        label.dataset.codexPlusExt = "profile-label";
+        row.appendChild(label);
+      }
+      if (label.textContent !== text) label.textContent = label.title = text;
+    }
+  }
+
   const codexPluginLegacyEntryUnlockBeforeVersion = "26.601.2237";
   const codexPluginBridgeRequestUnlockFromVersion = "26.616.0";
   const codexPluginBroadCatalogKindsFromVersion = "26.803.0";
@@ -8759,6 +8804,7 @@
       nav.className = "codex-plus-page-nav";
       nav.innerHTML = `
         <div class="codex-plus-page-nav-header"><div class="codex-plus-page-nav-title">${codexPlusPageTitle(tab)}</div></div>
+        ${codexPlusSidebarPageLink("home")}
         <div class="codex-plus-page-nav-body" data-codex-plus-page-nav-body="true">${renderCodexPlusPageNavItems(tab)}</div>
       `;
       layout.appendChild(nav);
@@ -9534,11 +9580,12 @@
       delete overlay.dataset.codexPlusSurface;
     }
     // 侧栏展开时原生面板从侧栏右边起：记下侧栏宽度，CSS 让有左栏的页面照原生「左灰右黑带圆角」画。
-    if (underTitlebar && backingRect.left > left + 1) {
+    // 无图标栏时 overlay 已经从会话列表右侧开始。设置导航须留在文档流中，没有悬停入口可展开它。
+    if (underTitlebar && railRect?.width > 0 && backingRect.left > left + 1) {
       overlay.dataset.codexPlusSidebar = "open";
       const sidebarWidth = backingRect.left - left;
       overlay.style.setProperty("--codex-plus-native-sidebar-width", `${zoom === 1 ? sidebarWidth : sidebarWidth / zoom}px`);
-    } else if (underTitlebar) {
+    } else if (underTitlebar && railRect?.width > 0) {
       // 侧栏收起时原生侧栏是悬浮的：鼠标移到图标栏入口上才浮出一张卡片，宽 = 侧栏宽 − 左边 4px 的缝。
       // 收起后原生侧栏仍按原宽排着（只是被裁掉），量它；左栏照着浮（installCodexPlusNavPeek）。
       overlay.dataset.codexPlusSidebar = "floating";
@@ -10170,7 +10217,13 @@
         : "";
       return `
       <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ' data-expanded="true"' : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
-    }).join("")}`;
+    }).join("")}${codexPlusSidebarPageLink("extensions")}`;
+  }
+
+  function codexPlusSidebarPageLink(entry) {
+    if (document.querySelector(codexPlusRailSelector)?.getBoundingClientRect().width > 0) return "";
+    const label = entry === "home" ? "返回 Codex++" : "拓展";
+    return `<button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${entry}" title="${label}" aria-label="${label}"><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${codexPlusPageIcons()[entry]}</span><span class="codex-plus-page-nav-item-name">${label}</span></button>`;
   }
 
   function renderCodexPlusSettingsNavItems(root = document) {
@@ -11549,6 +11602,8 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
   }
 
   function openCodexPlusFoldedPage(entry) {
+    if (entry === "extensions") return openCodexPlusExtensions();
+    if (entry === "home") return openCodexPlusPage();
     codexPlusFoldedPages().find((page) => page.entry === entry)?.open();
   }
 
@@ -43873,6 +43928,11 @@ ${key} = ${value}`]);
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
     runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
+    // 个人资料菜单是独立浮层，不会触发会话扫描。首次挂载和菜单内容重建时就地更新。
+    if (mutations.some(({ target, type }) => type === "childList" &&
+        (target === document.body || target.closest?.('[role="menu"][aria-labelledby], [data-radix-popper-content-wrapper]')))) {
+      runScanStep(syncCodexPlusProfileLabel);
+    }
     scheduleScan(mutations);
   });
   const startSessionDeleteObserver = () => {

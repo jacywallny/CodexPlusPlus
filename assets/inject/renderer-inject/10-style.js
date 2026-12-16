@@ -12,6 +12,17 @@
   function installStyle() {
     if (!installStyle.sheet) {
       const text = `
+      [data-codex-plus-profile-label] {
+        flex: 0 1 auto;
+        max-width: 50%;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: var(--text-sm, 12px);
+        color: var(--color-text-secondary, currentColor);
+        margin-inline-start: auto;
+      }
       .${actionGroupClass} {
         position: absolute;
         right: var(--codex-session-actions-right, 28px);
