@@ -462,6 +462,10 @@ it("lights the Codex++ rail entry for its own page and the pages folded into it,
       assert.equal(id, "sidebar", "retired plugin navigation must not be queried");
       return { querySelector: () => buttons[0] };
     },
+    querySelectorAll: (selector: string) => {
+      assert.equal(selector, '[data-codex-plus-ext-rail-active="true"]');
+      return [];
+    },
     // 图标栏上的四个入口：buttons[1..4]。
     querySelector: (selector: string) => buttons[["home", "tasks", "extensions", "sponsor"].findIndex(id => selector === `#${id} > button`) + 1],
   };

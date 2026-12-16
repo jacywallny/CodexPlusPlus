@@ -1491,6 +1491,16 @@
   }
 
   function setCodexPlusSidebarNavActive(active, entry = "home") {
+    // 打开内置页面、切回原生或从一个拓展切到另一个时，同步清除上个入口的全部选中标记。
+    if (!active || !entry.startsWith("ext:")) {
+      document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
+        node.removeAttribute("data-codex-plus-ext-rail-active");
+        const button = node.querySelector("button") || node;
+        button.dataset.active = "false";
+        button.removeAttribute("data-selected");
+        button.removeAttribute("aria-current");
+      });
+    }
     const nav = document.getElementById(codexPlusSidebarNavId);
     const button = nav?.querySelector("button");
     if (button) {

@@ -2871,6 +2871,48 @@ async fn handle_models_proxy_connection(
     stream.shutdown().await?;
     Ok(())
 }
+
+// 请求日志保留原有错误展示。诊断日志仅接收固定分类、本地生成的请求编号和耗时，
+// 不转存上游正文、URL、请求头或工具参数。此处只观察最终结果，不参与重试判定。
+fn stream_failure_diagnostic(
+    request_id: &str,
+    reason: &str,
+    detail: Option<&str>,
+    status: u16,
+    elapsed_ms: u128,
+    first_token_ms: Option<u64>,
+) -> Value {
+    let conflict = |text: &str| text.contains("codex_cli_continuation_conflict");
+    let cause = if conflict(reason) || detail.is_some_and(conflict) {
+        "continuation_conflict"
+    } else {
+        match reason {
+            "downstream_cancelled" => "downstream_closed",
+            "上游在收到响应头后未按时返回模型输出" => "first_output_timeout",
+            "上游 SSE 响应体传输超时" => "body_idle_timeout",
+            text if text.starts_with("上游响应流空闲超时") => "body_idle_timeout",
+            "上游缺少完成事件" | "原生 Responses 上游在完成事件前结束了响应流" => "missing_terminal",
+            "原生 Responses 上游返回 response.incomplete" => "response_incomplete",
+            "原生 Responses 上游返回 response.failed" | "原生 Responses 上游返回 error 事件"
+            | "上游返回了流式错误事件" => "upstream_error",
+            "compaction stream failed" => "compaction_failed",
+            "exec stream failed" => "exec_failed",
+            text if text.starts_with("error decoding response body")
+                || text.starts_with("error reading a body")
+                || text.starts_with("上游响应流读取失败") => "stream_read_error",
+            _ => "unclassified",
+        }
+    };
+    serde_json::json!({
+        "requestId": request_id,
+        "status": status,
+        "stream_outcome": "failed",
+        "cause": cause,
+        "elapsedMs": elapsed_ms,
+        "firstTokenMs": first_token_ms,
+    })
+}
+
 /// 单次协议代理请求的日志草稿。
 ///
 /// 用 Drop 兜底写盘：这个函数分支很多（错误、非 2xx、原生压缩、流式、协议转换），
@@ -3086,6 +3128,15 @@ impl ProxyRequestLog {
     ) {
         match failure {
             Some(reason) => {
+                if !self.silent {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "helper.protocol_proxy_stream_failed",
+                        stream_failure_diagnostic(
+                            &self.entry.id, reason, failure_detail.as_deref(), self.entry.status_code,
+                            self.started.elapsed().as_millis(), self.entry.first_token_ms,
+                        ),
+                    );
+                }
                 self.entry.final_response_evidence = None;
                 self.entry.final_response_id = None;
                 self.entry.success = false;
@@ -3456,24 +3507,8 @@ async fn forward_protocol_proxy_request(
             let usage = transformer.take_usage();
             let detail = transformer.take_failure_detail();
             let failure = transformer.finish();
-            let detail_for_log = detail.clone();
             request_log.record_stream(failure.as_deref(), usage, detail);
-            if let Some(reason) = failure {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "helper.protocol_proxy_stream_failed",
-                    serde_json::json!({
-                        "method": method,
-                        "path": path,
-                        "status": "200 OK",
-                        "stream_outcome": "failed",
-                        "wireApi": upstream.wire_api,
-                        "buffered": true,
-                        "error": reason,
-                        "detail": detail_for_log,
-                        "remote_addr": remote_addr_text
-                    }),
-                );
-            } else {
+            if failure.is_none() {
                 log_helper_response(
                     "helper.protocol_proxy_stream_ok",
                     method,
@@ -3644,24 +3679,8 @@ async fn forward_protocol_proxy_request(
         if let Some(first_output_at_ms) = first_output_at_ms {
             request_log.mark_first_token_at(first_output_at_ms);
         }
-        let failure_detail_for_log = failure_detail.clone();
         request_log.record_stream(failure.as_deref(), usage, failure_detail);
-        if let Some(reason) = failure {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "helper.protocol_proxy_stream_failed",
-                serde_json::json!({
-                    "method": method,
-                    "path": path,
-                    "status": "200 OK",
-                    "stream_outcome": "failed",
-                    "wireApi": upstream.wire_api,
-                    "compactV2": request_json.as_ref().is_some_and(crate::protocol_proxy::request_has_compaction_trigger),
-                    "error": reason,
-                    "detail": failure_detail_for_log,
-                    "remote_addr": remote_addr_text
-                }),
-            );
-        } else {
+        if failure.is_none() {
             log_helper_response(
                 "helper.protocol_proxy_stream_ok",
                 method,
@@ -11100,6 +11119,35 @@ mod proxy_stream_tests {
             assert!(!failure.contains("private-payload"));
             assert_eq!(output, body, "原生响应必须原字节转发");
         }
+    }
+
+    #[test]
+    fn stream_diagnostic_uses_fixed_causes_without_copying_response_text() {
+        let raw = "sensitive-prompt https://private.example?token=fixture";
+        for (reason, expected) in [
+            ("downstream_cancelled", "downstream_closed"),
+            ("上游在收到响应头后未按时返回模型输出", "first_output_timeout"),
+            ("上游 SSE 响应体传输超时", "body_idle_timeout"),
+            ("上游响应流空闲超时（180 秒没有任何数据）", "body_idle_timeout"),
+            ("原生 Responses 上游在完成事件前结束了响应流", "missing_terminal"),
+            ("上游缺少完成事件", "missing_terminal"),
+            ("原生 Responses 上游返回 response.incomplete", "response_incomplete"),
+            ("原生 Responses 上游返回 response.failed", "upstream_error"),
+            ("error decoding response body https://private.example", "stream_read_error"),
+            (raw, "unclassified"),
+        ] {
+            let log = super::stream_failure_diagnostic("local-1", reason, Some(raw), 200, 3000, Some(38));
+            assert_eq!(log["cause"], expected);
+            assert_eq!(log["firstTokenMs"], 38);
+            assert!(!log.to_string().contains("private.example"));
+            assert!(!log.to_string().contains("sensitive-prompt"));
+        }
+        let log = super::stream_failure_diagnostic(
+            "local-2", raw, Some("codex_cli_continuation_conflict secret"), 409, 90, None,
+        );
+        assert_eq!(log["cause"], "continuation_conflict");
+        assert!(log["firstTokenMs"].is_null());
+        assert!(!log.to_string().contains("secret"));
     }
 
     #[tokio::test]

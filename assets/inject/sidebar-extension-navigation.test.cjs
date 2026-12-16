@@ -282,6 +282,17 @@ test("宽侧栏模式（无 nav[data-app-navigation-rail]）渲染第三方 regi
   h.pluginButton.dispatchClick();
   assert.deepEqual(h.events, [["close-native"]]);
 
+  // 切回设置和关闭页面后，不能残留视觉高亮或 aria-current。
+  for (const active of [true, false]) {
+    h.context.setCodexPlusExtensionNavActive(pageId);
+    assert.equal(boardButton.dataset.active, "true");
+    h.context.setCodexPlusSidebarNavActive(active, "home");
+    assert.equal(boardButton.dataset.active, "false");
+    assert.equal(boardButton.getAttribute("aria-current"), null);
+    assert.equal(boardButton.getAttribute("data-selected"), null);
+    assert.equal(boardWrapper.getAttribute("data-codex-plus-ext-rail-active"), null);
+  }
+
   // 注销后刷新应移除对应入口。
   h.navEntries.delete("ones:navEntry:board");
   h.context.refreshCodexPlusRailNavigation();

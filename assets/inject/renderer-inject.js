@@ -1436,6 +1436,11 @@
        * 颜色取自当前主题下真实未选中项（见 syncCodexPlusRailNativeSelection），
        * 主题切换时下次同步会重算。
        */
+      /* 宽侧栏的原生当前项仍是新聊天等底层页面。只在覆盖页面打开时临时压下原生底色。 */
+      html[data-codex-plus-page-open] aside.app-shell-left-panel nav:not([data-app-navigation-rail]) button.sidebar-item[aria-current="page"]:not([data-active="true"]):not(:hover) {
+        background-color: transparent !important;
+        color: var(--color-text-default, var(--codex-plus-text)) !important;
+      }
       html[data-codex-plus-page-open] nav[data-app-navigation-rail] [data-sidebar-destination][aria-current="page"] {
         color: var(--codex-plus-rail-dim, var(--codex-plus-text-tertiary, currentColor)) !important;
       }
@@ -9430,6 +9435,16 @@
   }
 
   function setCodexPlusSidebarNavActive(active, entry = "home") {
+    // 打开内置页面、切回原生或从一个拓展切到另一个时，同步清除上个入口的全部选中标记。
+    if (!active || !entry.startsWith("ext:")) {
+      document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
+        node.removeAttribute("data-codex-plus-ext-rail-active");
+        const button = node.querySelector("button") || node;
+        button.dataset.active = "false";
+        button.removeAttribute("data-selected");
+        button.removeAttribute("aria-current");
+      });
+    }
     const nav = document.getElementById(codexPlusSidebarNavId);
     const button = nav?.querySelector("button");
     if (button) {
@@ -35642,13 +35657,6 @@ ${key} = ${value}`]);
     const entry = codexPlusExtensionItems(codexPlusRegistry.navEntries)
       .find((item) => item.pageId === pageId);
     const elementId = entry ? `codex-plus-ext-rail-${entry.id.replace(/[^\w-]/g, "_")}` : "";
-    // 先清掉所有拓展入口的选中态，避免两个页面之间切换时残留。
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button?.removeAttribute("data-selected");
-      button?.removeAttribute("aria-current");
-    });
     if (!elementId) return;
     const wrapper = document.getElementById(elementId);
     if (!wrapper) return;
