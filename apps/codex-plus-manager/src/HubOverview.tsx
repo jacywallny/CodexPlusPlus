@@ -16,6 +16,7 @@ import {
   type RouteRecordView,
   type UsageSummary,
 } from "./gateway-model";
+import { loadAgentOrder } from "./gateway-agent-order";
 import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, successRate, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { AGENT_ICONS, APP_LOGO_URL, Avatar, KeyCount, MemberStatusLabel, agentIconIsColor, makeRun, type Notify, type Run } from "./gateway-ui";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
@@ -89,7 +90,8 @@ export function HubOverview({
   // 没勾选的 Agent 不在总览里出现；单 Agent 模式下网关就是这一个 Agent 专用的供应商池。
   const focus = useAgentFocus();
   const solo = singleAgent(focus);
-  const agents = hubAgents(payload, codex).filter((agent) => agentVisible(focus, agent.id));
+  const agentOrder = useMemo(loadAgentOrder, []);
+  const agents = hubAgents(payload, codex, agentOrder).filter((agent) => agentVisible(focus, agent.id));
   const providers = hubProviders(payload, callsByProvider);
   // 连线的「活跃」改由真实请求决定：有请求在进行的连线流动，每条请求一颗来回的光点。
   const links = hubLinks(agents, providers).map((link) => (link.tone === "live" ? { ...link, tone: "idle" as const } : link));

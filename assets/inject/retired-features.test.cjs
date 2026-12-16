@@ -231,6 +231,7 @@ function forceChineseContext({ enabled = true, managed = null, current = "en-US"
       clearTimeout: () => {},
     },
     navigator: { userAgent: "test", language: "en-US", languages: ["en-US"] },
+    document: { scripts: [] }, // 模拟没有 Rspack 入口的旧客户端。
     loadCodexAppModule: async (assetPrefix) => {
       // 宿主服务对象挂在压缩后的导出名上（实际产物里是活绑定）。
       if (host && assetPrefix === "app-shared-") return { Qot: host, tst: () => {} };

@@ -120,10 +120,13 @@ fn push_env_scrub_lines(script: &mut String) {
 
 pub(crate) const LOCAL_APP_SERVER_ENV: &str = "CODEX_APP_SERVER_FORCE_CLI";
 
+// 两条 MSIX 路径都写入 UTF-8 脚本。在任何用户路径之前切换代码页，保持 delayed expansion 关闭。
+const WRAPPER_PREFIX: &str = "@echo off\r\nchcp 65001 >nul 2>&1\r\nsetlocal\r\n";
+
 fn enable_local_app_server(script: &mut String, codex_home: &Path) -> anyhow::Result<()> {
     // Set after setlocal and before start so only the launched app inherits these values.
     let home = batch_path_literal(codex_home)?;
-    let offset = "@echo off\r\nsetlocal\r\n".len();
+    let offset = WRAPPER_PREFIX.len();
     script.insert_str(
         offset,
         &format!("set \"CODEX_HOME={home}\"\r\nset \"{LOCAL_APP_SERVER_ENV}=1\"\r\n"),
@@ -357,10 +360,7 @@ fn build_wrapper_script_for_port(
         .map(batch_path_literal)
         .transpose()?;
 
-    let mut script = String::new();
-    script.push_str("@echo off\r\n");
-    // 只 setlocal，不开 delayedexpansion：路径里的 `!` 在 delayedexpansion 下会被吃掉。
-    script.push_str("setlocal\r\n");
+    let mut script = String::from(WRAPPER_PREFIX);
     push_env_scrub_lines(&mut script);
     push_no_proxy_line(&mut script, &crate::proxy::codex_launch_no_proxy());
     script.push_str(&format!("set \"CODEX_HOME={codex_home_literal}\"\r\n"));
@@ -497,9 +497,7 @@ pub fn build_main_instance_wrapper_script(
         .map(|arg| batch_argument_literal(arg))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let mut script = String::new();
-    script.push_str("@echo off\r\n");
-    script.push_str("setlocal\r\n");
+    let mut script = String::from(WRAPPER_PREFIX);
     // issue #2764：包上下文里的 cmd 输出拿不到，失败时分不清「wrapper 根本没执行」还是
     // 「start 执行了但 Codex 起来又退了」。这里只往 wrapper 旁写两行轨迹（时间 + start 的
     // errorlevel），不重定向 start 那一行，Codex 的标准输出/错误与原来一致。
@@ -1590,6 +1588,25 @@ mod tests {
     }
 
     #[test]
+    fn packaged_wrappers_switch_to_utf8_before_non_ascii_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = build_wrapper_script(
+            temp.path(),
+            Path::new(r"C:\程序 文件\Codex.exe"),
+            Path::new(r"C:\用户\小王\.codex"),
+            Path::new(r"C:\用户\小王\数据库"),
+            Path::new(r"C:\资料\50% 空间"),
+            free_port(),
+            &[],
+        )
+        .unwrap();
+        assert!(script.starts_with("@echo off\r\nchcp 65001 >nul 2>&1\r\nsetlocal\r\n"));
+        assert!(script.contains(r"CODEX_SQLITE_HOME=C:\用户\小王\数据库"));
+        assert!(script.contains(r"CODEX_ELECTRON_USER_DATA_PATH=C:\资料\50%% 空间"));
+        assert!(script.contains(r"C:\程序 文件\Codex.exe"));
+    }
+
+    #[test]
     fn wrapper_script_escapes_percent_signs_for_batch() {
         let script = build_wrapper_script(
             Path::new(r"C:\state\%TEMP%\1"),
@@ -2346,7 +2363,7 @@ mod tests {
     #[test]
     fn main_wrapper_passes_local_app_server_to_child_when_requested() {
         let temp = tempfile::tempdir().unwrap();
-        let home = Path::new(r"C:\isolated home\50%");
+        let home = Path::new(r"C:\中文 isolated home\50%");
         let path = prepare_main_instance_wrapper(
             temp.path(),
             AUMID,
@@ -2356,7 +2373,7 @@ mod tests {
         .unwrap();
         let script = std::fs::read_to_string(path).unwrap();
         assert!(script.starts_with(
-            "@echo off\r\nsetlocal\r\nset \"CODEX_HOME=C:\\isolated home\\50%%\"\r\nset \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"
+            "@echo off\r\nchcp 65001 >nul 2>&1\r\nsetlocal\r\nset \"CODEX_HOME=C:\\中文 isolated home\\50%%\"\r\nset \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"
         ));
     }
 

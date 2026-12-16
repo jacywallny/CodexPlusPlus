@@ -64,3 +64,16 @@ test("托盘只列已启用的 Agent，没有接入时隐藏整段", () => {
   assert.match(panel, /trayAgents\(payload\)/);
   assert.match(panel, /active.length > 0 \? <Section/);
 });
+
+test("路由和总览按接入页偏好显示，隐藏项不恢复且不重排绑定", async () => {
+  const { orderedAgents } = await import("./gateway-agent-order.ts");
+  const { hubAgents } = await import("./hub-overview-model.ts");
+  const order = ["grok", "agy", "codex"];
+  const before = JSON.stringify(payload);
+  const connected = visibleAgents(null, connectedGatewayAgents(payload));
+  assert.deepEqual(orderedAgents(connected, order).map(a => a.agent), ["agy", "codex"]);
+  assert.deepEqual(hubAgents(payload, { running: true, providerName: "direct" }, order).filter(a => a.enabled).map(a => a.id), ["agy", "codex"]);
+  assert.equal(JSON.stringify(payload), before);
+  const page = readFileSync(new URL("./GatewayPage.tsx", import.meta.url), "utf8");
+  assert.match(page, /orderedAgents\(agents, order\.length/);
+});

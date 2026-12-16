@@ -69,6 +69,7 @@ import { useEscapeLayer } from "./use-escape-layer";
 import { gatewayGeneration, publishGatewayPayload, subscribeGatewayPayload } from "./gateway-store";
 import { connectedGatewayAgents, routingPayload } from "./gateway-scope";
 import { visibleAgents } from "./agent-focus-model";
+import { loadAgentOrder, orderedAgents } from "./gateway-agent-order";
 import { useAgentFocus } from "./agent-focus-store";
 import "./GatewayPage.css";
 import { CxBadge, CxCard, CxRow, CxSection } from "./cx-layout";
@@ -275,10 +276,10 @@ const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
 function RoutingView({ payload, busy, run, onConnect }: { payload: GatewayPayload | null; busy: string | null; run: Run; onConnect: () => void }) {
   const focus = useAgentFocus();
-  const [selected, setSelected] = useState("codex");
+  const [selected, setSelected] = useState("");
+  const [order] = useState(loadAgentOrder);
   const agents = visibleAgents(focus, connectedGatewayAgents(payload));
-  const rank = (id: string) => id === "codex" ? 0 : id === "agy" ? 1 : 2;
-  const choices = [...agents].sort((a, b) => rank(a.agent) - rank(b.agent));
+  const choices = orderedAgents(agents, order.length ? order : ["codex", "agy"]);
   const agent = choices.find((a) => a.agent === selected)?.agent ?? choices[0]?.agent;
   const scoped = useMemo(() => agent ? routingPayload(payload, agent) : null, [payload, agent]);
   if (!payload) return <div className="gw-card gw-empty">{t("正在读取…")}</div>;

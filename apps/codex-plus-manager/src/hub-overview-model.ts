@@ -10,6 +10,7 @@ import {
   type RouteRecordView,
   type UsageCounts,
 } from "./gateway-model.ts";
+import { orderedAgents } from "./gateway-agent-order.ts";
 import { flowAgent, flowStatus, type FlowEntry } from "./request-flow-model.ts";
 
 /** 拓扑图左列的一个 Agent。Codex 没接入网关时走直连模式，不经网关的供应商池。 */
@@ -49,14 +50,14 @@ export type HubFeedItem = {
 
 export type CodexSummary = { running: boolean; providerName: string | null };
 
-export function hubAgents(payload: GatewayPayload | null, codex: CodexSummary): HubAgentNode[] {
+export function hubAgents(payload: GatewayPayload | null, codex: CodexSummary, order: string[] = []): HubAgentNode[] {
   const activity = payload?.activity?.agents ?? [];
   // Codex 只出现一次：接入了网关就按网关节点画，否则排第一个、画成直连。
   const codexViaGateway = (payload?.agents ?? []).some((agent) => agent.agent === "codex" && agent.enabled);
   const nodes: HubAgentNode[] = codexViaGateway
     ? []
     : [{ id: "codex", name: "Codex", enabled: false, direct: true, detail: maskAccountName(codex.providerName ?? ""), requests: 0, live: false }];
-  for (const agent of glanceAgents(payload?.agents)) {
+  for (const agent of orderedAgents(glanceAgents(payload?.agents), order)) {
     if (agent.agent === "codex" && !codexViaGateway) continue;
     const binding = payload?.gateway.bindings[agent.agent];
     const stats = activity.find((item) => item.agent === agent.agent);

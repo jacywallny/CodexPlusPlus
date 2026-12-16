@@ -1087,8 +1087,9 @@ describe("renderer injection header compatibility", () => {
     assert.match(renderer, /button\.removeAttribute\("data-sidebar-destination"\)/);
     assert.match(renderer, /button\.removeAttribute\("aria-current"\)/);
     // 图标栏是纯图标，不塞文字标签。
-    assert.match(renderer, /class="codex-plus-rail-icon"/);
-    assert.doesNotMatch(renderer, /codex-plus-rail-icon"[^]*?<span class="truncate">/);
+    const rail = renderer.match(/function createCodexPlusRailButton\([^]*?\n  \}/)?.[0] ?? "";
+    assert.match(rail, /class="codex-plus-rail-icon"/);
+    assert.doesNotMatch(rail, /<span class="truncate">/);
   });
 
   it("falls back to the legacy sidebar entry when the rail is absent", async () => {
