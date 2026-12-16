@@ -1435,6 +1435,30 @@ fn thread_usage_live_marks_real_turns_with_monotonic_session_totals() {
 }
 
 #[test]
+fn thread_usage_live_keeps_native_first_token_only_on_matching_completed_turns() {
+    let value = live_usage_from_records(&[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+        live_usage_token_event(100, 100, 0),
+        live_usage_token_event(200, 100, 0),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","time_to_first_token_ms":1234}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}),
+        live_usage_token_event(300, 100, 0),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"other","time_to_first_token_ms":99}}),
+        live_usage_token_event(400, 100, 0),
+        json!({"type":"event_msg","payload":{"type":"turn_completed","turn_id":"c","time_to_first_token_ms":0}}),
+        live_usage_token_event(500, 100, 0),
+        json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"d","time_to_first_token_ms":88}}),
+    ]);
+    let events = value["events"].as_array().unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[1]["time_to_first_token_ms"], 1234);
+    assert_eq!(events[3]["time_to_first_token_ms"], 0);
+    for index in [0, 2, 4] {
+        assert!(events[index].get("time_to_first_token_ms").is_none());
+    }
+}
+
+#[test]
 fn thread_usage_live_recovers_turn_from_completion_when_start_is_outside_tail() {
     let value = live_usage_from_records(&[
         json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}),

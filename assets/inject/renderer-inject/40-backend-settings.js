@@ -2283,12 +2283,12 @@
         : "";
       return `
       <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ' data-expanded="true"' : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
-    }).join("")}${codexPlusSidebarPageLink("extensions")}`;
+    }).join("")}${codexPlusSidebarPageLink("tasks")}${codexPlusSidebarPageLink("extensions")}`;
   }
 
   function codexPlusSidebarPageLink(entry) {
     if (document.querySelector(codexPlusRailSelector)?.getBoundingClientRect().width > 0) return "";
-    const label = entry === "home" ? "返回 Codex++" : "拓展";
+    const label = { home: "返回 Codex++", tasks: "任务面板", extensions: "拓展" }[entry];
     return `<button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${entry}" title="${label}" aria-label="${label}"><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${codexPlusPageIcons()[entry]}</span><span class="codex-plus-page-nav-item-name">${label}</span></button>`;
   }
 
@@ -3668,6 +3668,7 @@ ${codexPlusPromotionsEnabled ? `          <div class="codex-plus-panel" data-cod
   }
 
   function openCodexPlusFoldedPage(entry) {
+    if (entry === "tasks") return openCodexPlusTaskBoardPage();
     if (entry === "extensions") return openCodexPlusExtensions();
     if (entry === "home") return openCodexPlusPage();
     codexPlusFoldedPages().find((page) => page.entry === entry)?.open();

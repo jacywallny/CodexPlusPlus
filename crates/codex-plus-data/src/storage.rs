@@ -1343,6 +1343,15 @@ fn read_rollout_usage_window(
                             event["turn_id"] = json!(id);
                         }
                     }
+                    // 直连官方服务时没有代理请求日志。只在对应轮最后一个用量事件上带出
+                    // Codex 记录的首 token 耗时，不重复计算多次工具调用，也不传递消息正文。
+                    if matches!(event_type, Some("task_complete" | "turn_complete" | "turn_completed"))
+                        && let Some(ms) = payload.get("time_to_first_token_ms").and_then(Value::as_u64)
+                        && let Some(last) = out[segment_start..].last_mut()
+                        && last.get("turn_id").and_then(Value::as_str) == Some(id)
+                    {
+                        last["time_to_first_token_ms"] = json!(ms);
+                    }
                 }
                 segment_start = out.len();
                 current_turn_id = None;

@@ -151,13 +151,13 @@ it("starts at the window top under the transparent titlebar when the native pane
 it("links settings and extensions in both directions only without a visible rail", () => {
   const render = new Function("document", `
     const codexPlusRailSelector = "nav[data-app-navigation-rail]";
-    function codexPlusPageIcons() { return { home: "", extensions: "" }; }
+    function codexPlusPageIcons() { return { home: "", tasks: "", extensions: "" }; }
     ${functionSource("codexPlusSidebarPageLink")}
     return codexPlusSidebarPageLink;
   `);
   for (const width of [null, 0, 42]) {
     const link = render({ querySelector: () => width === null ? null : { getBoundingClientRect: () => ({ width }) } });
-    for (const entry of ["extensions", "home"]) {
+    for (const entry of ["tasks", "extensions", "home"]) {
       if (width) assert.equal(link(entry), "");
       else assert.ok(link(entry).includes(`data-codex-plus-page-link="${entry}"`));
     }
