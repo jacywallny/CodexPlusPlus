@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  usageRangeStart,
   agyLevels,
   collapseAgyModels,
   compactionNote,
@@ -601,6 +602,7 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     stripImageGenerationTool: false,
     stripResponsesImageDetail: false,
     imageCompress: false,
+    historyImageCompress: false,
     zstdRequestCompression: false,
     compactionModel: "",
     disableToolSearch: false,
@@ -618,6 +620,9 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerInput({ ...optimized, zstdRequestCompression: false }).zstdRequestCompression, false);
   assert.equal(providerInput({ ...optimized, compactionModel: " self " }).compactionModel, "self");
   const compressed = providerDraftFromEntry({ ...payload().pool[0], imageCompress: true });
+  const history = providerDraftFromEntry({ ...payload().pool[0], historyImageCompress: true });
+  assert.equal(providerInput(history).historyImageCompress, true);
+  assert.equal(providerInput({ ...history, historyImageCompress: false }).historyImageCompress, false);
   assert.equal(compressed.imageCompress, true);
   assert.equal(providerInput(compressed).imageCompress, true);
   assert.equal(providerInput({ ...compressed, imageCompress: false }).imageCompress, false);
@@ -973,4 +978,11 @@ test("ChatGPT 账号的生图模型显示成不带版本号的 GPT Image，其�
   assert.equal(imageModelLabel("gpt-image-2", true), "GPT Image");
   assert.equal(imageModelLabel("gpt-image-2", false), "gpt-image-2");
   assert.equal(imageModelLabel("flux-kontext-pro", false), "flux-kontext-pro");
+});
+
+test("yesterday follows local calendar boundaries including leap days", () => {
+  const now = new Date(2024, 2, 1, 10, 30);
+  assert.equal(usageRangeStart("yesterday", now), new Date(2024, 1, 29).getTime());
+  assert.equal(usageRangeStart("today", now), new Date(2024, 2, 1).getTime());
+  assert.equal(usageRangeStart("yesterday", new Date(2027, 0, 1)), new Date(2026, 11, 31).getTime());
 });

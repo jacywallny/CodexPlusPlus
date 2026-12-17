@@ -304,7 +304,7 @@ var codexPlusProviderEditing = (() => {
   function profileRequiresLocalProxy(profile) {
     if (profile.relayMode === "aggregate") return true;
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || profile.zstdRequestCompression === true || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
+    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || profile.protocol === "responses" && profile.historyImageCompress === true || profile.zstdRequestCompression === true || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
   }
   function requestCompatibilityEnabled(profile) {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
@@ -576,7 +576,7 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "historyImageCompress" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
       const baseUrlForConfig = profileRequiresLocalProxy(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
@@ -1663,6 +1663,7 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       imageCompress: profile.imageCompress === true,
+      historyImageCompress: profile.historyImageCompress === true,
       zstdRequestCompression: profile.zstdRequestCompression === true,
       compactionModel: profile.compactionModel?.trim() ?? "",
       disableToolSearch: profile.disableToolSearch === true,
@@ -2914,7 +2915,7 @@ ${key} = ${value}`]);
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, historyImageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
   var AGY_FAMILIES = /* @__PURE__ */ new Map([
     ["gemini-4-neon", "Gemini 4 Neon"],
     ["gemini-4-carbon", "Gemini 4 Carbon"],
@@ -2979,6 +2980,7 @@ ${key} = ${value}`]);
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       imageCompress: entry.imageCompress === true,
+      historyImageCompress: entry.historyImageCompress === true,
       zstdRequestCompression: entry.zstdRequestCompression === true,
       compactionModel: entry.compactionModel?.trim() ?? "",
       disableToolSearch: entry.disableToolSearch === true,
@@ -3004,6 +3006,7 @@ ${key} = ${value}`]);
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       imageCompress: draft.imageCompress === true,
+      historyImageCompress: draft.historyImageCompress === true,
       zstdRequestCompression: draft.zstdRequestCompression === true,
       compactionModel: draft.compactionModel?.trim() ?? "",
       disableToolSearch: draft.disableToolSearch === true,
@@ -3038,7 +3041,7 @@ ${key} = ${value}`]);
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
   function usageRangeStart(range, now = /* @__PURE__ */ new Date()) {
-    const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
+    const days = range === "yesterday" ? 2 : range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
     if (!days) return void 0;
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     start.setDate(start.getDate() - (days - 1));

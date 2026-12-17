@@ -230,10 +230,136 @@ pub struct RequestTrace {
     pub attempt_details: Vec<RequestAttemptDetail>,
 }
 
+// 仅根据明确元数据归类。正文、工具参数、模型猜测均不参与。
+pub(crate) fn request_purpose(request: &Value) -> Option<String> {
+    let meta = request.get("client_metadata");
+    let nested = meta.and_then(|v| v.get("x-codex-turn-metadata"));
+    let parsed = nested.and_then(Value::as_str).filter(|s| s.len() <= 16384)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let mut kind = match request["model"].as_str() {
+        Some("cpx-memory/extract") => Some("memoryExtract"),
+        Some("cpx-memory/consolidation") => Some("memoryConsolidation"),
+        _ => None,
+    };
+    for source in [meta, parsed.as_ref().or(nested)].into_iter().flatten() {
+        for key in ["turn_trigger", "task_type", "thread_source"] {
+            let current = match source[key].as_str() {
+                Some("memory_stage1" | "memory_extract") => "memoryExtract",
+                Some("memory_stage2" | "memory_consolidation") => "memoryConsolidation",
+                Some("thread_title") => "threadTitle",
+                _ => continue,
+            };
+            if kind.is_some_and(|old| old != current) { return None; }
+            kind = Some(current);
+        }
+    }
+    kind.map(str::to_owned)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TransportMetrics {
+    // 入站请求一次，JSON 与编码后按 HTTP 请求体累计。含 415 回退，不含 HTTP 头和 TLS。
+    pub input_bytes: u64,
+    pub json_bytes: u64,
+    pub body_bytes: u64,
+    pub sends: u32,
+    pub zstd_sends: u32,
+    pub fallback_415: bool,
+    pub header_ms: Option<u64>,
+    pub effort: Option<String>,
+    pub tier: Option<String>,
+}
+
+#[derive(Default)]
+struct Preview {
+    expires: Option<std::time::Instant>,
+    rows: VecDeque<(String, Value)>,
+}
+impl Preview {
+    fn active(&mut self) -> bool {
+        if self.expires.is_some_and(|end| end > std::time::Instant::now()) { return true }
+        self.rows.clear();
+        self.expires = None;
+        false
+    }
+}
+
+static PREVIEW: std::sync::Mutex<Preview> = std::sync::Mutex::new(Preview {
+    expires: None, rows: VecDeque::new(),
+});
+
+// 仅管理器调用。每次显式启用均新开一个 5 分钟窗口，关闭清空，不写设置或日志。
+pub fn transport_preview(enable: Option<bool>) -> (bool, BTreeMap<String, Value>) {
+    let Ok(mut preview) = PREVIEW.lock() else { return Default::default() };
+    if let Some(enabled) = enable {
+        preview.rows.clear();
+        preview.expires = enabled.then(|| std::time::Instant::now() + std::time::Duration::from_secs(300));
+    }
+    (preview.active(), preview.rows.iter().cloned().collect())
+}
+
+fn known_parameter(value: Option<&Value>, allowed: &[&str]) -> Option<String> {
+    value.and_then(Value::as_str).filter(|v| allowed.contains(v)).map(str::to_owned)
+}
+
+impl TransportMetrics {
+    fn record(&mut self, body: &Value, input: usize, raw: usize, encoded: usize, zstd: bool, fallback: bool) {
+        self.input_bytes = input as u64;
+        self.json_bytes += raw as u64;
+        self.body_bytes += encoded as u64;
+        self.sends += 1;
+        self.zstd_sends += u32::from(zstd);
+        self.fallback_415 |= fallback;
+        self.header_ms = None;
+        self.effort = known_parameter(body.pointer("/reasoning/effort").or_else(|| body.get("reasoning_effort")),
+            &["none","minimal","low","medium","high","xhigh","max"]);
+        self.tier = known_parameter(body.get("service_tier"), &["priority","default","auto","flex","scale","fast"]);
+    }
+}
+
+// 只构造允许字段，不复制任何任意文本、头、参数、工具名、文件名或响应内容。
+fn wire_shape(body: &Value, row: &TransportMetrics) -> Value {
+    serde_json::json!({
+        "stream": body["stream"].as_bool(), "store": body["store"].as_bool(),
+        "parallel_tool_calls": body["parallel_tool_calls"].as_bool(),
+        "reasoning_effort": row.effort, "service_tier": row.tier,
+        "tools_count": body["tools"].as_array().map(Vec::len),
+        "input_items": body["input"].as_array().map(Vec::len),
+        "messages_count": body["messages"].as_array().map(Vec::len),
+        "max_output_tokens": body["max_output_tokens"].as_u64(),
+        "has_instructions": body.get("instructions").is_some(),
+        "has_previous_response": body.get("previous_response_id").is_some(),
+    })
+}
+
+pub(crate) fn record_upload(id: &str, body: &Value, input: usize, raw: usize, encoded: usize, zstd: bool, fallback: bool) {
+    let Ok(mut live) = live_requests().lock() else { return };
+    let Some(entry) = live.get_mut(id) else { return };
+    let row = entry.transport.get_or_insert_with(Default::default);
+    row.record(body, input, raw, encoded, zstd, fallback);
+    if let Ok(mut preview) = PREVIEW.lock() && preview.active() {
+        preview.rows.retain(|(key, _)| key != id);
+        if preview.rows.len() >= 40 { preview.rows.pop_front(); }
+        preview.rows.push_back((id.to_owned(), wire_shape(body, row)));
+    }
+}
+
+pub(crate) fn record_header_time(id: &str, elapsed: std::time::Duration) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(metrics) = live.get_mut(id).and_then(|entry| entry.transport.as_mut()) {
+        metrics.header_ms = Some(elapsed.as_millis() as u64);
+    }
+}
+
 /// 管理器「请求日志」页展示的一条记录。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestLogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportMetrics>,
     pub id: String,
     pub timestamp_ms: u64,
     pub started_at_ms: u64,
@@ -412,6 +538,7 @@ pub fn finish_request(entry: &RequestLogEntry) {
     let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
     let logged = recorded.map(|recorded| {
         let mut logged = entry.clone();
+        logged.transport = recorded.transport.or(logged.transport);
         logged.first_token_ms = logged.first_token_ms.or(recorded.first_token_ms);
         if logged.relay_id.is_empty() {
             logged.relay_id = recorded.relay_id;
@@ -436,6 +563,7 @@ pub fn update_running(entry: &RequestLogEntry) {
     {
         let mut updated = entry.clone();
         // 预读/转发会直接发布进度，调用方持有的快照可能尚未同步，不能将其清掉。
+        updated.transport = current.transport.clone().or(updated.transport);
         updated.first_token_ms = current.first_token_ms.or(updated.first_token_ms);
         updated.estimated_output_tokens = current
             .estimated_output_tokens
@@ -718,6 +846,7 @@ pub fn read_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogEntry>> 
 pub struct RequestLogFilter {
     /// 只要这个时间之后开始的请求。
     pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
     pub agent: Option<String>,
     pub relay_id: Option<String>,
     /// 只要没有供应商归属（`relay_id` 为空）的请求：对应用量统计「按供应商」里的「未知」行，和不筛供应商是两回事。
@@ -734,6 +863,7 @@ impl RequestLogFilter {
             entry.timestamp_ms
         };
         self.since_ms.is_none_or(|since| started >= since)
+            && self.until_ms.is_none_or(|end| started < end)
             && self.agent.as_deref().is_none_or(|agent| entry.agent_id() == agent)
             && self.relay_id.as_deref().is_none_or(|relay| entry.relay_id == relay)
             && (!self.relay_unknown || entry.relay_id.trim().is_empty())
@@ -1045,7 +1175,43 @@ mod tests {
             cache_hit_ratio: None,
             final_response_evidence: None,
             final_response_id: None,
+            transport: None,
+            purpose: None,
             agent: None,
+        }
+    }
+
+    #[test]
+    fn transport_metadata_minimizes_content_and_includes_fallback() {
+        let body = json!({"input":"SECRET","instructions":"SECRET","tools":[{"name":"SECRET"}],
+            "reasoning":{"effort":"high"}, "service_tier":"priority", "api_key":"SECRET",
+            "client_metadata":{"x-codex-turn-metadata":"{\"task_type\":\"memory_stage1\"}"}});
+        let mut metrics = TransportMetrics::default();
+        metrics.record(&body, 120, 100, 30, true, false);
+        metrics.record(&body, 120, 100, 100, false, true);
+        assert_eq!((metrics.input_bytes,metrics.json_bytes,metrics.body_bytes), (120,200,130));
+        assert_eq!((metrics.sends,metrics.zstd_sends,metrics.fallback_415), (2,1,true));
+        assert_eq!(metrics.effort.as_deref(), Some("high"));
+        assert_eq!(metrics.tier.as_deref(), Some("priority"));
+        assert_eq!(request_purpose(&body).as_deref(), Some("memoryExtract"));
+        assert_eq!(request_purpose(&json!({"input":"memory_stage1"})), None);
+        assert_eq!(request_purpose(&json!({"client_metadata":{"task_type":"thread_title","turn_trigger":"memory_stage1"}})), None);
+        assert!(!wire_shape(&body, &metrics).to_string().contains("SECRET"));
+        metrics.record(&json!({"service_tier":"SECRET","reasoning_effort":"SECRET"}),120,100,100,false,false);
+        assert!(!serde_json::to_string(&metrics).unwrap().contains("SECRET"));
+        let mut preview = Preview::default();
+        preview.rows.push_back(("x".into(),Value::Null));
+        preview.expires = Some(std::time::Instant::now());
+        assert!(!preview.active() && preview.rows.is_empty());
+    }
+
+    #[test]
+    fn request_time_range_is_half_open() {
+        let filter = RequestLogFilter { since_ms: Some(10), until_ms: Some(20), ..Default::default() };
+        let mut row = entry("range");
+        for (ms, expected) in [(9,false),(10,true),(19,true),(20,false)] {
+            row.started_at_ms = ms;
+            assert_eq!(filter.matches(&row), expected);
         }
     }
 

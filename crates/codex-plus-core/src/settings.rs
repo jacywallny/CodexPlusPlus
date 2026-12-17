@@ -197,6 +197,9 @@ pub struct RelayProfile {
     /// 转发前压缩过大的内联图像。默认关闭。
     #[serde(default, skip_serializing_if = "is_false")]
     pub image_compress: bool,
+    /// 仅对旧的工具截图生效，优先于标准压缩。旧配置默认关闭。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_image_compress: bool,
     /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
     /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
     #[serde(
@@ -443,6 +446,7 @@ impl Default for RelayProfile {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             image_compress: false,
+            history_image_compress: false,
             zstd_request_compression: false,
             compaction_model: String::new(),
             disable_tool_search: false,
@@ -596,6 +600,9 @@ impl RelayProfile {
             || self.strips_image_generation_tool()
             || self.enables_pure_api_image_generation()
             || self.strips_responses_image_detail()
+            || (self.history_image_compress && self.protocol == RelayProtocol::Responses
+                && self.relay_mode != RelayMode::Aggregate
+                && (self.relay_mode != RelayMode::Official || self.official_mix_api_key))
             || self.compresses_large_images()
             || self.compresses_zstd_request_body()
     }
@@ -1898,6 +1905,7 @@ impl BackendSettings {
                 strip_image_generation_tool: false,
                 strip_responses_image_detail: false,
                 image_compress: false,
+                history_image_compress: false,
                 zstd_request_compression: false,
                 compaction_model: String::new(),
                 disable_tool_search: false,
@@ -1977,6 +1985,7 @@ impl BackendSettings {
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             image_compress: false,
+            history_image_compress: false,
             zstd_request_compression: false,
             compaction_model: String::new(),
             disable_tool_search: false,
@@ -4156,6 +4165,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
     "imageCompress",
+    "historyImageCompress",
     "zstdRequestCompression",
     "compactionModel",
     "disableToolSearch",
@@ -6950,7 +6960,11 @@ experimental_bearer_token = "sk-existing""#
             relay_profiles: vec![profile],
             ..BackendSettings::default()
         };
-        assert!(!profile.image_compress);
+        assert!(!profile.image_compress && !profile.history_image_compress);
+        profile.history_image_compress = true;
+        assert!(settings_with(profile.clone()).active_relay_transport_uses_protocol_proxy());
+        assert_eq!(serde_json::to_value(&profile).unwrap()["historyImageCompress"], true);
+        profile.history_image_compress = false;
         assert!(serde_json::to_value(&profile)
             .unwrap()
             .get("imageCompress")

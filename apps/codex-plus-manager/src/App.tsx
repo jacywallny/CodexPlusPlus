@@ -784,6 +784,7 @@ export type RelayProfile = {
   stripResponsesImageDetail?: boolean;
   /** 转发前压缩过大的内联图像，默认关闭。 */
   imageCompress?: boolean;
+  historyImageCompress?: boolean;
   zstdRequestCompression?: boolean;
   compactionModel?: string;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
@@ -927,6 +928,13 @@ type RequestLogAttemptDetail = {
 };
 
 type RequestLogEntry = {
+  purpose?: "threadTitle" | "memoryExtract" | "memoryConsolidation";
+  transport?: {
+    inputBytes: number; jsonBytes: number; bodyBytes: number;
+    sends: number; zstdSends: number; fallback415: boolean;
+    effort?: string | null; tier?: string | null; headerMs?: number | null;
+  };
+  wirePreview?: Record<string, number | string | boolean | null>;
   cancellationPending?: boolean;
   id: string;
   /** 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的记录为空。 */
@@ -969,6 +977,7 @@ type RequestLogEntry = {
 };
 
 type RequestLogsResult = {
+  previewEnabled?: boolean;
   status: Status;
   message: string;
   entries: RequestLogEntry[];
@@ -7443,6 +7452,7 @@ function requestLogErrorSummary(error: string): string {
 function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeInitialAgent }: { initialAgent?: "all" | "codex" | "claude" | "grok"; initialFocus?: RequestLogFocus; onConsumeInitialAgent?: () => void }) {
   const payload = useGatewayPayload(10_000);
   const [entries, setEntries] = useState<RequestLogEntry[]>([]);
+  const [previewEnabled, setPreviewEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -7473,10 +7483,12 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
     return () => window.clearInterval(timer);
   }, [hasRunning]);
 
-  const sinceMs = usageRangeStart(range);
+  const rangeNow = new Date();
+  const sinceMs = usageRangeStart(range, rangeNow);
   const filterArgs = {
     limit: REQUEST_LOG_LIMIT,
     sinceMs: sinceMs ?? null,
+    untilMs: range === "yesterday" ? usageRangeStart("today", rangeNow) : null,
     agent: agentScope === "all" ? null : agentScope,
     ...relayFilterArgs(relayFilter),
     model: modelFilter || null,
@@ -7507,6 +7519,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
         setEntries(result.entries ?? []);
         setMore(Boolean(result.more));
         setOldestMs(result.oldestMs ?? null);
+        setPreviewEnabled(result.previewEnabled === true);
         setError("");
       } else {
         setError(result.message || t("读取请求日志失败。"));
@@ -7527,6 +7540,24 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
     if (!autoRefresh) return;
     return startVisiblePolling(() => load(true), 1000, false);
   }, [autoRefresh]);
+
+  const togglePreview = async () => {
+    if (!previewEnabled && !(await appConfirm(
+      t("接下来 5 分钟，仅在内存保留最近 40 条请求的参数和结构计数。不采集消息、文件、工具参数、请求头或响应正文。关闭即清空。"),
+      { title: t("开启脱敏预览？"), confirmText: t("开启") },
+    ))) return;
+    try {
+      const enabled = await invoke<boolean>("set_transport_preview", { enabled: !previewEnabled });
+      setPreviewEnabled(enabled);
+      await load(true);
+    } catch (cause) { setError(String(cause)); }
+  };
+
+  useEffect(() => {
+    if (!previewEnabled || autoRefresh) return;
+    const timer = window.setInterval(() => void load(true), 5000);
+    return () => window.clearInterval(timer);
+  }, [previewEnabled, autoRefresh]);
 
   const clearLogs = async () => {
     if (!(await appConfirm(t("清空全部请求日志？此操作不可撤销。"), { title: t("清空请求日志"), confirmText: t("清空"), danger: true }))) return;
@@ -7622,6 +7653,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
   return (
     <div className="request-log-panel request-log-page cx-page">
       <CxToolbar onQuery={setQuery} placeholder={t("搜索模型 / 供应商 / 路径 / 错误 / 状态码")} query={query}>
+        {previewEnabled && <button type="button" className="cx-secondary" onClick={() => void togglePreview()}>{t("结束脱敏预览")}</button>}
         <span className="request-log-auto" title={t("每秒读取一次新请求")}>
           <Switch label={t("自动刷新")} on={autoRefresh} onToggle={() => setAutoRefresh(!autoRefresh)} />
           <span>{t("自动刷新")}</span>
@@ -7632,6 +7664,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
           </button>
         )}
         <Menu>
+          <MenuItem onClick={() => void togglePreview()}>{previewEnabled ? t("关闭并清空脱敏预览") : t("开启脱敏预览（5 分钟）")}</MenuItem>
           <MenuItem danger disabled={clearing || entries.length === 0} onClick={() => void clearLogs()}>{t("清空日志")}</MenuItem>
         </Menu>
       </CxToolbar>
@@ -7664,6 +7697,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
               options={[
                 { value: "all", label: t("全部时间") },
                 { value: "today", label: t("今天") },
+                { value: "yesterday", label: t("昨天") },
                 { value: "7d", label: t("近 7 天") },
                 { value: "30d", label: t("近 30 天") },
               ] as AppSelectOption<UsageRange>[]}
@@ -7853,6 +7887,17 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
                         <div><dt>{t("路径")}</dt><dd><code>{entry.method} {entry.path}</code></dd></div>
                         <div><dt>{t("上游协议")}</dt><dd>{entry.wireApi || "-"}</dd></div>
                         <div><dt>{t("上游模型")}</dt><dd>{upstream || "-"}</dd></div>
+                        <div><dt>{t("请求用途")}</dt><dd>{entry.purpose === "threadTitle" ? t("自动起名") : entry.purpose === "memoryExtract" ? t("记忆提取") : entry.purpose === "memoryConsolidation" ? t("记忆整合") : t("未标注")}</dd></div>
+                        {entry.transport && <>
+                          <div><dt>{t("出站推理强度")}</dt><dd>{entry.transport.effort || "-"}</dd></div>
+                          <div><dt>{t("服务档位")}</dt><dd>{entry.transport.tier || "-"}</dd></div>
+                          <div><dt>{t("末次等待响应头")}</dt><dd>{entry.transport.headerMs == null ? "-" : formatRequestLogDuration(entry.transport.headerMs)}</dd></div>
+                          <div><dt>{t("入站请求体")}</dt><dd>{formatBytes(entry.transport.inputBytes)}</dd></div>
+                          <div><dt>{t("出站 JSON 合计")}</dt><dd>{formatBytes(entry.transport.jsonBytes)}</dd></div>
+                          <div><dt>{t("编码后请求体合计")}</dt><dd title={t("按构造的 HTTP 请求体累计，含 415 回退，不含请求头或网络协议开销。")}>{formatBytes(entry.transport.bodyBytes)}</dd></div>
+                          <div><dt>{t("Zstd 次数 / 请求数")}</dt><dd>{entry.transport.zstdSends} / {entry.transport.sends}{entry.transport.fallback415 && t("（415 已回退）")}</dd></div>
+                        </>}
+                        {previewEnabled && entry.wirePreview && <div><dt>{t("末次出站参数（脱敏）")}</dt><dd><code>{JSON.stringify(entry.wirePreview, null, 2)}</code></dd></div>}
                         <div><dt>{t("首字耗时")}</dt><dd>{entry.firstTokenMs == null ? (entry.state === "running" ? t("进行中") : "-") : formatRequestLogDuration(entry.firstTokenMs)}</dd></div>
                         {entry.upstreamStartedAtMs != null && (
                           <div><dt>{t("转发前耗时")}</dt><dd>{formatRequestLogDuration(Math.max(0, entry.upstreamStartedAtMs - entry.startedAtMs))}</dd></div>
@@ -12690,6 +12735,7 @@ function RelayProfileEditor({
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
     profile.imageCompress === true,
+    profile.historyImageCompress === true,
     profile.zstdRequestCompression === true,
     profile.disableToolSearch === true,
     profile.pureApiImageGeneration === true,
@@ -14304,9 +14350,15 @@ function RelayProfileEditor({
                     <span><strong>{t("上游 Zstd 请求体压缩")}</strong><small>{t("仅在上游支持 Zstd 时开启。无损压缩 HTTP JSON 请求，若上游返回 415，将用未压缩的请求重试一次。")}</small></span><ToggleVisual />
                   </label>
                 ) : null}
+                {showApiFields && profile.relayMode !== "aggregate" && profile.protocol === "responses" ? (
+                  <label className="switch-row compact relay-switch-row">
+                    <input type="checkbox" checked={profile.historyImageCompress === true} onChange={(event) => updateDraft({ historyImageCompress: event.currentTarget.checked, imageCompress: false })} />
+                    <span><strong>{t("仅压缩历史工具截图")}</strong><small>{t("HTTP Responses 工具内嵌图片合计达到 4 MiB 后，只压缩较早的截图，最长边 960 像素。保留用户图片和最近两批截图。与大图压缩互斥，可能损失细节。")}</small></span><ToggleVisual />
+                  </label>
+                ) : null}
                 {showApiFields && profile.relayMode !== "aggregate" ? (
                   <label className="switch-row compact relay-switch-row relay-field-image-compress">
-                    <input type="checkbox" checked={profile.imageCompress === true} onChange={(event) => updateDraft({ imageCompress: event.currentTarget.checked })} />
+                    <input type="checkbox" checked={profile.imageCompress === true} onChange={(event) => updateDraft({ imageCompress: event.currentTarget.checked, historyImageCompress: false })} />
                     <span><strong>{t("压缩随请求发送的大图")}</strong><small>{t("通过本地代理压缩原样发送的大型内联图片，支持 JPEG、PNG 和静态 WebP。压缩可以减小截图和历史图片占用的请求体，也可能降低图片清晰度。默认关闭。")}</small></span><ToggleVisual />
                   </label>
                 ) : null}

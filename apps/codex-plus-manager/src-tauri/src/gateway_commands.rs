@@ -73,6 +73,7 @@ pub struct GatewayPoolEntry {
     /// 转发前移除 Responses 图片 `detail`（#2870）。
     pub strip_responses_image_detail: bool,
     pub image_compress: bool,
+    pub history_image_compress: bool,
     pub zstd_request_compression: bool,
     pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
@@ -294,6 +295,7 @@ fn pool_entry(
         strip_image_generation_tool: relay.strip_image_generation_tool,
         strip_responses_image_detail: relay.strip_responses_image_detail,
         image_compress: relay.image_compress,
+        history_image_compress: relay.history_image_compress,
         zstd_request_compression: relay.zstd_request_compression,
         compaction_model: relay.compaction_model.clone(),
         disable_tool_search: relay.disable_tool_search,
@@ -2395,6 +2397,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Re
         subscription_policy: None,
         strip_responses_image_detail: None,
         image_compress: None,
+        history_image_compress: None,
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
@@ -3074,7 +3077,7 @@ pub fn load_gateway_usage(
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
     use codex_plus_core::gateway::usage::{UsageStore, local_day};
     let days = match range.as_str() {
-        "today" => Some(1),
+        "today" | "yesterday" => Some(1),
         "7d" => Some(7),
         "all" => None,
         _ => Some(30),
@@ -3084,7 +3087,11 @@ pub fn load_gateway_usage(
         .map(|value| value.as_millis() as u64)
         .unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default();
-    match UsageStore::default().summary(&local_day(now), days, &gateway) {
+    let today = local_day(now);
+    let end_day = if range == "yesterday" {
+        codex_plus_core::gateway::usage::shift_day(&today, -1)
+    } else { today };
+    match UsageStore::default().summary(&end_day, days, &gateway) {
         Ok(summary) => ok("用量已加载。", Some(summary)),
         Err(error) => failed(&format!("读取用量失败：{error:#}"), None),
     }

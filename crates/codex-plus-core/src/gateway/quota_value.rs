@@ -465,6 +465,8 @@ mod tests {
             cache_hit_ratio: None,
             final_response_evidence: None,
             final_response_id: None,
+            transport: None,
+            purpose: None,
             agent: Some("codex".into()),
         }
     }

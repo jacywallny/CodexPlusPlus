@@ -349,8 +349,16 @@ export function ProviderFormDialog({
           {!subscriptionEditing || draft.protocol === "responses" ? (
             <section className="pf-section">
               <h4>{t("兼容")}</h4>
-              {!subscriptionEditing ? (
+              {draft.protocol === "responses" ? (
                 <label className="pf-switch">
+                  <input type="checkbox" checked={draft.historyImageCompress === true}
+                    onChange={(event) => update({ historyImageCompress: event.currentTarget.checked, imageCompress: false })} />
+                  <span><strong>{t("仅压缩历史工具截图")}</strong>
+                    <small>{t("HTTP Responses 工具内嵌图片合计达到 4 MiB 后，只压缩较早的截图，最长边 960 像素。保留用户图片和最近两批截图。与大图压缩互斥，可能损失细节。")}</small>
+                  </span>
+                </label>
+              ) : null}
+              <label className="pf-switch">
                   <input
                     checked={draft.zstdRequestCompression === true}
                     onChange={(event) => update({ zstdRequestCompression: event.currentTarget.checked })}
@@ -360,8 +368,7 @@ export function ProviderFormDialog({
                     <strong>{t("上游 Zstd 请求体压缩")}</strong>
                     <small>{t("仅在上游支持 Zstd 时开启。无损压缩 HTTP JSON 请求，若上游返回 415，将用未压缩的请求重试一次。")}</small>
                   </span>
-                </label>
-              ) : null}
+              </label>
               <div className="pf-field">
                 <span>{t("专属压缩模型")}</span>
                 <AppSelect
@@ -388,7 +395,7 @@ export function ProviderFormDialog({
                 <label className="pf-switch">
                   <input
                     checked={draft.imageCompress === true}
-                    onChange={(event) => update({ imageCompress: event.currentTarget.checked })}
+                    onChange={(event) => update({ imageCompress: event.currentTarget.checked, historyImageCompress: false })}
                     type="checkbox"
                   />
                   <span>

@@ -9862,9 +9862,15 @@ pub fn load_request_flow(limit: Option<usize>) -> CommandResult<Value> {
 }
 
 #[tauri::command]
+pub fn set_transport_preview(enabled: bool) -> bool {
+    codex_plus_core::request_log::transport_preview(Some(enabled)).0
+}
+
+#[tauri::command]
 pub fn load_request_logs(
     limit: Option<usize>,
     since_ms: Option<u64>,
+    until_ms: Option<u64>,
     agent: Option<String>,
     relay_id: Option<String>,
     relay_unknown: Option<bool>,
@@ -9873,7 +9879,7 @@ pub fn load_request_logs(
     let limit = limit.unwrap_or(200).clamp(1, 1000);
     let present = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let filter = codex_plus_core::request_log::RequestLogFilter {
-        since_ms,
+        since_ms, until_ms,
         agent: present(agent),
         relay_id: present(relay_id),
         relay_unknown: relay_unknown.unwrap_or(false),
@@ -9882,6 +9888,7 @@ pub fn load_request_logs(
     match codex_plus_core::request_log::read_request_log_page(limit, &filter) {
         Ok(page) => {
             let entries = page.entries;
+            let (preview_enabled, previews) = codex_plus_core::request_log::transport_preview(None);
             // 费用按供应商里现在填的价格估算，和用量统计一致。
             let gateway = codex_plus_core::gateway::store::GatewayStore::default()
                 .load()
@@ -9903,6 +9910,9 @@ pub fn load_request_logs(
                 .iter()
                 .map(|entry| {
                     let mut value = serde_json::to_value(entry).unwrap_or_else(|_| json!({}));
+                    if let Some(shape) = previews.get(&entry.id) {
+                        value["wirePreview"] = shape.clone();
+                    }
                     if entry.state.as_deref() == Some("running")
                         && let Some(pending) = codex_plus_core::request_log::live_cancellation_pending(&entry.id)
                     {
@@ -9926,7 +9936,7 @@ pub fn load_request_logs(
                 .collect();
             ok(
                 &format!("已读取 {} 条请求日志。", entries.len()),
-                json!({ "entries": entries, "more": page.more, "oldestMs": page.oldest_ms }),
+                json!({ "entries": entries, "previewEnabled": preview_enabled, "more": page.more, "oldestMs": page.oldest_ms }),
             )
         }
         Err(error) => failed(
@@ -9947,6 +9957,7 @@ pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
 
 #[tauri::command]
 pub fn clear_request_logs() -> CommandResult<Value> {
+    codex_plus_core::request_log::transport_preview(Some(false));
     match codex_plus_core::request_log::clear_request_logs() {
         Ok(()) => ok("请求日志已清空。", json!({})),
         Err(error) => failed(&format!("清空请求日志失败：{error}"), json!({})),

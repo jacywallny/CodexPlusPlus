@@ -2928,7 +2928,7 @@ impl NativeResponsesSseObserver {
             }
             self.event_tail.rotate_left(1);
             self.event_tail[3] = *byte;
-            if self.event_tail.ends_with(b"\n\n") || self.event_tail == *b"\r\n\r\n" {
+            if self.event_tail.ends_with(b"\n\n") || self.event_tail.ends_with(b"\n\r\n") {
                 self.observe_event();
                 self.event_prefix.clear();
                 self.event_tail = [0; 4];
@@ -3009,6 +3009,7 @@ mod native_responses_observer_tests {
     #[test]
     fn fragmented_crlf_and_data_only_terminal_events_are_observed() {
         for payload in [
+            "data: {\"type\":\"response.completed\"}\n\r\n",
             "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"text\":\"摘要\"}\r\n\r\n",
             "data: {\"response\":{},\"type\":\"response.completed\"}\n\n",
         ] {
@@ -4655,6 +4656,7 @@ async fn open_responses_proxy_request_once(
     let mut foreign_compaction_dropped = false;
     // 上游不收推理项的明文 content、已清空后重发过（#2917）：每个请求只重发这一次，不占上面两项的预算。
     let mut reasoning_content_retried = false;
+    let mut namespace_retry_for = None;
     let mut request_trace = crate::request_log::RequestTrace {
         model: source_model.clone(),
         ..Default::default()
@@ -4857,6 +4859,10 @@ async fn open_responses_proxy_request_once(
         {
             // 声明与当前全部历史同时转换，不能对已转换的声明再拼入原始新工具结果。
             upstream_body = crate::responses_exec::adapt_request(upstream_body)?;
+        }
+        // #3745 每个候选独立从原始请求构造。只对明确拒收的候选合并。
+        if namespace_retry_for == Some(attempt) {
+            merge_rejected_namespaces(&mut upstream_body);
         }
         request_trace.relay_id = relay.id.clone();
         request_trace.relay_name = relay.name.clone();
@@ -5081,7 +5087,7 @@ async fn open_responses_proxy_request_once(
             send_responses_upstream_request(
                 &relay, &endpoint, &upstream_body, wire_api, is_stream,
                 original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-                header_timeout,
+                header_timeout, live_request_id, body.len(),
             ).await
         };
         let mut upstream = match send.await {
@@ -5162,7 +5168,7 @@ async fn open_responses_proxy_request_once(
                         beta_features,
                         session_headers,
                         official_credential.as_ref(),
-                        header_timeout,
+                        header_timeout, live_request_id, body.len(),
                     )
                         .await
                     };
@@ -5218,9 +5224,14 @@ async fn open_responses_proxy_request_once(
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let content_rejection_possible = !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
-        if foreign_reasoning_handled
-            && (400..500).contains(&status_code)
-            && (foreign_rejection_possible || content_rejection_possible)
+        let namespace_rejection_possible = status_code == 400
+            && wire_api == UpstreamWireApi::Responses && !via_gateway
+            && !relay.merge_tool_search_history && namespace_retry_for != Some(attempt)
+            && !crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|scope| scope.is_backup()).unwrap_or(false)
+            && has_duplicate_search_namespaces(&upstream_body);
+        if (400..500).contains(&status_code)
+            && ((foreign_reasoning_handled && (foreign_rejection_possible || content_rejection_possible))
+                || namespace_rejection_possible)
         {
             let mut error_text = String::new();
             let mut rejection = None;
@@ -5228,16 +5239,18 @@ async fn open_responses_proxy_request_once(
             let inspected = crate::responses_exec_transport::inspect_error_body(
                 upstream,
                 |status, _, body| {
-                    if content_rejection_possible
+                    if foreign_reasoning_handled && content_rejection_possible
                         && crate::foreign_reasoning::is_reasoning_content_rejection(
                             status, body, sent_body,
                         )
                     {
                         rejection = Some(HistoryRejection::ReasoningContent);
-                    } else if foreign_rejection_possible
+                    } else if foreign_reasoning_handled && foreign_rejection_possible
                         && crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status, body)
                     {
                         rejection = Some(HistoryRejection::EncryptedContent);
+                    } else if namespace_rejection_possible && rejects_duplicate_namespace(body) {
+                        rejection = Some(HistoryRejection::DuplicateNamespace);
                     }
                     if rejection.is_some() {
                         error_text = String::from_utf8_lossy(body).into_owned();
@@ -5249,6 +5262,11 @@ async fn open_responses_proxy_request_once(
             match inspected {
                 Ok((_, true))
                     if match rejection {
+                        Some(HistoryRejection::DuplicateNamespace) => {
+                            namespace_retry_for = Some(attempt);
+                            retry_reasons.push("responses_duplicate_namespace".into());
+                            true
+                        }
                         Some(HistoryRejection::ReasoningContent) => {
                             prepare_reasoning_content_retry(
                                 &relay,
@@ -5323,7 +5341,7 @@ async fn open_responses_proxy_request_once(
                     upstream = send_responses_upstream_request(
                         &relay, &endpoint, &adapted, wire_api, is_stream,
                         original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-                        header_timeout,
+                        header_timeout, live_request_id, body.len(),
                     ).await?;
                 }
                 Ok::<_, anyhow::Error>(upstream)
@@ -5586,7 +5604,7 @@ async fn open_responses_proxy_request_once(
                 beta_features,
                 session_headers,
                 official_credential.as_ref(),
-                header_timeout,
+                header_timeout, live_request_id, body.len(),
             )
             .await
             {
@@ -6179,6 +6197,7 @@ fn prepare_foreign_reasoning_retry(
 /// 上游拒收历史里的推理内容属于哪一类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryRejection {
+    DuplicateNamespace,
     /// 别家签发的加密内容校验不过（#2777）。
     EncryptedContent,
     /// 推理项不许带明文 content（#2917）。
@@ -7143,7 +7162,14 @@ async fn upstream_request_parts(
         );
     }
     // 转换前仍有完整的 data URL。Chat 兼容模式可能去掉前缀，Anthropic 会拆成 MIME 和数据。
-        if official_base.is_none() {
+    if relay.history_image_compress {
+        if relay.protocol == RelayProtocol::Responses && !crate::responses_websocket::active()
+            && !compact && request_json["model"].as_str().is_some_and(|name| !name.is_empty())
+            && crate::vision::image_handling_mode(request_json["model"].as_str().unwrap_or_default(), &relay.model_vlm) == crate::vision::ImageHandling::SendAsIs
+        {
+            shrink_old_tool_images(&mut request_json).await;
+        }
+    } else if official_base.is_none() {
         compress_embedded_request_images(relay, &mut request_json).await;
     }
     // 拓展用 gateway.replaces 关掉 builtin:request-conversion：请求体保持 Responses 形状交给 upstream 段，
@@ -7331,6 +7357,47 @@ async fn upstream_request_parts(
     ))
 }
 
+// 只选取含图工具输出。保留最近两批和所有用户输入，不改动磁盘上的会话。
+async fn shrink_old_tool_images(body: &mut Value) {
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else { return };
+    let mut batches = Vec::new();
+    let mut total = 0usize;
+    for item in input {
+        if !matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output" | "computer_call_output")) {
+            continue;
+        }
+        let Some(output) = item.get_mut("output") else { continue };
+        let parts = match output {
+            Value::Array(parts) => parts.as_mut_slice(),
+            other => std::slice::from_mut(other),
+        };
+        let mut urls = Vec::new();
+        for part in parts {
+            if !matches!(part["type"].as_str(), Some("input_image" | "image_url" | "computer_screenshot")) { continue }
+            let Some(image) = part.get_mut("image_url") else { continue };
+            let url = if image.is_object() { image.get_mut("url") } else { Some(image) };
+            if let Some(Value::String(url)) = url
+                && url.starts_with("data:image/") && url.contains(";base64,")
+            {
+                total = total.saturating_add(url.len());
+                urls.push(url);
+            }
+        }
+        if !urls.is_empty() { batches.push(urls); }
+    }
+    if total < 4 * 1024 * 1024 || batches.len() <= 2 { return }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let old = batches.len() - 2;
+    for url in batches.into_iter().take(old).flatten() {
+        if tokio::time::Instant::now() >= deadline { return }
+        match tokio::time::timeout_at(deadline, crate::image_compress::history_url(url)).await {
+            Ok(Some(smaller)) if smaller.len() < url.len() => *url = smaller,
+            Err(_) => return,
+            _ => {}
+        }
+    }
+}
+
 pub(crate) async fn compress_embedded_request_images(
     relay: &crate::settings::RelayProfile,
     body: &mut Value,
@@ -7459,19 +7526,44 @@ pub(crate) fn attach_upstream_json_body(
     relay_name: &str,
     endpoint: &str,
 ) -> (reqwest::RequestBuilder, bool) {
-    if !use_zstd || is_local_protocol_proxy_base_url(endpoint) {
-        return (builder.json(upstream_body), false);
-    }
+    let (builder, sizes) = measured_json_body(builder, upstream_body, use_zstd, relay_name, endpoint, false);
+    (builder, sizes.compressed)
+}
+
+#[derive(Clone, Copy, Default)]
+struct BodySizes {
+    json: usize,
+    encoded: usize,
+    compressed: bool,
+}
+
+fn measured_json_body(
+    builder: reqwest::RequestBuilder,
+    upstream_body: &Value,
+    use_zstd: bool,
+    relay_name: &str,
+    endpoint: &str,
+    official: bool,
+) -> (reqwest::RequestBuilder, BodySizes) {
     let Ok(raw) = serde_json::to_vec(upstream_body) else {
-        return (builder.json(upstream_body), false);
+        return (builder.json(upstream_body), BodySizes::default());
     };
+    let raw_bytes = raw.len();
+    let plain = |builder: reqwest::RequestBuilder, bytes: Vec<u8>| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
+        (builder.headers(headers).body(bytes), BodySizes { json: raw_bytes, encoded: raw_bytes, compressed: false })
+    };
+    if !use_zstd || is_local_protocol_proxy_base_url(endpoint) || (official && raw_bytes < 512 * 1024) {
+        return plain(builder, raw);
+    }
     let Ok(compressed) = zstd::stream::encode_all(
         std::io::Cursor::new(&raw),
         UPSTREAM_ZSTD_COMPRESSION_LEVEL,
     ) else {
-        return (builder.json(upstream_body), false);
+        return plain(builder, raw);
     };
-    let raw_bytes = raw.len();
+    if official && compressed.len() >= raw_bytes { return plain(builder, raw) }
     let compressed_bytes = compressed.len();
     let ratio_percent = if raw_bytes > 0 {
         ((compressed_bytes as f64 / raw_bytes as f64) * 1000.0).round() / 10.0
@@ -7492,7 +7584,7 @@ pub(crate) fn attach_upstream_json_body(
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
     headers.insert(reqwest::header::CONTENT_ENCODING, reqwest::header::HeaderValue::from_static("zstd"));
-    (builder.headers(headers).body(compressed), true)
+    (builder.headers(headers).body(compressed), BodySizes { json: raw_bytes, encoded: compressed_bytes, compressed: true })
 }
 
 async fn send_responses_upstream_request(
@@ -7506,6 +7598,8 @@ async fn send_responses_upstream_request(
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
     header_timeout: Option<Duration>,
+    log_id: Option<&str>,
+    input_bytes: usize,
 ) -> anyhow::Result<reqwest::Response> {
     // 在最后一跳才把 Chat 中间格式转为 Gemini，路由、图片处理与备用请求检查仍能读到模型。
     let gemini = relay.protocol == crate::settings::RelayProtocol::GeminiNative;
@@ -7521,19 +7615,29 @@ async fn send_responses_upstream_request(
         (endpoint, upstream_body)
     };
     // 超时备用只允许一次发送，直接用未压缩请求，避免在 415 后需要第二次发送。
-    let want_zstd = relay.compresses_zstd_request_body()
+    let want_zstd = (relay.compresses_zstd_request_body()
+        || (official_credential.is_some() && wire_api == UpstreamWireApi::Responses && relay.zstd_request_compression))
         && !crate::gateway::http_wait::HTTP_ATTEMPT
             .try_with(|scope| scope.is_backup())
             .unwrap_or(false);
-    let (builder, compressed) = build_responses_upstream_request_with_zstd(
+    let (builder, sizes) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
         want_zstd,
     )?;
+    let log_id = log_id.filter(|_| !is_local_protocol_proxy_base_url(endpoint));
+    let measure = |sizes: BodySizes, fallback: bool| {
+        if let Some(id) = log_id {
+            crate::request_log::record_upload(id, upstream_body, input_bytes, sizes.json, sizes.encoded, sizes.compressed, fallback);
+        }
+        Instant::now()
+    };
+    let started = measure(sizes, false);
     let mut response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    if let Some(id) = log_id { crate::request_log::record_header_time(id, started.elapsed()); }
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
     // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
-    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+    if sizes.compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
             json!({
@@ -7543,12 +7647,14 @@ async fn send_responses_upstream_request(
             }),
         );
         drop(response);
-        let (fallback_builder, _) = build_responses_upstream_request_with_zstd(
+        let (fallback_builder, fallback_sizes) = build_responses_upstream_request_with_zstd(
             relay, endpoint, upstream_body, wire_api, is_stream,
             original_user_agent, beta_features, session_headers, official_credential,
             false,
         )?;
+        let started = measure(fallback_sizes, true);
         response = send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await?;
+        if let Some(id) = log_id { crate::request_log::record_header_time(id, started.elapsed()); }
     }
     if gemini {
         return crate::gemini_native::normalize(response, model, is_stream).await;
@@ -7586,7 +7692,7 @@ fn build_responses_upstream_request_with_zstd(
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
     allow_zstd: bool,
-) -> anyhow::Result<(reqwest::RequestBuilder, bool)> {
+) -> anyhow::Result<(reqwest::RequestBuilder, BodySizes)> {
     // 伪装 Claude Code 时 UA 必须换成官方 CLI 的值，否则网关按 UA 判定客户端。
     let user_agent = if relay.protocol == crate::settings::RelayProtocol::AnthropicMessages
         && relay.anthropic_impersonate_claude_code
@@ -7713,7 +7819,7 @@ fn upstream_request_builder_with_zstd(
     upstream_body: &Value,
     official_credential: Option<&crate::official_login::OfficialCredential>,
     allow_zstd: bool,
-) -> (reqwest::RequestBuilder, bool) {
+) -> (reqwest::RequestBuilder, BodySizes) {
     let mut builder = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
@@ -7733,7 +7839,7 @@ fn upstream_request_builder_with_zstd(
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CACHE_CONTROL, "no-cache");
     }
-    attach_upstream_json_body(builder, upstream_body, allow_zstd, &relay.name, endpoint)
+    measured_json_body(builder, upstream_body, allow_zstd, &relay.name, endpoint, official_credential.is_some())
 }
 
 fn validate_upstream(relay: &crate::settings::RelayProfile) -> anyhow::Result<()> {
@@ -9034,21 +9140,9 @@ impl ChatSseState {
 }
 
 fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let lf = buffer.find("\n\n").map(|index| (index, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|index| (index, 4));
-    let (index, delimiter_len) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    let block = buffer[..index].to_string();
-    buffer.drain(..index + delimiter_len);
+    let end = next_sse_boundary(buffer.as_bytes(), 0)?;
+    let block = buffer[..end].trim_end_matches(['\r', '\n']).to_string();
+    buffer.drain(..end);
     Some(block)
 }
 
@@ -9435,6 +9529,69 @@ fn downgrade_callless_function_outputs(body: &mut Value) -> Vec<String> {
         *item = json!({"type": "message", "role": "user", "content": content});
     }
     names
+}
+
+fn rejects_duplicate_namespace(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else { return false };
+    let msg = value.pointer("/error/message").or_else(|| value.get("message"))
+        .and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+    msg.contains("duplicate namespace name")
+        && (msg.contains("in input[") || msg.contains("namespace names must be unique"))
+}
+
+fn search_namespace_name(tool: &Value) -> Option<&str> {
+    if tool.get("type").and_then(Value::as_str) != Some("namespace") {
+        return None;
+    }
+    tool.get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+fn search_output_namespaces(body: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    body.get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool_search_output"))
+        .filter_map(|item| item.get("tools").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|tool| search_namespace_name(tool).map(|name| (name, tool)))
+}
+
+fn has_duplicate_search_namespaces(body: &Value) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    search_output_namespaces(body).any(|(name, _)| !seen.insert(name))
+}
+
+/// 仅在上游明确要求 namespace 唯一时重试（#2156 / #2166）。在首次声明处合并子工具，
+/// 保留所有 output 与 call_id 的配对，普通函数和其它历史项不动。
+fn merge_rejected_namespaces(body: &mut Value) {
+    let mut merged = Vec::new();
+    for (_, tool) in search_output_namespaces(body) {
+        merge_namespace_definition(&mut merged, tool);
+    }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("tool_search_output") {
+            continue;
+        }
+        let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        tools.retain_mut(|tool| {
+            let Some(name) = search_namespace_name(tool) else {
+                return true;
+            };
+            let Some(index) = merged.iter().position(|entry| entry["name"] == name) else {
+                return false;
+            };
+            *tool = merged.swap_remove(index);
+            true
+        });
+    }
 }
 
 fn apply_tool_search_history_policy(body: &mut Value, merge: bool) {
@@ -13773,6 +13930,22 @@ mod relay_custom_header_tests {
     }
 
     #[test]
+    fn subscription_compression_requires_opt_in_and_large_http_body() {
+        let client = reqwest::Client::new();
+        let endpoint = "https://example.test/responses";
+        for (enabled, length, expected) in [(false, 600000, false), (true, 200, false), (true, 600000, true)] {
+            let payload = json!({"input": "x".repeat(length)});
+            let (builder, sizes) = measured_json_body(client.post(endpoint), &payload, enabled, "test", endpoint, true);
+            assert_eq!(sizes.compressed, expected);
+            assert_eq!(sizes.json, serde_json::to_vec(&payload).unwrap().len());
+            let request = builder.build().unwrap();
+            let bytes = request.body().unwrap().as_bytes().unwrap();
+            assert_eq!(sizes.encoded, bytes.len());
+            if expected { assert_eq!(zstd::stream::decode_all(bytes).unwrap(), serde_json::to_vec(&payload).unwrap()); }
+        }
+    }
+
+    #[test]
     fn attach_upstream_json_body_compresses_with_zstd_when_enabled() {
         let payload = serde_json::json!({
             "model": "gpt-5",
@@ -13854,7 +14027,7 @@ mod relay_custom_header_tests {
         let response = send_responses_upstream_request(
             &relay, &format!("{}/responses", relay.base_url), &payload,
             UpstreamWireApi::Responses, false, None, None, ProxySessionHeaders::default(),
-            None, Some(Duration::from_secs(5)),
+            None, Some(Duration::from_secs(5)), None, 0,
         ).await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let seen = upstream.received_requests().await.unwrap();
@@ -15121,7 +15294,7 @@ impl ResponsesSseTransformer {
             self.event_tail.rotate_left(1);
             self.event_tail[3] = byte;
             let boundary =
-                self.event_tail.ends_with(b"\n\n") || self.event_tail == *b"\r\n\r\n";
+                self.event_tail.ends_with(b"\n\n") || self.event_tail.ends_with(b"\n\r\n");
             if self.passthrough_event.is_some() {
                 out.push(byte);
                 if boundary {
@@ -16096,6 +16269,29 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
     }
 
     #[test]
+    fn mixed_sse_line_endings_keep_real_completion_across_chunks() {
+        let mut transformer = ResponsesSseTransformer::default();
+        let completed = b"data: {\"type\":\"response.completed\"}\n\r\n";
+        let mut out = Vec::new();
+        for byte in completed.chunks(1) {
+            out.extend(transformer.push_bytes(byte));
+        }
+        assert_eq!(out, completed.as_slice());
+        assert!(transformer.finish().is_none());
+
+        let mut chat = super::ChatSseToResponsesConverter::default();
+        let delta = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\r\n";
+        chat.push_bytes(delta);
+        assert!(!chat.has_terminal_event(), "仅有增量不能判成功");
+        let stop = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\r\n";
+        for byte in stop.chunks(1) {
+            chat.push_bytes(byte);
+        }
+        assert!(chat.has_terminal_event());
+        assert!(String::from_utf8(chat.finish()).unwrap().contains("response.completed"));
+    }
+
+    #[test]
     fn test_fragmented_byte_by_byte() {
         let mut t = ResponsesSseTransformer::default();
         let full = b"data:{\"type\":\"response.completed\"}\n\n";
@@ -16514,6 +16710,34 @@ mod parallel_tool_call_pairing_tests {
         .await
         .unwrap();
         output
+    }
+
+    #[tokio::test]
+    async fn history_mode_preserves_user_images_and_last_two_tool_batches() {
+        let image = crate::image_compress::sample_large_image_data_url();
+        let standard = crate::image_compress::compress_data_url(&image).await.unwrap();
+        let tool = json!({"type":"function_call_output","output":[{"type":"input_image","image_url":image}]});
+        let mut body = json!({"model":"gpt-test", "input":[
+            {"role":"user","content":[{"type":"input_image","image_url":image}]},
+            tool, tool
+        ]});
+        let original = body.clone();
+        shrink_old_tool_images(&mut body).await;
+        assert_eq!(body, original);
+        let n = 4 * 1024 * 1024 / image.len() + 3;
+        body["input"].as_array_mut().unwrap().extend(vec![tool.clone(); n]);
+        let relay = crate::settings::RelayProfile { relay_mode: crate::settings::RelayMode::PureApi,
+            base_url: "https://example.com/v1".into(), api_key: "sk-test".into(),
+            protocol: RelayProtocol::Responses, history_image_compress: true, ..Default::default() };
+        let out = prepare_image_compression_request(&relay, &body, None).await;
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items[0]["content"][0]["image_url"], image);
+        assert_eq!(items[items.len()-2]["output"], tool["output"]);
+        assert_eq!(items.last().unwrap()["output"], tool["output"]);
+        let url = items[1]["output"][0]["image_url"].as_str().unwrap();
+        assert!(url.len() < image.len());
+        assert_ne!(url, standard);
+        assert_eq!(crate::image_compress::compress_data_url(&image).await.unwrap(), standard);
     }
 
     #[tokio::test]

@@ -3371,6 +3371,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         subscription_policy: None,
         strip_responses_image_detail: None,
         image_compress: None,
+        history_image_compress: None,
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
@@ -3434,6 +3435,7 @@ pub fn copy_grok_profile(
         subscription_policy: None,
         strip_responses_image_detail: None,
         image_compress: None,
+        history_image_compress: None,
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
@@ -3778,6 +3780,8 @@ pub struct ProviderInput {
     /// 转发前压缩过大的内联图像。编辑时未提供则保留原设置。
     #[serde(default)]
     pub image_compress: Option<bool>,
+    #[serde(default)]
+    pub history_image_compress: Option<bool>,
     /// 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前用 Zstd Level 3 压缩；不传表示不改。
     #[serde(default)]
     pub zstd_request_compression: Option<bool>,
@@ -3858,6 +3862,7 @@ fn build_relay(
     relay.strip_image_generation_tool = input.strip_image_generation_tool.unwrap_or(false);
     relay.strip_responses_image_detail = input.strip_responses_image_detail.unwrap_or(false);
     relay.image_compress = input.image_compress.unwrap_or(false);
+    relay.history_image_compress = input.history_image_compress.unwrap_or(false);
     relay.zstd_request_compression = input.zstd_request_compression.unwrap_or(false);
     relay.compaction_model = input
         .compaction_model
@@ -4054,6 +4059,9 @@ fn update_provider_in(
         if let Some(value) = input.strip_responses_image_detail {
             provider.relay.strip_responses_image_detail = value;
         }
+        if let Some(value) = input.history_image_compress {
+            provider.relay.history_image_compress = value;
+        }
         if let Some(value) = input.zstd_request_compression {
             provider.relay.zstd_request_compression = value;
         }
@@ -4127,6 +4135,9 @@ fn update_provider_in(
     // 没传「移除图片 detail」时沿用原来的选择。
     if input.strip_responses_image_detail.is_none() {
         relay.strip_responses_image_detail = provider.relay.strip_responses_image_detail;
+    }
+    if input.history_image_compress.is_none() {
+        relay.history_image_compress = provider.relay.history_image_compress;
     }
     if input.image_compress.is_none() {
         relay.image_compress = provider.relay.image_compress;
@@ -5551,6 +5562,7 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 image_compress: None,
+                history_image_compress: None,
                 zstd_request_compression: None,
                 compaction_model: None,
                 disable_tool_search: None,
@@ -5604,6 +5616,7 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 image_compress: None,
+                history_image_compress: None,
                 zstd_request_compression: None,
                 compaction_model: None,
                 disable_tool_search: None,

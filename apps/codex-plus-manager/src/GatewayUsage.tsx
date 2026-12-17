@@ -94,6 +94,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
 
   const ranges: Array<{ id: UsageRange; label: string }> = [
     { id: "today", label: t("今天") },
+    { id: "yesterday", label: t("昨天") },
     { id: "7d", label: t("7 天") },
     { id: "30d", label: t("30 天") },
     { id: "all", label: t("全部") },

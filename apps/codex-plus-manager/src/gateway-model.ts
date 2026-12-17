@@ -111,6 +111,7 @@ export type GatewayPoolEntry = {
   /** 转发前移除 Responses 图片 `detail`（#2870）。旧版后端没有。 */
   stripResponsesImageDetail?: boolean;
   imageCompress?: boolean;
+  historyImageCompress?: boolean;
   zstdRequestCompression?: boolean;
   compactionModel?: string;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
@@ -1483,6 +1484,7 @@ export type ProviderDraft = {
   /** 转发前移除 Responses 图片 `detail`：不认 OpenAI detail 扩展的上游用（#2870）。 */
   stripResponsesImageDetail?: boolean;
   imageCompress?: boolean;
+  historyImageCompress?: boolean;
   zstdRequestCompression?: boolean;
   compactionModel?: string;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
@@ -1492,7 +1494,7 @@ export type ProviderDraft = {
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, historyImageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
 
 const AGY_FAMILIES = new Map([
   ["gemini-4-neon", "Gemini 4 Neon"],
@@ -1564,6 +1566,7 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     imageCompress: entry.imageCompress === true,
+    historyImageCompress: entry.historyImageCompress === true,
     zstdRequestCompression: entry.zstdRequestCompression === true,
     compactionModel: entry.compactionModel?.trim() ?? "",
     disableToolSearch: entry.disableToolSearch === true,
@@ -1592,6 +1595,7 @@ export function providerInput(draft: ProviderDraft) {
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     imageCompress: draft.imageCompress === true,
+    historyImageCompress: draft.historyImageCompress === true,
     zstdRequestCompression: draft.zstdRequestCompression === true,
     compactionModel: draft.compactionModel?.trim() ?? "",
     disableToolSearch: draft.disableToolSearch === true,
@@ -1664,11 +1668,11 @@ export type UsageSummary = {
   costs: UsageCost[];
 };
 export type ProviderBalance = { providerId: string; provider: string; baseUrl: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
-export type UsageRange = "today" | "7d" | "30d" | "all";
+export type UsageRange = "today" | "yesterday" | "7d" | "30d" | "all";
 
 /** 统计范围从哪一刻开始（本地时间当天零点往前推）；「全部」没有起点。 */
 export function usageRangeStart(range: UsageRange, now: Date = new Date()): number | undefined {
-  const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
+  const days = range === "yesterday" ? 2 : range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
   if (!days) return undefined;
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   start.setDate(start.getDate() - (days - 1));

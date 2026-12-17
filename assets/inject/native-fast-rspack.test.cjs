@@ -512,6 +512,20 @@ test("Rspack document preparation finds the runtime after four leading entry scr
 });
 
 
+test("Rspack 26.1212 accepts relocated cache slots and indirect calls with the same bindings", () => {
+  const factories = cachedHelperFixtures();
+  factories[0].source = factories[0].source
+    .replace('return"chatgpt"===a||"personalAccessToken"===a||"amazonBedrock"===a', 'return a==="chatgpt"||a==="personalAccessToken"||a==="amazonBedrock"')
+    .replace("let cache=[]", " ".repeat(350) + "let cache=[]")
+    .replaceAll("cache[0]", "cache[10]").replaceAll("cache[1]", "cache[11]")
+    .replace("n.account(host)", "(0,n.account)(host)");
+  const plan = rspack.planFactories(factories);
+  assert.equal(plan.ok, true, JSON.stringify(plan.diagnostics));
+  const ui = load(plan.factories.find(f => f.key === "UI").source, context(true), { account: () => ({ authMethod: "apikey" }) });
+  assert.equal(ui({ hostId: "local" }).serviceTierAccess.fast, true);
+  assert.equal(ui({ hostId: "remote" }).serviceTierAccess, null);
+});
+
 test("Rspack 26.1212 cached helper ui-access and direct-call request-access preserve host/runtime boundaries (#3741)", async () => {
   const plan = rspack.planFactories(cachedHelperFixtures());
   assert.equal(plan.ok, true, JSON.stringify(plan.diagnostics));
@@ -556,6 +570,11 @@ test("Rspack 26.1212 cached helper ui-access and direct-call request-access pres
     ["cached=isOfficial(auth)", "cached=otherHelper(auth)"],
     ['return"chatgpt"===a||"personalAccessToken"===a', 'return"other"===a||"personalAccessToken"===a'],
     ["let ok=cached", "let ok=otherVar"],
+    ["hostId:host", "hostId:other"],
+    ["cache[1]=cached", "cache[1]=other"],
+    ["cache[0]=auth", "cache[7]=auth"],
+    ["cached=cache[1]", "cached=cache[7]"],
+    ["cache[1]=cached):cached=cache[1]", "cache[0]=cached):cached=cache[0]"],
   ]) {
     const mutated = cachedHelperFixtures();
     mutated[0].source = mutated[0].source.replace(before, after);

@@ -3001,6 +3001,8 @@ impl ProxyRequestLog {
                 cache_hit_ratio: None,
                 final_response_evidence: None,
                 final_response_id: None,
+                transport: None,
+                purpose: request.and_then(crate::request_log::request_purpose),
                 agent: None,
             },
             written: false,
@@ -5627,6 +5629,18 @@ async fn handle_chat_completions_proxy_connection(
     Ok(())
 }
 
+fn is_codex_usage_origin(origin: &str) -> bool {
+    matches!(origin, "Codex Desktop" | "codex_work_desktop" | "codex_cli_rs" | "codex_exec")
+}
+
+#[test]
+fn reported_usage_accepts_only_known_origins() {
+    for name in ["Codex Desktop", "codex_work_desktop", "codex_cli_rs", "codex_exec"] {
+        assert!(is_codex_usage_origin(name));
+    }
+    assert!(!is_codex_usage_origin("other_codex_work_desktop"));
+}
+
 /// 「按上报用量判断压缩（实验）」对这个请求是否生效：原生 Codex 客户端（看 originator），
 /// 增强总开关和实验开关都开着，内置拓展没被替换；经网关的其他 Agent 不算。
 /// HTTP 和 Responses WebSocket 两条路径共用（#3333）。
@@ -5634,7 +5648,7 @@ pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity:
     !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
         && client_identity.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("originator")
-                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
+                && is_codex_usage_origin(value)
         })
         && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
             settings.enhancements_enabled && settings.codex_app_reported_usage_compaction

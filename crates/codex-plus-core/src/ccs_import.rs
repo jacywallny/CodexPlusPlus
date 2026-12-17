@@ -318,6 +318,7 @@ pub fn relay_profile_from_ccs(
         strip_image_generation_tool: false,
         strip_responses_image_detail: false,
         image_compress: false,
+        history_image_compress: false,
         zstd_request_compression: false,
         compaction_model: String::new(),
         disable_tool_search: false,

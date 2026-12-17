@@ -25,7 +25,7 @@ const IMAGE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CACHE_ENTRIES: usize = 32;
 const MAX_CACHE_ENTRY_BYTES: usize = 512 * 1024;
 type Compression = (&'static str, String);
-type CacheKey = (ImageFormat, [u8; 32]);
+type CacheKey = (u32, ImageFormat, [u8; 32]);
 type CacheEntry = (CacheKey, Option<Arc<Compression>>);
 // 只在内存中保存较小的输出和原图散列，供同一张历史截图再次发送时复用。
 static CACHE: Mutex<VecDeque<CacheEntry>> = Mutex::new(VecDeque::new());
@@ -41,7 +41,18 @@ pub(crate) async fn compress_data_url(url: &str) -> Option<String> {
 }
 
 pub(crate) async fn compress_base64_image(media_type: &str, data: &str) -> Option<Compression> {
-    if data.len() <= MIN_BASE64_BYTES || data.len() > MAX_BASE64_BYTES {
+    compress_sized(media_type, data, TARGET_SIDE).await
+}
+
+pub(crate) async fn history_url(url: &str) -> Option<String> {
+    let (header, data) = url.strip_prefix("data:")?.split_once(',')?;
+    let (mime, encoded) = compress_sized(header.strip_suffix(";base64")?, data, 960).await?;
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+async fn compress_sized(media_type: &str, data: &str, side: u32) -> Option<Compression> {
+    let min = if side == TARGET_SIDE { MIN_BASE64_BYTES } else { 96 * 1024 - 1 };
+    if data.len() <= min || data.len() > MAX_BASE64_BYTES {
         return None;
     }
     let format = match media_type {
@@ -58,15 +69,15 @@ pub(crate) async fn compress_base64_image(media_type: &str, data: &str) -> Optio
     let data = data.to_owned();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        compress_cached(format, &data)
+        compress_cached(format, &data, side)
     });
     let compressed = timeout_at(deadline, task).await.ok()?.ok()??;
     (compressed.0.len() + compressed.1.len() < original_size)
         .then(|| (compressed.0, compressed.1.clone()))
 }
 
-fn compress_cached(format: ImageFormat, data: &str) -> Option<Arc<Compression>> {
-    let key = (format, Sha256::digest(data.as_bytes()).into());
+fn compress_cached(format: ImageFormat, data: &str, side: u32) -> Option<Arc<Compression>> {
+    let key = (side, format, Sha256::digest(data.as_bytes()).into());
     if let Ok(mut cache) = CACHE.lock() {
         if let Some(index) = cache.iter().position(|entry| entry.0 == key) {
             let entry = cache.remove(index)?;
@@ -75,7 +86,7 @@ fn compress_cached(format: ImageFormat, data: &str) -> Option<Arc<Compression>> 
             return value;
         }
     }
-    let value = compress(format, data).map(Arc::new);
+    let value = compress_to(format, data, side).map(Arc::new);
     if value
         .as_deref()
         .is_none_or(|(_, encoded)| encoded.len() <= MAX_CACHE_ENTRY_BYTES)
@@ -93,7 +104,12 @@ fn compress_cached(format: ImageFormat, data: &str) -> Option<Arc<Compression>> 
     value
 }
 
+#[cfg(test)]
 fn compress(format: ImageFormat, data: &str) -> Option<Compression> {
+    compress_to(format, data, TARGET_SIDE)
+}
+
+fn compress_to(format: ImageFormat, data: &str, side: u32) -> Option<Compression> {
     let bytes = STANDARD.decode(data).ok()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_SIDE);
@@ -132,8 +148,8 @@ fn compress(format: ImageFormat, data: &str) -> Option<Compression> {
         _ => return None,
     };
     let (width, height) = image.dimensions();
-    let image = if width.max(height) > TARGET_SIDE {
-        image.resize(TARGET_SIDE, TARGET_SIDE, FilterType::Triangle)
+    let image = if width.max(height) > side {
+        image.resize(side, side, FilterType::Triangle)
     } else {
         image
     };

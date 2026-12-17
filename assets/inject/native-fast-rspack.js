@@ -18,10 +18,12 @@
           `[^]{0,1500}?serviceTierAccess:`,
         ].join(""),
         [
-          `function (?<helper>${id})\\((?<param>${id})\\)\\{return(?:"chatgpt"===\\k<param>\\|\\|"personalAccessToken"===\\k<param>(?:\\|\\|${literal}===\\k<param>)*|\\k<param>==="chatgpt"\\|\\|\\k<param>==="personalAccessToken"(?:\\|\\|\\k<param>===${literal})*)\\}`,
-          `[^]{0,400}?`,
+          `function (?<helper>${id})\\((?<param>${id})\\)\\{return(?:"chatgpt"===\\k<param>\\|\\|"personalAccessToken"===\\k<param>(?:\\|\\|${literal}===\\k<param>)*| \\k<param>==="chatgpt"\\|\\|\\k<param>==="personalAccessToken"(?:\\|\\|\\k<param>===${literal})*)\\}`,
+          `[^]{0,500}?`,
           `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),(?<auth>${id})=\\k<identity>\\?\\.authMethod;`,
-          `(?<cache>${id})\\[\\d+\\]!==\\k<auth>\\?\\((?<cached>${id})=\\k<helper>\\(\\k<auth>\\),\\k<cache>\\[\\d+\\]=\\k<auth>,\\k<cache>\\[\\d+\\]=\\k<cached>\\):\\k<cached>=\\k<cache>\\[\\d+\\];`,
+          // 两个槽位可重排，但各自的读写必须配对，结果不能覆盖身份。
+          `(?<cache>${id})\\[(?<authSlot>\\d+)\\]!==\\k<auth>\\?\\((?<cached>${id})=\\k<helper>\\(\\k<auth>\\),`,
+          `\\k<cache>\\[\\k<authSlot>\\]=\\k<auth>,\\k<cache>\\[(?!\\k<authSlot>\\])(?<resultSlot>\\d+)\\]=\\k<cached>\\):\\k<cached>=\\k<cache>\\[\\k<resultSlot>\\];`,
           `(?<gate>let (?<variable>${id})=\\k<cached>),(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;`,
           `[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
           `[^]{0,1500}?serviceTierAccess:`,
