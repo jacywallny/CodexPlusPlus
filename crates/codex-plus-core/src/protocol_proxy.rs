@@ -16716,7 +16716,7 @@ mod parallel_tool_call_pairing_tests {
     async fn history_mode_preserves_user_images_and_last_two_tool_batches() {
         let image = crate::image_compress::sample_large_image_data_url();
         let standard = crate::image_compress::compress_data_url(&image).await.unwrap();
-        let tool = json!({"type":"function_call_output","output":[{"type":"input_image","image_url":image}]});
+        let tool = json!({"type":"function_call_output","call_id":"fixture","output":[{"type":"input_image","image_url":image}]});
         let mut body = json!({"model":"gpt-test", "input":[
             {"role":"user","content":[{"type":"input_image","image_url":image}]},
             tool, tool
@@ -16725,16 +16725,26 @@ mod parallel_tool_call_pairing_tests {
         shrink_old_tool_images(&mut body).await;
         assert_eq!(body, original);
         let n = 4 * 1024 * 1024 / image.len() + 3;
-        body["input"].as_array_mut().unwrap().extend(vec![tool.clone(); n]);
+        let input = body["input"].as_array_mut().unwrap();
+        input.truncate(1);
+        for i in 0..n {
+            let id = format!("fixture-{i}");
+            input.push(json!({"type":"function_call","call_id":id,"name":"view_image","arguments":"{}"}));
+            let mut output = tool.clone();
+            output["call_id"] = json!(id);
+            input.push(output);
+        }
         let relay = crate::settings::RelayProfile { relay_mode: crate::settings::RelayMode::PureApi,
             base_url: "https://example.com/v1".into(), api_key: "sk-test".into(),
             protocol: RelayProtocol::Responses, history_image_compress: true, ..Default::default() };
         let out = prepare_image_compression_request(&relay, &body, None).await;
         let items = out["input"].as_array().unwrap();
         assert_eq!(items[0]["content"][0]["image_url"], image);
-        assert_eq!(items[items.len()-2]["output"], tool["output"]);
-        assert_eq!(items.last().unwrap()["output"], tool["output"]);
-        let url = items[1]["output"][0]["image_url"].as_str().unwrap();
+        let outputs: Vec<_> = items.iter().filter(|v| v["type"] == "function_call_output").collect();
+        assert_eq!(outputs.len(), n);
+        assert_eq!(outputs[n-2]["output"], tool["output"]);
+        assert_eq!(outputs[n-1]["output"], tool["output"]);
+        let url = outputs[0]["output"][0]["image_url"].as_str().unwrap();
         assert!(url.len() < image.len());
         assert_ne!(url, standard);
         assert_eq!(crate::image_compress::compress_data_url(&image).await.unwrap(), standard);

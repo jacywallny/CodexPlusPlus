@@ -10900,6 +10900,14 @@ select {
   word-break: break-all;
 }
 
+.request-log-detail .request-log-preview code {
+  display: block;
+  white-space: pre-wrap;
+  line-height: 1.45;
+  font-size: 11px;
+}
+
+.request-log-detail dl > .request-log-preview,
 .request-log-detail dl > .request-log-attempts {
   grid-column: 1 / -1;
 }

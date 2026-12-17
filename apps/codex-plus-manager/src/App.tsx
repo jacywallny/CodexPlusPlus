@@ -978,6 +978,7 @@ type RequestLogEntry = {
 
 type RequestLogsResult = {
   previewEnabled?: boolean;
+  previewRemainingMs?: number;
   status: Status;
   message: string;
   entries: RequestLogEntry[];
@@ -7453,6 +7454,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
   const payload = useGatewayPayload(10_000);
   const [entries, setEntries] = useState<RequestLogEntry[]>([]);
   const [previewEnabled, setPreviewEnabled] = useState(false);
+  const [previewRemainingMs, setPreviewRemainingMs] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -7520,6 +7522,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
         setMore(Boolean(result.more));
         setOldestMs(result.oldestMs ?? null);
         setPreviewEnabled(result.previewEnabled === true);
+        setPreviewRemainingMs(result.previewRemainingMs ?? 0);
         setError("");
       } else {
         setError(result.message || t("读取请求日志失败。"));
@@ -7549,15 +7552,20 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
     try {
       const enabled = await invoke<boolean>("set_transport_preview", { enabled: !previewEnabled });
       setPreviewEnabled(enabled);
+      setPreviewRemainingMs(enabled ? 300_000 : 0);
       await load(true);
     } catch (cause) { setError(String(cause)); }
   };
 
   useEffect(() => {
-    if (!previewEnabled || autoRefresh) return;
-    const timer = window.setInterval(() => void load(true), 5000);
-    return () => window.clearInterval(timer);
-  }, [previewEnabled, autoRefresh]);
+    if (!previewEnabled) return;
+    // 手动模式下不轮询整份日志。只在预览到期时清除页面缓存。
+    const timer = window.setTimeout(() => {
+      setPreviewEnabled(false);
+      setEntries(current => current.map(row => ({ ...row, wirePreview: undefined })));
+    }, previewRemainingMs);
+    return () => window.clearTimeout(timer);
+  }, [previewEnabled, previewRemainingMs]);
 
   const clearLogs = async () => {
     if (!(await appConfirm(t("清空全部请求日志？此操作不可撤销。"), { title: t("清空请求日志"), confirmText: t("清空"), danger: true }))) return;
@@ -7888,7 +7896,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
                         <div><dt>{t("上游协议")}</dt><dd>{entry.wireApi || "-"}</dd></div>
                         <div><dt>{t("上游模型")}</dt><dd>{upstream || "-"}</dd></div>
                         <div><dt>{t("请求用途")}</dt><dd>{entry.purpose === "threadTitle" ? t("自动起名") : entry.purpose === "memoryExtract" ? t("记忆提取") : entry.purpose === "memoryConsolidation" ? t("记忆整合") : t("未标注")}</dd></div>
-                        {entry.transport && <>
+                        {entry.transport && entry.transport.sends > 0 && <>
                           <div><dt>{t("出站推理强度")}</dt><dd>{entry.transport.effort || "-"}</dd></div>
                           <div><dt>{t("服务档位")}</dt><dd>{entry.transport.tier || "-"}</dd></div>
                           <div><dt>{t("末次等待响应头")}</dt><dd>{entry.transport.headerMs == null ? "-" : formatRequestLogDuration(entry.transport.headerMs)}</dd></div>
@@ -7897,7 +7905,7 @@ function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeIn
                           <div><dt>{t("编码后请求体合计")}</dt><dd title={t("按构造的 HTTP 请求体累计，含 415 回退，不含请求头或网络协议开销。")}>{formatBytes(entry.transport.bodyBytes)}</dd></div>
                           <div><dt>{t("Zstd 次数 / 请求数")}</dt><dd>{entry.transport.zstdSends} / {entry.transport.sends}{entry.transport.fallback415 && t("（415 已回退）")}</dd></div>
                         </>}
-                        {previewEnabled && entry.wirePreview && <div><dt>{t("末次出站参数（脱敏）")}</dt><dd><code>{JSON.stringify(entry.wirePreview, null, 2)}</code></dd></div>}
+                        {previewEnabled && entry.wirePreview && <div className="request-log-preview"><dt>{t("末次出站参数（脱敏）")}</dt><dd><code>{JSON.stringify(entry.wirePreview, null, 2)}</code></dd></div>}
                         <div><dt>{t("首字耗时")}</dt><dd>{entry.firstTokenMs == null ? (entry.state === "running" ? t("进行中") : "-") : formatRequestLogDuration(entry.firstTokenMs)}</dd></div>
                         {entry.upstreamStartedAtMs != null && (
                           <div><dt>{t("转发前耗时")}</dt><dd>{formatRequestLogDuration(Math.max(0, entry.upstreamStartedAtMs - entry.startedAtMs))}</dd></div>

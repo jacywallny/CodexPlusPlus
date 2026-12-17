@@ -9863,7 +9863,7 @@ pub fn load_request_flow(limit: Option<usize>) -> CommandResult<Value> {
 
 #[tauri::command]
 pub fn set_transport_preview(enabled: bool) -> bool {
-    codex_plus_core::request_log::transport_preview(Some(enabled)).0
+    codex_plus_core::request_log::transport_preview(Some(enabled)).0 > 0
 }
 
 #[tauri::command]
@@ -9888,7 +9888,7 @@ pub fn load_request_logs(
     match codex_plus_core::request_log::read_request_log_page(limit, &filter) {
         Ok(page) => {
             let entries = page.entries;
-            let (preview_enabled, previews) = codex_plus_core::request_log::transport_preview(None);
+            let (preview_remaining_ms, previews) = codex_plus_core::request_log::transport_preview(None);
             // 费用按供应商里现在填的价格估算，和用量统计一致。
             let gateway = codex_plus_core::gateway::store::GatewayStore::default()
                 .load()
@@ -9936,7 +9936,7 @@ pub fn load_request_logs(
                 .collect();
             ok(
                 &format!("已读取 {} 条请求日志。", entries.len()),
-                json!({ "entries": entries, "previewEnabled": preview_enabled, "more": page.more, "oldestMs": page.oldest_ms }),
+                json!({ "entries": entries, "previewEnabled": preview_remaining_ms > 0, "previewRemainingMs": preview_remaining_ms, "more": page.more, "oldestMs": page.oldest_ms }),
             )
         }
         Err(error) => failed(

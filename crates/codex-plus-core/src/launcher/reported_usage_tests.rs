@@ -216,6 +216,7 @@ async fn helper_reported_usage_requires_codex_client_identity() {
         ("Originator: Codex Desktop\r\n", true),
         ("Originator: codex_cli_rs\r\n", true),
         ("Originator: codex_exec\r\n", true),
+        ("Originator: codex_work_desktop\r\n", true),
         ("Originator: fixture-other\r\n", false),
         ("X-Codex-Window-Id: fixture-window\r\n", false),
     ] {

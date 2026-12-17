@@ -290,13 +290,16 @@ static PREVIEW: std::sync::Mutex<Preview> = std::sync::Mutex::new(Preview {
 });
 
 // 仅管理器调用。每次显式启用均新开一个 5 分钟窗口，关闭清空，不写设置或日志。
-pub fn transport_preview(enable: Option<bool>) -> (bool, BTreeMap<String, Value>) {
+pub fn transport_preview(enable: Option<bool>) -> (u64, BTreeMap<String, Value>) {
     let Ok(mut preview) = PREVIEW.lock() else { return Default::default() };
     if let Some(enabled) = enable {
         preview.rows.clear();
         preview.expires = enabled.then(|| std::time::Instant::now() + std::time::Duration::from_secs(300));
     }
-    (preview.active(), preview.rows.iter().cloned().collect())
+    if !preview.active() { return Default::default() }
+    let remaining = preview.expires.map(|end| end.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_default().as_millis() as u64;
+    (remaining, preview.rows.iter().cloned().collect())
 }
 
 fn known_parameter(value: Option<&Value>, allowed: &[&str]) -> Option<String> {
@@ -305,7 +308,7 @@ fn known_parameter(value: Option<&Value>, allowed: &[&str]) -> Option<String> {
 
 impl TransportMetrics {
     fn record(&mut self, body: &Value, input: usize, raw: usize, encoded: usize, zstd: bool, fallback: bool) {
-        self.input_bytes = input as u64;
+        if self.input_bytes == 0 { self.input_bytes = input as u64; }
         self.json_bytes += raw as u64;
         self.body_bytes += encoded as u64;
         self.sends += 1;
@@ -331,6 +334,13 @@ fn wire_shape(body: &Value, row: &TransportMetrics) -> Value {
         "has_instructions": body.get("instructions").is_some(),
         "has_previous_response": body.get("previous_response_id").is_some(),
     })
+}
+
+pub(crate) fn record_input_bytes(id: &str, len: usize) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id) {
+        entry.transport.get_or_insert_with(Default::default).input_bytes = len as u64;
+    }
 }
 
 pub(crate) fn record_upload(id: &str, body: &Value, input: usize, raw: usize, encoded: usize, zstd: bool, fallback: bool) {
@@ -538,7 +548,7 @@ pub fn finish_request(entry: &RequestLogEntry) {
     let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
     let logged = recorded.map(|recorded| {
         let mut logged = entry.clone();
-        logged.transport = recorded.transport.or(logged.transport);
+        logged.transport = recorded.transport.or(logged.transport).filter(|t| t.sends > 0);
         logged.first_token_ms = logged.first_token_ms.or(recorded.first_token_ms);
         if logged.relay_id.is_empty() {
             logged.relay_id = recorded.relay_id;
@@ -844,7 +854,7 @@ pub fn read_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogEntry>> 
 /// 请求日志的筛选条件（从用量统计点进来时用）：空的不筛。
 #[derive(Clone, Debug, Default)]
 pub struct RequestLogFilter {
-    /// 只要这个时间之后开始的请求。
+    /// 已结束请求与用量页按完成时间归日，进行中请求按开始时间。
     pub since_ms: Option<u64>,
     pub until_ms: Option<u64>,
     pub agent: Option<String>,
@@ -857,13 +867,15 @@ pub struct RequestLogFilter {
 
 impl RequestLogFilter {
     pub fn matches(&self, entry: &RequestLogEntry) -> bool {
-        let started = if entry.started_at_ms > 0 {
+        let at = if entry.state.as_deref() == Some("running") && entry.started_at_ms > 0 {
             entry.started_at_ms
-        } else {
+        } else if entry.timestamp_ms > 0 {
             entry.timestamp_ms
+        } else {
+            entry.started_at_ms
         };
-        self.since_ms.is_none_or(|since| started >= since)
-            && self.until_ms.is_none_or(|end| started < end)
+        self.since_ms.is_none_or(|since| at >= since)
+            && self.until_ms.is_none_or(|end| at < end)
             && self.agent.as_deref().is_none_or(|agent| entry.agent_id() == agent)
             && self.relay_id.as_deref().is_none_or(|relay| entry.relay_id == relay)
             && (!self.relay_unknown || entry.relay_id.trim().is_empty())
@@ -1213,6 +1225,9 @@ mod tests {
             row.started_at_ms = ms;
             assert_eq!(filter.matches(&row), expected);
         }
+        row.started_at_ms = 9;
+        row.timestamp_ms = 10;
+        assert!(filter.matches(&row));
     }
 
     #[test]
@@ -1478,6 +1493,10 @@ mod tests {
         running.state = Some("running".to_string());
         running.success = false;
         start_request(&running);
+        record_input_bytes("live-1", 207);
+        record_upload("live-1", &json!({"service_tier":"priority"}), 190, 180, 105, true, false);
+        record_header_time("live-1", std::time::Duration::from_millis(17));
+        update_running(&running);
         update_running_output_estimate("live-1", 42);
         update_running_retry("live-1", 2, 1, vec!["upstream_buffered_overload".to_string()]);
         update_running_backoff("live-1", "retrying", std::time::Duration::from_secs(2));
@@ -1499,6 +1518,10 @@ mod tests {
         let entries = read_request_logs(10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].state.as_deref(), Some("success"));
+        let metrics = entries[0].transport.as_ref().unwrap();
+        assert_eq!((metrics.input_bytes, metrics.json_bytes, metrics.body_bytes), (207,180,105));
+        assert_eq!(metrics.header_ms, Some(17));
+        assert_eq!(metrics.tier.as_deref(), Some("priority"));
 
         set_request_log_path_for_tests(None);
     }

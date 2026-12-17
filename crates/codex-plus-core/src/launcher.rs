@@ -3267,6 +3267,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_thread_id,
         quiet,
     );
+    if !request_log.silent {
+        crate::request_log::record_input_bytes(&request_log.entry.id, request_body.len());
+    }
     let mut cancellation = request_log.cancellation();
     // 取消整个转发 future，覆盖候选选择、等待、流和所有重试路径。
     let forwarded = tokio::select! {

@@ -3070,7 +3070,7 @@ mod tests {
     }
 }
 
-/// 用量汇总。`range`：`today` / `7d` / `30d` / `all`。
+/// 用量汇总。支持今天、昨天、近 7 天、近 30 天及全部。
 #[tauri::command]
 pub fn load_gateway_usage(
     range: String,
