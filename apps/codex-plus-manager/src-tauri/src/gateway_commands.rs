@@ -3594,7 +3594,7 @@ fn parse_version(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_version;
+    use super::{parse_version, pool_owner_source, provider_matches_pool_owner};
 
     #[test]
     fn auto_group_views_report_order_customized_independently_from_other_settings() {
