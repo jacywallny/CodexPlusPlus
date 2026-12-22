@@ -1774,6 +1774,16 @@ pub fn save_gateway_local_login_discovery(enabled: bool) -> CommandResult<Option
     respond("网关选项已保存。", "保存网关选项失败", result)
 }
 
+/// 只更新本地网关的 AGY 标题规则，下一个请求直接读取，无需重写任何客户端配置。
+#[tauri::command]
+pub fn save_gateway_agy_local_title(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
+        gateway.agy_local_title = enabled;
+        Ok(())
+    });
+    respond("网关选项已保存。", "保存网关选项失败", result)
+}
+
 /// 「Codex 用 WebSocket 连接」开关（默认关）：保存后立即刷新已接入的 Agent 配置（保留用户显式 `false`）。
 #[tauri::command]
 pub fn save_gateway_responses_websocket(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
@@ -2984,39 +2994,16 @@ pub async fn abandon_gateway_reset_operation(id: String) -> CommandResult<Option
 
 /// 删除网关供应商（直连模式的数据不受影响）。
 #[tauri::command]
-pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
-    // ChatGPT API 账号：删除时顺带让 OpenAI 吊销它的 refresh token（失败不影响删除）。
-    if let Some(relay) = GatewayStore::default()
-        .load()
-        .ok()
-        .and_then(|gateway| gateway.provider(&id).map(|provider| provider.relay.clone()))
-        .filter(|relay| {
-            codex_plus_core::gateway::accounts::relay_account_kind(relay).as_deref()
-                == Some("chatgpt-api")
-        })
-    {
-        tauri::async_runtime::spawn(async move {
-            let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
-        });
-    }
-    // 正借给 Codex 登录的账号：先从 Codex 收回，免得 Codex 留着一个网关已经不管的登录。
-    let store = GatewayStore::default();
-    if store.load().ok().and_then(|gateway| {
-        gateway
-            .provider(&id)
-            .map(|provider| codex_plus_core::official_login::is_lent_to_codex(&provider.relay))
-    }) == Some(true)
-    {
-        let _ = apply::return_lent_login(
-            &store,
-            &codex_plus_core::relay_config::default_codex_home_dir(),
-        );
-    }
-    respond(
-        "已删除。",
-        "删除供应商失败",
-        refresh_agents(apply::delete_provider(&GatewayStore::default(), &id)),
-    )
+pub fn delete_gateway_provider(id: String, pool_owner: Option<String>) -> CommandResult<Option<GatewayPayload>> {
+    let result = apply::delete_manager_provider(&context(), &id, pool_owner.as_deref()).map(|relay| {
+        // 删除被拒绝或写盘失败时绝不能吊销仍在使用的登录。
+        if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
+            tauri::async_runtime::spawn(async move {
+                let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
+            });
+        }
+    });
+    respond("已删除。", "删除供应商失败", refresh_agents(result))
 }
 
 /// 开启文件上传只对单 Key 的 Responses API 供应商生效。原生无路由头上传需要单独确认唯一目标。
@@ -5059,7 +5046,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "save_gateway_provider_windows" => to_value(save_gateway_provider_windows_blocking(
                 arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
             )),
-            "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
+            "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?, arg(&args, "poolOwner")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
             }

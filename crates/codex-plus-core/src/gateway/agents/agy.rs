@@ -61,6 +61,22 @@ pub(crate) fn split_choice(id: &str) -> Option<(String, String)> {
     levels.contains(&effort).then(|| (model.to_owned(), effort.to_owned()))
 }
 
+/// Resolve menu selections only after decoding and reserving the inbound request.
+pub(crate) fn apply_menu_choice(model: &mut String, request: &mut Value) {
+    let Some((base, effort)) = split_choice(model) else {
+        *model = route_id(model);
+        return;
+    };
+    let Some(object) = request.as_object_mut() else { return };
+    let key = if !object.contains_key("generationConfig") && object.contains_key("generation_config") {
+        "generation_config"
+    } else { "generationConfig" };
+    let Some(config) = object.entry(key).or_insert_with(|| json!({})).as_object_mut() else { return };
+    config.remove("thinking_config");
+    config.insert("thinkingConfig".into(), json!({"thinkingLevel":effort, "includeThoughts":true}));
+    *model = base;
+}
+
 fn tier(id: &str) -> Option<(&'static str, &'static str, u64, u64)> {
     crate::gemini_native::tier(id.rsplit('/').next()?)
 }
@@ -155,6 +171,24 @@ mod tests {
         }
         assert_eq!(direct_id(root, "gemini-4-neon"), "gemini-4-neon");
         assert_eq!(direct_id(root, "other-high"), "other-high");
+    }
+
+    #[test]
+    fn agy_menu_effort_wins_without_rewriting_other_models_or_generation_options() {
+        for key in ["generationConfig", "generation_config"] {
+            let mut model = String::from("lab/gemini-4-neon%40effort-xhigh");
+            let mut body = json!({(key):{"temperature":0.2,"thinking_config":{"thinking_level":"low"}}});
+            apply_menu_choice(&mut model, &mut body);
+            assert_eq!(model, "lab/gemini-4-neon");
+            assert_eq!(body[key]["temperature"], 0.2);
+            assert_eq!(body[key]["thinkingConfig"]["thinkingLevel"], "xhigh");
+            assert!(body[key].get("thinking_config").is_none());
+            let before = body.clone();
+            let mut unknown = "other@effort-low".to_string();
+            apply_menu_choice(&mut unknown, &mut body);
+            assert_eq!(unknown, "other@effort-low");
+            assert_eq!(before, body);
+        }
     }
 
     #[test]

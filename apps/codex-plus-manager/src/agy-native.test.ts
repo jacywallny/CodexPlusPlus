@@ -269,3 +269,25 @@ test("重启后状态读取失败立即撤销旧身份，复查成功后才恢�
   assert.equal(calls, 3);
   ui.unmount();
 });
+
+test("AGY 网关同时接通模型菜单、档位选择和可选本地标题", () => {
+  const gateway = "../../../crates/codex-plus-core/src/gateway/";
+  assert.match(read(gateway + "agents/connect.rs"), /agy::project\(&mut wiring/);
+  const server = read(gateway + "server.rs");
+  assert.match(server, /agent\.as_str\(\) == "agy" && let Dialect::Gemini/);
+  assert.match(server, /agy::apply_menu_choice\(model, &mut request\)/);
+  assert.match(server, /streaming && gateway\.agy_local_title/);
+  assert.match(read("./GatewayPage.tsx"), /"save_gateway_agy_local_title"/);
+  assert.match(read("../src-tauri/src/lib.rs"), /gateway_commands::save_gateway_agy_local_title/);
+});
+
+test("删除前复核供应商归属，只有成功移除的记录才可触发登录清理", () => {
+  for (const file of ["GatewayProviders", "ClaudeProviders", "CodexConnectionMode"]) {
+    assert.match(read("./" + file + ".tsx"), /"delete_gateway_provider", \{ id: entry\.id, poolOwner: entry\.poolOwner/);
+  }
+  assert.match(read("../../../assets/inject/renderer-inject/44-provider-gateway.js"), /"delete_gateway_provider", \{ id: entry\.id, poolOwner: entry\.poolOwner/);
+  const commands = read("../src-tauri/src/gateway_commands.rs");
+  const deletion = commands.slice(commands.indexOf("pub fn delete_gateway_provider("), commands.indexOf("/// 开启文件上传只对单 Key"));
+  assert.match(deletion, /delete_manager_provider\([^;]*\.map\(\|relay\| \{[\s\S]*chatgpt_api_revoke\(&relay\)/);
+  assert.doesNotMatch(deletion, /return_lent_login|GatewayStore::default/);
+});

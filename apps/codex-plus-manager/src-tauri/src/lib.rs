@@ -579,6 +579,7 @@ pub fn run() {
             gateway_commands::load_gateway,
             gateway_commands::agy_native_accounts,
             gateway_commands::agy_native_manage,
+            gateway_commands::save_gateway_agy_local_title,
             gateway_commands::start_configured_helper,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,

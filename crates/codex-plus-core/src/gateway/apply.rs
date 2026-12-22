@@ -5448,19 +5448,41 @@ pub fn set_provider_metadata(
 /// 直连模式的数据不受影响。
 /// 引用 Codex 直连供应商的不能在这里删（它跟着直连供应商走，见 [`crate::gateway::codex_link`]）。
 pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<GatewaySettings> {
+    delete_checked_provider(store, id, |_| Ok(())).map(|(gateway, _)| gateway)
+}
+
+/// 复核确认弹窗对应的供应商池。删除成功才把被删除的记录交给调用方处理登录清理。
+pub fn delete_manager_provider(ctx: &ApplyContext, id: &str, owner: Option<&str>) -> anyhow::Result<RelayProfile> {
+    let (_, removed) = delete_checked_provider(&ctx.gateway, id, |provider| {
+        anyhow::ensure!(provider.pool_owner() == owner, "供应商归属已变更，请刷新后重新确认");
+        anyhow::ensure!(!crate::official_login::is_lent_to_codex(&provider.relay), "请先切换 Codex 登录");
+        if owner == Some("agy") {
+            anyhow::ensure!(agents::agy::saved_direct_id(ctx)?.as_deref() != Some(id),
+                "请先切换 AGY 直连供应商或恢复原生登录");
+        }
+        Ok(())
+    })?;
+    Ok(removed)
+}
+
+fn delete_checked_provider(
+    store: &GatewayStore, id: &str, check: impl FnOnce(&GatewayProvider) -> anyhow::Result<()>,
+) -> anyhow::Result<(GatewaySettings, RelayProfile)> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let (gateway, ()) = store.update(|gateway| {
+    let (gateway, removed) = store.update(|gateway| {
         let Some(provider) = gateway.provider(id) else {
             bail!("供应商不存在：{id}");
         };
         crate::gateway::codex_link::ensure_deletable(provider)?;
+        check(provider)?;
+        let relay = provider.relay.clone();
         forget_provider_in(gateway, id);
-        Ok(())
+        Ok(relay)
     })?;
     crate::gateway::key_pool::reset(id);
     crate::gateway::quota::forget(id);
     crate::gateway::speed::forget(id);
-    Ok(gateway)
+    Ok((gateway, removed))
 }
 
 /// 从池里去掉一个供应商，连同路由组、Agent 绑定里指向它的引用（删除供应商、直连供应商没了时的引用同步共用）。
@@ -6327,6 +6349,25 @@ mod tests {
             name: name.into(),
             ..RelayProfile::default()
         }
+    }
+
+    #[test]
+    fn rejected_manager_delete_preserves_provider_and_only_success_returns_the_removed_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = ApplyContext::default_paths(0);
+        ctx.gateway = GatewayStore::at(temp.path().join("gateway.json"));
+        ctx.backup_root = temp.path().join("backups");
+        ctx.gateway.update(|gateway| {
+            gateway.providers.push(GatewayProvider::new(relay_with_name("test-agy-delete", "Example"), "agy:custom"));
+            Ok(())
+        }).unwrap();
+        let id = "test-agy-delete";
+        assert!(delete_manager_provider(&ctx, id, Some("codex")).is_err());
+        assert!(delete_manager_provider(&ctx, id, None).is_err());
+        assert!(ctx.gateway.load().unwrap().provider(id).is_some());
+        assert_eq!(delete_manager_provider(&ctx, id, Some("agy")).unwrap().id, id);
+        assert!(ctx.gateway.load().unwrap().provider(id).is_none());
+        assert!(delete_manager_provider(&ctx, id, Some("agy")).is_err());
     }
 
     #[test]

@@ -1142,6 +1142,8 @@ pub struct GatewaySettings {
     /// 闲置后上游断开也会让续接失败（#3169）。需要更低延迟、上游确实支持时在网关选项里打开。
     #[serde(default)]
     pub responses_websocket: bool,
+    #[serde(default)]
+    pub agy_local_title: bool,
     /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着共享供应商自动变化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_groups: BTreeMap<String, AutoGroupSettings>,
@@ -1249,6 +1251,7 @@ impl Default for GatewaySettings {
             model_suffix: true,
             local_login_discovery: false,
             responses_websocket: false,
+            agy_local_title: false,
             auto_groups: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),

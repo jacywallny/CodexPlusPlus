@@ -182,7 +182,7 @@
       options: [{ value: "delete", label: "删除" }],
     });
     if (!answer) return;
-    await codexPlusGatewayMutate("delete_gateway_provider", { id: entry.id }, { busy: "delete", success: `已删除「${entry.name}」。` });
+    await codexPlusGatewayMutate("delete_gateway_provider", { id: entry.id, poolOwner: entry.poolOwner ?? null }, { busy: "delete", success: `已删除「${entry.name}」。` });
   }
 
   async function codexPlusGatewayReplaceKey(entry, keyId) {

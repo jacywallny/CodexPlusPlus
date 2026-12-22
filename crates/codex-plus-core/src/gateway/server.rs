@@ -1344,6 +1344,21 @@ async fn handle_claude_messages(
             .await;
         }
     };
+    let mut dialect = dialect;
+    if agent.as_str() == "agy" && let Dialect::Gemini { model, stream: streaming } = &mut dialect {
+        if *streaming && gateway.agy_local_title
+            && let Some(reply) = super::agy_title::local_response(request_text.as_bytes())
+        {
+            drop(request_text);
+            drop(request);
+            let frames = super::gemini_outbound::gemini_response_to_sse(&reply);
+            write_http_response(stream, "200 OK", "text/event-stream; charset=utf-8", &frames).await?;
+            stream.shutdown().await?;
+            log_helper_response("gateway.agy_local_title", method, path, "200 OK", remote_addr_text);
+            return Ok(());
+        }
+        super::agents::agy::apply_menu_choice(model, &mut request);
+    }
     // 解析完立刻释放原文；只有开了请求检查器才保留到 begin_capture（仍在首个 .await 之前释放，#3362）。
     let capture_text = super::capture::is_enabled().then_some(request_text);
     if matches!(dialect, Dialect::Anthropic)
@@ -1366,7 +1381,6 @@ async fn handle_claude_messages(
                 .unwrap_or(false),
         ),
     };
-    let mut dialect = dialect;
     if let Dialect::Chat { include_usage } = &mut dialect {
         *include_usage = request
             .pointer("/stream_options/include_usage")

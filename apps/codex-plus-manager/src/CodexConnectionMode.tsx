@@ -330,7 +330,7 @@ export function CodexProviderList({
       confirmText: t("删除"),
       danger: true,
     });
-    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
+    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id, poolOwner: entry.poolOwner ?? null }, t("删除供应商"));
   };
   const copyPoolToDirect = async (entry: GatewayPoolEntry) => {
     try {

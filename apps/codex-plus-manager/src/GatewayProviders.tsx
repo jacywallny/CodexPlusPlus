@@ -987,7 +987,7 @@ function PoolRow({
   };
   const remove = async () => {
     const ok = await appConfirm(poolProviderDeleteConfirmMessage(payload, entry), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
-    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
+    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id, poolOwner: entry.poolOwner ?? null }, t("删除供应商"));
   };
   return (
     <div className="gw-pool-item" data-dragging={dragging || isDragging} data-expanded={expanded} data-off={!enabled} data-pool-id={entry.id} ref={setNodeRef} style={{ transform: DndCSS.Translate.toString(transform), transition: isDragging ? "none" : transition ?? "transform 200ms ease" }}>

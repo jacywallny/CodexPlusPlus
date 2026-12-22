@@ -1638,6 +1638,16 @@ function GatewayView({
               onToggle={() => void run("responses-websocket", "save_gateway_responses_websocket", { enabled: !responsesWebsocket }, t("保存本地服务选项"), true)}
             />
           </CxRow>
+          {payload.agents.some(item => item.agent === "agy") ? (
+            <CxRow title={t("AGY 本地生成会话标题")} detail={t("仅在 AGY 接入网关时生效。按首条消息提取标题，最多 24 字。无法识别的请求照常转发。")}>
+              <Switch
+                label={t("本地生成会话标题")}
+                on={payload.gateway.agyLocalTitle === true}
+                pending={busy !== null}
+                onToggle={() => void run("agy-local-title", "save_gateway_agy_local_title", { enabled: !payload.gateway.agyLocalTitle }, t("保存本地服务选项"), true)}
+              />
+            </CxRow>
+          ) : null}
           <CxRow detail={discoveryHint} title={t("发现本机已登录的订阅账号")}>
             <Switch
               pending={busy !== null}
