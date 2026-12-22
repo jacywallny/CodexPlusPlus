@@ -1733,6 +1733,7 @@
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
       });
     } catch (_) {
       return false;

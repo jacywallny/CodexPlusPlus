@@ -1,13 +1,13 @@
 (() => {
-  // 原生输入预测（实验）：只在本机对话 + 自定义 API 供应商时，让 Codex 自带的灰字预测与 Tab 接受可用。
-  // 补丁只放宽原生预测路径上与该场景相关的门控，采样通过 app-server 的 thread/sample 完成；
-  // ChatGPT 登录、远端 / SSH / 云端对话全部回到原生实现。
+  // 原生输入预测（实验）：本机自定义 API 对话使用 thread/sample；
+  // 本机官方对话可选择独立 API。两者都沿用 Codex 的灰字与 Tab 采纳交互。
   const root = typeof window === "object" ? window : {};
   const id = "[A-Za-z_$][\\w$]*";
   const featureGate = "`4290031608`";
   const handle = "window.__codexPlusNativePredictions";
   const promptVersion = "codex-plus-native-predictions-v1";
   const sampleDeadlineMs = 45_000;
+  const independentDeadlineMs = 18_000;
   const providerTtlMs = 5 * 60_000;
   const maxCachedSamples = 32;
   const maxSuggestionLength = 600;
@@ -34,13 +34,23 @@
 
   const runtime = {
     update(settings) {
+      const previousRelayId = state.settings?.nativePredictionsIndependentRelayId || "";
       state.settings = settings && typeof settings === "object" ? {
         enhancementsEnabled: settings.enhancementsEnabled === true,
         codexAppNativePredictions: settings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: settings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsIndependentRelayId: typeof settings.nativePredictionsIndependentRelayId === "string"
+          ? settings.nativePredictionsIndependentRelayId : "",
       } : null;
       const status = runtime.status();
       if (!status.enabled) cancelAll("disabled");
+      if (previousRelayId !== status.independentRelayId) {
+        for (const [key, entry] of state.samples) {
+          if (!entry.independent) continue;
+          cancelEntry(entry, "relay-changed");
+          state.samples.delete(key);
+        }
+      }
       return status;
     },
     status() {
@@ -52,13 +62,15 @@
         enhancementsEnabled,
         optedIn,
         localApiConfigured: settings?.nativePredictionsLocalApiConfigured === true,
+        independentRelayId: settings?.nativePredictionsIndependentRelayId || "",
         unsupported: state.unsupported === true,
       };
     },
-    // 只有本机执行端 + 后端确认当前生效配置是自定义 API 时才放宽；远端主机一律不放宽。
+    // 只有后端确认本机自定义 API 或独立预测档案时才放宽门控。
     relax(hostId) {
       const status = runtime.status();
-      return hostId === "local" && status.enabled && status.localApiConfigured && !status.unsupported;
+      return hostId === "local" && status.enabled
+        && (!!status.independentRelayId || (status.localApiConfigured && !status.unsupported));
     },
   };
 
@@ -143,7 +155,7 @@
           { group: "recheck", text: (g) => gateText(g.recheck, `${g.event}.hostId`, "live") },
           {
             group: "call",
-            text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current})??${g.call})`,
+            text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current},${g.client})??${g.call})`,
           },
         ],
       },
@@ -176,10 +188,115 @@
     { name: "general-settings", prefix: "general-settings-", via: ["app-main-", "settings-lazy-routes-"] },
   ];
 
-  function plan(source, url, target) {
+  // Rspack uses numeric chunks and wraps imports in module factory calls.
+  // 26.1212 部分模块改用直接调用。保留方法与事件的完整结构检查。
+  const rspackCall = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
+  const rspackFlag = `"4290031608"`;
+  // 压缩器会对调等式两边，后续版本也可能排除更多回合状态。只识别当前事件的比较，原样保留所有限制。
+  const literalStatus = '"[a-zA-Z][a-zA-Z_]{0,40}"';
+  const turnStatusGuard = `(?:${literalStatus}===\\k<event>\\.status|\\k<event>\\.status===${literalStatus})\\|\\|`;
+  const relax = (host) => `${handle}?.runtime?.relax?.(${host})===true`;
+  const rspackStructures = {
+    "app-initial": [{
+      kind: "availability",
+      pattern: [
+        `\\(\\{get:(?<get>${id})\\}\\)=>(?<gate>\\k<get>\\(${id}\\.${id},${rspackFlag}\\))&&`,
+        `(?<preference>${rspackCall}\\(\\k<get>,${rspackCall}\\(\\)\\.enabled\\))&&`,
+        `(?<service>null!=${id}\\.appServices\\.cumberbatch)`,
+      ].join(""),
+      edits: [
+        { group: "gate", text: (g) => gateText(g.gate, `"local"`, "availability") },
+        { group: "preference", text: (g) => `(${iife("__codexPlusPreference", `(${handle}?.observePreference?.(__codexPlusPreference),__codexPlusPreference)`, g.preference)})` },
+        { group: "service", text: (g) => `(${g.service}||${relax(`"local"`)})` },
+      ],
+    }],
+    "composer-content": [{
+      kind: "catch-up",
+      pattern: [
+        `(?<service>${id})=${id}\\.appServices\\.cumberbatch,[^]{0,320}?`,
+        `queryFn:null==(?<source>${id})\\|\\|(?<missing>null==\\k<service>)\\?${id}\\.${id}:async\\(\\{signal:(?<signal>${id})\\}\\)=>`,
+        `[^]{0,720}?let (?<target>${id})=\\{\\.\\.\\.\\k<source>,generationTrigger:"catch_up"\\},(?<callback>${id})=`,
+        `[^]{0,500}?(?<call>\\k<service>\\.requestUserMessagePrediction\\(\\k<target>,\\k<callback>\\))`,
+      ].join(""),
+      distinct: ["service", "source", "signal", "target", "callback"],
+      edits: [
+        { group: "missing", text: (g) => `(${g.missing}&&!(${relax(`${g.source}.hostId`)}))` },
+        { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},${g.signal},null)??${g.call})` },
+      ],
+    }],
+    "initialize-app-host-services": [{
+      kind: "live",
+      pattern: [
+        `async function\\((?<scope>${id}),(?<client>${id}),(?<event>${id}),(?<current>${id})\\)\\{`,
+        `let (?<service>${id})=${id}\\.appServices\\?\\.cumberbatch;`,
+        `if\\(!\\((?<missing>null==\\k<service>)\\|\\|(?:${turnStatusGuard}){0,4}null!=\\k<event>\\.automationKind\\|\\|(?:${turnStatusGuard}){0,4}${rspackCall}\\(\\k<event>\\.hostId\\)\\)`,
+        `&&\\k<current>\\(\\)&&(?<gate>(?<check>${rspackCall})\\(\\k<scope>,${rspackFlag}\\))\\)try\\{`,
+        `[^]{0,360}?getCachedConversationMetadata\\(\\k<event>\\.conversationId\\)[^]{0,40}?`,
+        `if\\(!\\k<current>\\(\\)\\|\\|!(?<recheck>\\k<check>\\(\\k<scope>,${rspackFlag}\\))\\|\\|`,
+        `[^]{0,550}?let (?<base>${id})=\\{hostId:\\k<event>\\.hostId,threadId:\\k<event>\\.conversationId,latestTurnId:\\k<event>\\.turnId\\},`,
+        `[^]{0,220}?(?<target>${id})=\\{\\.\\.\\.\\k<base>,generationTrigger:"live"\\},(?<callback>${id})=`,
+        `[^]{0,450}?(?<call>\\k<service>\\.requestUserMessagePrediction\\(\\k<target>,\\k<callback>\\))`,
+      ].join(""),
+      distinct: ["scope", "client", "event", "current", "service", "base", "target", "callback"],
+      edits: [
+        { group: "missing", text: (g) => `(${g.missing}&&!(${relax(`${g.event}.hostId`)}))` },
+        { group: "gate", text: (g) => gateText(g.gate, `${g.event}.hostId`, "live") },
+        { group: "recheck", text: (g) => gateText(g.recheck, `${g.event}.hostId`, "live") },
+        { group: "call", text: (g) => `(${handle}?.request?.(${g.service},${g.target},${g.callback},null,${g.current},${g.client})??${g.call})` },
+      ],
+    }],
+    // 26.1209 将设置项拆为可被多个分块注册的同一目录模块，以及唯一的面板开关。
+    "settings-catalog": [{
+      kind: "settings-catalog",
+      pattern: [
+        `(?:^|[,{])(?<catalogId>${id})\\(${id},${id},${id}\\)\\{[^{}]{0,80}?\\.d\\(${id},\\{${id}:\\(\\)=>${id}\\}\\);`,
+        `[^]{0,420}?"settings\\.general\\.messagePredictions\\.label"[^]{0,1200}?`,
+        `(?<row>${id})=\\{section:"general-settings",id:"general-show-predictions",[^]{0,620}?`,
+        `queryKey:\\["cumberbatch-availability",${id},${id}\\],queryFn:async\\(\\{signal:${id}\\}\\)=>\\{(?<remoteStart>)`,
+        `(?:var ${id};)?return null!=(?<service>${id}\\.appServices\\.cumberbatch)\\?\\k<service>\\.isEnabledByRemoteConfig\\(\\):`,
+        `[^]{0,900}?\\((?<mode>${id}),\\{get:(?<get>${id})\\}\\)=>\\{if\\(!`,
+        `(?<gate>\\k<get>\\("search"===\\k<mode>\\?${id}\\.${id}:${id}\\.${id},${rspackFlag}\\))\\)return null;`,
+        `let\\{data:(?<data>${id}),isError:(?<error>${id})\\}=\\k<get>\\(${id}\\);return!0!==\\k<data>\\|\\|\\k<error>\\?null:\\k<row>\\}`,
+      ].join(""),
+      distinct: ["row", "mode", "get", "data", "error"],
+      edits: [
+        { group: "gate", text: (g) => gateText(g.gate, `"local"`, "settings") },
+        { group: "remoteStart", text: () => `if(${relax(`"local"`)})return true;` },
+      ],
+    }],
+    "settings-toggle": [{
+      kind: "settings-toggle",
+      pattern: [
+        `(?<catalog>${id})=${id}\\("(?<catalogId>${id})"\\);function ${id}\\(\\)\\{[^]{0,350}?`,
+        `let (?<pref>${id})=${id}\\.enabled,(?<checked>${id})=${rspackCall}\\(\\k<pref>\\),${id}=${rspackCall}\\(\\k<catalog>\\.${id},"panel"\\);`,
+        `[^]{0,240}?checked:\\k<checked>,onChange:(?<value>${id})=>\\{${rspackCall}\\((?<scope>${id}),\\k<pref>,\\k<value>\\),`,
+        `${rspackCall}\\(\\{scope:\\k<scope>,globallyEnabled:\\k<value>\\}\\)(?<notify>)\\}`,
+      ].join(""),
+      distinct: ["catalog", "pref", "checked", "scope", "value"],
+      edits: [{ group: "notify", text: (g) => `,${handle}?.observePreference?.(${g.value})` }],
+    }],
+    "general-settings": [{
+      kind: "settings-row",
+      pattern: [
+        `(?<flag>${id})=(?<gate>${rspackCall}\\(${rspackFlag}\\)),(?<service>${id})=${id}\\.appServices\\.cumberbatch,`,
+        `[^]{0,460}?"cumberbatch-availability"[^]{0,420}?\\k<flag>\\?async ${id}=>\\{`,
+        `let\\{signal:${id}\\}=${id};(?<remoteStart>)if\\(null!=\\k<service>\\)return \\k<service>\\.isEnabledByRemoteConfig\\(\\);`,
+        `[^]{0,1800}?"settings\\.general\\.messagePredictions\\.label"`,
+        `[^]{0,1300}?onChange:(?<value>${id})=>\\{${rspackCall}\\(${id},${id},\\k<value>\\),${rspackCall}\\(\\{scope:${id},globallyEnabled:\\k<value>\\}\\)(?<notify>)\\}`,
+      ].join(""),
+      distinct: ["flag", "service", "value"],
+      edits: [
+        { group: "gate", text: (g) => gateText(g.gate, `"local"`, "settings") },
+        { group: "remoteStart", text: () => `if(${relax(`"local"`)})return true;` },
+        { group: "notify", text: (g) => `,${handle}?.observePreference?.(${g.value})` },
+      ],
+    }],
+  };
+
+  function plan(source, url, target, format) {
     const diagnostics = { url, target, reason: "ready", matched: 0, matches: {} };
     const failed = (reason) => ({ ok: false, replacements: [], diagnostics: { ...diagnostics, reason } });
-    const definitions = structures[target];
+    const definitions = (format === "rspack" ? rspackStructures : structures)[target];
     if (!definitions) return failed("unknown-target");
     if (typeof source !== "string" || !source || typeof url !== "string" || !url.trim()) return failed("invalid-input");
     const replacements = [];
@@ -190,6 +307,7 @@
       diagnostics.matched++;
       if (matches.length > 1) return failed("ambiguous-structure");
       const [match] = matches;
+      if (match.groups.catalogId) diagnostics.catalogId = match.groups.catalogId;
       const names = (definition.distinct ?? []).map((name) => match.groups[name]);
       if (new Set(names).size !== names.length) return failed("shadowed-bindings");
       for (const edit of definition.edits) {
@@ -206,8 +324,8 @@
     return { ok: true, replacements, diagnostics };
   }
 
-  function transform(source, url, target) {
-    const result = plan(source, url, target);
+  function transform(source, url, target, format) {
+    const result = plan(source, url, target, format);
     let patchedSource = source;
     if (result.ok) {
       for (const replacement of [...result.replacements].reverse()) {
@@ -215,6 +333,55 @@
       }
     }
     return { ...result, patchedSource };
+  }
+
+  async function prepareRspackAssets(urls, fetchText) {
+    const failed = (reason) => ({ ok: false, reason, modules: [] });
+    if (!Array.isArray(urls) || urls.length === 0 || urls.length > 24
+      || new Set(urls).size !== urls.length
+      || urls.some((url) => !/^app:\/\/-\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(url))) {
+      return failed("rspack-prediction-assets-unavailable");
+    }
+    const sources = await Promise.all(urls.map(async (url) => {
+      try { return { url, source: await fetchText(url) }; } catch { return { url, source: null }; }
+    }));
+    if (sources.some(({ source }) => typeof source !== "string")) return failed("rspack-prediction-asset-unreadable");
+    const byUrl = new Map();
+    const catalogs = sources.filter(({ source }) => source.includes('"general-show-predictions"'));
+    const names = targets.flatMap(({ name }) => name === "general-settings" && catalogs.length
+      ? ["settings-catalog", "settings-toggle"] : [name]);
+    let catalogId;
+    for (const name of names) {
+      const isCatalog = name === "settings-catalog";
+      const candidates = isCatalog ? catalogs : name === "settings-toggle"
+        ? sources.filter(({ source }) => source.includes("globallyEnabled:")) : sources;
+      const matches = candidates.map(({ url, source }) => ({
+        url, source, plan: plan(source, url, name, "rspack"),
+      })).filter(({ plan }) => plan.diagnostics.matched > 0);
+      if (matches.length !== (isCatalog ? catalogs.length : 1) || matches.some(item => !item.plan.ok)) {
+        return failed(`rspack-prediction-${name}-unmatched`);
+      }
+      for (const { url, source, plan: match } of matches) {
+        if (isCatalog || name === "settings-toggle") {
+          catalogId ??= match.diagnostics.catalogId;
+          if (catalogId !== match.diagnostics.catalogId) return failed("rspack-prediction-settings-conflict");
+        }
+        const entry = byUrl.get(url) ?? { url, source, edits: [] };
+        entry.edits.push(...match.replacements);
+        byUrl.set(url, entry);
+      }
+    }
+    const modules = [];
+    for (const { url, source, edits } of byUrl.values()) {
+      edits.sort((a, b) => b.start - a.start);
+      let patchedSource = source;
+      for (const [index, edit] of edits.entries()) {
+        if (index > 0 && edit.end > edits[index - 1].start) return failed("rspack-prediction-overlapping-edits");
+        patchedSource = patchedSource.slice(0, edit.start) + edit.text + patchedSource.slice(edit.end);
+      }
+      modules.push({ url, patchedSource });
+    }
+    return { ok: true, modules };
   }
 
   const rewriter = {
@@ -238,7 +405,15 @@
   }
 
   function observePreference(value) {
-    if (typeof value === "boolean") state.preference = value;
+    if (typeof value === "boolean") {
+      const wasEnabled = state.preference === true;
+      state.preference = value;
+      if (wasEnabled && !value) {
+        for (const entry of state.samples.values()) {
+          if (entry.independent) cancelEntry(entry, "preference");
+        }
+      }
+    }
     return value;
   }
 
@@ -403,6 +578,11 @@
     // 先结束本地请求（迟到回包从此被丢弃），再清理主进程里仍在排队的请求，
     // 最后用原始请求 ID 调用 thread/sample/cancel 停掉已经开始的采样。
     settle(entry, null);
+    if (entry.independent) {
+      // 后端请求有短超时；丢弃过时的结果，不发送 thread/sample/cancel。
+      diagnostic("independent_prediction_discarded", { reason });
+      return;
+    }
     send({ type: "mcp-request-abandon", hostId: "local", requestId: entry.requestId });
     const cancelId = nextId("thread/sample/cancel");
     let timer = null;
@@ -428,14 +608,13 @@
     }
   }
 
-  function startSample(target, details) {
-    ensureListener();
-    const requestId = nextId("thread/sample");
+  function sampleEntry(target, requestId, independent = false) {
     const entry = {
-      key: `${target.threadId}\u0000${target.latestTurnId}`,
+      key: sampleKey(target),
       threadId: target.threadId,
       turnId: target.latestTurnId,
       requestId,
+      independent,
       done: false,
       waiters: 0,
       timer: null,
@@ -443,6 +622,13 @@
       promise: null,
     };
     entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
+    return entry;
+  }
+
+  function startSample(target, details) {
+    ensureListener();
+    const requestId = nextId("thread/sample");
+    const entry = sampleEntry(target, requestId);
     const requestedAt = new Date().toISOString();
     const started = Date.now();
     state.pending.set(requestId, (message) => {
@@ -465,20 +651,8 @@
         return;
       }
       settle(entry, {
-        requestedAt,
-        hostKind: "local",
-        text: parsed.suggestion,
+        ...predictionResult(target, entry, parsed.suggestion, details?.model, requestedAt, started),
         responseId: typeof result.responseId === "string" && result.responseId ? result.responseId : requestId,
-        generationTrigger: target.generationTrigger,
-        sourceThreadId: target.threadId,
-        sourceTurnId: target.latestTurnId,
-        model: details?.model ?? null,
-        reasoningEffort: null,
-        serviceTier: null,
-        parentReasoningEffort: null,
-        configuredReasoningEffort: null,
-        promptVersion,
-        totalDurationMs: Date.now() - started,
         inputTokens: numberOrUndefined(result.inputTokens),
         cachedInputTokens: numberOrUndefined(result.cachedInputTokens),
       });
@@ -511,6 +685,98 @@
     return entry;
   }
 
+  function predictionResult(target, entry, suggestion, model, requestedAt, started) {
+    return {
+      requestedAt,
+      hostKind: "local",
+      text: suggestion,
+      responseId: entry.requestId,
+      generationTrigger: target.generationTrigger,
+      sourceThreadId: target.threadId,
+      sourceTurnId: target.latestTurnId,
+      model: model ?? null,
+      reasoningEffort: null,
+      serviceTier: null,
+      parentReasoningEffort: null,
+      configuredReasoningEffort: null,
+      promptVersion: entry.independent ? "codex-plus-independent-predictions-v1" : promptVersion,
+      totalDurationMs: Date.now() - started,
+    };
+  }
+
+  function completedTurnText(turn, target) {
+    if (turn?.id !== target.latestTurnId || turn.status !== "completed" || !Array.isArray(turn.items)) return null;
+    const userIndex = turn.items.findLastIndex((item) => item?.type === "userMessage");
+    if (userIndex < 0) return null;
+    const content = turn.items[userIndex].content;
+    if (!Array.isArray(content)) return null;
+    const user = content.filter((item) => item?.type === "text" && typeof item.text === "string")
+      .map((item) => item.text).join("\n").trim().slice(0, 2000);
+    const messages = turn.items.slice(userIndex + 1).filter((item) => item?.type === "agentMessage");
+    const final = messages.findLast((item) => item.phase === "final_answer")
+      ?? (messages.length === 1 && messages[0].phase == null ? messages[0] : null);
+    const assistant = typeof final?.text === "string" ? final.text.trim().slice(-4000) : "";
+    return user && assistant ? { user, assistant } : null;
+  }
+
+  // 新版 Electron 的请求和回包通过当前宿主的客户端传送，旧版可回退到页面消息。
+  // 客户端只在本次 live 回合使用，切换宿主或账号后不得复用。
+  async function readCompletedTurn(threadId, client) {
+    if (typeof client?.sendRequest !== "function") {
+      const [metadata, turns] = await Promise.all([
+        request("thread/read", { threadId, includeTurns: false }, { timeoutMs: 4_000 }),
+        request("thread/turns/list", { threadId, limit: 1, itemsView: "full" }, { timeoutMs: 4_000 }),
+      ]);
+      return [metadata?.result?.thread, turns?.result?.data?.[0]];
+    }
+    if (typeof client.hostId === "string" && client.hostId !== "local") return [];
+    const options = { priority: "background", source: "thread_hydration", timeoutMs: 4_000 };
+    const [metadata, turns] = await Promise.all([
+      client.sendRequest("thread/read", { threadId, includeTurns: false }, options),
+      client.sendRequest("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "full" }, options),
+    ]);
+    return [metadata?.thread, turns?.data?.[0]];
+  }
+
+  function startIndependentSample(target, relayId, isCurrent, client) {
+    const entry = sampleEntry(target, nextId("independent-prediction"), true);
+    const started = Date.now();
+    const requestedAt = new Date(started).toISOString();
+    entry.timer = root.setTimeout?.(() => cancelEntry(entry, "deadline"), independentDeadlineMs) ?? null;
+    void (async () => {
+      try {
+        const threadId = target.threadId;
+        const [thread, turn] = await readCompletedTurn(threadId, client);
+        if (!thread || !turn) {
+          diagnostic("independent_prediction_skipped", { reason: "turn-unavailable" });
+          return;
+        }
+        if (thread?.id !== threadId || thread.modelProvider !== "openai") return;
+        const context = completedTurnText(turn, target);
+        const status = runtime.status();
+        const bridge = root.__codexSessionDeleteBridge;
+        if (!context || entry.done || state.preference !== true || !status.enabled || status.independentRelayId !== relayId
+          || (isCurrent && !isCurrent()) || typeof bridge !== "function") return;
+        diagnostic("independent_prediction_started");
+        const result = await bridge("/composer-predictions/generate", { relayId, ...context });
+        if (entry.done || state.preference !== true || runtime.status().independentRelayId !== relayId
+          || (isCurrent && !isCurrent())) return;
+        const parsed = result?.status === "ok" ? parseSuggestion(result.text) : { ok: false };
+        if (parsed.ok) {
+          settle(entry, predictionResult(target, entry, parsed.suggestion, result.model, requestedAt, started));
+          diagnostic("independent_prediction_completed", { suggested: parsed.suggestion != null });
+        } else {
+          diagnostic("independent_prediction_failed");
+        }
+      } catch {
+        diagnostic("independent_prediction_failed");
+      } finally {
+        settle(entry, null);
+      }
+    })();
+    return entry;
+  }
+
   function attach(entry, signal) {
     entry.waiters += 1;
     if (!signal || typeof signal.addEventListener !== "function") return entry.promise;
@@ -531,8 +797,12 @@
     return entry.promise;
   }
 
-  function sample(target, signal, details) {
-    const key = `${target.threadId}\u0000${target.latestTurnId}`;
+  function sampleKey(target) {
+    return `${target.threadId}\u0000${target.latestTurnId}`;
+  }
+
+  function sample(target, signal, start) {
+    const key = sampleKey(target);
     let entry = state.samples.get(key);
     if (!entry) {
       // 同一对话只保留最新回合；旧回合仍在进行的采样直接取消。
@@ -541,7 +811,7 @@
         if (!other.done) cancelEntry(other, "superseded");
         state.samples.delete(otherKey);
       }
-      entry = startSample(target, details);
+      entry = start();
       state.samples.set(key, entry);
       while (state.samples.size > maxCachedSamples) {
         const [oldestKey, oldest] = state.samples.entries().next().value;
@@ -563,12 +833,26 @@
   }
 
   // 返回 undefined 表示交还原调用；返回 Promise 表示由本功能接管。
-  function requestPrediction(service, target, callback, signal, isCurrent) {
+  function requestPrediction(service, target, callback, signal, isCurrent, client) {
     const status = runtime.status();
-    if (!status.enabled) return undefined;
+    // Replaced call sites may have no native service in a local API session.
+    if (!status.enabled) return service ? undefined : Promise.resolve(null);
     if (!target || typeof target !== "object") return undefined;
     const officialAllowed = state.officialGate === true && typeof service?.requestUserMessagePrediction === "function";
-    // 远端 / SSH / 云端对话：原生门控通过时原样走官方，否则保持“无预测”的原状。
+    const relayId = status.independentRelayId;
+    if (target.hostId === "local" && relayId) {
+      if (state.preference !== true || signal?.aborted || (isCurrent && !isCurrent())) return Promise.resolve(null);
+      if (typeof target.threadId !== "string" || !target.threadId
+        || typeof target.latestTurnId !== "string" || !target.latestTurnId) return Promise.resolve(null);
+      if (target.generationTrigger === "catch_up") {
+        // 切回历史对话只复用已发起的预测，避免读取旧回合时自动向供应商发送其文字。
+        const entry = state.samples.get(sampleKey(target));
+        return entry?.independent ? attach(entry, signal) : Promise.resolve(null);
+      }
+      if (target.generationTrigger !== "live") return Promise.resolve(null);
+      return sample(target, signal, () => startIndependentSample(target, relayId, isCurrent, client));
+    }
+    // 远端 / SSH / 云端对话保持原有行为。
     if (target.hostId !== "local" || !status.localApiConfigured || status.unsupported) {
       return officialAllowed ? undefined : Promise.resolve(null);
     }
@@ -583,13 +867,14 @@
       }
       if (typeof isCurrent === "function" && !isCurrent()) return null;
       if (typeof target.threadId !== "string" || typeof target.latestTurnId !== "string" || !target.latestTurnId) return null;
-      return sample(target, signal, details);
+      return sample(target, signal, () => startSample(target, details));
     })();
   }
 
   const api = {
     plan,
     transform,
+    prepareRspackAssets,
     rewriter,
     runtime,
     gate,

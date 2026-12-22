@@ -1533,7 +1533,7 @@ fn packaged_manifest_app_id(app_dir: &Path) -> Option<String> {
 }
 
 /// 启动路径与 AUMID 必须取自同一个桌面 Application，不能误选包内辅助程序。
-fn packaged_manifest_application(app_dir: &Path) -> Option<(String, PathBuf)> {
+pub(crate) fn packaged_manifest_application(app_dir: &Path) -> Option<(String, PathBuf)> {
     package_spec_from_path(app_dir)?;
     let package_dir = packaged_package_dir(app_dir)?;
     let manifest = std::fs::read_to_string(package_dir.join("AppxManifest.xml")).ok()?;

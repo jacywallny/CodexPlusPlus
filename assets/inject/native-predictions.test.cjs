@@ -26,6 +26,129 @@ const helper = fs.readFileSync(require.resolve("./native-predictions.js"), "utf8
 const channel = fs.readFileSync(require.resolve("./native-fast-unlock.js"), "utf8");
 const enabled = { enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true };
 
+// Minimal Rspack factories, with different local bindings from the packaged application.
+const rspackFixtures = [
+  `function(e,t,n){e=n.W(t,({get:a})=>a(n.flag,"4290031608")&&(0,n.read)(a,(0,n.key)().enabled)&&null!=n.appServices.cumberbatch)}`,
+  `function(e,t,n){let a=n.appServices.cumberbatch,b={queryFn:null==t||null==a?n.skip:async({signal:r})=>{let c={...t,generationTrigger:"catch_up"},d=n.callback();return n.resolve(a.requestUserMessagePrediction(c,d),r)}};return b}`,
+  `function(e,t,n){return async function(a,b,c,d){let s=n.appServices?.cumberbatch;if(!(null==s||null!=c.automationKind||(0,n.remote)(c.hostId))&&d()&&(0,n.flag)(a,"4290031608"))try{let m=await b.getCachedConversationMetadata(c.conversationId);if(!d()||!(0,n.flag)(a,"4290031608")||m.latestTurnId!==c.turnId)return;let p={hostId:c.hostId,threadId:c.conversationId,latestTurnId:c.turnId},q={...p,generationTrigger:"live"},r=n.callback();return s.requestUserMessagePrediction(q,r)}catch{}}}`,
+  `function(e,t,n){let a=(0,n.flag)("4290031608"),b=n.appServices.cumberbatch,c=["cumberbatch-availability"],d=a?async e=>{let{signal:f}=e;if(null!=b)return b.isEnabledByRemoteConfig();return false}:null;return {label:"settings.general.messagePredictions.label",onChange:v=>{(0,n.save)(e,t,v),(0,n.changed)({scope:e,globallyEnabled:v})}}}`,
+];
+
+async function runRspackTests() {
+  const { api, context, samples } = harness();
+  const urls = rspackFixtures.map((_, index) => `app://-/assets/async/${index + 1}.abcdef.js`);
+  const files = new Map(urls.map((url, index) => [url, rspackFixtures[index]]));
+  const fetchText = (url) => files.get(url);
+  const result = await api.prepareRspackAssets(urls, fetchText);
+  assert.equal(result.ok, true, result.reason);
+  const patched = result.modules.map(({ patchedSource }) => vm.runInContext(`(${patchedSource})`, context));
+  const dependencies = {
+    W: (_, read) => read({ get: () => false }),
+    read: () => true,
+    key: () => ({ enabled: true }),
+    flag: () => false,
+    remote: () => false,
+    appServices: {},
+    callback: () => {},
+    resolve: (promise) => promise,
+    save: () => {},
+    changed: () => {},
+  };
+  patched[0](null, null, dependencies);
+  assert.equal(api.state.preference, true);
+  assert.equal(api.state.marks.availability, true);
+  const source = target("turn-rspack");
+  const catchUpQuery = patched[1](null, source, dependencies).queryFn;
+  const signal = new AbortController();
+  const pending = catchUpQuery({ signal: signal.signal });
+  await flush();
+  assert.equal(samples().length, 1, "catch-up can sample without the native service");
+  const live = patched[2](null, null, dependencies);
+  const metadata = { async getCachedConversationMetadata() { return { latestTurnId: "turn-rspack" }; } };
+  const livePending = live(null, metadata, { hostId: "local", conversationId: "thread-1", turnId: "turn-rspack" }, () => true);
+  await flush();
+  assert.equal(samples().length, 1, "live and catch-up share a single sample");
+  patched[3](null, null, dependencies).onChange(false);
+  assert.equal(api.state.preference, false);
+  signal.abort();
+  api.runtime.update({});
+  await Promise.all([pending, livePending]);
+  assert.equal(await api.request(null, source), null);
+  assert.equal((await api.prepareRspackAssets(urls.slice(1), fetchText)).ok, false);
+  files.set(urls[0], rspackFixtures[0].repeat(2));
+  assert.equal((await api.prepareRspackAssets(urls, fetchText)).ok, false);
+}
+
+async function runSplitSettingsTests() {
+  const { api, context, samples } = harness();
+  const live = rspackFixtures[2].replace("null!=c.automationKind", '"failed"===c.status||null!=c.automationKind');
+  const catalog = `const mods={MyId(x,y,z){z.d(y,{item:()=>f});let label="settings.general.messagePredictions.label",row={section:"general-settings",id:"general-show-predictions",label},q={queryKey:["cumberbatch-availability",x,y],queryFn:async({signal:s})=>{return null!=z.appServices.cumberbatch?z.appServices.cumberbatch.isEnabledByRemoteConfig():false}},f=(m,{get:g})=>{if(!g("search"===m?z.a:z.b,"4290031608"))return null;let{data:d,isError:e}=g(q);return!0!==d||e?null:row};return{f,q}}};`;
+  const toggle = `var B=load("MyId");function panel(){let i=p.enabled,o=(0,L.read)(i),c=(0,L.panel)(B.item,"panel");return{checked:o,onChange:v=>{(0,L.save)(scope,i,v),(0,L.changed)({scope:scope,globallyEnabled:v})}}}`;
+  const sources = [...rspackFixtures.slice(0, 2), live, catalog, catalog + toggle, catalog.replaceAll("row", "entry")];
+  const urls = sources.map((_, i) => `app://-/assets/async/${i + 1}.123abc.js`);
+  const prepare = (files) => api.prepareRspackAssets(urls, async url => files[urls.indexOf(url)]);
+  const result = await prepare(sources);
+  assert.ok(result.ok, result.reason);
+  assert.equal(result.modules.length, 6);
+  const direct = sources.map(source => source.replace(/\(0,(\w+\.\w+)\)/g, "$1"));
+  const directResult = await prepare(direct);
+  assert.ok(directResult.ok, directResult.reason);
+  assert.equal(directResult.modules.length, 6);
+  assert.equal((await prepare(direct.with(2, direct[2].replace("!n.flag", "!n.other")))).ok, false);
+  // 开关移到独立分块、目录副本数变化、状态比较移位或反向，均无须按版本写死。
+  const relocated = sources.with(3, toggle).with(4, catalog).with(2,
+    live.replace('"failed"===c.status||null!=c.automationKind', 'null!=c.automationKind||c.status==="failed"||"interrupted"===c.status'));
+  const moved = await prepare(relocated);
+  assert.equal(moved.ok, true, moved.reason);
+  assert.ok(moved.modules.some(m => m.patchedSource.includes('c.status==="failed"||"interrupted"===c.status')));
+  const code = i => result.modules.find(item => item.url === urls[i]).patchedSource;
+  for (const i of [3, 4, 5]) {
+    const run = vm.runInContext(`(load=>{${code(i)}return mods.MyId})`, context);
+    const { f, q } = run(() => ({}))(null, null, { d() {}, appServices: {} });
+    assert.equal(await q.queryFn({}), true);
+    const get = arg => arg === q ? { data: true, isError: false } : false;
+    assert.equal(f("search", { get }).id, "general-show-predictions");
+    assert.equal(f("panel", { get }).id, "general-show-predictions");
+    api.runtime.update({});
+    assert.equal(await q.queryFn({}), false);
+    assert.equal(f("panel", { get }), null);
+    api.runtime.update(enabled);
+  }
+  const changes = [];
+  const control = vm.runInContext(`((load,L,p,scope)=>{${code(4)}return panel()})`, context)(
+    () => ({}), { read: () => true, panel() {}, save: (_, __, value) => changes.push(value), changed() {} }, {}, {});
+  control.onChange(true);
+  assert.equal(api.state.preference, true);
+  api.gate(false, "local", "availability");
+  const runLive = vm.runInContext(`(${code(2)})`, context)(null, null, {
+    appServices: {}, flag: () => false, remote: () => false, callback() {},
+  });
+  const event = { hostId: "local", conversationId: "t", turnId: "a" };
+  let reads = 0;
+  const client = { async getCachedConversationMetadata() { reads++; return { latestTurnId: "a" }; } };
+  await runLive(null, client, { ...event, status: "failed" }, () => true);
+  await runLive(null, client, { ...event, automationKind: "scheduled" }, () => true);
+  assert.equal(reads, 0);
+  const pending = runLive(null, client, { ...event, status: "completed" }, () => true);
+  await flush();
+  assert.equal(samples().length, 1);
+  control.onChange(false);
+  assert.equal(api.state.preference, false);
+  assert.deepEqual(changes, [true, false]);
+  api.runtime.update({});
+  await pending;
+  // 任一目录副本残缺、模块不一致、开关重复或缺失，都不得只应用部分改写。
+  for (const [i, replacement] of [
+    [3, catalog.replace("isEnabledByRemoteConfig", "other")], [3, catalog.replace("MyId", "Different")],
+    [4, catalog + toggle.replace("MyId", "Other")], [5, catalog + toggle], [4, catalog],
+    [2, live.replace("c.status", "z.status")],
+  ]) {
+    const failed = await prepare(sources.with(i, replacement));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.modules.length, 0);
+  }
+}
+
 function harness({ provider = "custom-relay", respond = true } = {}) {
   const listeners = [];
   const sent = [];
@@ -521,10 +644,123 @@ async function runRealBundleCheck() {
   return { rewriters: prepared.diagnostics.rewriters, modules: prepared.modules.map((item) => path.basename(item.url)), parsed: !!parser };
 }
 
+async function runIndependentPredictionsTests() {
+  const { api, window, sent, samples, respondSample, deliver } = harness({ respond: false });
+  const settings = { ...enabled, nativePredictionsLocalApiConfigured: false, nativePredictionsIndependentRelayId: "forecast-api" };
+  api.runtime.update(settings);
+  api.observePreference(true);
+  const calls = [];
+  let reply;
+  window.__codexSessionDeleteBridge = (route, payload) => {
+    if (route === "/diagnostics/log") return;
+    calls.push(JSON.parse(JSON.stringify({ route, payload })));
+    return new Promise((resolve) => { reply = resolve; });
+  };
+  const official = { requestUserMessagePrediction() { assert.fail("must not invoke official prediction"); } };
+  const completeRead = (turn, provider = "openai") => {
+    const read = sent.findLast((item) => item.request?.method === "thread/read");
+    const list = sent.findLast((item) => item.request?.method === "thread/turns/list");
+    assert.equal(read.request.params.includeTurns, false);
+    assert.deepEqual(list.request.params, { threadId: "thread-1", limit: 1, itemsView: "full" });
+    respondSample(read, { result: { thread: { id: "thread-1", modelProvider: provider } } });
+    respondSample(list, { result: { data: [
+      { id: turn, status: "completed", items: [
+        { type: "userMessage", content: [{ type: "text", text: "最新问题" }, { type: "localImage", path: "private.png" }] },
+        { type: "agentMessage", phase: "commentary", text: "internal progress" },
+        { type: "commandExecution", aggregatedOutput: "private output" },
+        { type: "agentMessage", phase: "final_answer", text: "最终回复" },
+      ] },
+    ] } });
+  };
+  assert.equal(api.gate(false, "local", "availability"), true);
+  assert.equal(api.gate(false, "local", "live"), true);
+  assert.equal(api.gate(false, "remote", "live"), false);
+  assert.equal(await api.request(official, target("old-turn", "catch_up")), null);
+  assert.equal(sent.length, 0);
+  const pending = api.request(official, target());
+  const duplicate = api.request(official, target());
+  completeRead("turn-1");
+  await flush();
+  assert.deepEqual(calls, [{ route: "/composer-predictions/generate",
+    payload: { relayId: "forecast-api", user: "最新问题", assistant: "最终回复" } }]);
+  reply({ status: "ok", text: '{"suggestion":"继续验证"}', model: "small" });
+  const prediction = await pending;
+  assert.equal(prediction.text, "继续验证");
+  assert.equal(prediction.sourceTurnId, "turn-1");
+  assert.equal(await duplicate, prediction);
+  assert.equal(await api.request(official, target("turn-1", "catch_up")), prediction);
+  assert.equal(samples().length, 0);
+  const custom = api.request(official, target("custom-turn"));
+  completeRead("custom-turn", "custom");
+  assert.equal(await custom, null);
+  assert.equal(calls.length, 1);
+
+  const stale = api.request(official, target("stale-turn"));
+  completeRead("stale-turn");
+  await flush();
+  deliver({ type: "mcp-notification", method: "turn/started", params: { threadId: "thread-1" } });
+  assert.equal(await stale, null);
+  reply({ status: "ok", text: '{"suggestion":"stale"}' });
+  await flush();
+  assert.equal(await api.request(official, target("stale-turn", "catch_up")), null);
+  assert.equal(calls.length, 2);
+}
+
+async function runLiveClientTests() {
+  const { api, window, context, sent } = harness({ respond: false });
+  api.runtime.update({ ...enabled, nativePredictionsLocalApiConfigured: false, nativePredictionsIndependentRelayId: "test" });
+  api.observePreference(true);
+  api.gate(false, "local", "availability");
+  const requests = [], calls = [];
+  window.__codexSessionDeleteBridge = async (route, payload) => {
+    if (route !== "/composer-predictions/generate") return;
+    calls.push(JSON.parse(JSON.stringify(payload)));
+    return { status: "ok", text: '{"suggestion":"复核"}' };
+  };
+  const run = api.transform(rspackFixtures[2], "fixture.js", "initialize-app-host-services", "rspack");
+  assert.ok(run.ok);
+  const live = vm.runInContext(`(${run.patchedSource})`, context)(null, null, {
+    appServices: {}, flag: () => false, remote: () => false, callback() {},
+  });
+  const predict = async (turnId, provider = "openai", hostId = "local") => {
+    const client = {
+      hostId,
+      async getCachedConversationMetadata() { return { latestTurnId: turnId }; },
+      async sendRequest(method, params, options) {
+        requests.push(JSON.parse(JSON.stringify({ method, params, options })));
+        if (method === "thread/read") return { thread: { id: "thread", modelProvider: provider } };
+        return { data: [{ id: turnId === "stale" ? "old" : turnId, status: "completed", items: [
+          { type: "userMessage", content: [{ type: "text", text: "问题" }] },
+          { type: "agentMessage", phase: "commentary", text: "不传" },
+          { type: "agentMessage", phase: "final_answer", text: "回答" },
+        ] }] };
+      },
+    };
+    return live(null, client, { hostId: "local", conversationId: "thread", turnId }, () => true);
+  };
+  assert.equal((await predict("ok")).text, "复核");
+  assert.deepEqual(requests.map(x => x.method), ["thread/read", "thread/turns/list"]);
+  assert.deepEqual(requests[0].params, { threadId: "thread", includeTurns: false });
+  assert.deepEqual(requests[1].params, { threadId: "thread", limit: 1, sortDirection: "desc", itemsView: "full" });
+  assert.equal(await predict("foreign", "openai", "ssh"), null);
+  assert.equal(requests.length, 2);
+  assert.equal(await predict("stale"), null);
+  assert.equal(await predict("custom", "custom"), null);
+  const canceled = predict("cancel");
+  api.observePreference(false);
+  assert.equal(await canceled, null);
+  assert.deepEqual(calls, [{ relayId: "test", user: "问题", assistant: "回答" }]);
+  assert.equal(sent.length, 0, "有原生客户端时不可再发旧协议消息");
+}
+
 async function runNativePredictionsTests() {
   runRewriterTests();
   await runGateTests();
+  await runRspackTests();
+  await runSplitSettingsTests();
   await runSamplingTests();
+  await runIndependentPredictionsTests();
+  await runLiveClientTests();
   await runPatchedCallSiteTests();
   await runChannelTests();
   const real = await runRealBundleCheck();

@@ -522,6 +522,10 @@ pub async fn handle_bridge_request(
     );
     let result = match path {
         "/settings/get" => settings_value(&ctx, ctx.settings.get_settings().await).await,
+        "/composer-predictions/generate" => match ctx.settings.get_settings().await {
+            Ok(settings) => crate::native_predictions::generate(&settings, &payload).await,
+            Err(error) => Err(error),
+        },
         "/gateway/connection-generation" => match ctx.settings.get_settings().await {
             Ok(settings) => {
                 let active = settings.relay_profiles_enabled
@@ -1202,7 +1206,7 @@ pub async fn handle_bridge_request(
     };
 
     let response = result.unwrap_or_else(|error| {
-        if matches!(path, "/dictation/transcribe" | "/dictation/cancel") {
+        if matches!(path, "/dictation/transcribe" | "/dictation/cancel" | "/composer-predictions/generate") {
             failed_from_error(&Value::Null, error)
         } else {
             failed_from_error(&payload, error)
@@ -1538,6 +1542,11 @@ fn settings_payload_value(
     );
     settings.dictation = crate::dictation::effective_settings(&settings);
     let native_fast = crate::native_fast::runtime_settings(&settings);
+    let native_predictions = crate::native_predictions::runtime_settings(&settings);
+    let prediction_relays = settings.relay_profiles.iter()
+        .filter(|profile| crate::native_predictions::can_predict_with(profile))
+        .map(|profile| json!({ "id": profile.id, "name": profile.name }))
+        .collect::<Vec<_>>();
     // 页面心跳比较这两项，发拓展事件 relayProfile/switched、modelCatalog/changed（见 40-backend-settings.js）。
     let active_relay_profile_public = public_active_relay_profile(&settings);
     let catalog_fingerprint = model_catalog_fingerprint(&settings);
@@ -1618,11 +1627,11 @@ fn settings_payload_value(
             "nativeFastLocalApiConfigured".to_string(),
             Value::Bool(native_fast.native_fast_local_api_configured),
         );
-        // 原生输入预测与 Fast 共用同一份本机自定义 API 判定，只读一次 config.toml。
-        object.insert(
-            "nativePredictionsLocalApiConfigured".to_string(),
-            Value::Bool(native_fast.native_fast_local_api_configured),
-        );
+        object.insert("nativePredictionsLocalApiConfigured".to_string(),
+            Value::Bool(native_predictions.native_predictions_local_api_configured));
+        object.insert("nativePredictionsIndependentRelayId".to_string(),
+            Value::String(native_predictions.native_predictions_independent_relay_id));
+        object.insert("nativePredictionRelays".to_string(), Value::Array(prediction_relays));
     }
     Ok(value)
 }

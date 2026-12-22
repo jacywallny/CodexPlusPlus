@@ -30,8 +30,12 @@ pub(crate) fn local_api_configured_from_home(home: &Path) -> bool {
 }
 
 fn local_api_configured_from_config(contents: &str) -> bool {
+    responses_provider_config(contents).is_some_and(|(native_auth, _)| !native_auth)
+}
+
+pub(crate) fn responses_provider_config(contents: &str) -> Option<(bool, reqwest::Url)> {
     let Ok(document) = contents.parse::<DocumentMut>() else {
-        return false;
+        return None;
     };
     // 不从管理器的选中档案猜身份：关闭配置同步或外部编辑后，实际生效的配置可能不同。
     let profile = match document.get("profile") {
@@ -44,7 +48,7 @@ fn local_api_configured_from_config(contents: &str) -> bool {
                     .get(name)?
                     .as_table_like()
             }) else {
-                return false;
+                return None;
             };
             Some(profile)
         }
@@ -56,14 +60,14 @@ fn local_api_configured_from_config(contents: &str) -> bool {
         .map(str::trim)
         .filter(|id| !id.is_empty())
     else {
-        return false;
+        return None;
     };
     // 官方登录与 Bedrock 继续遵循原生身份门控，不能借配置覆盖放行空账号。
     if ["openai", "amazon-bedrock", "amazonBedrock"]
         .iter()
         .any(|reserved| provider_id.eq_ignore_ascii_case(reserved))
     {
-        return false;
+        return None;
     }
     let Some(provider) = document
         .get("model_providers")
@@ -71,19 +75,17 @@ fn local_api_configured_from_config(contents: &str) -> bool {
         .and_then(|providers| providers.get(provider_id))
         .and_then(Item::as_table_like)
     else {
-        return false;
+        return None;
     };
     // 只接受明确声明的 Responses API 连接。配置缺失、无效或身份未知时不放行。
-    if provider.get("requires_openai_auth").and_then(Item::as_bool) != Some(false)
-        || provider.get("wire_api").and_then(Item::as_str) != Some("responses")
-    {
-        return false;
+    if provider.get("wire_api").and_then(Item::as_str) != Some("responses") {
+        return None;
     }
-    provider
-        .get("base_url")
-        .and_then(Item::as_str)
-        .and_then(|value| reqwest::Url::parse(value.trim()).ok())
-        .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    let native_auth = provider.get("requires_openai_auth").and_then(Item::as_bool)?;
+    let base_url = provider.get("base_url").and_then(Item::as_str)?;
+    let url = reqwest::Url::parse(base_url.trim()).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .then_some((native_auth, url))
 }
 
 #[cfg(test)]

@@ -114,6 +114,7 @@ export const defaultSettings: BackendSettings = {
   codexAppNativeBrowserRequireIdentification: false,
   codexAppNativeFastUnlock: false,
   codexAppNativePredictions: false,
+  composerPredictionRelayId: "",
   codexAppThirdPartyReasoningCollapse: false,
   codexAppOfflineAutoReview: false,
   codexAppStatsigOverrides: false,
