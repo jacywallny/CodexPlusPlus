@@ -182,7 +182,7 @@ fn decode(decoder: &mut code_assist::Decoder, data: &str) -> anyhow::Result<Vec<
 }
 
 fn finish(decoder: &mut code_assist::Decoder) -> anyhow::Result<Vec<u8>> {
-    ensure!(decoder.is_finished(), "Gemini 流在结束标记之前中断");
+    ensure!(decoder.has_finish_reason(), "Gemini 流在结束标记之前中断");
     Ok(decoder.end())
 }
 
