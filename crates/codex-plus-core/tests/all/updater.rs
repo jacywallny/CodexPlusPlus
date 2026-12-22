@@ -16,6 +16,9 @@ fn version_comparison_uses_numeric_segments() {
     assert!(is_newer_version("v1.0.10", "1.0.4").unwrap());
     assert!(!is_newer_version("v1.0.4", "1.0.4").unwrap());
     assert!(!is_newer_version("v1.0.3", "1.0.4").unwrap());
+    assert!(is_newer_version("v2.9.3.1", "2.9.3").unwrap());
+    assert!(!is_newer_version("v2.9.3.1", "2.9.3.1").unwrap());
+    assert!(is_newer_version("v2.9.4", "2.9.3.1").unwrap());
 }
 
 #[test]
@@ -263,6 +266,7 @@ fn prune_installed_installers_removes_versions_not_newer_than_current() {
     let names = [
         "CodexPlusPlus-2.6.6-windows-x64-setup.exe",
         "CodexPlusPlus-2.6.7-windows-x64-setup.exe",
+        "CodexPlusPlus-2.6.7.1-windows-x64-setup.exe",
         "CodexPlusPlus-2.6.8-macos-universal.dmg",
         "CodexPlusPlus-2.10.0-linux-amd64.deb",
         "setup.exe",
@@ -286,6 +290,7 @@ fn prune_installed_installers_removes_versions_not_newer_than_current() {
     assert!(!dir.path().join("CodexPlusPlus-2.6.6-windows-x64-setup.exe.complete").exists());
     assert!(!dir.path().join("CodexPlusPlus-2.6.7-windows-x64-setup.exe.complete").exists());
     for kept in [
+        "CodexPlusPlus-2.6.7.1-windows-x64-setup.exe",
         "CodexPlusPlus-2.6.8-macos-universal.dmg",
         "CodexPlusPlus-2.10.0-linux-amd64.deb",
         "setup.exe",
@@ -296,4 +301,16 @@ fn prune_installed_installers_removes_versions_not_newer_than_current() {
     // 目录不存在或版本号非法时什么都不做。
     assert!(codex_plus_core::update::prune_installed_installers(&dir.path().join("missing"), "2.6.7").is_empty());
     assert!(codex_plus_core::update::prune_installed_installers(dir.path(), "dev").is_empty());
+}
+
+#[test]
+fn update_feed_points_to_personal_release_repository() {
+    use codex_plus_core::update::{DEFAULT_LATEST_JSON_URL, DEFAULT_RELEASES_API_URL, DEFAULT_REPOSITORY};
+
+    assert_eq!(DEFAULT_RELEASES_API_URL, format!("https://api.github.com/repos/{DEFAULT_REPOSITORY}/releases?per_page=15"));
+    assert_eq!(DEFAULT_REPOSITORY, "jacywallny/CodexPlusPlus");
+    assert_eq!(
+        DEFAULT_LATEST_JSON_URL,
+        format!("https://github.com/{DEFAULT_REPOSITORY}/releases/latest/download/latest.json")
+    );
 }

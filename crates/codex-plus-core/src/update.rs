@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "macos", test))]
 pub mod macos;
 
-pub const DEFAULT_REPOSITORY: &str = "BigPizzaV3/CodexPlusPlus";
+pub const DEFAULT_REPOSITORY: &str = "jacywallny/CodexPlusPlus";
 pub const DEFAULT_LATEST_JSON_URL: &str =
-    "https://github.com/BigPizzaV3/CodexPlusPlus/releases/latest/download/latest.json";
+    "https://github.com/jacywallny/CodexPlusPlus/releases/latest/download/latest.json";
 pub const DEFAULT_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/BigPizzaV3/CodexPlusPlus/releases?per_page=15";
+    "https://api.github.com/repos/jacywallny/CodexPlusPlus/releases?per_page=15";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -586,7 +586,7 @@ where
 {
     // 后台已经下好（「有可用更新时自动下载」）就直接用，不再下载一遍。
     let (installer_path, downloaded_bytes, total_bytes) =
-        match downloaded_installer(release, download_dir) {
+        match verified_cached_installer(release, download_dir).await? {
             Some((path, bytes)) => (path, bytes, Some(bytes)),
             None => {
                 download_release_asset_with_options(release, download_dir, options, &mut on_progress)
@@ -669,7 +669,7 @@ pub async fn download_update_with_options<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    if let Some((path, _)) = downloaded_installer(release, download_dir) {
+    if let Some((path, _)) = verified_cached_installer(release, download_dir).await? {
         return Ok(path);
     }
     let (path, _, _) =
@@ -705,34 +705,65 @@ pub fn downloaded_installer(release: &Release, download_dir: &Path) -> Option<(P
     Some((path, actual))
 }
 
-async fn resolve_official_sha256(
+async fn verified_cached_installer(
+    release: &Release,
+    download_dir: &Path,
+) -> anyhow::Result<Option<(PathBuf, u64)>> {
+    let Some((path, size)) = downloaded_installer(release, download_dir) else {
+        return Ok(None);
+    };
+    {
+        let expected = resolve_release_sha256(&update_http_client()?, release).await?;
+        let candidate = path.clone();
+        let actual = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+            let mut file = std::fs::File::open(candidate)?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut file, &mut hash)?;
+            Ok(format!("{:x}", hash.finalize()))
+        })
+        .await??;
+        anyhow::ensure!(actual == expected, "缓存安装包 SHA-256 校验失败");
+    }
+    Ok(Some((path, size)))
+}
+
+fn is_personal_asset(release: &Release) -> bool {
+    let Some(name) = release.asset_name.as_deref() else { return false; };
+    let version = &release.version;
+    !version.is_empty() && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && !version.contains("..")
+        && safe_asset_name(name).is_ok()
+        && release.asset_url.as_deref() == Some(format!("https://github.com/{DEFAULT_REPOSITORY}/releases/download/{version}/{name}").as_str())
+}
+
+// 校验清单只从个人仓库按标签构造，不能信任前端回传的摘要或 URL。
+fn release_checksum_url(release: &Release) -> anyhow::Result<String> {
+    anyhow::ensure!(is_personal_asset(release), "安装包未指向当前个人仓库的发布附件");
+    Ok(format!(
+        "https://github.com/{DEFAULT_REPOSITORY}/releases/download/{}/{CHECKSUMS_ASSET_NAME}",
+        release.version
+    ))
+}
+
+async fn resolve_release_sha256(
     client: &reqwest::Client,
     release: &Release,
-) -> anyhow::Result<Option<String>> {
-    if let Some(inline) = release
-        .asset_sha256
-        .as_deref()
-        .and_then(normalize_sha256_hex)
-    {
-        return Ok(Some(inline));
+) -> anyhow::Result<String> {
+    let asset_name = release.asset_name.as_deref().ok_or_else(|| anyhow::anyhow!("缺少安装包名"))?;
+    #[cfg(test)]
+    if release.asset_url.as_deref().is_some_and(|url| url.starts_with("http://127.0.0.1:")) {
+        if let Some(sha) = release.asset_sha256.as_deref().and_then(normalize_sha256_hex) {
+            return Ok(sha);
+        }
+        let url = release.checksums_url.as_deref().filter(|url| url.starts_with("http://127.0.0.1:"))
+            .ok_or_else(|| anyhow::anyhow!("测试缺少本地校验清单"))?;
+        let text = client.get(url).send().await?.error_for_status()?.text().await?;
+        return parse_sha256sums(&text, asset_name).ok_or_else(|| anyhow::anyhow!("缺少 SHA-256"));
     }
-    let Some(asset_name) = release.asset_name.as_deref() else {
-        return Ok(None);
-    };
-    let checksums_url = release
-        .checksums_url
-        .clone()
-        .or_else(|| release.asset_url.as_deref().and_then(derive_checksums_url));
-    let Some(checksums_url) = checksums_url else {
-        return Ok(None);
-    };
-    // 校验清单始终从 GitHub 官方地址拉取，不经过第三方镜像（#3567）。
-    let response = client.get(&checksums_url).send().await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let text = response.error_for_status()?.text().await?;
-    Ok(parse_sha256sums(&text, asset_name))
+    let text = client.get(release_checksum_url(release)?)
+        .send().await?.error_for_status()?.text().await?;
+    parse_sha256sums(&text, asset_name)
+        .ok_or_else(|| anyhow::anyhow!("发布校验文件缺少 {asset_name} 的 SHA-256"))
 }
 
 async fn download_release_asset_with_options<F>(
@@ -769,6 +800,7 @@ where
         }),
     );
     let client = update_http_client()?;
+    let expected_sha256 = resolve_release_sha256(&client, release).await?;
     let mut response = match client.get(&active_url).send().await.and_then(|r| r.error_for_status()) {
         Ok(response) => response,
         Err(error) if via_mirror => {
@@ -906,42 +938,27 @@ where
         }),
     );
 
-    // 落盘前执行 SHA-256 完整性校验（#3567）：
-    // - 校验和只从权威来源读取（latest.json / 官方 SHA256SUMS.txt，绝不走第三方镜像）；
-    // - 走镜像源下载时若拿不到权威校验和，明确拒绝以防中间人替换安装包；
-    // - 官方直连时只要拿到权威校验和即强制核对。
-    match resolve_official_sha256(&client, release).await {
-        Ok(Some(expected_sha256)) => {
-            if let Err(error) = verify_sha256(&bytes, &expected_sha256) {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "update.verify.failed",
-                    json!({
-                        "version": release.version,
-                        "assetName": release.asset_name,
-                        "viaMirror": via_mirror,
-                        "error": error.to_string(),
-                    }),
-                );
-                return Err(error);
-            }
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "update.verify.passed",
-                json!({
-                    "version": release.version,
-                    "assetName": release.asset_name,
-                    "viaMirror": via_mirror,
-                    "sha256Prefix": &expected_sha256[..12],
-                }),
-            );
-        }
-        Ok(None) if via_mirror => {
-            anyhow::bail!("无法从官方渠道获取该版本的 SHA256SUMS.txt 校验和，为安全起见已阻止通过自定义下载源安装");
-        }
-        Err(error) if via_mirror => {
-            anyhow::bail!("拉取官方 SHA256SUMS.txt 校验和失败（{error}），为安全起见已阻止通过自定义下载源安装");
-        }
-        Ok(None) | Err(_) => {}
+    if let Err(error) = verify_sha256(&bytes, &expected_sha256) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.verify.failed",
+            json!({
+                "version": release.version,
+                "assetName": release.asset_name,
+                "viaMirror": via_mirror,
+                "error": error.to_string(),
+            }),
+        );
+        return Err(error);
     }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "update.verify.passed",
+        json!({
+            "version": release.version,
+            "assetName": release.asset_name,
+            "viaMirror": via_mirror,
+            "sha256Prefix": &expected_sha256[..12],
+        }),
+    );
 
     on_progress(UpdateProgress {
         stage: UpdateStage::Writing,
@@ -1106,7 +1123,7 @@ pub fn prune_installed_installers(download_dir: &Path, current_version: &str) ->
     removed
 }
 
-/// 从 `CodexPlusPlus-2.6.7-windows-x64-setup.exe` 这类文件名里取第一个 `数字.数字.数字` 版本号。
+/// 从 `CodexPlusPlus-2.6.7-windows-x64-setup.exe` 这类文件名里取三段或四段数字版本号。
 fn installer_file_version(name: &str) -> Option<Vec<u64>> {
     name.split(['-', '_', ' '])
         .map(|part| part.trim_start_matches(['v', 'V']))
@@ -1119,7 +1136,8 @@ fn installer_file_version(name: &str) -> Option<Vec<u64>> {
         })
         .and_then(|part| {
             part.split('.')
-                .take(3)
+                .take(4)
+                .take_while(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
                 .map(|segment| segment.parse::<u64>().ok())
                 .collect()
         })
@@ -1797,6 +1815,26 @@ mod tests {
         assert_eq!(beta.version, "v2.10.0-beta.2");
         assert!(beta.prerelease);
         assert_eq!(beta.checksums_url.as_deref(), Some("https://example.test/beta/SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn personal_update_uses_tag_bound_checksum_manifest() {
+        let mut release = Release {
+            version: "v2.9.9.50".into(),
+            url: String::new(),
+            body: String::new(),
+            asset_name: Some("setup.exe".into()),
+            asset_url: Some("https://github.com/jacywallny/CodexPlusPlus/releases/download/v2.9.9.50/setup.exe".into()),
+            asset_sha256: None,
+            checksums_url: Some("https://example.test/other.txt".into()),
+            prerelease: false,
+        };
+        assert_eq!(release_checksum_url(&release).unwrap(),
+            "https://github.com/jacywallny/CodexPlusPlus/releases/download/v2.9.9.50/SHA256SUMS.txt");
+        release.version = "v2.9.9.49".into();
+        assert!(release_checksum_url(&release).is_err());
+        release.asset_url = Some("https://example.test/setup.exe".into());
+        assert!(release_checksum_url(&release).is_err());
     }
 
     #[tokio::test]
