@@ -43,7 +43,7 @@
     {
       "name": "30-service-tier.js",
       "description": "供应商会话适配、请求桥接与原生状态模块定位",
-      "lines": 1728
+      "lines": 1762
     },
     {
       "name": "31-config-read-deadline.js",
@@ -143,7 +143,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2232
+      "lines": 2239
     },
     {
       "name": "71-model-picker-groups.js",
