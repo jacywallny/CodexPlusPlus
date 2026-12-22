@@ -867,6 +867,8 @@ pub enum RelayProtocol {
     AnthropicMessages,
     /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`）：由本地协议代理转成 Responses。
     Gemini,
+    /// Gemini Developer API 直连：保留原生 generateContent 请求边界。
+    GeminiNative,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]

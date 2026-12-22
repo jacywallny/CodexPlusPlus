@@ -65,6 +65,7 @@ pub mod env_conflicts;
 pub(crate) mod foreign_compaction_handoff;
 pub mod foreign_reasoning;
 pub mod gateway;
+pub(crate) mod gemini_native;
 pub mod gemini_bridge;
 pub mod chatgpt_compat;
 pub mod chatgpt_compat_apply;

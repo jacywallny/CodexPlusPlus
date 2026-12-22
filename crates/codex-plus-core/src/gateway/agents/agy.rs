@@ -17,6 +17,7 @@ fn path(env: &AgentEnv) -> PathBuf {
 
 pub const SPEC: AgentSpec = AgentSpec {
     id: "agy",
+    preferences: super::Preferences::ReadOnly,
     name: "Antigravity Desktop / CLI",
     binary: "agy",
     wire: AgentWire::Gemini,
@@ -166,7 +167,8 @@ mod tests {
             token: "local-token".into(), default_model: model.into(), small_model: model.into(),
             models: vec![ModelEntry {
                 id: model.into(), display_name: model.into(), context_window: None,
-                reasoning_levels: Vec::new(),
+                reasoning_levels: Vec::new(), input_modalities: vec!["text".into(), "image".into()],
+                supports_reasoning: false, default_reasoning_level: None, max_output_tokens: None,
             }],
         };
         let mut files = FileSet::new();

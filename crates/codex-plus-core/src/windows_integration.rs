@@ -191,6 +191,27 @@ pub fn create_shortcut(spec: &ShortcutSpec) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
+pub(crate) fn shortcut_command(path: &std::path::Path) -> Option<(PathBuf, Vec<String>)> {
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::UI::Shell::SLGP_RAWPATH;
+    let _com = ComApartment::init().ok()?;
+    let mut target = vec![0u16; 32768];
+    let mut arguments = vec![0u16; 32768];
+    // SAFETY: COM 在当前线程初始化，路径以 NUL 结尾，两个缓冲区均覆盖调用期间。
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(wide_null(path).as_ptr()), STGM_READ).ok()?;
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        link.GetArguments(&mut arguments).ok()?;
+    }
+    let target = PathBuf::from(nul_terminated_wide_to_string(&target));
+    let arguments = nul_terminated_wide_to_string(&arguments);
+    let argv = command_line_arguments(&format!("shortcut {arguments}"))?;
+    Some((target, argv.into_iter().skip(1).collect()))
+}
+
+#[cfg(windows)]
 pub fn desktop_dir() -> Option<PathBuf> {
     unsafe {
         let path = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
@@ -1181,6 +1202,7 @@ fn process_environment_address(handle: HANDLE) -> anyhow::Result<usize> {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> BOOL;
 
     fn ReadProcessMemory(
@@ -1253,6 +1275,317 @@ pub(crate) fn process_session_snapshot() -> anyhow::Result<std::collections::Has
 }
 
 /// 读取进程所属的 Windows 会话；已经退出的 PID 返回 `None`。
+/// Windows Generic Credential（`advapi32!Cred*`）。不扩大 `windows` crate 的 feature 面，
+/// 沿用本文件 IP Helper / `advapi32` FFI 约定。
+#[cfg(windows)]
+#[repr(C)]
+struct WinCredentialW {
+    flags: u32,
+    cred_type: u32,
+    target_name: *mut u16,
+    comment: *mut u16,
+    last_written: FILETIME,
+    credential_blob_size: u32,
+    credential_blob: *mut u8,
+    persist: u32,
+    attribute_count: u32,
+    attributes: *mut core::ffi::c_void,
+    target_alias: *mut u16,
+    user_name: *mut u16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct CryptDataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn CredReadW(
+        target_name: *const u16,
+        cred_type: u32,
+        flags: u32,
+        credential: *mut *mut WinCredentialW,
+    ) -> i32;
+    fn CredWriteW(credential: *const WinCredentialW, flags: u32) -> i32;
+    fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+    fn CredFree(buffer: *mut core::ffi::c_void);
+}
+
+#[cfg(windows)]
+#[link(name = "crypt32")]
+unsafe extern "system" {
+    fn CryptProtectData(
+        data_in: *const CryptDataBlob,
+        data_descr: *const u16,
+        optional_entropy: *const CryptDataBlob,
+        reserved: *mut core::ffi::c_void,
+        prompt_struct: *const core::ffi::c_void,
+        flags: u32,
+        data_out: *mut CryptDataBlob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        data_in: *const CryptDataBlob,
+        data_descr: *mut *mut u16,
+        optional_entropy: *const CryptDataBlob,
+        reserved: *mut core::ffi::c_void,
+        prompt_struct: *const core::ffi::c_void,
+        flags: u32,
+        data_out: *mut CryptDataBlob,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+const CRED_TYPE_GENERIC: u32 = 1;
+#[cfg(windows)]
+const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+#[cfg(windows)]
+const ERROR_NOT_FOUND_CODE: i32 = 1168;
+#[cfg(windows)]
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+/// 读取 Windows 凭据管理器中的 Generic 凭据（UTF-8 原始字节）。不存在时返回 `Ok(None)`。
+#[cfg(windows)]
+pub(crate) fn read_generic_credential(target: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let target_w = wide_null(target);
+    let mut ptr: *mut WinCredentialW = std::ptr::null_mut();
+    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NOT_FOUND_CODE) {
+            return Ok(None);
+        }
+        return Err(error).context("读取 Windows 凭据管理器失败");
+    }
+    struct CredGuard(*mut WinCredentialW);
+    impl Drop for CredGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CredFree(self.0.cast()) };
+            }
+        }
+    }
+    let _guard = CredGuard(ptr);
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let cred = unsafe { &*ptr };
+    if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let slice = unsafe {
+        std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+    };
+    Ok(Some(slice.to_vec()))
+}
+
+/// 写入 Windows 凭据管理器 Generic 凭据（`CRED_PERSIST_LOCAL_MACHINE`，匹配 AGY 2.40 Desktop）。
+#[cfg(windows)]
+pub(crate) fn write_generic_credential(
+    target: &str,
+    user_name: &str,
+    blob: &[u8],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        blob.len() <= u32::MAX as usize,
+        "凭据内容过大，无法写入 Windows 凭据管理器"
+    );
+    let mut target_w = wide_null(target);
+    let mut user_w = wide_null(user_name);
+    let mut bytes = blob.to_vec();
+    let cred = WinCredentialW {
+        flags: 0,
+        cred_type: CRED_TYPE_GENERIC,
+        target_name: target_w.as_mut_ptr(),
+        comment: std::ptr::null_mut(),
+        last_written: FILETIME::default(),
+        credential_blob_size: bytes.len() as u32,
+        credential_blob: if bytes.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        },
+        persist: CRED_PERSIST_LOCAL_MACHINE,
+        attribute_count: 0,
+        attributes: std::ptr::null_mut(),
+        target_alias: std::ptr::null_mut(),
+        user_name: user_w.as_mut_ptr(),
+    };
+    let ok = unsafe { CredWriteW(&cred, 0) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("写入 Windows 凭据管理器失败");
+    }
+    Ok(())
+}
+
+/// 删除 Windows 凭据管理器中的 Generic 凭据；若本就不存在则视为成功。
+#[cfg(windows)]
+pub(crate) fn delete_generic_credential(target: &str) -> anyhow::Result<()> {
+    let target_w = wide_null(target);
+    let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NOT_FOUND_CODE) {
+            return Ok(());
+        }
+        return Err(error).context("删除 Windows 凭据管理器条目失败");
+    }
+    Ok(())
+}
+
+/// 使用当前 Windows 用户 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）加密敏感字节。
+#[cfg(windows)]
+pub(crate) fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(plaintext.len() <= u32::MAX as usize, "DPAPI 输入过大");
+    anyhow::ensure!(entropy.len() <= u32::MAX as usize, "DPAPI 熵过长");
+    let data_in = CryptDataBlob {
+        cb_data: plaintext.len() as u32,
+        pb_data: if plaintext.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            plaintext.as_ptr().cast_mut()
+        },
+    };
+    let entropy_blob = CryptDataBlob {
+        cb_data: entropy.len() as u32,
+        pb_data: if entropy.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            entropy.as_ptr().cast_mut()
+        },
+    };
+    let entropy_ptr = if entropy.is_empty() {
+        std::ptr::null()
+    } else {
+        &entropy_blob as *const CryptDataBlob
+    };
+    let mut data_out = CryptDataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &data_in,
+            std::ptr::null(),
+            entropy_ptr,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("DPAPI 加密凭据失败");
+    }
+    struct LocalGuard(*mut core::ffi::c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _guard = LocalGuard(data_out.pb_data.cast());
+    if data_out.pb_data.is_null() || data_out.cb_data == 0 {
+        return Ok(Vec::new());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize) };
+    Ok(slice.to_vec())
+}
+
+/// 使用当前 Windows 用户 DPAPI 解密字节。
+#[cfg(windows)]
+pub(crate) fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(ciphertext.len() <= u32::MAX as usize, "DPAPI 密文过大");
+    anyhow::ensure!(entropy.len() <= u32::MAX as usize, "DPAPI 熵过长");
+    let data_in = CryptDataBlob {
+        cb_data: ciphertext.len() as u32,
+        pb_data: if ciphertext.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            ciphertext.as_ptr().cast_mut()
+        },
+    };
+    let entropy_blob = CryptDataBlob {
+        cb_data: entropy.len() as u32,
+        pb_data: if entropy.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            entropy.as_ptr().cast_mut()
+        },
+    };
+    let entropy_ptr = if entropy.is_empty() {
+        std::ptr::null()
+    } else {
+        &entropy_blob as *const CryptDataBlob
+    };
+    let mut data_out = CryptDataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &data_in,
+            std::ptr::null_mut(),
+            entropy_ptr,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("DPAPI 解密凭据失败");
+    }
+    struct LocalGuard(*mut core::ffi::c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _guard = LocalGuard(data_out.pb_data.cast());
+    if data_out.pb_data.is_null() || data_out.cb_data == 0 {
+        return Ok(Vec::new());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize) };
+    Ok(slice.to_vec())
+}
+
+/// 检查指定 PID 当前是否仍在运行（无法打开或已退出时返回 `false`）。
+#[cfg(windows)]
+pub(crate) fn is_process_alive(process_id: u32) -> bool {
+    if process_id == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            process_id,
+        )
+    }) else {
+        return false;
+    };
+    if handle.is_invalid() {
+        return false;
+    }
+    let _guard = HandleGuard(handle);
+    unsafe { WaitForSingleObject(handle, 0) == windows::Win32::Foundation::WAIT_TIMEOUT }
+}
+
+/// 读取进程所属的 Windows 会话；已经退出的 PID 返回 `None`。
+///
+/// 该查询不需要打开进程句柄，停止主实例前先用它排除其他交互式会话，
+/// 避免无关用户的 `ChatGPT.exe` 因句柄权限或坏 argv 阻断当前实例。
 #[cfg(windows)]
 pub(crate) fn process_session_id(process_id: u32) -> anyhow::Result<Option<u32>> {
     anyhow::ensure!(process_id != 0, "拒绝查询无效进程 PID");
@@ -1932,6 +2265,49 @@ fn process_image_path_from_handle(handle: HANDLE) -> Option<PathBuf> {
 #[cfg(windows)]
 fn visible_window_for_process(process_id: u32) -> Option<HWND> {
     process_window(process_id, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn visible_app_window_count(process_id: u32) -> usize {
+    struct CountState {
+        process_id: u32,
+        count: usize,
+    }
+    unsafe extern "system" fn count_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut CountState) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut window_process_id = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut window_process_id));
+        }
+        if window_process_id == state.process_id {
+            let title_length = unsafe { GetWindowTextLengthW(hwnd) };
+            let extended_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            let mut class_name = [0u16; 256];
+            let class_name_length =
+                unsafe { GetClassNameW(hwnd, &mut class_name) }.max(0) as usize;
+            let class_name = String::from_utf16_lossy(&class_name[..class_name_length]);
+            if process_window_score(title_length > 0, extended_style, &class_name)
+                >= ProcessWindowScore::Titled
+            {
+                state.count += 1;
+            }
+        }
+        BOOL(1)
+    }
+    let mut state = CountState {
+        process_id,
+        count: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(count_window_proc),
+            LPARAM((&mut state as *mut CountState) as isize),
+        );
+    }
+    state.count
 }
 
 #[cfg(windows)]

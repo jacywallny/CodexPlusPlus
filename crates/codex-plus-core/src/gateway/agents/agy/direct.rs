@@ -42,6 +42,8 @@ fn direct_wiring(provider: &GatewayProvider) -> anyhow::Result<Wiring> {
             models.push(ModelEntry {
                 display_name: id.clone(), context_window: provider.model_windows.get(&id).copied()
                     .or(provider.context_window), id, reasoning_levels: Vec::new(),
+                input_modalities: Vec::new(), supports_reasoning: false,
+                default_reasoning_level: None, max_output_tokens: None,
             });
         }
     }
