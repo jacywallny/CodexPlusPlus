@@ -16,14 +16,18 @@ import {
   VERSION_PATTERN,
   changelogSection,
   compareVersions,
+  isVersionRegression,
+  packageVersionForRelease,
   readText,
   readVersions,
   root,
+  windowsReleaseVersion,
 } from "./release-meta.mjs";
 
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run");
 const version = (args.find((arg) => !arg.startsWith("--")) || "").replace(/^v/i, "");
+const packageVersion = packageVersionForRelease(version);
 const tag = `v${version}`;
 
 function fail(message) {
@@ -47,7 +51,7 @@ function step(message) {
   console.log(`• ${message}`);
 }
 
-if (!VERSION_PATTERN.test(version)) {
+if (!VERSION_PATTERN.test(version) && packageVersion === version) {
   fail("用法：node scripts/release.mjs <版本号，如 2.2.2> [--dry-run]");
 }
 
@@ -103,20 +107,22 @@ if (distinct.length > 1) {
   fail(`各文件版本号不一致，先手动对齐：\n  ${current.map((entry) => `${entry.file}: ${entry.version}`).join("\n  ")}`);
 }
 const from = distinct[0];
-if (compareVersions(version, from) < 0) fail(`新版本 ${version} 比当前 ${from} 还旧`);
+if (isVersionRegression(version, from)) {
+  fail(`新版本 ${version} 比当前 ${windowsReleaseVersion(from)} 还旧`);
+}
 
 const changedFiles = [];
-if (from === version) {
+if (from === packageVersion) {
   step(`版本号已经是 ${version}，跳过改号`);
 } else {
   for (const { file, bump, read } of VERSION_FILES) {
     const before = readText(file);
-    const after = bump(before, from, version);
-    if (read(after) !== version) fail(`改 ${file} 的版本号失败，检查文件格式`);
+    const after = bump(before, from, packageVersion);
+    if (read(after) !== packageVersion) fail(`改 ${file} 的版本号失败，检查文件格式`);
     if (!dryRun) writeFileSync(path.join(root, file), after);
     changedFiles.push(file);
   }
-  step(`版本号 ${from} → ${version}：${changedFiles.length} 个文件`);
+  step(`版本号 ${from} → ${packageVersion}（发布标签 ${tag}）：${changedFiles.length} 个文件`);
 }
 
 const changelogDirty = run("git", ["status", "--porcelain", "--untracked-files=no", "--", "CHANGELOG.md"]) !== "";

@@ -13,6 +13,17 @@ import { fileURLToPath } from "node:url";
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const WINDOWS_HOTFIX_PATTERN = /^(\d+\.\d+\.\d+)\.([1-9]\d*)$/;
+
+export function packageVersionForRelease(version) {
+  const hotfix = WINDOWS_HOTFIX_PATTERN.exec(version);
+  return hotfix && Number(hotfix[2]) <= 65535 ? `${hotfix[1]}+${hotfix[2]}` : version;
+}
+
+export function windowsReleaseVersion(version) {
+  const hotfix = /^(\d+\.\d+\.\d+)\+([1-9]\d*)$/.exec(version);
+  return hotfix && Number(hotfix[2]) <= 65535 ? `${hotfix[1]}.${hotfix[2]}` : version;
+}
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -60,7 +71,7 @@ export const VERSION_FILES = [
     bump: (text, from, to) =>
       text
         .replace(new RegExp(`^(  "version": )"${escapeRegExp(from)}"`, "m"), `$1"${to}"`)
-        .replace(new RegExp(`("": \\{\\n\\s+"name": "[^"]+",\\n\\s+"version": )"${escapeRegExp(from)}"`), `$1"${to}"`),
+        .replace(new RegExp(`("": \\{\\r?\\n\\s+"name": "[^"]+",\\r?\\n\\s+"version": )"${escapeRegExp(from)}"`), `$1"${to}"`),
   },
   {
     file: "apps/codex-plus-manager/src-tauri/tauri.conf.json",
@@ -111,12 +122,12 @@ export function changelogSection(version, text = readText("CHANGELOG.md")) {
 // 语义版本比较：返回正数表示 a 比 b 新。预发布版本比同号正式版旧。
 export function compareVersions(a, b) {
   const parse = (v) => {
-    const [core, pre = ""] = v.replace(/^v/i, "").split("-", 2);
+    const [core, pre = ""] = windowsReleaseVersion(v.replace(/^v/i, "")).split("-", 2);
     return { parts: core.split(".").map(Number), pre };
   };
   const x = parse(a);
   const y = parse(b);
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < Math.max(x.parts.length, y.parts.length); i += 1) {
     const diff = (x.parts[i] || 0) - (y.parts[i] || 0);
     if (diff) return diff;
   }
@@ -126,17 +137,34 @@ export function compareVersions(a, b) {
   return x.pre < y.pre ? -1 : 1;
 }
 
+export function isVersionRegression(releaseVersion, currentPackageVersion) {
+  const releasePackageVersion = packageVersionForRelease(releaseVersion);
+  const releaseHotfix = releasePackageVersion !== releaseVersion;
+  const currentHotfix = /^\d+\.\d+\.\d+\+\d+$/.test(currentPackageVersion);
+  const sameVersionStream = releaseHotfix === currentHotfix &&
+    (!releaseHotfix || releasePackageVersion.split("+")[0] === currentPackageVersion.split("+")[0]);
+  return sameVersionStream && compareVersions(releaseVersion, windowsReleaseVersion(currentPackageVersion)) < 0;
+}
+
 function main(argv) {
   const [command, rawVersion] = argv;
   const version = (rawVersion || "").replace(/^v/i, "");
-  if (!["check", "notes"].includes(command) || !VERSION_PATTERN.test(version)) {
-    console.error("用法：node scripts/release-meta.mjs check|notes <版本号>");
+  if (command === "windows-version" && version) {
+    const display = windowsReleaseVersion(version);
+    if (VERSION_PATTERN.test(display) || (display !== version && packageVersionForRelease(display) === version)) {
+      console.log(display);
+      return 0;
+    }
+  }
+  const expected = packageVersionForRelease(version);
+  if (!["check", "notes"].includes(command) || (!VERSION_PATTERN.test(version) && expected === version)) {
+    console.error("用法：node scripts/release-meta.mjs check|notes|windows-version <版本号>");
     return 2;
   }
   if (command === "check") {
-    const mismatched = readVersions().filter((entry) => entry.version !== version);
+    const mismatched = readVersions().filter((entry) => entry.version !== expected);
     for (const { file, version: found } of mismatched) {
-      console.error(`版本号不一致：${file} 是 ${found ?? "（读不出来）"}，期望 ${version}`);
+      console.error(`版本号不一致：${file} 是 ${found ?? "（读不出来）"}，期望 ${expected}`);
     }
     if (mismatched.length) return 1;
     console.error(`版本号一致：${version}`);
