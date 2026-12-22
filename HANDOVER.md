@@ -8,8 +8,8 @@
 - 已完成全量合并，包括 AGY 原生账号与模型页接入、专属供应商池归属隔离、登录新建和重登写入归属、仅重排本池，以及个人配置、界面和扩展兼容；注入清单与生成资源检查通过。
 - 前端全量 3205 项，3189 通过、16 跳过、0 失败；TypeScript 检查与 Vite 生产构建通过。构建仅有既有的大 chunk 警告。
 - 本机 `release-meta.mjs check 2.9.15` 原先不能识别 CRLF `Cargo.lock`，已修正并加入 LF/CRLF 双回归测试，2 项通过。`npm audit --omit=dev` 为 0 个漏洞；开发依赖完整审计显示 8 项告警，基线与候选锁文件对应版本相同，未在本轮扩大依赖升级范围，完整 CI 将通过 `npm ci` 再确认。
-- 目标发布版本按用户指定为 2.9.9.50。候选分支已推送至个人仓库，提交 `6cadc71907b5115cf5954851d9929f1d7c00ecfa`。Windows-only Actions `51082803753` 的前端、Native Fast、TypeScript 和 Vite 阶段通过；`codex-plus-core` 单测为 3597 通过、3 失败、20 忽略，失败用例是 `gemini_native_sse_and_json`、`gemini_native_tiers_images_and_keys`、`gemini_native_tool_signature_round_trip`。Linux/macOS 作业跳过。该轮 Windows 产物构建当时仍在进行，整轮不能发布。
-- 2026-12-22 22:52（Asia/Shanghai）定位并修复三项 Gemini 原生协议测试失败。`gemini_native::finish` 改为校验 Code Assist 解码器记录的 Gemini `finishReason`；`aggregate_catalog::build_member_catalog` 在 GeminiNative 目录生成前接入 `apply_catalog_tiers`，补齐 AGY 模型窗口和档位元数据。尚需提交并推送个人分支，再跑 Windows-only 全量验证与打包；未运行本机 Rust 构建或测试。
+- 目标发布版本按用户指定为 2.9.9.50。个人分支先前提交 `6cadc71907b5115cf5954851d9929f1d7c00ecfa` 的 Windows-only Actions `51082803753` 中，前端、Native Fast、TypeScript 和 Vite 阶段通过；`codex-plus-core` 单测为 3597 通过、3 失败、20 忽略，失败用例是 `gemini_native_sse_and_json`、`gemini_native_tiers_images_and_keys`、`gemini_native_tool_signature_round_trip`。Windows 构建作业成功，但因 Rust 测试作业失败，交付作业跳过；Linux/macOS 作业跳过。
+- 2026-12-22 22:57（Asia/Shanghai）修复并推送个人分支提交 `529c788b789ed2afacf86896aff71be7de26d35d`。`gemini_native::finish` 改为校验 Code Assist 解码器记录的 Gemini `finishReason`；`aggregate_catalog::build_member_catalog` 在 GeminiNative 目录生成前接入 `apply_catalog_tiers`，补齐 AGY 模型窗口和档位元数据。下一步是对该提交运行 Windows-only 全量验证与打包；未运行本机 Rust 构建或测试。
 - 用户已明确取消目标模式验收。本轮不启动隔离桌面，不读取真实 AGY 账户或登录数据。仍需在推送个人候选后完成完整 Windows Actions、回读构建产物和版本元数据，再创建个人 PR 并发布。
 - 后续提速采用一次最终候选 Windows 全量验证与打包，并让发布流程复用同一成功运行的产物；目标模式不再纳入验收步骤。最终合入提交若与候选 SHA 不同，发布应以最终提交对应的完整 Windows 构建为准。
 ### v2.9.9.8 官方 v2.9.2/v2.9.3 Windows 修复
