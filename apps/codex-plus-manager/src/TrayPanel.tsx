@@ -12,6 +12,7 @@ import "./flow-provider-colors.css";
  * 走主窗口现有的流程（校验、冲突弹窗、等待启动结果），做完主窗口回一个结果。
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { localUsageTotals, showLocalUsage, type LocalUsageResult } from "./local-usage";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import {
@@ -152,6 +153,7 @@ export function TrayPanel() {
   const [balancesFailed, setBalancesFailed] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [flash, setFlash] = useState<Flash | null>(null);
+  const [localRefresh, setLocalRefresh] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmingQuit, setConfirmingQuit] = useState(false);
   const pendingRef = useRef<Pending | null>(null);
@@ -371,6 +373,7 @@ export function TrayPanel() {
 
   const refreshNow = async () => {
     setRefreshing(true);
+    setLocalRefresh(value => value + 1);
     try {
       await loadTab(tab);
     } finally {
@@ -418,6 +421,9 @@ export function TrayPanel() {
       </nav>
 
       <div className="tp-body" role="tabpanel">
+        {(tab === "flow" || tab === "usage") && showLocalUsage(payload?.agents) ? (
+          <TrayLocalUsage key={tab === "usage" ? range : "today"} range={tab === "usage" ? range : "today"} refresh={localRefresh} />
+        ) : null}
         {tab === "home" ? (
           <HomeTab
             onOpenRoute={openRoute}
@@ -658,6 +664,52 @@ function Stat({ label, value }: { label: string; value: string }) {
 
 /* —————————————— 用量 —————————————— */
 
+function TrayLocalUsage({ range, refresh }: { range: UsageRange; refresh: number }) {
+  const [result, setResult] = useState<LocalUsageResult | null>(null);
+  const period = range === "today" ? "today" : "week";
+  useEffect(() => {
+    let active = true;
+    let loading = false;
+    const read = async () => {
+      if (!active || loading || !isWindowVisible()) return;
+      loading = true;
+      try {
+        const next = await invoke<LocalUsageResult>("load_local_usage_history", { period });
+        if (active) setResult(next);
+      } catch {
+        if (active) setResult({ status: "unavailable" });
+      } finally {
+        loading = false;
+      }
+    };
+    setResult(null);
+    void read();
+    const unsubscribe = subscribeWindowVisibility(visible => {
+      if (visible) void read();
+    });
+    const timer = window.setInterval(() => void read(), 60000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      unsubscribe();
+    };
+  }, [period, refresh]);
+  const ready = result?.status === "ok" || result?.status === "partial";
+  const totals = localUsageTotals(result?.days ?? []);
+  const label = period === "today" ? t("今天") : t("近 7 天");
+  return <Section title={t("本机记录") + " · Codex · " + label}>
+    {ready ? <div className="tp-card tp-stats">
+      <Stat label={t("记录条目")} value={String(totals.records)} />
+      <Stat label={t("输入")} value={formatTokens(totals.input)} />
+      <Stat label={t("输出")} value={formatTokens(totals.output)} />
+      <Stat label="Token" value={formatTokens(totals.tokens)} />
+    </div> : <p className="tp-cost">{!result ? t("正在读取…")
+      : result.enabled === false ? t("本机用量历史未开启") : t("读取用量失败")}</p>}
+    {ready && (result?.status === "partial" || result?.complete === false)
+      ? <p className="tp-cost">{t("仅显示已读取的记录")}</p> : null}
+  </Section>;
+}
+
 function UsageTab({
   range,
   summary,
@@ -686,6 +738,7 @@ function UsageTab({
   return (
     <>
       <div className="tp-range">
+        {showLocalUsage(payload?.agents) && <strong>{t("网关统计")}</strong>}
         <div aria-label={t("统计范围")} className="tp-range-tabs" role="tablist">
           {(["today", "7d"] as const).map((id) => (
             <button aria-selected={range === id} data-active={range === id} key={id} onClick={() => onRange(id)} role="tab" type="button">
@@ -897,6 +950,7 @@ function FlowTab({ today, payload, onOpenRoute }: { today: UsageSummary | null; 
   const now = Date.now();
   return (
     <>
+      {showLocalUsage(payload?.agents) && <strong>{t("网关统计")}</strong>}
       <div className="tp-card tp-stats tp-flow-stats">
         <span className="tp-stat" data-live={runningCount > 0}>
           <strong>{runningCount}</strong>

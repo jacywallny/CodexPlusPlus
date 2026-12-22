@@ -18,3 +18,24 @@ test("local Codex usage is a separately sourced, consent-gated view", () => {
   assert.match(commands, /"today" \| "week" \| "month" \| "all"/);
   assert.match(registration, /gateway_commands::load_local_usage_history/);
 });
+
+import { localUsageTotals, showLocalUsage } from "./local-usage.ts";
+
+test("托盘按 Codex 接入状态展示本机记录，不被其他 Agent 的网关状态遮住", () => {
+  assert.equal(showLocalUsage(undefined), false);
+  assert.equal(showLocalUsage([]), true);
+  assert.equal(showLocalUsage([{ agent: "agy", enabled: true }, { agent: "codex", enabled: false }]), true);
+  assert.equal(showLocalUsage([{ agent: "codex", enabled: true }]), false);
+  const panel = read("./TrayPanel.tsx");
+  assert.match(panel, /tab === "flow" \|\| tab === "usage"/);
+  assert.match(panel, /showLocalUsage\(payload\?\.agents\)/);
+  assert.match(panel, /load_local_usage_history/);
+});
+
+test("本机多日用量以实际总量为准，缓存输入不重复计费", () => {
+  assert.deepEqual(localUsageTotals([
+    { date: "2026-12-21", recordCount: 2, usage: { inputTokens: 100, cachedInputTokens: 80, outputTokens: 10, totalTokens: 115 } },
+    { date: "2026-12-22", recordCount: 1, usage: { inputTokens: 4, outputTokens: 3 } },
+  ]), { records: 3, input: 104, cached: 80, output: 13, tokens: 122 });
+  assert.equal(localUsageTotals([]).tokens, 0);
+});

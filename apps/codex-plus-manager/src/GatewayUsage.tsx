@@ -1,3 +1,4 @@
+import { localUsageTotals, type LocalUsagePeriod, type LocalUsageResult } from "./local-usage";
 /** 本地网关 · 用量：额度、余额、费用 / token / 缓存 / 调用 / 耗时、按天的柱状图与 Agent 占比，以及按供应商 / 模型 / Agent 的明细表。 */
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -40,20 +41,6 @@ import { clampUsageViewport, dragUsageViewport, type UsageViewport } from "./usa
 
 type LoadedUsage = { range: UsageRange; summary: UsageSummary };
 const memo: { range: UsageRange; loaded: LoadedUsage | null } = { range: "30d", loaded: null };
-
-type LocalUsagePeriod = "today" | "week" | "month" | "all";
-type LocalUsageDay = {
-  date: string;
-  recordCount?: number;
-  usage?: { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; totalTokens?: number };
-};
-type LocalUsageResult = {
-  status: string;
-  complete?: boolean;
-  enabled?: boolean;
-  message?: string;
-  days?: LocalUsageDay[];
-};
 
 export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayload | null; busy: string | null; run: Run; notify: Notify }) {
   const [source, setSource] = useState<"gateway" | "local">("gateway");
@@ -374,13 +361,7 @@ function LocalUsageHistory() {
   ];
   const result = loaded?.period === period ? loaded.result : null;
   const days = result?.days ?? [];
-  const totals = days.reduce((sum, day) => ({
-    records: sum.records + (day.recordCount ?? 0),
-    input: sum.input + (day.usage?.inputTokens ?? 0),
-    cached: sum.cached + (day.usage?.cachedInputTokens ?? 0),
-    output: sum.output + (day.usage?.outputTokens ?? 0),
-    tokens: sum.tokens + (day.usage?.totalTokens ?? (day.usage?.inputTokens ?? 0) + (day.usage?.outputTokens ?? 0)),
-  }), { records: 0, input: 0, cached: 0, output: 0, tokens: 0 });
+  const totals = localUsageTotals(days);
   const available = result?.status === "ok" || result?.status === "partial";
   const emptyTitle = !result && loading ? t("正在读取…")
     : result?.enabled === false ? t("本机用量历史未开启")
