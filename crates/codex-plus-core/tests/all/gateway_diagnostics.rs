@@ -20,6 +20,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_source("")
+}
+
+fn fixture_with_source(source: &str) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let home = temp.path().join("home");
@@ -62,7 +66,7 @@ fn fixture() -> Fixture {
             multi_agent: None,
             custom_headers: None,
         },
-        "",
+        source,
         None,
     )
     .unwrap();
@@ -175,7 +179,11 @@ fn has_code(result: &AgentDiagnostics, code: &str) -> bool {
 #[test]
 fn every_generic_agent_is_verified_read_only_after_connecting() {
     for spec in agents::all() {
-        let fixture = fixture();
+        let fixture = if spec.id == "agy" {
+            fixture_with_source("agy:test")
+        } else {
+            fixture()
+        };
         let agent = ToolId::Unknown(spec.id.to_string());
         enable_binding(&fixture.ctx, &agent, binding()).unwrap();
         let gateway = fixture.ctx.gateway.load().unwrap().with_extension_providers();

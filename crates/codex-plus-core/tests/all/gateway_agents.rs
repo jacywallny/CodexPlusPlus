@@ -15,6 +15,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_source("preset:deepseek")
+}
+
+fn fixture_with_source(source: &str) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let home = temp.path().join("home");
@@ -57,7 +61,7 @@ fn fixture() -> Fixture {
             multi_agent: None,
             custom_headers: None,
         },
-        "preset:deepseek",
+        source,
         None,
     )
     .unwrap();
@@ -284,7 +288,11 @@ fn editor_preserves_siblings_and_rejects_ambiguous_drafts() {
 #[test]
 fn every_generic_agent_connects_and_restores_exactly() {
     for spec in agents::all() {
-        let fixture = fixture();
+        let fixture = if spec.id == "agy" {
+            fixture_with_source("agy:test")
+        } else {
+            fixture()
+        };
         let ctx = &fixture.ctx;
         let agent = ToolId::Unknown(spec.id.to_string());
         let before = snapshot(&fixture.home);
