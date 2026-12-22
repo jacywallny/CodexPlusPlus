@@ -57,6 +57,8 @@ pub mod model_sync;
 pub mod opencode;
 pub mod otlp;
 pub mod own_models;
+pub(crate) mod header_backup;
+pub(crate) mod http_wait;
 pub mod pipeline;
 pub mod probe;
 pub mod provider_headers;

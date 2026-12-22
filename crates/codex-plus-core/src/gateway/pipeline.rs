@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::gateway::activity::{InFlight, RouteRecorder};
 use crate::gateway::anthropic_inbound;
+use super::http_wait::{self, HTTP_ATTEMPT, HeaderWaitError, HttpAttempt};
 use crate::gateway::key_pool::{self, FailureClass, KeyLimitState, KeySlot};
 use crate::gateway::route::{GatewayCandidate, RoutePlan};
 use crate::protocol_proxy::{ForcedRelay, ProxySessionHeaders, UpstreamProxyResponse};
@@ -156,6 +157,129 @@ pub(super) async fn open_with_cache_session(
     result
 }
 
+async fn open_header_backup(
+    settings: &BackendSettings,
+    original: &GatewayCandidate,
+    original_model: &str,
+    request: &GatewayRequest<'_>,
+    original_trace: &RequestTrace,
+    recorder: &mut RouteRecorder,
+) -> Option<GatewayOutcome> {
+    use super::header_backup::{self, RESPONSE_BUDGET_SECS};
+    if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
+        return None;
+    }
+    let target = &settings.gateway_header_backup;
+    if target.provider_id == original.relay.id
+        && target.model.eq_ignore_ascii_case(original_model)
+    {
+        return None;
+    }
+    let mut body = header_backup::portable_request(&request.responses_body)?;
+    let gateway = super::store::GatewayStore::default().load().ok()?.with_extension_providers();
+    if !header_backup::target_available(&gateway, target) {
+        return None;
+    }
+    let plan = super::route::preview_plan(
+        &gateway,
+        &crate::tools::ToolId::Codex,
+        &format!("{}/{}", target.provider_id, target.model),
+        None,
+    ).ok()?;
+    let mut candidate = plan.candidates.into_iter().find(|candidate| {
+        candidate.relay.id == target.provider_id
+            && candidate.upstream_model == target.model
+            && candidate.window.is_none_or(|window| window >= estimate_body_tokens(&body))
+    })?;
+    super::quota::DispatchGate::default().check_for(&gateway, &candidate.relay, candidate.key.purpose).ok()?;
+    let slot = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now())?;
+    let slot = AttemptSlot { slot: Some(slot), refund: true };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(RESPONSE_BUDGET_SECS);
+    candidate.relay = tokio::time::timeout_at(deadline, super::accounts::prepare_relay(&candidate.relay))
+        .await.ok()?.ok()?;
+    super::opencode::prepare(&mut candidate.relay, &candidate.upstream_model, None).ok()?;
+    body["model"] = serde_json::json!(target.model);
+    let backup = GatewayRequest {
+        responses_body: body,
+        anthropic: None,
+        user_agent: request.user_agent,
+        session_headers: ProxySessionHeaders::default(),
+        live_request_id: None,
+        auto_retry: false,
+        is_stream: true,
+        upstream_path: "/responses",
+        client: request.client,
+        queue_timeout: Duration::ZERO,
+    };
+    let busy = recorder.begin(&candidate);
+    let scope = HttpAttempt::new(settings, Some(deadline), &candidate.relay, &candidate.upstream_model,
+        request.live_request_id, original_trace.attempts + 1, Duration::ZERO, true).as_backup();
+    let result = HTTP_ATTEMPT.scope(scope, async {
+        let generation = tokio::time::timeout_at(deadline, async {
+            let attempt = Box::pin(attempt_pipeline(settings, &candidate, &backup, None, false, None)).await;
+            let mut upstream = match attempt {
+                Ok(Attempt::Success(GatewayUpstream::Pipeline(upstream))) => upstream,
+                Ok(Attempt::Failed { upstream, .. }) => anyhow::bail!("备用供应商返回 {:?}", upstream.status_code()),
+                Ok(_) => anyhow::bail!("备用供应商响应类型无效"),
+                Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
+            };
+            header_backup::validate_response(&mut upstream, &backup.responses_body).await?;
+            Ok(upstream)
+        });
+        let outcome = tokio::select! {
+            biased;
+            _ = crate::request_log::wait_cancelled(request.live_request_id) => Err(anyhow::anyhow!("请求已取消")),
+            _ = client_gone(request.client) => Err(anyhow::anyhow!("客户端已断开")),
+            outcome = generation => outcome.map_err(anyhow::Error::from).and_then(|result| result),
+        };
+        let sent = HTTP_ATTEMPT.with(|scope| scope.sent());
+        (outcome, sent)
+    }).await;
+    let (result, sent) = result;
+    let slot = sent.then(|| slot.take());
+    let _ = crate::diagnostic_log::append_diagnostic_log("gateway.http_header_backup", serde_json::json!({
+        "requestId": request.live_request_id,
+        "originalRelayId": original.relay.id,
+        "originalModel": original_model,
+        "backupRelayId": candidate.relay.id,
+        "backupModel": candidate.upstream_model,
+        "sent": sent,
+        "completed": result.is_ok(),
+    }));
+    if let Some(id) = request.live_request_id {
+        crate::request_log::update_running_phase(id, "waiting");
+    }
+    let mut upstream = match result {
+        Ok(upstream) => upstream,
+        Err(_) => {
+            if sent {
+                recorder.step(&candidate, "failed", Some("header_backup"), None);
+            }
+            return None;
+        }
+    };
+    recorder.step(&candidate, "answered", Some("header_backup"), Some(upstream.status_code));
+    key_pool::record_success(&candidate.key, &candidate.upstream_model, None);
+    let mut trace = upstream.request_trace.take().unwrap_or_default();
+    trace.model = original_trace.model.clone();
+    trace.attempts = original_trace.attempts + 1;
+    trace.retry_reasons.push("header_backup".into());
+    upstream.request_trace = Some(trace.clone());
+    Some(GatewayOutcome {
+        upstream: GatewayUpstream::Pipeline(upstream),
+        trace,
+        busy: Some(busy),
+        slot,
+    })
+}
+
+fn depends_on_upstream_response(body: &Value) -> bool {
+    body.get("previous_response_id").is_some_and(|value| !value.is_null())
+        || body.get("input").and_then(Value::as_array).is_some_and(|items| {
+            items.iter().any(|item| item["type"].as_str() == Some("item_reference"))
+        })
+}
+
 async fn open_candidates(
     settings: &BackendSettings,
     plan: &RoutePlan,
@@ -167,7 +291,25 @@ async fn open_candidates(
         model: plan.source_model.clone(),
         ..RequestTrace::default()
     };
+    let scoped_http = request.is_stream
+        && plan.agent == crate::tools::ToolId::Codex
+        && request.upstream_path == "/responses"
+        && !crate::responses_websocket::active()
+        && super::compaction_model::compaction_kind(&request.responses_body, request.upstream_path)
+            .is_none();
+    let header_deadline = scoped_http.then(|| http_wait::route_deadline(settings)).flatten();
+    // 仅限明确启用的 Codex HTTP 对话，不在探测、记忆、标题和压缩请求中重发。
+    let allow_backup = scoped_http && request.client.is_some() && settings.gateway_header_backup.enabled
+        && !super::route::is_codex_title_request(&request.responses_body)
+        && !crate::aggregate_catalog::is_aggregate_memory_model(&plan.source_model)
+        && plan.source_model != crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL;
     let conversation_seed = conversation_seed(&request);
+    let health_routing = scoped_http && settings.gateway_stream_health_routing_enabled
+        && plan.group_id.as_deref().is_some_and(|id| id.starts_with(super::route::AUTO_GROUP_PREFIX))
+        && !depends_on_upstream_response(&request.responses_body)
+        && !crate::extension_gateway::builtin_replaced("builtin:key-breaker")
+        && !crate::extension_gateway::builtin_replaced("builtin:gateway-failover");
+
     let mut pending = fit_first(&plan.candidates, estimate_tokens(&request));
     // 拓展网关中间件的 route 段：按拓展给的顺序重排 / 筛选候选（供应商 + Key）；gateway.replaces 关掉
     // builtin:gateway-failover 时只试第一个，失败直接回错误，不再换下一个。
@@ -193,6 +335,12 @@ async fn open_candidates(
     }
     if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
         pending.truncate(1);
+    }
+    if health_routing {
+        // 保留最后可用的候选，只有同组存在健康成员时才延后异常线路。
+        let now = Instant::now();
+        let lanes = lane_health().lock().unwrap_or_else(|e| e.into_inner());
+        pending.sort_by_key(|candidate| lanes.cooling(&candidate.relay.id, &candidate.upstream_model, now));
     }
     recorder.candidates(&pending);
     if plan.candidates.is_empty() {
@@ -331,7 +479,7 @@ async fn open_candidates(
                 && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             // 最后一个候选（!has_more）：走 Responses 管道时直接接管 responses_body，走原生 Anthropic 时释放它，
             // 不再为单候选额外克隆整棵几十 MiB 的 JSON 树（#3362）。
-            let owned_responses_body = if !has_more {
+            let owned_responses_body = if !has_more && !allow_backup {
                 let taken = request.responses_body.take();
                 (!is_native).then_some(taken)
             } else {
@@ -348,15 +496,21 @@ async fn open_candidates(
                             attempt_native(candidate, passthrough, &request).await
                         }
                         None => {
-                            Box::pin(attempt_pipeline(
-                                settings,
-                                candidate,
-                                &request,
-                                owned_responses_body,
-                                has_more,
-                                cache_session,
-                            ))
-                            .await
+                            let opening = Box::pin(attempt_pipeline(
+                                settings, candidate, &request, owned_responses_body, has_more, cache_session,
+                            ));
+                            if scoped_http && (allow_backup || health_routing
+                                || settings.gateway_stream_header_budget_secs.is_some()
+                                || settings.gateway_provider_stream_header_timeout_secs.contains_key(&candidate.relay.id))
+                            {
+                                let scope = HttpAttempt::new(
+                                    settings, header_deadline, &candidate.relay, &candidate.upstream_model,
+                                    live_request_id, trace.attempts, queued, true,
+                                );
+                                HTTP_ATTEMPT.scope(scope, opening).await
+                            } else {
+                                opening.await
+                            }
                         }
                     }
                 } => res,
@@ -408,7 +562,7 @@ async fn open_candidates(
                     if upstream.is_stream()
                         && let Some(id) = request.live_request_id
                     {
-                        watch_stream(id, plan, candidate, conversation, deferred.is_empty());
+                        watch_stream(id, plan, candidate, conversation, deferred.is_empty(), health_routing);
                     }
                     crate::gateway::speed::record(
                         &candidate.relay.id,
@@ -490,6 +644,24 @@ async fn open_candidates(
                     return Err(error);
                 }
                 Err(AttemptError::Transport(error)) => {
+                    if let Some(wait) = error.downcast_ref::<HeaderWaitError>() {
+                        recorder.step(candidate, "transport", Some(wait.code()), None);
+                        if health_routing && matches!(wait, HeaderWaitError::Timeout { .. } | HeaderWaitError::Disconnected { .. }) {
+                            lane_health().lock().unwrap_or_else(|e| e.into_inner())
+                                .record(&candidate.relay.id, &candidate.upstream_model, false, Instant::now());
+                        }
+                        if allow_backup && let HeaderWaitError::Timeout { eligible_for_backup: true, upstream_model, .. } = wait {
+                            drop(slot);
+                            drop(busy);
+                            if let Some(outcome) = Box::pin(open_header_backup(
+                                settings, candidate, upstream_model, &request, &trace, recorder,
+                            )).await {
+                                return Ok(outcome);
+                            }
+                        }
+                        // 上游是否执行未知，不自动重发原始工具请求。
+                        return Err(error);
+                    }
                     recorder.step(candidate, "transport", Some("server_error"), None);
                     record_key_failure(
                         &candidate.key,
@@ -609,6 +781,7 @@ pub(crate) fn record_key_failure(
 /// 要补记成 Key 失败，进冷却 / 熔断，并撤掉刚写下的会话粘性，免得下一次请求接着
 /// 粘到这条刚断流的线路上（#3563）。WS 路径在收到生成终态时自己记账，不走这里。
 struct StreamWatch {
+    health_routing: bool,
     key: key_pool::KeyRef,
     upstream_model: String,
     disable_on_auth_error: bool,
@@ -634,6 +807,7 @@ fn watch_stream(
     candidate: &GatewayCandidate,
     key_conversation: Option<&str>,
     remembered_route: bool,
+    health_routing: bool,
 ) {
     let id = live_request_id.trim();
     if id.is_empty() {
@@ -650,6 +824,7 @@ fn watch_stream(
     watches.insert(
         id.to_string(),
         StreamWatch {
+            health_routing,
             key: candidate.key.clone(),
             upstream_model: candidate.upstream_model.clone(),
             disable_on_auth_error: plan.disable_on_auth_error,
@@ -698,6 +873,10 @@ pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome
     else {
         return;
     };
+    if watch.health_routing && (success || stream_outcome.is_some_and(stream_cut_off)) {
+        lane_health().lock().unwrap_or_else(|e| e.into_inner())
+            .record(&watch.key.relay_id, &watch.upstream_model, success, Instant::now());
+    }
     if success || !stream_outcome.is_some_and(stream_cut_off) {
         return;
     }
@@ -1660,6 +1839,7 @@ mod stream_watch_tests {
         stream_watches().lock().unwrap().insert(
             id.to_string(),
             StreamWatch {
+                health_routing: false,
                 key: key.clone(),
                 upstream_model: "m".to_string(),
                 disable_on_auth_error: false,
@@ -1863,4 +2043,46 @@ mod stream_watch_tests {
             "本地内存压力不应记入候选熔断/失败"
         );
     }
+}
+
+#[derive(Default)]
+struct LaneHealth(std::collections::HashMap<(String, String), (u8, Instant)>);
+
+impl LaneHealth {
+    fn record(&mut self, provider: &str, model: &str, success: bool, now: Instant) {
+        self.0.retain(|_, (_, until)| *until > now);
+        let key = (provider.to_owned(), model.to_owned());
+        if success {
+            self.0.remove(&key);
+        } else {
+            let (failures, until) = self.0.entry(key).or_insert((0, now));
+            *failures = failures.saturating_add(1);
+            *until = now + Duration::from_secs(30);
+        }
+    }
+
+    fn cooling(&self, provider: &str, model: &str, now: Instant) -> bool {
+        self.0.get(&(provider.to_owned(), model.to_owned()))
+            .is_some_and(|(count, until)| *count >= 2 && now < *until)
+    }
+}
+
+fn lane_health() -> &'static std::sync::Mutex<LaneHealth> {
+    static HEALTH: std::sync::OnceLock<std::sync::Mutex<LaneHealth>> = std::sync::OnceLock::new();
+    HEALTH.get_or_init(Default::default)
+}
+
+#[test]
+fn stream_health_is_per_model_recovers_and_expires() {
+    let mut lanes = LaneHealth::default();
+    let now = Instant::now();
+    lanes.record("provider", "a", false, now);
+    assert!(!lanes.cooling("provider", "a", now));
+    lanes.record("provider", "a", false, now);
+    assert!(lanes.cooling("provider", "a", now));
+    assert!(!lanes.cooling("provider", "b", now));
+    assert!(!lanes.cooling("other", "a", now));
+    assert!(!lanes.cooling("provider", "a", now + Duration::from_secs(30)));
+    lanes.record("provider", "a", true, now);
+    assert!(!lanes.cooling("provider", "a", now));
 }

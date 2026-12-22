@@ -203,3 +203,5 @@ mod zed_remote;
 fn enter_test_sandbox() {
     codex_plus_core::test_sandbox::enter();
 }
+
+mod gateway_stream_health_settings;

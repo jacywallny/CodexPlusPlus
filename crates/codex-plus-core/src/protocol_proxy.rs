@@ -3109,7 +3109,7 @@ fn configured_model_header_timeout() -> ConfiguredHeaderTimeout {
     resolve_configured_header_timeout(configured)
 }
 
-fn resolve_response_header_timeout(configured: Option<u64>, is_stream: bool) -> Option<Duration> {
+pub(crate) fn resolve_response_header_timeout(configured: Option<u64>, is_stream: bool) -> Option<Duration> {
     match resolve_configured_header_timeout(configured) {
         ConfiguredHeaderTimeout::Disabled => None,
         ConfiguredHeaderTimeout::Custom(duration) => Some(duration),
@@ -3224,6 +3224,98 @@ fn is_closed_before_response(error: &reqwest::Error) -> bool {
     false
 }
 
+async fn send_gateway_http_request(
+    mut builder: reqwest::RequestBuilder,
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<reqwest::Response> {
+    use crate::gateway::http_wait::HTTP_ATTEMPT;
+
+    let mut delays = UPSTREAM_CONNECT_RETRY_DELAYS.into_iter();
+    loop {
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(HTTP_ATTEMPT.with(|scope| scope.budget_error()).into());
+        }
+        let retry_source = builder.try_clone();
+        let (client, request) = builder.build_split();
+        let mut request = request.context("构造上游请求失败")?;
+        crate::extension_gateway::refresh_response_passthrough(&mut request);
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(HTTP_ATTEMPT.with(|scope| scope.budget_error()).into());
+        }
+        anyhow::ensure!(
+            !HTTP_ATTEMPT.with(|scope| scope.is_backup() && scope.sent()),
+            "备用请求只允许发送一次"
+        );
+        let send = HTTP_ATTEMPT.with(|scope| scope.begin_send(&request));
+        let dispatched = if HTTP_ATTEMPT.with(|scope| scope.track_dispatch())
+            && let Some(bytes) = request.body().and_then(reqwest::Body::as_bytes)
+        {
+            let bytes = bytes.to_vec();
+            let length = bytes.len();
+            let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let marker = dispatched.clone();
+            *request.body_mut() = Some(reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+                marker.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, std::io::Error>(bytes)
+            })));
+            request.headers_mut().insert(reqwest::header::CONTENT_LENGTH, length.into());
+            Some(dispatched)
+        } else {
+            None
+        };
+        let result = match deadline {
+            Some(end) => tokio::time::timeout_at(end, client.execute(request)).await,
+            None => Ok(client.execute(request).await),
+        };
+        match result {
+            Ok(Ok(response)) if response.status().is_redirection() => {
+                let status = response.status().as_u16();
+                return Err(HTTP_ATTEMPT.with(|scope| {
+                    scope.mark_headers_received();
+                    scope.record(&send, "redirect_refused", Some(status), false, None);
+                    scope.redirect_error(status)
+                }).into());
+            }
+            Ok(Ok(mut response)) => {
+                response.extensions_mut().insert(send.headers_received());
+                HTTP_ATTEMPT.with(|scope| {
+                    scope.mark_headers_received();
+                    scope.record(&send, "headers_received", Some(response.status().as_u16()), false, None);
+                });
+                return Ok(response);
+            }
+            Ok(Err(error)) if error.is_connect() => {
+                let retry = retry_source.zip(delays.next()).filter(|(_, delay)| {
+                    !HTTP_ATTEMPT.with(|scope| scope.is_backup())
+                        && deadline.is_none_or(|end| tokio::time::Instant::now() + *delay < end)
+                });
+                let error = error.without_url();
+                HTTP_ATTEMPT.with(|scope| scope.record(&send, "connect_error", None, retry.is_some(), Some(&error)));
+                let Some((next, delay)) = retry else {
+                    return Err(anyhow::Error::new(error).context("上游连接失败"));
+                };
+                tokio::time::sleep(delay).await;
+                builder = next;
+            }
+            Ok(Err(error)) => {
+                let error = error.without_url();
+                return Err(HTTP_ATTEMPT.with(|scope| {
+                    scope.record(&send, "disconnected_before_headers", None, false, Some(&error));
+                    scope.disconnected_error()
+                }).into());
+            }
+            Err(_) => {
+                return Err(HTTP_ATTEMPT.with(|scope| {
+                    scope.record(&send, "header_timeout", None, false, None);
+                    scope.timeout_error(send.elapsed_ms(), dispatched.is_some_and(|marker| {
+                        marker.load(std::sync::atomic::Ordering::Relaxed)
+                    }))
+                }).into());
+            }
+        }
+    }
+}
+
 pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
     timeout: impl Into<Option<Duration>>,
@@ -3233,6 +3325,9 @@ pub async fn send_upstream_request_with_header_timeout(
     let mut request = request;
     for (name, value) in crate::extension_gateway::extension_headers() {
         request = request.header(name, value);
+    }
+    if let Ok(deadline) = crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|scope| scope.deadline()) {
+        return send_gateway_http_request(request, deadline).await;
     }
     // RequestBuilder 只有在 body 可克隆时才能重试；不可克隆时保持单次请求。
     let retry_source = request.try_clone();
@@ -5978,6 +6073,9 @@ async fn open_responses_proxy_request_once(
         }
         if merge_namespaces_for == Some(attempt) && !replaying_tool_request {
             dedupe_responses_tool_search_outputs(&mut upstream_body);
+        }
+        if crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|scope| scope.is_backup()).unwrap_or(false) {
+            crate::gateway::header_backup::guard_wire_request(wire_api, &mut upstream_body, &relay, model_override.as_deref())?;
         }
         request_trace.bind_upstream_model(&upstream_body);
         record_request_payload_stats(&mut request_trace, &upstream_body, live_request_id);

@@ -1414,6 +1414,14 @@ pub enum NativeAuthSelection {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GatewayHeaderBackup {
+    pub enabled: bool,
+    pub provider_id: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BackendSettings {
     /// 读取快照的版本，只用于条件保存，不写入 settings.json。
@@ -1492,6 +1500,22 @@ pub struct BackendSettings {
         default = "default_upstream_stream_idle_timeout_secs"
     )]
     pub upstream_stream_idle_timeout_secs: u64,
+    #[serde(rename = "gatewayProviderStreamHeaderTimeoutSecs", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gateway_provider_stream_header_timeout_secs: BTreeMap<String, u64>,
+    #[serde(rename = "gatewayStreamHeaderBudgetSecs", default, skip_serializing_if = "Option::is_none")]
+    pub gateway_stream_header_budget_secs: Option<u64>,
+    #[serde(rename = "gatewayStreamHealthRoutingEnabled", default)]
+    pub gateway_stream_health_routing_enabled: bool,
+    #[serde(rename = "gatewayTextContinuationEnabled", default)]
+    pub gateway_text_continuation_enabled: bool,
+    #[serde(rename = "gatewayHeaderBackup", default)]
+    pub gateway_header_backup: GatewayHeaderBackup,
+    #[serde(rename = "gatewayReplayBeforeHeaders", default)]
+    pub gateway_replay_before_headers: bool,
+    #[serde(rename = "gatewayStreamFirstOutputTimeoutSecs", default, skip_serializing_if = "Option::is_none")]
+    pub gateway_stream_first_output_timeout_secs: Option<u64>,
+    #[serde(rename = "gatewayStreamBodyIdleTimeoutSecs", default, skip_serializing_if = "Option::is_none")]
+    pub gateway_stream_body_idle_timeout_secs: Option<u64>,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
     #[serde(rename = "nativeAuthSelection", default)]
     pub native_auth_selection: Option<NativeAuthSelection>,
@@ -2082,6 +2106,14 @@ impl Default for BackendSettings {
             upstream_stream_header_timeout_secs: None,
             upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
             upstream_stream_idle_timeout_secs: default_upstream_stream_idle_timeout_secs(),
+            gateway_provider_stream_header_timeout_secs: BTreeMap::new(),
+            gateway_stream_header_budget_secs: None,
+            gateway_stream_health_routing_enabled: false,
+            gateway_text_continuation_enabled: false,
+            gateway_header_backup: GatewayHeaderBackup::default(),
+            gateway_replay_before_headers: false,
+            gateway_stream_first_output_timeout_secs: None,
+            gateway_stream_body_idle_timeout_secs: None,
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
             provider_sync_manual_providers: Vec::new(),
@@ -4063,6 +4095,26 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         );
     }
     merge_bool_setting(target, source, "protocolProxyAutoRetry");
+    merge_bool_setting(target, source, "gatewayStreamHealthRoutingEnabled");
+    merge_bool_setting(target, source, "gatewayTextContinuationEnabled");
+    merge_bool_setting(target, source, "gatewayReplayBeforeHeaders");
+    if let Some(value) = source.get("gatewayHeaderBackup")
+        && serde_json::from_value::<GatewayHeaderBackup>(value.clone()).is_ok()
+    {
+        target.insert("gatewayHeaderBackup".to_owned(), value.clone());
+    }
+    if let Some(value) = source.get("gatewayStreamHeaderBudgetSecs")
+        && (value.is_null()
+            || value.as_u64().is_some_and(|seconds| (1..=MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)))
+    {
+        target.insert("gatewayStreamHeaderBudgetSecs".to_owned(), value.clone());
+    }
+    if let Some(value) = source.get("gatewayProviderStreamHeaderTimeoutSecs")
+        && value.as_object().is_some_and(|providers| providers.values().all(Value::is_u64))
+    {
+        // 已手填的旧值由网关按实际范围截断。更新某个供应商时保留其他已有条目。
+        target.insert("gatewayProviderStreamHeaderTimeoutSecs".to_owned(), value.clone());
+    }
     // 目录外模型映射开关同上：漏登记会让 /settings/set 补丁「保存了但没生效」。
     merge_bool_setting(target, source, "protocolProxyMapUnlistedModels");
     if let Some(value) = source
