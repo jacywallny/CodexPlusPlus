@@ -9,7 +9,8 @@ const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf
 const ui = read("./AgyNative.tsx");
 
 test("AGY 原生账号直接使用内置命令，不要求 Prism 或网关订阅", () => {
-  assert.match(read("./AgentProviders.tsx"), /agyDirect && client.agyDirectState === "native" \? <AgyNative/);
+  assert.match(read("./App.tsx"), /route === "agyNative" \? <AgyNativePage\s*\/>/);
+  assert.match(read("./routes.ts"), /agyNative/);
   assert.match(ui, /agy_native_manage/);
   assert.match(ui, /agy_native_accounts/);
   assert.doesNotMatch(ui, /Prism|access_token|refresh_token|gateway_login|save_gateway_binding/);
@@ -29,6 +30,13 @@ test("native effort catalog stays outside the shared horizontal detail flex row"
   assert.match(ui, /className="effort-catalog"/);
   assert.doesNotMatch(ui, /className="gw-detail-value effort-catalog"/);
   assert.match(read("./ProviderFormDialog.css"), /\.effort-catalog\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/);
+});
+
+test("AGY 原生模型目录可折叠且默认收起", () => {
+  assert.match(ui, /<details className="effort-native">/);
+  assert.match(ui, /<summary className="effort-header">/);
+  assert.doesNotMatch(ui, /<details\b[^>]*\bopen(?:=|\s|>)/);
+  assert.match(ui, /modelFamilies\(snapshot\.models\)/);
 });
 
 const compiled = ts.transpileModule(ui, {

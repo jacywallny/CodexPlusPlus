@@ -16,6 +16,7 @@ use tokio::process::{Child, Command};
 use super::antigravity_windows;
 
 use super::{AgentConfig, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, QueueTurn, Store, TaskRecord};
+use crate::gateway::store::GatewayStore;
 
 /// 排在队首（前面只剩正在运行的那个）时检查是否轮到的间隔；本进程内任务结束时会立即唤醒，不必等满。
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -55,6 +56,8 @@ enum Provider {
     Claude,
     DeepSeek,
     Antigravity,
+    WorkBuddy,
+    Trae,
 }
 
 impl Provider {
@@ -64,7 +67,26 @@ impl Provider {
             "claude" => Ok(Self::Claude),
             "deepseek" => Ok(Self::DeepSeek),
             "antigravity" => Ok(Self::Antigravity),
+            "workbuddy" => Ok(Self::WorkBuddy),
+            "trae" => Ok(Self::Trae),
             _ => bail!("不支持的协作 Agent：{id}"),
+        }
+    }
+
+    fn delegated_client(self) -> Option<&'static str> {
+        match self {
+            Self::WorkBuddy => Some("WorkBuddy Code"),
+            Self::Trae => Some("TRAE CLI"),
+            _ => None,
+        }
+    }
+
+    fn failure_text(self, value: &Value, fallback: &str) -> String {
+        if self.delegated_client().is_some() {
+            // 这些客户端的诊断可能含登录链接、请求头和原始请求，不能回传给调用方。
+            fallback.to_owned()
+        } else {
+            error_text(value, fallback)
         }
     }
 }
@@ -186,7 +208,7 @@ fn auto_detect_executable(provider: Provider, local_appdata: Option<&Path>) -> O
             Provider::DeepSeek => candidates.push(PathBuf::from(
                 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
             )),
-            Provider::Claude | Provider::Antigravity => {}
+            Provider::Claude | Provider::Antigravity | Provider::WorkBuddy | Provider::Trae => {}
         }
     }
     let command = match provider {
@@ -194,8 +216,10 @@ fn auto_detect_executable(provider: Provider, local_appdata: Option<&Path>) -> O
         Provider::Claude => "claude",
         Provider::DeepSeek => "dsh",
         Provider::Antigravity => "agy",
+        Provider::WorkBuddy => "codebuddy",
+        Provider::Trae => "traecli",
     };
-    if let Some(home) = directories::BaseDirs::new() {
+    if let Some(home) = crate::user_dirs::BaseDirs::new() {
         candidates.push(home.home_dir().join(".local/bin").join(command));
         candidates.push(home.home_dir().join(".cargo/bin").join(command));
     }
@@ -432,6 +456,52 @@ struct Outcome {
     session_id: String,
 }
 
+// 按次问答不接收 cwd。不在项目或协作状态库旁运行，也不允许把此次会话用于续聊。
+struct QuestionDir(PathBuf);
+
+impl QuestionDir {
+    fn new() -> anyhow::Result<Self> {
+        let path = std::env::temp_dir().join(format!("codex-plus-question-{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).context("无法创建单次问答临时目录")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for QuestionDir {
+    fn drop(&mut self) {
+        // 只回收本次创建且仍为空的目录，不递归清理 CLI 可能写入的内容。
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn configure_question(command: &mut Command, provider: Provider, model: &str) {
+    // 不把父终端的工作区或临时 API 覆盖交给 CLI。实际可用模型和扣费由 CLI 登录决定。
+    for name in [
+        "PWD", "OLDPWD", "INIT_CWD", "VSCODE_CWD", "GIT_DIR", "GIT_WORK_TREE",
+        // CodeBuddy 的平台令牌比 API Key 优先，不能由父进程替换用户批准的本机登录。
+        "CODEBUDDY_AUTH_TOKEN", "CODEBUDDY_API_KEY", "CODEBUDDY_BASE_URL",
+        "TRAE_API_KEY", "TRAE_BASE_URL",
+        "TRAECLI_API_KEY", "TRAECLI_BASE_URL",
+    ] {
+        command.env_remove(name);
+    }
+    remove_parent_credentials(command, provider);
+    let mut args = cli_args(provider, "", model);
+    match provider {
+        Provider::WorkBuddy => args.extend(["--max-turns".into(), "1".into()]),
+        // stdin 的 "-" 必须留在最后。
+        Provider::Trae => args.insert(args.len() - 1, "--ephemeral".into()),
+        _ => unreachable!("问答只支持已校验的两个 CLI"),
+    }
+    command.args(args);
+}
+
 async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     let task = store.task(id)?;
     if store.worker_should_stop(id)? {
@@ -461,7 +531,20 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     if task.prompt.trim().is_empty() || task.prompt.len() > MAX_PROMPT_BYTES {
         bail!("协作提示词为空或超过 64 KiB 限制");
     }
-    let requested_cwd = Path::new(&task.cwd);
+    let question_dir = if let Some(model) = &task.cli_model {
+        super::validate_cli_model(&task.agent_id, model)?;
+        if !task.requires_approval || !task.cwd.is_empty() || !task.session_id.is_empty()
+            || task.parent_task_id.is_some() || task.model_group.is_some()
+        {
+            bail!("单次模型问答不能使用工作区、续聊或路由组");
+        }
+        Some(QuestionDir::new()?)
+    } else {
+        None
+    };
+    let requested_cwd = question_dir.as_ref()
+        .map(|directory| directory.0.as_path())
+        .unwrap_or_else(|| Path::new(&task.cwd));
     if !requested_cwd.is_absolute() {
         bail!("协作工作目录必须是绝对路径");
     }
@@ -489,14 +572,32 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     } else {
         None
     };
+    let model = if provider == Provider::Codex {
+        if let Some(group_id) = task.model_group.as_deref() {
+            let gateway = GatewayStore::default()
+                .load()
+                .context("无法读取 Codex++ Gateway 配置，未启动 Codex CLI")?;
+            gateway
+                .codex_cli_role_model(group_id)
+                .context("任务快照中的 Gateway 模型组不可用，未启动 Codex CLI")?
+        } else {
+            agent.model.clone()
+        }
+    } else {
+        agent.model.clone()
+    };
     let mut command = Command::new(executable);
-    configure_cli(
-        &mut command,
-        provider,
-        &task.session_id,
-        &agent.model,
-        overlay.as_deref(),
-    );
+    if let Some(cli_model) = &task.cli_model {
+        configure_question(&mut command, provider, cli_model);
+    } else {
+        configure_cli(
+            &mut command,
+            provider,
+            &task.session_id,
+            &model,
+            overlay.as_deref(),
+        );
+    }
     command
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -552,6 +653,23 @@ fn antigravity_help_compatible(help: &str) -> bool {
     .all(|flag| help.contains(flag))
 }
 
+fn remove_parent_credentials(command: &mut Command, provider: Provider) {
+    if provider.delegated_client().is_some() {
+        // 用目标 CLI 自己的登录和模型，不把父 Agent 的中转凭据注入另一家客户端。
+        for name in [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "CODEX_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+        ] {
+            command.env_remove(name);
+        }
+    }
+}
+
 fn configure_cli(
     command: &mut Command,
     provider: Provider,
@@ -559,6 +677,7 @@ fn configure_cli(
     model: &str,
     overlay: Option<&Path>,
 ) {
+    remove_parent_credentials(command, provider);
     let args = cli_args(provider, session_id, model);
     if let Some(overlay) = overlay.filter(|_| provider == Provider::DeepSeek) {
         // --patch 是 launcher 参数，必须位于 headless 的 --json 之前。
@@ -579,6 +698,7 @@ fn cli_args(provider: Provider, session_id: &str, model: &str) -> Vec<String> {
             "--json",
             "--color",
             "never",
+            "--skip-git-repo-check",
             "-c",
             "approval_policy=\"never\"",
             "-",
@@ -587,6 +707,7 @@ fn cli_args(provider: Provider, session_id: &str, model: &str) -> Vec<String> {
             "exec",
             "resume",
             "--json",
+            "--skip-git-repo-check",
             "-c",
             "approval_policy=\"never\"",
             session_id,
@@ -604,6 +725,38 @@ fn cli_args(provider: Provider, session_id: &str, model: &str) -> Vec<String> {
             if !session_id.is_empty() {
                 args.extend(["--resume", session_id]);
             }
+            args
+        }
+        Provider::WorkBuddy => {
+            // 仅做问答。禁用内置工具，不加载父项目的 MCP 服务器。
+            let mut args = vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--permission-mode",
+                "plan",
+                "--strict-mcp-config",
+                "--tools",
+                "",
+            ];
+            if !session_id.is_empty() {
+                args.extend(["--resume", session_id]);
+            }
+            args
+        }
+        Provider::Trae => {
+            let mut args = vec![
+                "--sandbox",
+                "read-only",
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+            ];
+            if !session_id.is_empty() {
+                args.extend(["resume", session_id]);
+            }
+            args.push("-");
             args
         }
         Provider::DeepSeek => {
@@ -632,10 +785,10 @@ fn cli_args(provider: Provider, session_id: &str, model: &str) -> Vec<String> {
         if provider == Provider::Antigravity {
             args.extend(["--model".to_string(), model.to_string()]);
         } else {
-            let position = if provider == Provider::Codex && !session_id.is_empty() {
-                2
-            } else {
-                1
+            let position = match provider {
+                Provider::Trae => 0,
+                Provider::Codex if !session_id.is_empty() => 2,
+                _ => 1,
             };
             args.splice(
                 position..position,
@@ -680,13 +833,13 @@ async fn supervise(
 ) -> anyhow::Result<Outcome> {
     let mut process_group = ProcessGroup::new(&child);
     #[cfg(windows)]
-    if provider == Provider::Antigravity {
+    if matches!(provider, Provider::Antigravity | Provider::WorkBuddy | Provider::Trae) {
         match antigravity_windows::OwnedJob::attach(&child) {
             Ok(job) => process_group.antigravity_job = Some(job),
             Err(error) => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
-                return Err(error).context("无法建立 Antigravity 任务专属进程组，未发送提示词");
+                return Err(error).context("无法建立 CLI 任务专属进程组，未发送提示词");
             }
         }
     }
@@ -699,6 +852,7 @@ async fn supervise(
         stdin.shutdown().await
     });
     let mut writer_done = false;
+    let mut writer_failed = false;
     let mut state = ProtocolState::new(provider, task.session_id.clone());
     let mut pending = Vec::new();
     let mut stdout_buf = [0_u8; 8192];
@@ -709,6 +863,7 @@ async fn supervise(
     let mut stdout_closed = false;
     let mut stderr_closed = false;
     let mut exit_status = None;
+    let mut early_exit_deadline: Option<tokio::time::Instant> = None;
     let deadline = tokio::time::Instant::now() + runtime_limit;
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -727,6 +882,23 @@ async fn supervise(
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
                 break Some((timeout_message.as_str(), "interrupted"));
+            }
+            _ = async {
+                if let Some(limit) = early_exit_deadline {
+                    tokio::time::sleep_until(limit).await;
+                }
+            }, if early_exit_deadline.is_some() => {
+                if exit_status.is_none() {
+                    if let Ok(status) = child.try_wait() {
+                        exit_status = status;
+                    }
+                }
+                let reason = if writer_failed && !stdout_closed {
+                    "无法将提示词交给 CLI；请检查原生 CLI 是否能够正常启动"
+                } else {
+                    "CLI 输出提前结束，未收到明确完成结果"
+                };
+                break Some((reason, "failed"));
             }
             _ = tick.tick() => {
                 match store.worker_should_stop(&task.id) {
@@ -760,7 +932,14 @@ async fn supervise(
             result = &mut writer, if !writer_done => {
                 writer_done = true;
                 if !matches!(result, Ok(Ok(()))) {
-                    break Some(("无法将提示词交给 CLI；请检查原生 CLI 是否能够正常启动", "failed"));
+                    // 子进程提前失败退出时写 stdin 常会触发 BrokenPipe：保留宽限时间把 stderr 与真实退出码读完整（#3456）。
+                    writer_failed = true;
+                    if exit_status.is_none() {
+                        if let Ok(status) = child.try_wait() {
+                            exit_status = status;
+                        }
+                    }
+                    early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
                 }
             }
             result = stdout.read(&mut stdout_buf), if !stdout_closed => {
@@ -814,18 +993,25 @@ async fn supervise(
                     if stderr_size > MAX_STDERR_BYTES {
                         break Some(("CLI 诊断输出超过 2 MiB 限制，已停止任务", "failed"));
                     }
-                    stderr_tail.extend(&stderr_buf[..count]);
-                    while stderr_tail.len() > STDERR_TAIL_BYTES {
-                        stderr_tail.pop_front();
+                    if provider.delegated_client().is_none() {
+                        stderr_tail.extend(&stderr_buf[..count]);
+                        while stderr_tail.len() > STDERR_TAIL_BYTES {
+                            stderr_tail.pop_front();
+                        }
                     }
                 }
             }
         }
         if stdout_closed && !state.succeeded && state.failure.is_none() {
-            break Some((
-                "CLI 输出提前结束，未收到明确完成结果；请检查原生登录和模型配置",
-                "failed",
-            ));
+            // stdout 关闭不代表 stderr 已读完或子进程已退出；先回收退出状态并给短暂宽限读完 stderr，避免遮蔽原始诊断（#3456）。
+            if exit_status.is_none() {
+                if let Ok(status) = child.try_wait() {
+                    exit_status = status;
+                }
+            }
+            if !(exit_status.is_some() && stderr_closed) {
+                early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
+            }
         }
         if stdout_closed && state.failure.is_some() && exit_status.is_none() {
             // 已无协议输出却仍等待其他交互时，不让 GUI 中的任务一直挂起。
@@ -839,10 +1025,22 @@ async fn supervise(
     }
     if let Some((reason, status)) = stop_reason {
         terminate(&mut child, &mut process_group).await;
+        let error = state.failure.unwrap_or_else(|| {
+            if status == "failed" {
+                format_cli_failure_error(
+                    exit_status,
+                    stderr_tail.make_contiguous(),
+                    writer_failed,
+                    Some(reason),
+                )
+            } else {
+                reason.to_owned()
+            }
+        });
         return Ok(Outcome {
             status,
             answer: String::new(),
-            error: state.failure.unwrap_or_else(|| reason.to_owned()),
+            error,
             session_id: state.session_id,
         });
     }
@@ -853,6 +1051,8 @@ async fn supervise(
         && state.failure.is_none()
         && !state.answer.trim().is_empty()
         && !state.session_id.is_empty()
+        // 续聊也要核对本次进程实际返回的身份，不能只看请求里带的上次 ID。
+        && (provider.delegated_client().is_none() || state.session_confirmed)
     {
         process_group.disarm();
         if !state.progress.is_empty() {
@@ -866,14 +1066,12 @@ async fn supervise(
         });
     }
     let error = state.failure.unwrap_or_else(|| {
-        let diagnostic = String::from_utf8_lossy(stderr_tail.make_contiguous()).to_lowercase();
-        if diagnostic.contains("auth") || diagnostic.contains("login") || diagnostic.contains("api key") || diagnostic.contains("sign in") {
-            "CLI 未成功完成，请检查原生登录与模型路由。DeepSeek 账户登录可在子 Agent 设置中启用复用 DSH 已保存认证，并指定 deepseek-account 模型路由。".to_owned()
-        } else if !success_exit {
-            format!("CLI 异常退出（{}），请检查原生登录、模型配置和权限；已执行的工作区操作可能仍然保留", exit_status.map(|status| status.to_string()).unwrap_or_else(|| "未知退出状态".to_owned()))
-        } else {
-            "CLI 未返回明确成功事件和最终答案，任务结果不确定".to_owned()
-        }
+        format_cli_failure_error(
+            exit_status,
+            stderr_tail.make_contiguous(),
+            writer_failed,
+            None,
+        )
     });
     Ok(Outcome {
         status: "failed",
@@ -881,6 +1079,79 @@ async fn supervise(
         error,
         session_id: state.session_id,
     })
+}
+
+/// 整理 CLI stderr 尾部诊断为可读单行摘要，供失败回传时透出原始报错（#3456）。
+fn format_stderr_excerpt(raw: &[u8]) -> Option<String> {
+    const MAX_CHARS: usize = 400;
+    let text = String::from_utf8_lossy(raw);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" | ");
+    if joined.chars().count() <= MAX_CHARS {
+        return Some(joined);
+    }
+    let truncated: String = joined.chars().take(MAX_CHARS).collect();
+    Some(format!("{truncated}…"))
+}
+
+/// 生成 CLI 失败提示：始终优先透出真实退出码和原始 stderr，不再被泛化提示遮蔽（#3456）。
+fn format_cli_failure_error(
+    exit_status: Option<std::process::ExitStatus>,
+    stderr_bytes: &[u8],
+    writer_failed: bool,
+    fallback_reason: Option<&str>,
+) -> String {
+    let excerpt = format_stderr_excerpt(stderr_bytes);
+    let diagnostic = excerpt
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let exit_label = exit_status.map(|status| status.to_string());
+    let success_exit = exit_status.is_some_and(|status| status.success());
+
+    if diagnostic.contains("auth")
+        || diagnostic.contains("login")
+        || diagnostic.contains("api key")
+        || diagnostic.contains("sign in")
+    {
+        let status_part = exit_label
+            .as_deref()
+            .map(|label| format!("（{label}）"))
+            .unwrap_or_default();
+        let detail = excerpt.unwrap_or_default();
+        return format!(
+            "CLI 未成功完成{status_part}：{detail}。请检查原生登录与模型路由；DeepSeek 账户登录可在子 Agent 设置中启用复用 DSH 已保存认证并指定 deepseek-account 模型路由。"
+        );
+    }
+    if !success_exit && exit_label.is_some() {
+        let status_part = exit_label.unwrap();
+        return match excerpt {
+            Some(detail) => format!(
+                "CLI 异常退出（{status_part}）：{detail}；已执行的工作区操作可能仍然保留"
+            ),
+            None => format!(
+                "CLI 异常退出（{status_part}），请检查原生登录、模型配置和权限；已执行的工作区操作可能仍然保留"
+            ),
+        };
+    }
+    if let Some(detail) = excerpt {
+        let prefix = fallback_reason.unwrap_or("CLI 未返回明确成功事件和最终答案");
+        return format!("{prefix}：{detail}");
+    }
+    if let Some(reason) = fallback_reason {
+        return reason.to_owned();
+    }
+    if writer_failed {
+        return "无法将提示词交给 CLI；请检查原生 CLI 是否能够正常启动".to_owned();
+    }
+    "CLI 未返回明确成功事件和最终答案，任务结果不确定".to_owned()
 }
 
 /// 只管理以 process_group(0) 创建的本次任务组，不向用户现有 CLI/桌面进程发信号。
@@ -962,6 +1233,7 @@ struct ProtocolState {
     succeeded: bool,
     failure: Option<String>,
     antigravity_initialized: bool,
+    session_confirmed: bool,
 }
 
 impl ProtocolState {
@@ -974,6 +1246,7 @@ impl ProtocolState {
             succeeded: false,
             failure: None,
             antigravity_initialized: false,
+            session_confirmed: false,
         }
     }
 
@@ -984,6 +1257,7 @@ impl ProtocolState {
                 bail!("CLI 返回了其他会话身份，停止本次续聊");
             }
             self.session_id = value.to_owned();
+            self.session_confirmed = true;
         }
         Ok(())
     }
@@ -1022,34 +1296,38 @@ impl ProtocolState {
                 .context("CLI 事件缺少 type")?
         };
         match self.provider {
-            Provider::Codex => self.codex_event(kind, &event),
-            Provider::Claude => self.claude_event(kind, &event),
+            Provider::Codex | Provider::Trae => self.codex_event(kind, &event),
+            Provider::Claude | Provider::WorkBuddy => self.claude_event(kind, &event),
             Provider::DeepSeek => self.deepseek_event(kind, &event),
             Provider::Antigravity => self.antigravity_event(kind, &event),
         }
     }
 
     fn codex_event(&mut self, kind: &str, event: &Value) -> anyhow::Result<()> {
+        let name = self.provider.delegated_client().unwrap_or("Codex");
         match kind {
             "thread.started" => self.set_session(event.get("thread_id").and_then(Value::as_str))?,
             "item.completed" => {
                 if event["item"]["type"] == "agent_message" {
                     let answer = event["item"]["text"]
                         .as_str()
-                        .context("Codex 答案缺少 text")?;
+                        .context("CLI 答案缺少 text")?;
                     self.set_answer(answer)?;
                 }
             }
-            "item.started" => self.progress = "Codex 正在处理工具或文件操作…".to_owned(),
+            "item.started" => self.progress = format!("{name} 正在处理工具或文件操作…"),
             "turn.completed" => self.succeeded = true,
-            "turn.failed" => self.failure = Some(error_text(&event["error"], "Codex 任务失败")),
-            "error" => self.failure = Some(error_text(event, "Codex 执行失败")),
+            "turn.failed" => {
+                self.failure = Some(self.provider.failure_text(&event["error"], &format!("{name} 任务失败")));
+            }
+            "error" => self.failure = Some(self.provider.failure_text(event, &format!("{name} 执行失败"))),
             _ => {}
         }
         Ok(())
     }
 
     fn claude_event(&mut self, kind: &str, event: &Value) -> anyhow::Result<()> {
+        let name = self.provider.delegated_client().unwrap_or("Claude Code");
         // 子 Agent 的流式消息不能替代根会话的身份和答案。
         if event
             .get("parent_tool_use_id")
@@ -1066,12 +1344,12 @@ impl ProtocolState {
                         if block["type"] == "text" {
                             if let Some(value) = block["text"].as_str() {
                                 if text.len().saturating_add(value.len()) > MAX_ANSWER_BYTES {
-                                    bail!("Claude 消息过长");
+                                    bail!("{name} 消息过长");
                                 }
                                 text.push_str(value);
                             }
                         } else if block["type"] == "tool_use" {
-                            self.progress = "Claude Code 正在调用工具…".to_owned();
+                            self.progress = format!("{name} 正在调用工具…");
                         }
                     }
                     if !text.is_empty() {
@@ -1084,17 +1362,17 @@ impl ProtocolState {
                     self.set_answer(
                         event["result"]
                             .as_str()
-                            .context("Claude 完成事件缺少 result")?,
+                            .context("CLI 完成事件缺少 result")?,
                     )?;
                     self.succeeded = true;
                 } else {
-                    self.failure = Some(error_text(
+                    self.failure = Some(self.provider.failure_text(
                         event,
-                        "Claude Code 任务失败；请检查原生登录、权限和模型配置",
+                        &format!("{name} 任务失败；请检查原生登录、权限和模型配置"),
                     ));
                 }
             }
-            "error" => self.failure = Some(error_text(event, "Claude Code 执行失败")),
+            "error" => self.failure = Some(self.provider.failure_text(event, &format!("{name} 执行失败"))),
             _ => {}
         }
         Ok(())
@@ -1473,7 +1751,7 @@ mod tests {
         );
     }
 
-    fn antigravity_fixture(mode: &str) -> (tempfile::TempDir, Store, TaskRecord, Command) {
+    fn fixture_task(id: &str) -> (tempfile::TempDir, Store, TaskRecord) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().join("fixture.sqlite3"));
         let mut config = super::super::CollaborationConfig::default();
@@ -1481,7 +1759,7 @@ mod tests {
         let agent = config
             .agents
             .iter_mut()
-            .find(|agent| agent.id == "antigravity")
+            .find(|agent| agent.id == id)
             .unwrap();
         agent.enabled = true;
         agent.executable = std::env::current_exe()
@@ -1491,13 +1769,128 @@ mod tests {
         store.save_config(config).unwrap();
         let task = store
             .submit(super::super::TaskRequest {
-                agent_id: "antigravity".to_owned(),
+                agent_id: id.to_owned(),
                 prompt: "literal $(do-not-run) `no-command` \" '\n中文任务".to_owned(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         assert!(store.claim(&task.id).unwrap());
+        (directory, store, task)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_question_executes_the_recorded_model_outside_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        for id in ["workbuddy", "trae"] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(directory.path().join("questions.sqlite3"));
+            let script = directory.path().join("test-cli.cjs");
+            let setup = format!(
+                "#!/usr/bin/env node\nprocess.env.FIXTURE_MODE='question';\n\
+                 process.env.FIXTURE_PROVIDER='{id}';\nprocess.env.FIXTURE_PROMPT='test question';\n"
+            );
+            let fixture = include_str!("../../tests/fixtures/collaboration-client.cjs");
+            std::fs::write(&script, setup + fixture).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut config = super::super::CollaborationConfig::default();
+            config.enabled = true;
+            let agent = config.agents.iter_mut().find(|a| a.id == id).unwrap();
+            agent.enabled = true;
+            agent.executable = script.to_string_lossy().into_owned();
+            agent.model = "configured-default".to_owned();
+            store.save_config(config).unwrap();
+            let task = store.submit_model_question(
+                id.to_owned(), "my model".to_owned(), "test question".to_owned(),
+            ).unwrap();
+            store.approve_model(&task.id, id, "my model").unwrap();
+            assert!(store.claim(&task.id).unwrap());
+            let outcome = run_task(&store, &task.id).await.unwrap();
+            assert_eq!(outcome.status, "completed", "{id}: {}", outcome.error);
+            assert_eq!(outcome.answer, "根会话答案");
+            let done = store.finish(
+                &task.id, outcome.status, &outcome.answer, &outcome.error, &outcome.session_id,
+            ).unwrap();
+            assert!(done.session_id.is_empty());
+            assert!(done.cwd.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn client_clis_use_stdin_and_require_the_root_session_answer_and_terminal_event() {
+        for id in ["workbuddy", "trae"] {
+            let provider = Provider::from_id(id).unwrap();
+            for mode in ["start", "resume", "question", "truncated", "mismatch", "missing-id", "denied", "nonzero"] {
+                let (directory, store, mut task) = fixture_task(id);
+                if matches!(mode, "resume" | "mismatch" | "missing-id") {
+                    task.session_id = "fixture-root".to_owned();
+                }
+                let script = directory.path().join("client.cjs");
+                std::fs::write(&script, include_str!("../../tests/fixtures/collaboration-client.cjs"))
+                    .unwrap();
+                let mut command = Command::new("node");
+                command
+                    .arg(&script)
+                    .env("OPENAI_API_KEY", "parent-only")
+                    .env("ANTHROPIC_AUTH_TOKEN", "parent-only")
+                    .env("FIXTURE_PROMPT", &task.prompt)
+                    .env("FIXTURE_PROVIDER", id)
+                    .env("FIXTURE_MODE", mode);
+                let model = if mode == "start" { "" } else { "my model" };
+                let question_dir = (mode == "question").then(|| QuestionDir::new().unwrap());
+                let cwd = if let Some(folder) = &question_dir {
+                    task.cli_model = Some(model.to_string());
+                    command
+                        .env("CODEBUDDY_API_KEY", "parent-only")
+                        .env("CODEBUDDY_AUTH_TOKEN", "parent-only")
+                        .env("TRAE_BASE_URL", "parent-only");
+                    configure_question(&mut command, provider, model);
+                    folder.0.as_path()
+                } else {
+                    configure_cli(&mut command, provider, &task.session_id, model, None);
+                    directory.path()
+                };
+                command
+                    .current_dir(cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(windows)]
+                command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+                #[cfg(unix)]
+                command.process_group(0);
+                let result = supervise(
+                    &store,
+                    &task,
+                    provider,
+                    command.spawn().unwrap(),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+                let success = matches!(mode, "start" | "resume" | "question");
+                assert_eq!(
+                    result.status,
+                    if success { "completed" } else { "failed" },
+                    "{id} {mode}: {}",
+                    result.error,
+                );
+                assert_eq!(result.answer, if success { "根会话答案" } else { "" });
+                assert!(!result.error.contains("private-diagnostic"));
+                if success {
+                    assert_eq!(result.session_id, "fixture-root");
+                }
+            }
+        }
+    }
+
+    fn antigravity_fixture(mode: &str) -> (tempfile::TempDir, Store, TaskRecord, Command) {
+        let (directory, store, task) = fixture_task("antigravity");
         let script = directory.path().join("fake-cli.cjs");
         std::fs::write(
             &script,
@@ -1641,6 +2034,9 @@ mod tests {
             ),
             cwd: directory.path().to_string_lossy().into_owned(),
             continue_task_id: None,
+            role: None,
+            model_group: None,
+            requires_approval: false,
         };
         let task = store.submit(request).unwrap();
         assert!(store.claim(&task.id).unwrap());
@@ -1661,6 +2057,9 @@ mod tests {
             prompt: "Recall the exact marker from the previous turn. Reply with only that marker. Do not use tools or access files.".to_owned(),
             cwd: directory.path().to_string_lossy().into_owned(),
             continue_task_id: Some(task.id),
+            role: None,
+            model_group: None,
+            requires_approval: false,
         }).unwrap();
         assert!(store.claim(&follow_up.id).unwrap());
         let resumed = run_task(&store, &follow_up.id).await.unwrap();
@@ -1862,6 +2261,9 @@ mod tests {
                 prompt: "literal $(do-not-run) `no-command` \" ' $HOME\n第二行".to_owned(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         assert!(store.claim(&task.id).unwrap());
@@ -2018,6 +2420,9 @@ mod tests {
                 prompt: "排在后面".to_owned(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         let waiter_store = store.clone();
@@ -2050,6 +2455,9 @@ mod tests {
                 prompt: prompt.to_owned(),
                 cwd: directory.to_string_lossy().into_owned(),
                 continue_task_id: None,
+            role: None,
+            model_group: None,
+            requires_approval: false,
             })
             .unwrap()
     }
@@ -2284,5 +2692,71 @@ mod tests {
         );
         assert_eq!(none.path, None);
         assert!(none.configured_missing);
+    }
+
+    #[test]
+    fn codex_cli_args_include_skip_git_repo_check() {
+        // #3456：非 Git 目录下运行 Codex 子 Agent 必须带 --skip-git-repo-check。
+        let fresh = cli_args(Provider::Codex, "", "deepseek-flash");
+        assert_eq!(fresh[0], "exec");
+        assert_eq!(&fresh[1..3], ["--model", "deepseek-flash"]);
+        assert!(fresh.iter().any(|arg| arg == "--skip-git-repo-check"), "{fresh:?}");
+
+        let resumed = cli_args(Provider::Codex, "sess-123", "deepseek-flash");
+        assert_eq!(&resumed[0..2], ["exec", "resume"]);
+        assert_eq!(&resumed[2..4], ["--model", "deepseek-flash"]);
+        assert!(resumed.iter().any(|arg| arg == "--skip-git-repo-check"), "{resumed:?}");
+        assert!(resumed.iter().any(|arg| arg == "sess-123"), "{resumed:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervise_preserves_exit_code_and_stderr_when_stdout_closes_early() {
+        // #3456：stdout 为空且子进程非零退出时，真实退出码与原始 stderr 不能被通用提示遮蔽。
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("collab.sqlite3"));
+        let mut config = store.config().unwrap();
+        config.enabled = true;
+        if let Some(codex) = config.agents.iter_mut().find(|agent| agent.id == "codex") {
+            codex.enabled = true;
+            codex.executable = "/bin/sh".to_owned();
+        }
+        store.save_config(config).unwrap();
+        let task = store
+            .submit(super::super::TaskRequest {
+                agent_id: "codex".to_owned(),
+                prompt: "Reply only OK.".to_owned(),
+                cwd: temp.path().to_string_lossy().to_string(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
+            })
+            .unwrap();
+
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "echo 'Not inside a trusted directory and --skip-git-repo-check was not specified.' >&2; exit 1",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let outcome = supervise(&store, &task, Provider::Codex, child, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert!(
+            outcome.error.contains("Not inside a trusted directory"),
+            "原始 stderr 被遮蔽：{}",
+            outcome.error
+        );
+        assert!(
+            outcome.error.contains("1"),
+            "未包含真实退出码：{}",
+            outcome.error
+        );
     }
 }

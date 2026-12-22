@@ -141,6 +141,8 @@ async fn mock_upstream(responder: Responder) -> (String, Arc<Mutex<Vec<String>>>
 
 fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
     GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
         enabled: true,
         source: String::new(),
         price: None,
@@ -156,6 +158,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
         newapi_access: None,
             subscription_policy: None,
         upstream_meta: Default::default(),
+        upstream_reasoning: None,
         auto_compact: Default::default(),
         relay: RelayProfile {
             id: id.to_string(),
@@ -177,6 +180,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
             ..RelayProfile::default()
         },
         extra: Default::default(),
+        credentials: Default::default(),
     }
 }
 
@@ -216,7 +220,6 @@ async fn send(settings: &BackendSettings, plan: &RoutePlan) -> GatewayOutcome {
         settings,
         plan,
         GatewayRequest {
-            allow_header_backup: false,
             responses_body: json!({
                 "model": "rl-model",
                 "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
@@ -392,6 +395,53 @@ async fn rate_limit_on_one_model_does_not_block_other_models_on_the_same_key() {
     assert!(plan(&gateway).candidates.is_empty());
     key_pool::reset("rl-per-model");
     assert_eq!(plan(&gateway).candidates.len(), 1, "重置后恢复");
+}
+
+#[tokio::test]
+async fn quota_exhaustion_isolates_the_model_and_rewritten_auto_review_in_both_directions() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit == 1 || hit == 4 {
+            Reply {
+                status: 429,
+                headers: vec![],
+                body: json!({"error":{
+                    "type":"usage_limit_reached",
+                    "resets_in_seconds": if hit == 1 { 4694 } else { 611 }
+                }}).to_string(),
+            }
+        } else {
+            ok()
+        }
+    })).await;
+    let (other, other_seen) = mock_upstream(Arc::new(|_, _| ok())).await;
+    let mut shared = provider("rl-purpose", &base, &["a"]);
+    shared.relay.model_list = "rl-model\nother-model\ncodex-auto-review".into();
+    let mut independent = provider("rl-independent", &other, &["b"]);
+    independent.relay.model_list = "deepseek-v4-flash".into();
+    let mut gateway = gateway(vec![shared, independent]);
+    gateway.bindings.insert("codex".into(), gateway.bindings["claude"].clone());
+    let resolve = |g: &GatewaySettings, model| {
+        route::resolve_plan(g, &ToolId::Codex, model, Some("same-thread")).unwrap()
+    };
+    let settings = retrying_settings();
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "rl-model")).await), Some(429));
+    assert!(resolve(&gateway, "rl-model").cooling.is_some());
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "deepseek-v4-flash")).await), Some(200));
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "other-model")).await), Some(200));
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "codex-auto-review")).await), Some(200));
+    gateway.bindings.get_mut("codex").unwrap().auto_review_model = "rl-purpose/rl-model".into();
+    let review = resolve(&gateway, "codex-auto-review");
+    assert_eq!(review.candidates[0].upstream_model, "rl-model");
+    assert_eq!(status(&send(&settings, &review).await), Some(429));
+    let normal_wait = resolve(&gateway, "rl-model").cooling.expect("普通会话仍在冷却");
+    let review_wait = resolve(&gateway, "codex-auto-review").cooling.expect("审批有独立的冷却时间");
+    assert!(normal_wait > Duration::from_secs(4000));
+    assert!(review_wait <= Duration::from_secs(611));
+    assert_eq!(route::resolve_plan(&gateway, &ToolId::Codex, "deepseek-v4-flash", None)
+        .unwrap().candidates.len(), 1, "新建会话也能使用独立供应商");
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(other_seen.lock().unwrap().len(), 1);
+    key_pool::reset("rl-purpose");
 }
 
 /// 只有一家供应商时熔断不拦请求：连续 5xx 后下一次照样发给它（半开），成功即恢复。
@@ -582,4 +632,110 @@ async fn replaced_auto_retry_returns_the_upstream_error_without_retrying() {
     let outcome = with_replaced_segments(&["builtin:auto-retry"], send(&retrying_settings(), &plan(&gateway))).await;
     assert_eq!(status(&outcome), Some(500));
     assert_eq!(seen.lock().unwrap().len(), 1, "关掉后不重发");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 「请求避震」（#3336）与单模型冷却（#3229）配合：默认关闭；开着时只对这一个候选（这个 Key、
+// 这个模型）退避，这个模型 / Key 进了冷却或上游明说额度耗尽就不再重试，还有别的候选时交回网关换。
+// ---------------------------------------------------------------------------------------------
+
+/// 默认关闭：状态码列表里有 500 也不重试，交回网关（单 Key 时原样回给客户端）。
+#[tokio::test]
+async fn auto_retry_is_off_by_default_in_gateway() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| if hit == 1 { server_error() } else { ok() })).await;
+    let gateway = gateway(vec![provider("rl-auto-retry-default", &base, &["a"])]);
+    let mut settings = BackendSettings::default();
+    settings.protocol_proxy_auto_retry_status_codes = vec![500];
+    let outcome = send(&settings, &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(500));
+    assert_eq!(seen.lock().unwrap().len(), 1, "默认关闭不重发");
+    key_pool::reset("rl-auto-retry-default");
+}
+
+/// 开着：5xx 退避后对同一个 Key、同一个模型重发，请求日志记下重试次数。
+#[tokio::test]
+async fn auto_retry_backs_off_on_the_same_key_and_counts_retries() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| if hit <= 2 { server_error() } else { ok() })).await;
+    let gateway = gateway(vec![provider("rl-auto-retry-same", &base, &["a"])]);
+    let outcome = send(&retrying_settings(), &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["sk-rl-auto-retry-same-a".to_string(); 3],
+        "三次都打同一个 Key"
+    );
+    assert_eq!(outcome.trace.auto_retries, 2);
+    assert_eq!(
+        outcome.trace.retry_reasons,
+        vec!["upstream_http_status:500".to_string(); 2]
+    );
+    key_pool::reset("rl-auto-retry-same");
+}
+
+/// 还有别的 Key 可换：5xx 不在本地等，交回网关立即换下一个。
+#[tokio::test]
+async fn auto_retry_hands_5xx_back_to_gateway_when_another_key_is_left() {
+    let (base, seen) = mock_upstream(Arc::new(|key, _| if key.ends_with("-a") { server_error() } else { ok() })).await;
+    let gateway = gateway(vec![provider("rl-auto-retry-more", &base, &["a", "b"])]);
+    let outcome = send(&retrying_settings(), &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(200));
+    // a 只打一次：没有在本地对 a 退避重发，直接换到 b。
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["sk-rl-auto-retry-more-a".to_string(), "sk-rl-auto-retry-more-b".to_string()]
+    );
+    assert_eq!(outcome.trace.auto_retries, 0);
+    key_pool::reset("rl-auto-retry-more");
+}
+
+/// 退避期间这个模型被（别的并发请求）打进冷却：等完不再重发，把手上的错误交回。
+#[tokio::test]
+async fn auto_retry_stops_when_the_model_starts_cooling_during_backoff() {
+    let cell: Arc<Mutex<Option<(key_pool::KeyRef, String)>>> = Arc::new(Mutex::new(None));
+    let target = cell.clone();
+    let (base, seen) = mock_upstream(Arc::new(move |_, _| {
+        // 模拟另一个请求在这次退避的 250ms 里拿到 429，把同一个模型打进冷却。
+        let target = target.lock().unwrap().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some((key, model)) = target {
+                key_pool::record_failure(
+                    &key,
+                    &model,
+                    &key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(60)) },
+                    Instant::now(),
+                );
+            }
+        });
+        server_error()
+    }))
+    .await;
+    let gateway = gateway(vec![provider("rl-auto-retry-cooling", &base, &["a"])]);
+    let plan = plan(&gateway);
+    let candidate = &plan.candidates[0];
+    *cell.lock().unwrap() = Some((candidate.key.clone(), candidate.upstream_model.clone()));
+    let outcome = send(&retrying_settings(), &plan).await;
+    assert_eq!(status(&outcome), Some(500), "错误原样交回");
+    assert_eq!(seen.lock().unwrap().len(), 1, "模型已冷却，不再重发");
+    assert_eq!(outcome.trace.auto_retries, 0, "没发出去的重试不计数");
+    key_pool::reset("rl-auto-retry-cooling");
+}
+
+/// 上游明说额度耗尽（403 + insufficient_quota）：勾了 403 也不重试，交给网关冷却整个 Key。
+#[tokio::test]
+async fn auto_retry_never_retries_quota_exhaustion_in_gateway() {
+    let (base, seen) = mock_upstream(Arc::new(|_, _| Reply {
+        status: 403,
+        headers: Vec::new(),
+        body: json!({ "error": { "code": "insufficient_quota", "message": "You exceeded your current quota" } }).to_string(),
+    }))
+    .await;
+    let gateway = gateway(vec![provider("rl-auto-retry-quota", &base, &["a"])]);
+    let mut settings = retrying_settings();
+    settings.protocol_proxy_auto_retry_status_codes = vec![403, 500];
+    let outcome = send(&settings, &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(403));
+    assert_eq!(seen.lock().unwrap().len(), 1, "额度耗尽不重发");
+    assert!(cooling_ms("rl-auto-retry-quota").is_some(), "交给网关冷却整个 Key");
+    key_pool::reset("rl-auto-retry-quota");
 }

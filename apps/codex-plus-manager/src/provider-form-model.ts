@@ -1,5 +1,30 @@
 /** 「添加 / 编辑供应商」弹窗的草稿操作：模型列表与默认模型、多个 Key、自动价格。 */
-import { collapseAgyModels, splitModels, type ProviderDraft, type ProviderPrice } from "./gateway-model.ts";
+import { splitModels, type ProviderDraft, type ProviderPrice } from "./gateway-model.ts";
+
+/** 这些名称只用于解释客户端的计费边界，不是网关的订阅类型。 */
+export function modelClientSearch(query: string) {
+  const name = query.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (/^(?:workbuddy(?:ai|code)?|codebuddy)$/.test(name)) return "WorkBuddy";
+  if (/^trae(?:cn|ide|cli|solo)?$/.test(name)) return "TRAE";
+  return null;
+}
+
+/** 用户自己配置的完整 API 地址可转为基础地址。只识别公开协议的路径，不解析配置文件或凭据。 */
+export function externalApiEndpoint(address: string): Pick<ProviderDraft, "baseUrl" | "protocol"> | null {
+  const raw = address.trim();
+  if (!/^https:\/\/[^\s?#\\@]+$/i.test(raw)) return null;
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.username || url.password || /^(?:127\.|\[|0\.|localhost\.?$)/i.test(url.hostname)) return null;
+  const suffixes = [
+    ["/chat/completions", "chatCompletions"], ["/responses", "responses"], ["/messages", "anthropicMessages"],
+  ] as const;
+  const path = url.pathname.replace(/\/+$/, "");
+  for (const [suffix, protocol] of suffixes) {
+    if (path.endsWith(suffix)) return { baseUrl: url.origin + path.slice(0, -suffix.length), protocol };
+  }
+  return null;
+}
 
 /** 公开价格表的一次匹配（每百万 token，美元），与后端 PriceMatch 对应。 */
 export type PriceMatch = {
@@ -26,8 +51,7 @@ export function defaultModel(draft: ProviderDraft): string {
 
 /** 换一份模型列表；原来的默认模型还在就保留，不在就清空（等于用第一个）。 */
 export function withModels(draft: ProviderDraft, models: string[]): ProviderDraft {
-  const trimmed = models.map((model) => model.trim()).filter(Boolean);
-  const unique = draft.agyEfforts && draft.protocol === "geminiNative" ? collapseAgyModels(trimmed) : [...new Set(trimmed)];
+  const unique = [...new Set(models.map((model) => model.trim()).filter(Boolean))];
   const keep = unique.includes(draft.model.trim()) ? draft.model.trim() : "";
   return { ...draft, modelList: unique.join("\n"), model: keep };
 }
@@ -69,13 +93,18 @@ export function hasPrice(draft: ProviderDraft): boolean {
   return [draft.priceInput, draft.priceCached, draft.priceOutput].some((value) => Number(value) > 0);
 }
 
-/** 价格表里一行的输入框文字（每百万 token）。 */
-export type PriceRow = { input: string; cached: string; output: string };
+/** 价格表里一行的输入框文字（每百万 token）；fast 为可选 Fast 档位倍率（如 2）。 */
+export type PriceRow = { input: string; cached: string; output: string; fast?: string };
 
 export const EMPTY_PRICE_ROW: PriceRow = { input: "", cached: "", output: "" };
 
 export function priceRowFrom(price: ProviderPrice | null | undefined): PriceRow {
-  return price ? { input: String(price.input), cached: String(price.cachedInput), output: String(price.output) } : EMPTY_PRICE_ROW;
+  if (!price) return EMPTY_PRICE_ROW;
+  const row: PriceRow = { input: String(price.input), cached: String(price.cachedInput), output: String(price.output) };
+  if (price.fastMultiplier != null && Number.isFinite(price.fastMultiplier) && price.fastMultiplier > 0) {
+    row.fast = String(price.fastMultiplier);
+  }
+  return row;
 }
 
 export function priceRowFromMatch(match: PriceMatch): PriceRow {
@@ -89,7 +118,14 @@ function priceValue(text: string): number {
 
 /** 一行都没填（或都是 0）时返回 null，表示这个模型不单独计价。 */
 export function priceFromRow(row: PriceRow, currency: string): ProviderPrice | null {
-  const price = { currency: currency || "USD", input: priceValue(row.input), cachedInput: priceValue(row.cached), output: priceValue(row.output) };
+  const fastMultiplier = row.fast ? priceValue(row.fast) : 0;
+  const price: ProviderPrice = {
+    currency: currency || "USD",
+    input: priceValue(row.input),
+    cachedInput: priceValue(row.cached),
+    output: priceValue(row.output),
+    ...(fastMultiplier > 0 ? { fastMultiplier } : {}),
+  };
   return price.input || price.cachedInput || price.output ? price : null;
 }
 
@@ -105,4 +141,23 @@ export function modelPricesFromRows(rows: Record<string, PriceRow>, currency: st
     if (price) prices[model] = price;
   }
   return prices;
+}
+
+/** 新建供应商填完 Key 后自动拉取上游模型的去重签名：
+ * 要求地址是合法 http(s) URL、首个 Key 至少 8 个字符且不是弹窗初始自带的占位 Key（如 ollama）。 */
+export function autoFetchModelsKey(options: {
+  editing: boolean;
+  subscriptionEditing: boolean;
+  baseUrl: string;
+  protocol: string;
+  firstKey: string;
+  initialFirstKey: string;
+  manualOnly?: boolean;
+}): string | null {
+  if (options.manualOnly || options.editing || options.subscriptionEditing) return null;
+  const baseUrl = options.baseUrl.trim();
+  const key = options.firstKey.trim();
+  if (!/^https?:\/\/[^/\s]+/i.test(baseUrl)) return null;
+  if (key.length < 8 || key === options.initialFirstKey.trim()) return null;
+  return `${options.protocol}\0${baseUrl}\0${key}`;
 }

@@ -1,31 +1,16 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { modelSlug, pendingPickerModels, pickerOutcome, pickerRows, syncOutcome, type ModelSyncPreview } from "./provider-sync-model.ts";
+import { defaultSyncRemovals, modelSlug, pendingPickerModels, pickerOutcome, pickerRows, upstreamDiff } from "./provider-sync-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
-const preview: ModelSyncPreview = {
-  upstream: ["a", "b", "new-1", "new-2"],
-  current: ["b", "a", "old", "older"],
-  defaultModel: "b",
-  added: ["new-1", "new-2"],
-  removed: ["old", "older"],
-};
-
-test("同步预览按勾选算结果：只删勾选移除的、只加勾选新增的，比对忽略大小写和 [1M] 后缀（#2785）", () => {
+test("从上游同步的差异按弹窗里当前的列表算，比对忽略大小写和 [1M] 后缀，上游重名只算一次（#2785）", () => {
   assert.equal(modelSlug(" Claude-Opus-4-6[1M] "), "claude-opus-4-6");
-  // 默认：下架的全部勾选移除，新增的一个不勾。
-  const initial = syncOutcome(preview, new Set(preview.removed), new Set());
-  assert.deepEqual(initial.models, ["b", "a"]);
-  assert.equal(initial.defaultModel, "b");
-  assert.equal(initial.defaultReplaced, false);
-  // 取消勾选 older 保留它，只勾 new-2。
-  const picked = syncOutcome(preview, new Set(["old"]), new Set(["new-2"]));
-  assert.deepEqual(picked.models, ["b", "a", "older", "new-2"]);
-  // 默认模型在移除之列：换成列表第一个，并提示。
-  const gone = syncOutcome({ ...preview, current: ["old", "a"], defaultModel: "old", removed: ["old"] }, new Set(["old"]), new Set());
-  assert.deepEqual(gone, { models: ["a"], defaultModel: "a", defaultReplaced: true });
+  assert.deepEqual(upstreamDiff(["b", "A", "big[1M]", "old"], ["a", "B", "BIG", "new-1", "new-1", "NEW-2"]), {
+    added: ["new-1", "NEW-2"],
+    removed: ["old"],
+  });
 });
 
 test("编辑弹窗「从上游获取」的勾选列表：已有的默认勾上、取消即移除，新增的默认不勾（#2785）", () => {
@@ -41,6 +26,11 @@ test("编辑弹窗「从上游获取」的勾选列表：已有的默认勾上�
   assert.deepEqual(pickerOutcome(rows, new Set(["a", "custom", "big[1M]"])), { models: ["a", "custom", "big[1M]"], added: 0, removed: 0 });
   // 取消 custom、勾上 new-2。
   assert.deepEqual(pickerOutcome(rows, new Set(["a", "big[1M]", "new-2"])), { models: ["a", "big[1M]", "new-2"], added: 1, removed: 1 });
+  // 未改动勾选时不触发待合并列表；勾了新增或取消已有后直接点保存也能自动带上（#3524）。
+  assert.equal(pendingPickerModels(null), null);
+  assert.equal(pendingPickerModels({ rows, selected: new Set(["a", "custom", "big[1M]"]) }), null);
+  assert.deepEqual(pendingPickerModels({ rows, selected: new Set(["a", "custom", "big[1M]", "new-1"]) }), ["a", "custom", "big[1M]", "new-1"]);
+  assert.equal(pendingPickerModels({ rows, selected: new Set() }), null);
 });
 
 test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全部加入", () => {
@@ -54,26 +44,17 @@ test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全�
   assert.match(picker, /t\("全不选新增"\)/);
 });
 
-test("直接保存供应商时合并还未确认的模型勾选（#3524）", () => {
-  const rows = pickerRows(["old", "kept"], ["new"]);
-  assert.deepEqual(pendingPickerModels({ rows, selected: new Set(["kept", "new"]) }), ["kept", "new"]);
-  assert.equal(pendingPickerModels({ rows, selected: new Set(["old", "kept"]) }), null);
-  assert.equal(pendingPickerModels({ rows, selected: new Set() }), null);
-  const form = read("ProviderFormDialog.tsx");
-  assert.match(form, /onSubmit\(\{ \.\.\.submitDraft, model: defaultModel\(submitDraft\) \}\)/);
-});
-
-test("同步预览弹窗：AGY 订阅保留缺项，其他供应商默认勾选移除，新增的默认不勾", () => {
-  const dialog = read("ProviderSyncDialog.tsx");
-  assert.match(dialog, /invoke<PreviewResult>\("preview_gateway_provider_models_sync", \{ id: entry\.id \}\)/);
-  assert.match(dialog, /const agySubscription = entry\.account === "sub:antigravity";/);
-  assert.match(dialog, /setRemove\(new Set\(agySubscription \? \[\] : preview\.removed\)\);\r?\n\s*setAdd\(new Set\(\)\);/);
+test("模型弹窗里的「从上游同步」：先拉预览、不写入；下架的默认勾选移除，新增的默认不勾、可搜索、全选 / 全不选", () => {
+  const dialog = read("ProviderModelsDialog.tsx");
+  assert.match(dialog, /invoke<PreviewResult>\("preview_gateway_provider_models_sync", \{ id: entry\.id, keyId: keyId \|\| null \}\)/);
+  assert.match(dialog, /setRemove\(defaultSyncRemovals\(diff\.removed, keys\.length\)\);\r?\n\s*setAdd\(new Set\(\)\);/);
   assert.match(dialog, /t\("全选"\)/);
   assert.match(dialog, /t\("全不选"\)/);
   assert.match(dialog, /tf\("默认模型 \{0\} 将被移除，改用 \{1\}。"/);
   assert.match(dialog, /if \(event\.key === "Enter"\) event\.preventDefault\(\);/, "搜索框回车不提交");
-  assert.match(dialog, /useEscapeLayer\(true, onCancel\)/);
-  assert.match(dialog, /className="gw-modal-backdrop gw-portal"/);
+  assert.match(dialog, /tf\("只显示前 \{0\} 个，共 \{1\} 个；用搜索缩小范围。"/, "超过 500 个时写明只显示了前 500 个");
+  assert.match(dialog, /className="gw-modal-backdrop gw-portal" \{\.\.\.backdropProps\}/);
+  assert.doesNotMatch(dialog, /check_gateway_provider_models/, "三个拉上游模型的入口只剩表单的 fetch_provider_models 和这里的预览");
 });
 
 test("编辑弹窗里可以打开上下文窗口弹窗（复用详情的弹窗），新添加时不显示", () => {
@@ -95,4 +76,14 @@ test("新加的弹窗样式挂在 .gw-portal 下（弹窗是 portal，正式版�
     assert.ok(rules.length, selector);
     for (const rule of rules) assert.match(rule, /^\.gw-portal /, rule);
   }
+});
+
+test("多 Key 同步仅查询选中凭据，不将其余 Key 的模型默认勾选移除", () => {
+  assert.deepEqual([...defaultSyncRemovals(["old"], 0)], ["old"]);
+  assert.deepEqual([...defaultSyncRemovals(["old"], 1)], ["old"]);
+  assert.deepEqual([...defaultSyncRemovals(["old"], 2)], []);
+  const form = read("ProviderFormDialog.tsx");
+  assert.match(form, /keyId: savedKeys.length \? pickedKey \|\| null : null/);
+  assert.match(form, /label: item\.masked/);
+  assert.match(form, /latestSignature !== startedSignature \|\|/);
 });

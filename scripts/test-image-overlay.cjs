@@ -373,18 +373,13 @@ check("current app covers the reported native materials through CSS alone", asyn
     assert.notEqual(fill, "rgb(48, 48, 48)", `${selector} receives the wallpaper material`);
     assert.equal(picture, "none", `${selector} does not paint its own copy of the wallpaper`);
   }
-  // #3365：底部渐变与实色条改用壁纸底色按浮层不透明度重新上色，遮住滚到输入框下方的消息。
-  const [fade, solid] = await page.$eval("#current-footer", node => [
+  assert.deepEqual(await page.$eval("#current-footer", node => [
     getComputedStyle(node, "::before").backgroundImage, getComputedStyle(node, "::after").backgroundColor,
-  ]);
-  assert.match(fade, /^linear-gradient\(rgba\(0, 0, 0, 0\), .*\/ 0\.65\)/, "footer fade is re-tinted, not cleared");
-  assert.match(solid, /\/ 0\.65\)$/, "footer backing is translucent wallpaper base, not transparent");
-  const [threadFill, threadBlur] = await css(page, "#thread-composer", ["backgroundColor", "backdropFilter"]);
-  assert.match(threadFill, /\/ 0\.65\)$/, "thread composer matches floating surface opacity");
-  assert.equal(threadBlur, "blur(12px)", "thread composer keeps native backdrop blur");
+  ]), ["none", "rgba(0, 0, 0, 0)"], "the footer does not darken the wallpaper outside the composer");
   const [homeFill, homeBlur] = await css(page, "#home-composer", ["backgroundColor", "backdropFilter"]);
   assert.match(homeFill, /\/ 0\.104\)$/, "other composers keep their existing tint");
   assert.equal(homeBlur, "none");
+  assert.deepEqual(await css(page, "#thread-composer", ["backgroundColor", "backdropFilter"]), [homeFill, homeBlur]);
   assert.deepEqual(await css(page, "#extension", ["backgroundColor"]), ["rgb(48, 48, 48)"]);
   assert.equal(await page.locator("filter").count(), 0);
   assert.equal(await page.locator("#rail").innerText(), "Computer / Project");
@@ -415,6 +410,9 @@ for (const theme of ["dark", "light"]) {
     const footer = id => `<div class="conversation-footer"><div data-codex-composer-root>
       <div class="transcriptBackdrop-native"><div id="${id}" aria-hidden="true" class="combined-native from-surface via-surface"></div></div>
       <div data-composer-surface-variant="default" id="${id}-input">Draft</div>
+    </div><div id="${id}-reply" class="reply-chain-host">
+      <div id="${id}-reply-fade" aria-hidden="true" class="combined-native from-surface via-surface"></div>
+      <button id="${id}-reply-close">Close reply</button>
     </div></div>`;
     const trailing = id => `<div id="${id}" data-composer-trailing-controls class="bg-(--composer-layout-surface-background)">
       <button type="button" id="${id}-button" aria-label="Send">Send</button></div>`;
@@ -444,6 +442,11 @@ for (const theme of ["dark", "light"]) {
     const decorations = await css(page, "#pill", ["border", "boxShadow"]);
     await configure(page, { opacity: .5 });
     assert.deepEqual(await css(page, "#dot", ["backgroundImage"]), ["none"]);
+    await page.$eval("#dot-reply", node => node.classList.add("reply-chain-host-open"));
+    await page.$eval("#floating-reply", node => node.classList.add("reply-chain-host-open"));
+    assert.deepEqual(await css(page, "#dot-reply-fade", ["backgroundImage"]), ["none"]);
+    assert.match((await css(page, "#floating-reply-fade", ["backgroundImage"]))[0], /linear-gradient/);
+    await click(page, "#dot-reply-close");
     for (const selector of ["#floating", "#other-fade"]) assert.match((await css(page, selector, ["backgroundImage"]))[0], /linear-gradient/);
     const [capsule] = await css(page, "#capsule", ["backgroundColor"]);
     assert.match(capsule, /\/ 0\.08\)/);
@@ -460,10 +463,18 @@ for (const theme of ["dark", "light"]) {
     await click(page, "#work-mode");
     await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
     assert.match((await css(page, "#dot", ["backgroundImage"]))[0], /linear-gradient/);
+    assert.match((await css(page, "#dot-reply-fade", ["backgroundImage"]))[0], /linear-gradient/);
     assert.deepEqual(await css(page, "#pill", ["backgroundColor"]), ["rgb(40, 40, 40)"]);
     assert.deepEqual(await css(page, "#capsule", ["backgroundColor"]), ["rgb(54, 54, 54)"]);
   });
 }
+
+check("current shell removes the semantic titlebar fade", async page => {
+  await html(page, currentShellCss + `[data-app-shell-fade]{background-image:linear-gradient(#181818,transparent)}`,
+    currentFrame(currentMain(`<div id="shell-fade" data-app-shell-fade aria-hidden="true"></div>`)));
+  await configure(page);
+  assert.deepEqual(await css(page, "#shell-fade", ["backgroundImage"]), ["none"]);
+});
 
 check("file pane clears native tree rows but preserves selection, file media and browser guest", async page => {
   await html(page, currentShellCss + `
@@ -522,6 +533,57 @@ check("native hover popover and copyable source use alpha without affecting copy
   assert.match((await css(page,"#preview",["backgroundImage"]))[0],/linear-gradient/);
 });
 
+check("current settings remove native decoration bands across routed views", async page => {
+  const controls = content => `<div class="sticky bg-surface after:bg-linear-to-b after:from-surface" data-fixture-sticky>${content}</div>`;
+  await html(page, currentShellCss + `
+    [data-fixture-sticky]::after {background-image:linear-gradient(#181818,transparent)}
+    [data-fixture-sticky]::after {content:"";display:block;height:16px}
+    .bg-surface {background-color:#181818}
+    .bg-page-search {background-color:#363636}
+    [data-settings-panel] {--color-background-panel:#282828}
+    thead {background-color:#363636}
+    .bg-surface details {background-color:#424242}
+  `, currentFrame(currentMain(`
+    <section data-settings-panel><div class="group/settings">
+      ${controls('<label id="search" class="bg-page-search"><input role="searchbox"></label>')}
+      ${controls('<button id="overview">Overview</button><button id="analytics">Analytics</button>')}
+      <div id="limits" class="ring-inset ring-border-subtle" style="background-color:var(--color-background-panel, #222)">Limits</div>
+      <table id="analytics-panel" hidden><thead class="bg-surface-secondary/92"><tr><th>Usage</th></tr></thead>
+        <tbody><tr><td><details id="usage-row"><summary>Expand row</summary>Details</details></td></tr></tbody></table>
+      <div data-codex-plus-ext="fixture">${controls("Extension")}</div>
+    </div></section>`)));
+  await configure(page, { opacity: .5 });
+  for (const nth of [0, 1, 2]) {
+    const paint = await page.locator("[data-fixture-sticky]").nth(nth).evaluate(node => [
+      getComputedStyle(node).backgroundColor, getComputedStyle(node, "::after").backgroundImage,
+    ]);
+    if (nth < 2) assert.deepEqual(paint, ["rgba(0, 0, 0, 0)", "none"]);
+    else assert.match(paint[1], /linear-gradient/);
+  }
+  for (const selector of ["#search", "#limits", "thead"]) {
+    assert.match((await css(page, selector, ["backgroundColor"]))[0], /\/ 0\.5\)/);
+  }
+  await page.$eval("#analytics", node => {
+    node.onclick = () => { document.getElementById("analytics-panel").hidden = false; };
+  });
+  await page.locator("#analytics").click();
+  await page.locator("#usage-row summary").click();
+  assert.equal(await page.locator("#usage-row").evaluate(node => node.open), true);
+
+  for (const oldVersion of [49, 50]) {
+    const replaced = await page.evaluate(async version => {
+      const oldStyle = document.querySelector('style[data-codex-plus-ext="image-overlay"]');
+      window.__codexPlusImageOverlayResource.version = version;
+      oldStyle.sheet.disabled = true;
+      installCodexPlusImageOverlay();
+      return await window.__codexPlusImageOverlayReady && !oldStyle.isConnected;
+    }, oldVersion);
+    assert.ok(replaced, `replaces the mounted stylesheet from engine v${oldVersion}`);
+    assert.equal(await page.locator('style[data-codex-plus-ext="image-overlay"]').count(), 1);
+    assert.deepEqual(await css(page, "[data-fixture-sticky]:first-child", ["backgroundColor"]), ["rgba(0, 0, 0, 0)"]);
+  }
+});
+
 check("plain-text Add to chat writing blocks tint the native backing plate, not the text or controls", async page => {
   const content = `<div aria-hidden="true" class="plate"></div><button id="add-text">Add to chat</button>
     <button id="copy-text" aria-label="Copy"><svg><rect width="9" height="9" fill="#abcdef"/></svg></button>
@@ -541,6 +603,97 @@ check("plain-text Add to chat writing blocks tint the native backing plate, not 
   await click(page, "#copy-text");
   await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
   assert.deepEqual(await css(page,"#writing > .plate",["backgroundColor"]),["rgb(40, 40, 40)"]);
+});
+
+for (const wrapped of [false, true]) check(`current thread clips file rows and bubbles as its footer resizes (${wrapped ? "composer column" : "direct composer"})`, async page => {
+  await html(page, currentShellCss + `
+    #thread-layout{position:relative;height:560px;--footer-height:80px;--leading-height:0px}
+    #thread-scroll{box-sizing:border-box;height:100%;padding-top:34px;overflow:auto;
+      --thread-scroll-padding-bottom:calc(var(--footer-height) + 16px);
+      scroll-padding-bottom:var(--thread-scroll-padding-bottom)}
+    #thread-scroll > :first-child{min-height:100%;overflow:clip}
+    #messages{position:relative;height:1400px;background:#e21b27}
+    #last-message{position:relative;display:block;top:calc(100% - 26px);height:20px}
+    [data-fixture-spacer]{height:var(--footer-height)}
+    #diff{position:absolute;inset:490px 100px auto}
+    #diff > div{height:40px;content-visibility:auto;contain-intrinsic-size:auto 40px;background:#227f4a}
+    #user-bubble{position:absolute;right:95px;top:660px;width:270px;height:55px;
+      transform:translateZ(0);background:#2763aa}
+    #footer{position:absolute;inset: auto 0 0;height:var(--footer-height);z-index:20;pointer-events:none}
+    #footer::before,#footer::after{content:"";position:absolute;inset:0}
+    #footer::before{background-image:linear-gradient(transparent,#303030)}
+    #footer::after{background-color:#303030}
+    #request-state{position:absolute;inset:0 60px auto auto;height:var(--leading-height);
+      overflow:hidden;visibility:hidden;pointer-events:auto;z-index:1}
+    #request-state[data-active]{visibility:visible}
+    #composer{position:absolute;inset:var(--leading-height) 60px 12px;pointer-events:auto;z-index:1;
+      background-color:var(--composer-layout-surface-fill);--composer-layout-surface-backdrop-filter:blur(12px)}
+  `, currentFrame(currentMain(`<div id="thread-layout" class="relative" data-request-input-activity-root>
+    <div id="thread-scroll" class="thread-scroll-container h-full">
+      <div><div id="messages" data-thread-user-message-navigation-content style="--thread-scroll-padding-bottom:0px">
+        <button id="last-message">Last message</button>
+        <div id="diff"><div>File one</div><div>File two</div><div>File three</div></div>
+        <div id="user-bubble" data-user-message-bubble>User message</div>
+      </div><div class="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]" data-fixture-spacer aria-hidden="true"></div></div>
+      <div id="footer" class="absolute inset-x-0 bottom-0"><div data-thread-scroll-footer>${wrapped ? '<div class="thread-composer-column">' : ''}<div data-thread-composer-backdrop>
+        <button id="request-state" data-codex-plus-ext="proxy-request-status">Generating</button>
+        <div id="composer" data-composer-surface-variant="default"><div data-composer-body><button id="attach">Attach</button></div></div>
+      </div>${wrapped ? '</div>' : ''}</div></div>
+    </div></div>`)));
+  const geometry = () => page.$eval("#thread-scroll", node => ({
+    box: node.offsetHeight, viewport: node.clientHeight, range: node.scrollHeight - node.clientHeight,
+  }));
+  const original = await geometry();
+  const originalComposer = await rect(page, "#composer");
+  await configure(page);
+  assert.deepEqual(await geometry(), { ...original, viewport: original.viewport - 80 });
+  assert.deepEqual(await rect(page, "#composer"), originalComposer, "composer stays outside the overflow clip");
+  assert.deepEqual(await css(page, "#messages", ["clipPath", "animationName"]), ["none", "none"]);
+
+  await page.$eval("#thread-scroll", node => { node.scrollTop = 266; });
+  await page.mouse.move(370, 400);
+  const sample = () => page.evaluate(() => {
+    const scroll = document.getElementById("thread-scroll");
+    const y = document.getElementById("composer").getBoundingClientRect().top;
+    return { scroll: scroll.scrollTop, y,
+      rows: [...document.querySelectorAll("#diff > div, #user-bubble")].map(node => node.getBoundingClientRect().top),
+      leaks: [300, 490, 590].some(x => document.elementsFromPoint(x, y + 3).some(node => node.closest("#messages"))),
+    };
+  });
+  const initial = await sample();
+  for (const dy of [-29, -39, -38, -40, -40, -40, 40, 42]) {
+    const previous = await sample();
+    await page.mouse.wheel(0, dy);
+    await page.waitForFunction(last => document.getElementById("thread-scroll").scrollTop !== last, previous.scroll);
+    const current = await sample();
+    assert.equal(current.y, initial.y);
+    assert.equal(current.leaks, false, "no file row or user bubble crosses the composer boundary");
+    assert.deepEqual(current.rows.map(top => top + current.scroll), initial.rows.map(top => top + initial.scroll));
+  }
+
+  for (const [height, scroll, leading = 0] of [[80, 0], [80, 490], [228, 490], [280, 120, 52], [80, 120], [80, 99999]]) {
+    await page.evaluate(([height, scroll, leading]) => {
+      const layout = document.getElementById("thread-layout");
+      layout.style.setProperty("--footer-height", `${height}px`);
+      layout.style.setProperty("--leading-height", `${leading}px`);
+      document.getElementById("request-state").toggleAttribute("data-active", leading > 0);
+      document.getElementById("thread-scroll").scrollTop = scroll;
+    }, [height, scroll, leading]);
+    await settle(page);
+    const bottom = 560 - height, frame = await shot(page);
+    near(pixel(frame, 220, bottom - 3), [226, 27, 39], "transcript remains visible just above the composer");
+    near(pixel(frame, 220, bottom + 3), pixel(frame, 220, 575),
+      `only wallpaper is visible below the boundary (${height}, ${scroll})`);
+    assert.ok(pixel(frame, 400, bottom + leading + 8)[0] < 100, "message is not painted inside the composer");
+    assert.deepEqual(await geometry(), { box: original.box, viewport: original.viewport - height,
+      range: original.range + height - 80 }, "the native scroll range is preserved at every footer height");
+    if (leading) await click(page, "#request-state");
+  }
+  await click(page, "#last-message");
+  await click(page, "#attach");
+  await page.$eval("#thread-scroll", node => { node.scrollTop = 340; });
+  await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
+  assert.deepEqual(await geometry(), original, "disabling restores the native scrollport and spacer");
 });
 
 check("current app reflows both scrollers and sidebars with no overlay observer or paint work", async page => {
@@ -576,8 +729,7 @@ check("current app reflows both scrollers and sidebars with no overlay observer 
   }));
   zero(work, ["frames", "rectReads", "styleReads", "queries", "layerWrites", "markerWrites", "styleCommits", "filterNodes"]);
   assert.equal(await page.evaluate(() => window.intersectionTargets.size + window.resizeTargets.size), 0);
-  // 会话输入框保留原生毛玻璃，遮住滚到下方的消息（#3365）。
-  assert.deepEqual(await css(page, "[data-composer-surface-variant]", ["backdropFilter"]), ["blur(12px)"]);
+  assert.deepEqual(await css(page, "[data-composer-surface-variant]", ["backdropFilter"]), ["none"]);
 });
 
 check("current app keeps project labels and short change lists paintable without altering wheel targeting", async page => {

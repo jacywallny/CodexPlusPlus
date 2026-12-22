@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import { appConfirm } from "./app-dialog";
-import { formatProbeMs } from "./provider-test";
+import { formatProbeMs, probeWireLabel } from "./provider-test";
 import {
   reasoningLevelDetail,
   reasoningStatusLabel,
@@ -100,6 +100,7 @@ export function ModelReasoningVerify({
       if (response.status === "ok") setReport(response as ReasoningProbeReport);
       else if (response.status !== "cancelled") setError(t(response.message));
     } catch (failure) {
+      // 命令本身失败时抛出来的也是后端中文消息，同样过一遍词典。
       if (current === seq.current) setError(t(String(failure)));
     } finally {
       if (current === seq.current) {
@@ -172,7 +173,7 @@ export function ModelReasoningVerify({
                 {t("取消验证")}
               </Button>
             ) : null}
-            {report && !report.stopped && kept.length && rejected.length ? (
+            {kept.length && rejected.length ? (
               <Button onClick={() => void apply()} size="sm" type="button" variant="ghost">
                 {t("按结果收敛档位")}
               </Button>
@@ -194,6 +195,10 @@ export function ModelReasoningVerify({
                 <tbody>
                   {report.levels.map((probe) => {
                     const detail = reasoningLevelDetail(probe);
+                    const detailArgs = probe.status === "rejected" && probe.error
+                      ? [t(probe.error)]
+                      : detail.args;
+                    const detailText = detailArgs.length === 0 ? t(detail.text) : tf(detail.text, detailArgs);
                     return (
                       <tr data-status={probe.status} key={probe.level}>
                         <td><code>{probe.level}</code></td>
@@ -203,7 +208,7 @@ export function ModelReasoningVerify({
                           </span>
                         </td>
                         <td>{formatProbeMs(probe.totalMs)}</td>
-                        <td title={detail.args.join(" ")}>{tf(detail.text, detail.args)}</td>
+                        <td title={detailText}>{detailText}</td>
                       </tr>
                     );
                   })}
@@ -212,8 +217,8 @@ export function ModelReasoningVerify({
               {report.stopped ? (
                 <p className="pf-note" data-tone="error">{tf("已中止剩余档位：{0}", [t(report.stopped)])}</p>
               ) : null}
-              {verdict ? <p className="pf-note">{tf(verdict.text, verdict.args)}</p> : null}
-              <p className="pf-note">{tf("按已保存的供应商配置验证，实际协议：{0}。", [report.wireApi])}</p>
+              {verdict ? <p className="pf-note">{verdict.args.length === 0 ? t(verdict.text) : tf(verdict.text, verdict.args)}</p> : null}
+              <p className="pf-note">{tf("按已保存的供应商配置验证，实际协议：{0}。", [probeWireLabel(report.wireApi)])}</p>
             </>
           ) : null}
         </div>

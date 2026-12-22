@@ -1,14 +1,5 @@
 import { providerEnabled, type GatewayPoolEntry } from "./gateway-model.ts";
 
-/** 已写入 AGY 的记录即使后来被停用或改坏，也要能找到并修正。 */
-export function showAgyDirect(entry: GatewayPoolEntry, current?: string | null) {
-  return entry.poolOwner === "agy" && !entry.account && (entry.agyDirectSupported === true || current === entry.id);
-}
-
-export function canDeleteFromPool(entry: GatewayPoolEntry, agent?: string) {
-  return (agent === "codex" || agent === "agy") && entry.poolOwner === agent;
-}
-
 /** 分组仅用于展示，不改供应商在原始池里的调度顺序。 */
 export function providerPoolSections(pool: GatewayPoolEntry[], query: string) {
   const needle = query.trim().toLowerCase();

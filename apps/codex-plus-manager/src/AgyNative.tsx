@@ -186,10 +186,10 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
         onClick={() => void confirm("remove", a)}>{t("移除授权")}</button>}
     </CxRow>)}
     {pending !== "switch" && snapshot?.active ? <div className="cx-row">
-      <div className="effort-native">
-        <div className="effort-header"><strong>{t("AGY 原生模型")}</strong>
+      <details className="effort-native">
+        <summary className="effort-header"><strong>{t("AGY 原生模型")}</strong>
           {snapshot.models.length > 0 && <small>{t("思考强度")}</small>}
-        </div>
+        </summary>
         <div className="effort-catalog">{snapshot.models.length ? <>
           {modelFamilies(snapshot.models).map(({ name, members }) => (
             <div className="effort-row" key={name}>
@@ -204,7 +204,17 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
           ))}
         </>
           : t("当前桌面未返回模型菜单")}</div>
-      </div>
+      </details>
     </div> : null}
   </>;
+}
+
+/** Standalone page for native AGY account management when the shared gateway is not in use. */
+export function AgyNativePage() {
+  const [busy, setBusy] = useState<string | null>(null);
+  return <div className="cx-page gw-page" data-page="agy-native">
+    <div className="gw-card">
+      <AgyNative busy={busy !== null} setBusy={setBusy} />
+    </div>
+  </div>;
 }

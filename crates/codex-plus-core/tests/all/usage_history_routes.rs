@@ -11,10 +11,14 @@ use codex_plus_core::routes::{
 use codex_plus_core::settings::{BackendSettings, SettingsStore};
 use serde_json::{Value, json};
 
-struct MockSettings(Option<bool>);
+struct MockSettings(Option<bool>, bool);
 
 #[async_trait]
 impl BridgeSettingsService for MockSettings {
+    fn extension_route_declared(&self, route: &str) -> bool {
+        route == "/usage/execution-detail" && self.1
+    }
+
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
         let enabled = self
             .0
@@ -71,6 +75,8 @@ impl BridgeRuntimeService for UnusedRuntime {
 #[derive(Default)]
 struct MockData {
     queries: Mutex<Vec<Value>>,
+    execution_queries: Mutex<Vec<Value>>,
+    detail_queries: Mutex<Vec<Value>>,
     archive_queries: Mutex<Vec<Value>>,
     clears: AtomicUsize,
     disables: AtomicUsize,
@@ -83,15 +89,19 @@ impl BridgeDataService for MockData {
         Ok(json!({"status":"ok","complete":true,"echo":payload}))
     }
     async fn usage_executions(&self, payload: Value) -> anyhow::Result<Value> {
-        self.queries.lock().unwrap().push(payload.clone());
-        Ok(json!({"status":"ok","echo":payload}))
+        self.execution_queries.lock().unwrap().push(payload.clone());
+        Ok(json!({"status":"partial","complete":false,"echo":payload}))
     }
-    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
-        Ok(json!({"status":"ok","bytes":1024,"directory":"usage-history/current"}))
+    async fn usage_execution_detail(&self, payload: Value) -> anyhow::Result<Value> {
+        self.detail_queries.lock().unwrap().push(payload.clone());
+        Ok(json!({"status":"ok","echo":payload}))
     }
     async fn usage_archive(&self, payload: Value) -> anyhow::Result<Value> {
         self.archive_queries.lock().unwrap().push(payload.clone());
         Ok(json!({"status":"ok","echo":payload}))
+    }
+    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
+        Ok(json!({"status":"ok","directory":"usage-history/example","bytes":50,"indexBytes":20}))
     }
     async fn disable_usage_history(&self) {
         self.disables.fetch_add(1, Ordering::SeqCst);
@@ -119,7 +129,7 @@ impl BridgeDataService for MockData {
 fn context(enabled: Option<bool>) -> (BridgeContext, Arc<MockData>) {
     let data = Arc::new(MockData::default());
     let ctx = BridgeContext::new(
-        Arc::new(MockSettings(enabled)),
+        Arc::new(MockSettings(enabled, false)),
         Arc::new(UnusedRuntime),
         data.clone(),
     );
@@ -139,6 +149,19 @@ async fn assert_rejected(enabled: Option<bool>) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn storage_info_can_be_viewed_while_recording_is_off_without_querying_history() {
+    let (ctx, data) = context(Some(false));
+    let result = handle_bridge_request(ctx, "/settings/usage-history-storage", json!({})).await;
+    assert_eq!(
+        result,
+        json!({"status":"ok","directory":"usage-history/example","bytes":50,"indexBytes":20})
+    );
+    assert!(data.queries.lock().unwrap().is_empty());
+    assert!(data.archive_queries.lock().unwrap().is_empty());
+    assert_eq!(data.clears.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn disabled_usage_history_rejects_and_clears_without_querying() {
     assert!(!BackendSettings::default().usage_history_enabled);
     assert_rejected(Some(false)).await;
@@ -147,30 +170,6 @@ async fn disabled_usage_history_rejects_and_clears_without_querying() {
 #[tokio::test(flavor = "current_thread")]
 async fn settings_failure_rejects_and_clears_without_querying() {
     assert_rejected(None).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn usage_storage_is_local_and_metadata_queries_require_history_permission() {
-    let _state = crate::common::IsolatedTestState::new();
-    for enabled in [None, Some(false), Some(true)] {
-        let (ctx, data) = context(enabled);
-        let result = handle_bridge_request(
-            ctx, "/settings/usage-history-storage", json!({"path":"not-a-choice"})
-        ).await;
-        assert_eq!(result, json!({"status":"ok","bytes":1024,"directory":"usage-history/current"}));
-        assert!(data.queries.lock().unwrap().is_empty());
-        let (ctx, data) = context(enabled);
-        let payload = json!({"startAt":1, "endAt":2, "limit":1});
-        let result = handle_bridge_request(ctx, "/usage/executions", payload.clone()).await;
-        if enabled == Some(true) {
-            assert_eq!(result, json!({"status":"ok","echo":payload}));
-            assert_eq!(*data.queries.lock().unwrap(), vec![payload]);
-        } else {
-            assert_eq!(result["enabled"], false);
-            assert!(data.queries.lock().unwrap().is_empty());
-            assert_eq!(data.clears.load(Ordering::SeqCst), 1);
-        }
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -189,6 +188,68 @@ async fn enabled_usage_history_forwards_original_payload_without_clearing() {
     );
     assert_eq!(*data.queries.lock().unwrap(), vec![payload]);
     assert_eq!(data.clears.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn execution_metadata_requires_the_history_permission() {
+    let _state = crate::common::IsolatedTestState::new();
+    let payload = json!({"startAt":0,"endAt":100,"search":"skill","limit":20});
+    for enabled in [Some(false), None] {
+        let (ctx, data) = context(enabled);
+        let result = handle_bridge_request(ctx, "/usage/executions", payload.clone()).await;
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(result["enabled"], false);
+        assert!(data.execution_queries.lock().unwrap().is_empty());
+        assert_eq!(data.clears.load(Ordering::SeqCst), 1);
+    }
+    let (ctx, data) = context(Some(true));
+    let result = handle_bridge_request(ctx, "/usage/executions", payload.clone()).await;
+    assert_eq!(
+        result,
+        json!({"status":"partial","complete":false,"echo":payload})
+    );
+    assert_eq!(*data.execution_queries.lock().unwrap(), vec![payload]);
+    assert!(data.queries.lock().unwrap().is_empty());
+    assert_eq!(data.clears.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn execution_content_requires_only_history_and_a_declared_route() {
+    let _state = crate::common::IsolatedTestState::new();
+    let data = Arc::new(MockData::default());
+    let payload = json!({
+        "sessionId":"00000000-0000-4000-8000-000000000001",
+        "id":"example-tool",
+        "revision":123
+    });
+    for (enabled, declared, permission) in [
+        (Some(false), true, "history"),
+        (None, true, ""),
+        (Some(true), false, ""),
+        (Some(true), true, ""),
+    ] {
+        let ctx = BridgeContext::new(
+            Arc::new(MockSettings(enabled, declared)),
+            Arc::new(UnusedRuntime),
+            data.clone(),
+        );
+        let result = handle_bridge_request(ctx, "/usage/execution-detail", payload.clone()).await;
+        if enabled == Some(true) && declared {
+            assert_eq!(result, json!({"status":"ok","echo":payload}));
+        } else {
+            assert_eq!(result["status"], "unavailable");
+            assert!(data.detail_queries.lock().unwrap().is_empty());
+            if !permission.is_empty() {
+                assert_eq!(result["permission"], permission);
+            }
+            if !declared {
+                assert_eq!(result["reason"], "extension-route-not-declared");
+            }
+        }
+    }
+    assert_eq!(*data.detail_queries.lock().unwrap(), vec![payload]);
+    assert!(data.execution_queries.lock().unwrap().is_empty());
+    assert_eq!(data.clears.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -242,12 +303,12 @@ async fn saving_disabled_setting_clears_without_waiting_for_another_query() {
 async fn unavailable_queries_and_unrelated_saves_do_not_disable_pending_capture() {
     let _state = crate::common::IsolatedTestState::new();
     let (ctx, data) = context(Some(false));
-    for route in ["/usage/history", "/usage/executions", "/usage/archive"] {
+    for route in ["/usage/history", "/usage/executions", "/usage/execution-detail"] {
         let result = handle_bridge_request(ctx.clone(), route, json!({})).await;
-        assert_ne!(result["status"], "ok");
+        assert_eq!(result["status"], "unavailable");
     }
     handle_bridge_request(ctx, "/settings/set", json!({"codexAppUsageStatusLine":true})).await;
-    assert_eq!(data.clears.load(Ordering::SeqCst), 3);
+    assert_eq!(data.clears.load(Ordering::SeqCst), 4);
     assert_eq!(data.disables.load(Ordering::SeqCst), 0);
 }
 

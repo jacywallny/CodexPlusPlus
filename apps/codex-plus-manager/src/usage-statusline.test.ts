@@ -50,7 +50,6 @@ const sandboxSource = [
   declaration("codexPlusUsageDecodeRate"),
   declaration("codexPlusUsageCallRate"),
   declaration("codexPlusUsageFirstTokenMs"),
-  declaration("codexPlusUsageTurnFirstTokenMs"),
   declaration("codexPlusUsageFormatNumber"),
   declaration("codexPlusUsageText"),
   declaration("codexPlusUsageRate"),
@@ -88,8 +87,6 @@ type Sandbox = {
   codexPlusUsageSnapshot: (source: unknown) => {
     speed: number | null;
     decodeSpeed: number | null;
-    firstTokenMs: number | null;
-    firstTokenSource: "turn" | "request" | null;
     callTps: number | null;
     outputThroughput: number | null;
     cache: number | null;
@@ -339,21 +336,6 @@ test("过短与过长的间隔都不作为速度样本", () => {
     { ...event(0, 0), t: "2026-06-02T05:00:00.000Z" },
     { ...event(0, 50000), t: "2026-06-02T05:03:20.000Z" },
   ]), null);
-});
-
-test("首 token 优先本会话请求样本，缺失时用最近已完成回合的原生计时", () => {
-  const { codexPlusUsageSnapshot: snapshot } = sandbox(Date.UTC(2026, 5, 2, 5, 0, 10));
-  const events = [event(0, 20, { time_to_first_token_ms: 3000 }), event(1, 21, { time_to_first_token_ms: 1200 }), event(2, 30)];
-  const request = { threadId: "other", success: true, firstTokenMs: 99, usage: { outputTokens: 10 } };
-  const sample = { threadId: "here", events, requests: [request] };
-  assert.equal(snapshot(sample)?.firstTokenMs, 1200);
-  assert.equal(snapshot(sample)?.firstTokenSource, "turn");
-  assert.equal(snapshot({ ...sample, threadId: "other" })?.firstTokenMs, 99);
-  assert.equal(snapshot({ ...sample, threadId: "other" })?.firstTokenSource, "request");
-  assert.equal(snapshot([event(0, 1, { time_to_first_token_ms: 0 })])?.firstTokenMs, 0);
-  for (const invalid of [null, -1, "5", undefined]) {
-    assert.equal(snapshot([event(0, 1, { time_to_first_token_ms: invalid })])?.firstTokenMs, null);
-  }
 });
 
 test("缓存命中与上下文占用按 Codex 的口径取值", () => {
@@ -732,7 +714,7 @@ test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面",
     ...["codexPlusUsageState", "codexPlusUsageTurnUsageCacheMs", "codexPlusUsageValidThreadId",
       "codexPlusUsageFinalTurnUsage", "codexPlusUsageMessageUsage",
       "codexPlusUsageRememberTurnUsage",
-      "codexPlusUsageHistoryFresh", "codexPlusUsageHistoryFailed","codexPlusUsageRefreshTurnUsage"].map(declaration),
+      "codexPlusUsageRefreshTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshTurnUsage };",
   ].join("\n");
   let calls = 0;
@@ -863,7 +845,7 @@ function lifecycle() {
       "codexPlusUsageDecodeSampleLimit", "codexPlusUsageFirstTokenSampleLimit", "codexPlusUsageMinTimingWindowMs",
       "codexPlusUsageMaxPlausibleTps", "codexPlusUsageTimingSampleIsPlausible",
       "codexPlusUsageDecodeRate", "codexPlusUsageCallRate",
-      "codexPlusUsageFirstTokenMs", "codexPlusUsageTurnFirstTokenMs", "codexPlusUsageRate", "codexPlusUsageTurnCache", "codexPlusUsageSnapshot",
+      "codexPlusUsageFirstTokenMs", "codexPlusUsageRate", "codexPlusUsageTurnCache", "codexPlusUsageSnapshot",
       "codexPlusUsageHide", "codexPlusUsageShow", "codexPlusUsageSyncPlacement", "codexPlusUsageSlotHost", "codexPlusUsageNodePlaced",
       "codexPlusUsageDiagnosticLimit", "codexPlusUsageDiagnoseOnce", "codexPlusUsageNoteDataGaps",
       "codexPlusUsageRemember", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
@@ -953,23 +935,6 @@ test("空数据及连续失败仍保留已有会话栏位，缓存有界", async
   for (let i = 0; i < 40; i++) ui.remember(`thread-${i}`, [event(0, i)]);
   assert.equal(ui.state.cache.size, 32);
   assert.equal(ui.state.cache.has("thread-0"), false);
-});
-
-test("原生首 token 耗时在长回合中保留，但不能带入别的会话", async () => {
-  const ui = lifecycle();
-  const first = ui.tick();
-  ui.respond([event(0, 100, { time_to_first_token_ms: 1432 })]);
-  await first;
-  const next = ui.tick();
-  ui.respond([event(1, 200)]);
-  await next;
-  assert.equal(ui.renders.at(-1).firstTokenMs, 1432);
-  ui.switchTo("thread-b-123");
-  ui.sync();
-  const other = ui.tick();
-  ui.respond([event(2, 300)]);
-  await other;
-  assert.equal(ui.renders.at(-1).firstTokenMs, null);
 });
 
 test("TPS 按会话隔离，并在请求日志失败或暂时为空时保留最近有效值", async () => {
@@ -1197,4 +1162,57 @@ test("挂载结果写进诊断：旧版兜底与挂不上各记一次，首页�
   const empty = reportSandbox();
   empty.report(null, { id: "", source: "", reason: "no-card", placement: "" });
   assert.equal(empty.sent.length, 0);
+});
+
+test("侧栏虚拟滚动不会反复量输入框，切换时每帧合并，卸载取消待办", () => {
+  let changed: (records: unknown[]) => void;
+  const frames = new Map<number, () => void>();
+  let placements = 0;
+  class Observer {
+    constructor(callback: typeof changed) { changed = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  const win = {
+    requestAnimationFrame(callback: () => void) { frames.set(1, callback); return 1; },
+    cancelAnimationFrame(id: number) { frames.delete(id); },
+  };
+  const stop = new Function("MutationObserver", "window", "document", "onPlacement", [
+    shardSource,
+    "codexPlusUsageState.running = true; codexPlusUsageSyncPlacement = onPlacement;",
+    "codexPlusUsageObserve(); return stopCodexPlusUsageStatusLine;",
+  ].join("\n"))(Observer, win, { body: {}, querySelectorAll: () => [], getElementById: () => null }, () => { placements++; });
+  const id = "data-app-action-sidebar-thread-id";
+  const attr = (attributeName: string, selected = false) => changed([{
+    type: "attributes", attributeName, target: { matches: () => selected, closest: () => null },
+  }]);
+  for (let i = 0; i < 90; i++) attr(id);
+  assert.equal(placements, 0);
+  assert.equal(frames.size, 0);
+  attr(id, true);
+  assert.equal(frames.size, 1);
+  for (const key of ["data-composer-placement", "data-app-action-sidebar-thread-active", "aria-current"]) attr(key);
+  const run = frames.get(1)!;
+  frames.clear();
+  run();
+  assert.equal(placements, 1);
+  attr("data-app-action-sidebar-thread-selected");
+  assert.equal(frames.size, 1);
+  stop();
+  assert.equal(frames.size, 0);
+});
+
+test("长会话从最后一条可见有效消息取 id，找到后不再量历史消息", () => {
+  let measures = 0;
+  const row = (id: string, visible = true) => ({
+    getAttribute: () => id,
+    getBoundingClientRect: () => { measures++; return { width: 10, height: visible ? 10 : 0 }; },
+  });
+  const nodes = [row("skip-this-row"), row("active-thread"), row("short"), row("hidden-row", false)];
+  const resolve = new Function("document", [
+    declaration("codexPlusUsageVisible"), declaration("codexPlusUsageValidThreadId"),
+    declaration("codexPlusUsageVisibleConversationId"), "return codexPlusUsageVisibleConversationId;",
+  ].join("\n"))({ querySelectorAll: () => nodes });
+  assert.equal(resolve(), "active-thread");
+  assert.equal(measures, 3);
 });

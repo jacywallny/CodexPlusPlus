@@ -1,21 +1,18 @@
-import { catalogDraft } from "./provider-catalog";
 /** 网关「添加 / 编辑供应商」弹窗：连接（名称、协议、地址、多个 Key）、模型（从上游获取后勾选）、价格（按公开价格表自动填）；
  * 编辑时还能从这里打开上下文窗口弹窗。 */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
+import { ChevronDown, ExternalLink, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
 import { t, tf } from "./i18n";
 import {
-  agyLevels,
-  agyName,
-  collapseAgyModels,
   maskAccountName,
   presetHost,
   providerDraftFromEntry,
+  providerDraftFromPreset,
   proxyAddressError,
   validateProviderDraft,
   type GatewayPoolEntry,
@@ -25,9 +22,14 @@ import {
 } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
 import { useEscapeLayer } from "./use-escape-layer";
+import { useModalShell } from "./use-modal-shell";
+import { CompatToggles } from "./CompatToggles";
 import { lookupPublicPrices } from "./ProviderExtrasDialog";
 import {
   addModel,
+  autoFetchModelsKey,
+  externalApiEndpoint,
+  type modelClientSearch,
   defaultModel,
   draftKeys,
   draftModels,
@@ -38,36 +40,46 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { expandFamilies, familyIds, searchFamilies, toggleFamily, modelFamilies } from "./model-efforts";
-import { pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
+import { SubscriptionExpiry } from "./SubscriptionExpiry";
 import { RelayHeaderRows } from "./RelayHeaderRows";
 import { providerHeaderInputs } from "./relay-headers";
 
-export type ProviderFormState = { mode: "preset"; preset: GatewayPreset } | { mode: "custom" } | { mode: "edit"; entry: GatewayPoolEntry };
+export type ProviderFormState =
+  | { mode: "preset"; preset: GatewayPreset }
+  | { mode: "custom"; client?: ReturnType<typeof modelClientSearch> }
+  /** focus：从详情里「请求头」的编辑进来时，打开就滚到请求头一节。 */
+  | { mode: "edit"; entry: GatewayPoolEntry; focus?: "headers" };
 
 type Result = { status: string; message: string };
 const PROTOCOLS: Array<{ id: GatewayProtocol; label: string }> = [
   { id: "chatCompletions", label: "Chat" },
   { id: "responses", label: "Responses" },
   { id: "anthropicMessages", label: "Anthropic" },
-  { id: "geminiNative", label: "Gemini" },
+  { id: "gemini", label: "Gemini" },
 ];
 
 export function ProviderFormDialog({
-  pool,
   form,
   busy,
   onSubmit,
   onCancel,
   agentPicks,
   windowsEntry,
-  onEditWindows,
-  credentialSettings,
+  onEditWindows: onEditWindowsProp,
+  onRefreshQuota,
+  keyList,
+  accessField,
+  renderFilesField,
+  resetCredits,
+  submitLabel,
+  defaultProtocol,
+  renderTabs,
+  noEnterAnimation,
 }: {
   form: ProviderFormState;
-  pool?: "codex" | "agy";
   busy: string | null;
   onSubmit: (draft: ProviderDraft) => void;
   onCancel: () => void;
@@ -77,44 +89,122 @@ export function ProviderFormDialog({
   windowsEntry?: GatewayPoolEntry;
   /** 编辑时打开上下文窗口弹窗，按弹窗里正在编辑的模型列表列出。 */
   onEditWindows?: (models: string[]) => void;
-  credentialSettings?: ReactNode;
+  /** 编辑时直接内嵌交互式 Key 列表（可添加、替换、删除、测试单个 Key）。 */
+  keyList?: ReactNode;
+  /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
+  accessField?: ReactNode;
+  /** Files API 只读已保存的供应商，草稿变更时禁止开启。 */
+  renderFilesField?: (dirty: boolean) => ReactNode;
+  onRefreshQuota?: () => void;
+  resetCredits?: ReactNode;
+  /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
+  submitLabel?: string;
+  /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
+  defaultProtocol?: GatewayProtocol;
+  /** 统一配置弹窗的顶部标签栏（切换前经 confirmAction 检查未保存修改）。 */
+  renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
+  /** 在标签之间切换时不重播入场动画。 */
+  noEnterAnimation?: boolean;
 }) {
   const editing = form.mode === "edit";
   const subscriptionEditing = form.mode === "edit" && form.entry.account === "chatgpt";
   const preset = form.mode === "preset" ? form.preset : null;
   const [draft, setDraft] = useState<ProviderDraft>(() => {
     if (form.mode === "edit") return providerDraftFromEntry(form.entry);
-    return catalogDraft(pool, preset);
+    const initial = providerDraftFromPreset(preset);
+    return !preset && defaultProtocol ? { ...initial, protocol: defaultProtocol } : initial;
   });
-  // 价格在供应商池的详情里按模型编辑；新添加时按公开价格表给每个模型悄悄填上（查不到的不填）。
+  // 价格在共享供应商的详情里按模型编辑；新添加时按公开价格表给每个模型悄悄填上（查不到的不填）。
   const autoPrice = useRef(!editing && !hasPrice(draft));
   const [fetching, setFetching] = useState(false);
-  const [fetchNote, setFetchNote] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [fetchNote, setFetchNote] = useState<{ tone: "ok" | "error" | "muted"; text: string } | null>(null);
   const [picker, setPicker] = useState<PickerState | null>(null);
+  const [pickerAutoFocus, setPickerAutoFocus] = useState(true);
   const [modelInput, setModelInput] = useState("");
+  const [attempted, setAttempted] = useState(false);
+  const [compatOpen, setCompatOpen] = useState<boolean | null>(null);
+  const [headersOpen, setHeadersOpen] = useState<boolean | null>(null);
+  // 为每一行 API Key 输入维护稳定 React key 与显隐状态，增删时不因数组 index 错位。
+  const nextKeyRowIdRef = useRef(0);
+  const makeKeyRowId = () => `pf-key-${++nextKeyRowIdRef.current}`;
+  const [keyRowIds, setKeyRowIds] = useState<string[]>(() => draftKeys(draft).map(() => makeKeyRowId()));
+  const [shownKeyRows, setShownKeyRows] = useState<Record<string, boolean>>({});
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
-  const fetchedIds = useRef<{ url: string; protocol: string; ids: string[] } | null>(null);
-  const pendingModels = pendingPickerModels(picker);
-  const submitDraft = pendingModels ? withModels(draft, pendingModels) : draft;
+  // 勾选面板还开着时用户直接点底部「保存」，自动合并已勾上的增删，不静默丢弃（#3524）。
+  const pendingPicked = pendingPickerModels(picker);
+  const submitDraft = pendingPicked ? withModels(draft, pendingPicked) : draft;
+  const submitChosenModel = defaultModel(submitDraft);
   const validation = subscriptionEditing
-    ? (!submitDraft.name.trim() ? "名称不能为空" : proxyAddressError(submitDraft.proxy))
+    ? (!submitDraft.name.trim() ? t("名称不能为空") : proxyAddressError(submitDraft.proxy))
     : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
+  const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
-  const agy = draft.protocol === "geminiNative" ? draft.agyEfforts : undefined;
   const chosenModel = defaultModel(draft);
-  const typedModel = (previous: ProviderDraft) => {
-    const last = fetchedIds.current;
-    const upstream = last && last.url === previous.baseUrl.trim() && last.protocol === previous.protocol ? last.ids : [];
-    const ids = expandFamilies(draftModels({ ...previous, modelList: modelInput }), upstream);
-    return addModel(previous, ids.join("\n"));
-  };
-  const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
+  const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
+  const [catalogKeyId, setCatalogKeyId] = useState("");
+  const catalogOptions = savedKeys.length
+    ? savedKeys.map(item => ({
+        value: item.id,
+        label: item.masked,
+        disabled: form.mode === "edit" && form.entry.credentials?.some(c => c.id === item.id && c.settings.disabled),
+      }))
+    : resolvedKeyRowIds.flatMap((value, i) => keys[i].trim() ? [{ value, label: tf("第 {0} 个 Key", [i + 1]) }] : []);
+  const pickedKey = catalogOptions.some(item => item.value === catalogKeyId) ? catalogKeyId : "";
+  const firstKey = !savedKeys.length && pickedKey
+    ? keys[resolvedKeyRowIds.indexOf(pickedKey)].trim()
+    : keys.map((key) => key.trim()).find(Boolean) ?? "";
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
+  const showCompactionReuse = draft.protocol === "responses" && !(form.mode === "edit" && form.entry.account);
+  const compatEnabledCount =
+    Number(draft.stripImageGenerationTool === true)
+    + Number(draft.stripResponsesImageDetail === true)
+    + Number(draft.stripResponsesOutputEncryptedContent === true)
+    + Number(Boolean(draft.imageCompress))
+    + Number(draft.zstdRequestCompression === true)
+    + Number(draft.disableToolSearch === true)
+    + Number(showCompactionReuse && draft.localCompactionPromptAtEnd === true)
+    + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2")
+    + Number(Boolean(draft.compactionModel?.trim()));
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
 
-  // Esc 栈：「从上游获取」的勾选列表开着时 Esc 先收起列表。
-  useEscapeLayer(true, onCancel);
+  // 弹窗外壳：Esc 走全局栈（「从上游获取」的勾选列表开着时 Esc 先收起列表）；改过再关先确认，
+  // 不丢粘贴好的 Key 和挑好的模型。自动查到的价格不算改动。
+  const titleId = useId();
+  const [initialDraft] = useState(() => JSON.stringify({ ...draft, modelPrices: undefined }));
+  const [initialFirstKey] = useState(() => firstKey);
+  const dirty = JSON.stringify({ ...draft, modelPrices: undefined }) !== initialDraft || picker !== null || modelInput.trim() !== "";
+  const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
+  const onEditWindows = onEditWindowsProp
+    ? (list: string[]) => {
+      if (renderTabs) void confirmAction(() => onEditWindowsProp(list));
+      else onEditWindowsProp(list);
+    }
+    : undefined;
+  // 自动拉取与竞态保护：记录挂载状态、最新草稿、请求序号、是否已手动点过及上次自动触发签名。
+  const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const manualFetchedRef = useRef(false);
+  const lastAutoFetchRef = useRef<string | null>(null);
+  const latestRef = useRef({ draft, models, firstKey, picker });
+  latestRef.current = { draft, models, firstKey, picker };
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // 从详情「请求头」一行进来：先展开再滚到请求头一节并聚焦第一个输入框。
+  const headersRef = useRef<HTMLDetailsElement>(null);
+  const focusHeaders = form.mode === "edit" && form.focus === "headers";
+  useEffect(() => {
+    if (!focusHeaders) return;
+    const section = headersRef.current;
+    if (!section) return;
+    section.open = true;
+    section.scrollIntoView({ block: "start" });
+    section.querySelector<HTMLInputElement>("input")?.focus();
+  }, [focusHeaders]);
 
   const lookupPrices = async (list: string[], baseUrl: string) => {
     const found = await lookupPublicPrices(baseUrl, list);
@@ -132,79 +222,150 @@ export function ProviderFormDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft.baseUrl, modelKey]);
 
-  const fetchModels = async () => {
+  const fetchModels = async (source: "manual" | "auto" = "manual") => {
+    if (source === "manual") manualFetchedRef.current = true;
+    const seq = ++fetchSeqRef.current;
+    const current = latestRef.current;
+    const startedSignature = `${current.draft.protocol}\0${current.draft.baseUrl.trim()}\0${current.firstKey}`;
     setFetching(true);
-    setFetchNote(null);
+    if (source === "manual") setFetchNote(null);
     try {
       const result = await invoke<Result & { models?: string[] }>("fetch_provider_models", {
-        baseUrl: draft.baseUrl.trim(),
-        protocol: draft.protocol,
-        apiKey: firstKey,
+        baseUrl: current.draft.baseUrl.trim(),
+        protocol: current.draft.protocol,
+        apiKey: current.firstKey,
+        keyId: savedKeys.length ? pickedKey || null : null,
         providerId: form.mode === "edit" ? form.entry.id : null,
         // 弹窗里正在编辑的请求头（#3075）：有的中转不带指定头连模型列表都不给。
-        customHeaders: subscriptionEditing ? null : providerHeaderInputs(draft.customHeaders ?? []),
+        customHeaders: subscriptionEditing ? null : providerHeaderInputs(current.draft.customHeaders ?? []),
       });
-      const fetched = agy ? collapseAgyModels(result.models ?? []) : result.models ?? [];
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+      const latest = latestRef.current;
+      const latestSignature = `${latest.draft.protocol}\0${latest.draft.baseUrl.trim()}\0${latest.firstKey}`;
+      if (latestSignature !== startedSignature || (source === "auto" && latest.picker !== null)) return;
+      const fetched = result.models ?? [];
       if (result.status !== "ok" || !fetched.length) {
-        setFetchNote({ tone: "error", text: result.message });
+        setFetchNote(
+          source === "auto"
+            ? { tone: "muted", text: tf("未自动获取到模型：{0}（可手动添加或点右上角重试）", [result.message]) }
+            : { tone: "error", text: result.message },
+        );
       } else {
+        const models = latest.models;
+        setPickerAutoFocus(source === "manual");
         // 不论多少都让用户挑（#2785）：已在列表里的默认勾上（取消勾选表示移除），上游新增的默认不勾。
-        fetchedIds.current = { url: draft.baseUrl.trim(), protocol: draft.protocol, ids: fetched };
         setPicker({ rows: pickerRows(models, fetched), selected: new Set(models), query: "", fetched: fetched.length });
+        if (source === "auto") setFetchNote(null);
       }
     } catch (error) {
-      setFetchNote({ tone: "error", text: String(error) });
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+      if (source === "auto") {
+        const latest = latestRef.current;
+        const latestSignature = `${latest.draft.protocol}\0${latest.draft.baseUrl.trim()}\0${latest.firstKey}`;
+        if (latestSignature !== startedSignature) return;
+      }
+      setFetchNote(
+        source === "auto"
+          ? { tone: "muted", text: tf("未自动获取到模型：{0}（可手动添加或点右上角重试）", [String(error)]) }
+          : { tone: "error", text: String(error) },
+      );
     } finally {
-      setFetching(false);
+      if (mountedRef.current && seq === fetchSeqRef.current) setFetching(false);
     }
   };
 
+  // 新建供应商填好地址和 Key 后停顿 700ms 自动获取一次模型，同组配置只触发一次且不抢输入焦点。
+  const client = form.mode === "custom" ? form.client : null;
+  const endpoint = client ? externalApiEndpoint(draft.baseUrl) : null;
+  const autoFetchSignature = autoFetchModelsKey({
+    manualOnly: Boolean(client),
+    editing,
+    subscriptionEditing,
+    baseUrl: draft.baseUrl,
+    protocol: draft.protocol,
+    firstKey,
+    initialFirstKey,
+  });
+  useEffect(() => {
+    if (!autoFetchSignature || manualFetchedRef.current || picker !== null) return;
+    if (lastAutoFetchRef.current === autoFetchSignature) return;
+    const timer = window.setTimeout(() => {
+      if (manualFetchedRef.current || latestRef.current.picker !== null) return;
+      lastAutoFetchRef.current = autoFetchSignature;
+      void fetchModels("auto");
+    }, 700);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoFetchSignature, picker]);
+
   const title = form.mode === "edit" ? tf("编辑 {0}", [maskAccountName(form.entry.name)]) : preset ? tf("添加 {0}", [preset.name]) : t("添加自定义供应商");
-  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : preset?.apiKeyUrl ? tf("在 {0} 获取 Key", [presetHost(preset.apiKeyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("OpenAI / Anthropic / Gemini 原生接口");
-  // 编辑时已保存的 Key 只列打码后的样子，增删、替换在供应商池详情的「Key」一行里单独做（#2782）；
+  const keyUrl = !subscriptionEditing && preset?.apiKeyUrl && /^https?:\/\/\S+$/i.test(preset.apiKeyUrl.trim()) ? preset.apiKeyUrl.trim() : "";
+  const openKeyUrl = () => {
+    if (!keyUrl) return;
+    void invoke("open_external_url", { url: keyUrl }).catch(() => undefined);
+  };
+  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : keyUrl ? tf("在 {0} 获取 Key", [presetHost(keyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
+  // 编辑时已保存的 Key 只列打码后的样子，增删、替换在共享供应商详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
-  const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
-  const keyHint = editing ? (savedKeys.length ? t("在供应商详情的「Key」一行里单独替换、删除或添加") : t("留空表示不改")) : preset?.defaultKey ? t("本机服务不校验 Key，保留默认值即可") : t("多个自动轮换");
+  const keyHint = editing ? (savedKeys.length ? (keyList ? t("可单独添加、替换、测试或删除 Key") : t("在供应商详情的「Key」一行里单独替换、删除或添加")) : t("留空表示不改")) : preset?.defaultKey ? t("本机服务不校验 Key，保留默认值即可") : t("多个自动轮换");
+  const showFieldErrors = editing || dirty || attempted;
+  const nameInvalid = showFieldErrors && !draft.name.trim();
+  const baseUrlInvalid = showFieldErrors && !subscriptionEditing && !/^https?:\/\/\S+$/i.test(draft.baseUrl.trim());
+  const keysInvalid = showFieldErrors && !subscriptionEditing && !editing && !draft.keys.trim();
+  const proxyInvalid = showFieldErrors && subscriptionEditing && Boolean(proxyAddressError(draft.proxy));
+  const modelsInvalid = showFieldErrors && !subscriptionEditing && !draft.model.trim() && models.length === 0;
 
   return createPortal(
-    <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
       <form
+        {...dialogProps}
         className="pf-modal"
+        data-no-enter={noEnterAnimation ? "true" : undefined}
+        data-tabbed={renderTabs ? "true" : undefined}
         onSubmit={(event) => {
           event.preventDefault();
-          if (validation) return;
-          if (pendingModels) {
-            setDraft(submitDraft);
-            setPicker(null);
+          setAttempted(true);
+          if (!validation) {
+            if (pendingPicked) {
+              setDraft(submitDraft);
+              setPicker(null);
+            }
+            onSubmit({ ...submitDraft, model: submitChosenModel });
           }
-          onSubmit({ ...submitDraft, model: defaultModel(submitDraft) });
         }}
       >
         <header className="pf-head">
           {preset || editing ? <Avatar baseUrl={draft.baseUrl} name={preset?.name ?? draft.name} /> : <span className="gw-avatar gw-avatar-plus"><Plus className="h-4 w-4" /></span>}
           <div>
-            <strong>{title}</strong>
-            <small>{subtitle}</small>
+            <strong id={titleId}>{title}</strong>
+            {keyUrl ? (
+              <button className="pf-head-link" onClick={openKeyUrl} title={keyUrl} type="button">
+                <span>{subtitle}</span>
+                <ExternalLink aria-hidden="true" />
+              </button>
+            ) : (
+              <small>{subtitle}</small>
+            )}
           </div>
-          <button aria-label={t("关闭")} className="pf-icon" onClick={onCancel} type="button"><X /></button>
+          <button aria-label={t("关闭")} className="pf-icon" onClick={() => void requestClose()} type="button"><X /></button>
         </header>
+        {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? <SubscriptionExpiry entry={form.entry} /> : null}
+          {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
-            {pool === "agy" && !subscriptionEditing && <small className="pf-hint">
-              {draft.protocol === "geminiNative" && !draft.proxy?.trim() && !headerCount
-                ? t("Gemini 原生协议可使用直连。") : t("此配置需要 AGY 网关，保存后不会自动切换连接方式。")}
-            </small>}
+            {client ? <p className="pf-note">{tf("请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。", [client])}</p> : null}
             <div className="pf-grid">
               <label className="pf-field">
                 <span>{t("名称")}</span>
-                <Input onChange={(event) => update({ name: event.currentTarget.value })} value={draft.name} />
+                <Input aria-invalid={nameInvalid || undefined} onChange={(event) => update({ name: event.currentTarget.value })} placeholder={t("例如 DeepSeek / 自建中转")} value={draft.name} />
               </label>
               {!subscriptionEditing ? <div className="pf-field">
                 <span>{t("协议")}</span>
                 <div className="pf-seg" role="radiogroup" aria-label={t("协议")}>
-                  {PROTOCOLS.filter((item) => pool !== "codex" || item.id !== "geminiNative").map((item) => (
+                  {PROTOCOLS.map((item) => (
                     <button aria-checked={draft.protocol === item.id} data-active={draft.protocol === item.id} key={item.id} onClick={() => update({ protocol: item.id })} role="radio" type="button">
                       {item.label}
                     </button>
@@ -215,23 +376,64 @@ export function ProviderFormDialog({
             {!subscriptionEditing ? <>
             <label className="pf-field">
               <span>{t("地址")}</span>
-              <Input className="pf-mono" onChange={(event) => update({ baseUrl: event.currentTarget.value })} placeholder={draft.protocol === "geminiNative" ? "https://generativelanguage.googleapis.com" : "https://api.example.com/v1"} value={draft.baseUrl} />
-              {draft.protocol === "geminiNative" ? <small className="pf-hint">{agy
-                ? t("请使用 Antigravity 分组密钥。发送请求时自动匹配完整模型 ID。")
-                : t("Gemini 原生协议。填根地址或 /v1beta 地址，网关会自动拼接模型和请求方法。")}</small> : null}
+              <Input
+                aria-invalid={baseUrlInvalid || undefined}
+                className="pf-mono"
+                onChange={(event) => update({ baseUrl: event.currentTarget.value })}
+                placeholder={draft.protocol === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.example.com/v1"}
+                value={draft.baseUrl}
+              />
             </label>
+            {endpoint ? (
+              <button className="pf-link" type="button" disabled={fetching} onClick={() => update(endpoint)}>
+                {tf("从完整地址提取基础地址，并切换为 {0} 协议", [PROTOCOLS.find((item) => item.id === endpoint.protocol)!.label])}
+              </button>
+            ) : null}
             <div className="pf-field">
-              <span>{t("API Key")} <small>{keyHint}</small></span>
+              <div className="pf-field-head">
+                <span>{t("API Key")} <small>{keyHint}</small></span>
+                {savedKeys.length ? null : (
+                  <div className="pf-field-actions">
+                    {keyUrl ? (
+                      <button
+                        className="pf-link"
+                        onClick={openKeyUrl}
+                        title={keyUrl}
+                        type="button"
+                      >
+                        <ExternalLink aria-hidden="true" />{t("获取 Key")}
+                      </button>
+                    ) : null}
+                    <button
+                      className="pf-link"
+                      onClick={() => {
+                        setKeyRowIds((previous) => [...previous, makeKeyRowId()]);
+                        setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]));
+                      }}
+                      type="button"
+                    >
+                      <Plus />{t("再加一个 Key")}
+                    </button>
+                  </div>
+                )}
+              </div>
               {savedKeys.length ? (
-                <div className="pf-chips">
-                  {savedKeys.map((key) => <span className="pf-chip" key={key.id}><span className="pf-mono">{key.masked}</span></span>)}
-                </div>
+                keyList ?? (
+                  <div className="pf-chips">
+                    {savedKeys.map((key) => <span className="pf-chip" key={key.id}><span className="pf-mono">{key.masked}</span></span>)}
+                  </div>
+                )
               ) : null}
-              {savedKeys.length ? null : keys.map((key, index) => (
-                <div className="pf-key" key={index}>
+              {savedKeys.length ? null : keys.map((key, index) => {
+                const rowId = resolvedKeyRowIds[index];
+                const shown = Boolean(shownKeyRows[rowId]);
+                return (
+                <div className="pf-key" key={rowId}>
                   <Input
+                    aria-invalid={keysInvalid || undefined}
                     autoComplete="off"
                     autoFocus={index === 0 && Boolean(preset && !preset.defaultKey)}
+                    data-autofocus={index === 0 && Boolean(preset && !preset.defaultKey) ? true : undefined}
                     className="pf-mono"
                     onChange={(event) => {
                       // 先取值再进 updater：updater 延迟执行时 currentTarget 已为 null，会抛错白屏
@@ -240,38 +442,81 @@ export function ProviderFormDialog({
                     }}
                     placeholder={editing ? t("不改就留空") : "sk-..."}
                     spellCheck={false}
-                    type="password"
+                    type={shown ? "text" : "password"}
                     value={key}
                   />
+                  <button
+                    aria-label={shown ? t("隐藏 API Key") : t("显示 API Key")}
+                    aria-pressed={shown}
+                    className="pf-icon"
+                    onClick={() => setShownKeyRows((previous) => ({ ...previous, [rowId]: !previous[rowId] }))}
+                    title={shown ? t("隐藏 API Key") : t("显示 API Key")}
+                    type="button"
+                  >
+                    {shown ? <EyeOff /> : <Eye />}
+                  </button>
                   {keys.length > 1 ? (
-                    <button aria-label={t("删除这个 Key")} className="pf-icon" onClick={() => setDraft((previous) => withKeys(previous, draftKeys(previous).filter((_, position) => position !== index)))} type="button"><X /></button>
+                    <button
+                      aria-label={t("删除这个 Key")}
+                      className="pf-icon"
+                      onClick={() => {
+                        setKeyRowIds((previous) => previous.filter((_, position) => position !== index));
+                        setShownKeyRows((previous) => {
+                          const next = { ...previous };
+                          delete next[rowId];
+                          return next;
+                        });
+                        setDraft((previous) => withKeys(previous, draftKeys(previous).filter((_, position) => position !== index)));
+                      }}
+                      type="button"
+                    >
+                      <X />
+                    </button>
                   ) : null}
                 </div>
-              ))}
-              {savedKeys.length ? null : (
-                <button className="pf-link" onClick={() => setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]))} type="button">
-                  <Plus />{t("再加一个 Key")}
-                </button>
-              )}
+                );
+              })}
             </div>
+            {editing ? accessField : null}
+            {editing ? renderFilesField?.(dirty) : null}
             </> : (
               <label className="pf-field">
                 <span>{t("HTTP 代理")}</span>
-                <Input onChange={(event) => update({ proxy: event.currentTarget.value })} placeholder="http://127.0.0.1:7890" value={draft.proxy} />
+                <Input aria-invalid={proxyInvalid || undefined} onChange={(event) => update({ proxy: event.currentTarget.value })} placeholder="http://127.0.0.1:7890" value={draft.proxy} />
               </label>
             )}
           </section>
 
           <section className="pf-section">
             <h4>
-              {t("模型")}<em>{modelFamilies(models).length}</em>
-              <button className="pf-action" disabled={!canFetch} onClick={() => void fetchModels()} title={canFetch ? t("请求供应商的 /v1/models") : t("先填地址和 API Key")} type="button">
+              {t("模型")}<em>{models.length}</em>
+              <button className="pf-action" disabled={!canFetch} onClick={() => void fetchModels("manual")} title={canFetch ? t("请求供应商的 /v1/models") : t("先填地址和 API Key")} type="button">
                 <RefreshCw className={fetching ? "animate-spin" : ""} />{fetching ? t("获取中…") : t("从上游获取")}
               </button>
             </h4>
+            {catalogOptions.length > 1 ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  value={pickedKey}
+                  disabled={fetching || picker !== null}
+                  options={[
+                    { value: "", label: savedKeys.length ? t("当前选中的 Key") : t("首个非空 Key") },
+                    ...catalogOptions,
+                  ]}
+                  onChange={next => {
+                    manualFetchedRef.current = true;
+                    setCatalogKeyId(next);
+                    setFetchNote(null);
+                  }}
+                />
+              </div>
+            ) : null}
             {fetchNote ? <p className="pf-note" data-tone={fetchNote.tone}>{fetchNote.text}</p> : null}
             {picker ? (
               <ModelPicker
+                autoFocusSearch={pickerAutoFocus}
                 onApply={(chosen, added, removed) => {
                   setDraft((previous) => withModels(previous, chosen));
                   setPicker(null);
@@ -281,51 +526,26 @@ export function ProviderFormDialog({
                 setPicker={setPicker}
               />
             ) : null}
-            <div className="pf-chips" data-agy={Boolean(agy)}>
-              {modelFamilies(models).map(({ name, members }) => {
-                if (members.some(m => m.level)) {
-                  const current = members.find(m => m.id === chosenModel);
-                  return <span className="pf-chip effort-selected" key={name} data-default={!!current}>
-                    <button type="button" className="pf-star" title={t("设为默认模型")} aria-label={tf("设 {0} 为默认模型", [name])}
-                      onClick={() => update({ model: members.find(m => m.level === "medium")?.id ?? members[0].id })}><Star /></button>
-                    <span>{name}</span>
-                    {members.map(m => <button className="effort-option" key={m.id} title={m.id} type="button"
-                      aria-pressed={chosenModel === m.id} onClick={() => update({ model: m.id })}>{m.level || t("自动")}</button>)}
-                    <button aria-label={tf("移除 {0}", [name])} className="pf-chip-remove" type="button"
-                      onClick={() => setDraft(previous => withModels(previous, draftModels(previous).filter(id => !members.some(m => m.id === id))))}><X /></button>
-                  </span>;
-                }
-                const model = members[0].id;
-                return (
-                <span className="pf-chip" data-family={agy && agyLevels(model).length ? model : undefined} data-default={model === chosenModel} key={model}>
+            <div className="pf-chips">
+              {models.map((model) => (
+                <span className="pf-chip" data-default={model === chosenModel} key={model}>
                   <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => update({ model })} title={model === chosenModel ? t("默认模型") : t("设为默认模型")} type="button">
                     <Star />
                   </button>
-                  <span title={model}>{agy ? agyName(model) : model}</span>
-                  {agy && agyLevels(model).length > 0 ? (
-                    <span className="pf-seg" role="radiogroup" aria-label={tf("{0} 思考档位", [agyName(model)])}>
-                      {agyLevels(model).map((level) => {
-                        const active = (agy[model] ?? "medium") === level;
-                        return <button key={level} type="button" role="radio" aria-checked={active} data-active={active}
-                          onClick={() => update({ agyEfforts: { ...agy, [model]: level } })}>
-                          {level === "xhigh" ? "XHigh" : level[0].toUpperCase() + level.slice(1)}
-                        </button>;
-                      })}
-                    </span>
-                  ) : null}
+                  <span>{model}</span>
                   <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => setDraft((previous) => removeModel(previous, model))} type="button"><X /></button>
                 </span>
-                );
-              })}
+              ))}
               <input
+                aria-invalid={modelsInvalid || undefined}
                 aria-label={t("添加模型")}
                 className="pf-chip-input"
-                onBlur={() => { if (modelInput.trim()) { setDraft(typedModel); setModelInput(""); } }}
+                onBlur={() => { if (modelInput.trim()) { setDraft((previous) => addModel(previous, modelInput)); setModelInput(""); } }}
                 onChange={(event) => setModelInput(event.currentTarget.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === ",") {
                     event.preventDefault();
-                    if (modelInput.trim()) setDraft(typedModel);
+                    if (modelInput.trim()) setDraft((previous) => addModel(previous, modelInput));
                     setModelInput("");
                   }
                 }}
@@ -333,7 +553,7 @@ export function ProviderFormDialog({
                 value={modelInput}
               />
             </div>
-            <p className="pf-hint">{agy ? t("星标选择默认模型。右侧设置默认思考档位，单次对话的选择优先。") : t("星标是默认模型；Agent 请求这些模型名时会路由到这个供应商。")}</p>
+            <p className="pf-hint">{t("星标是默认模型；Agent 请求这些模型名时会路由到这个供应商。")}</p>
             {/* 编辑时：加完模型顺手设上下文窗口（#2785），复用详情里的窗口弹窗，按这里正在编辑的模型列表列出。 */}
             {windowsEntry && onEditWindows ? (
               <div className="pf-windows-entry">
@@ -346,141 +566,145 @@ export function ProviderFormDialog({
             ) : null}
           </section>
 
-          {!subscriptionEditing || draft.protocol === "responses" ? (
-            <section className="pf-section">
-              <h4>{t("兼容")}</h4>
-              {draft.protocol === "responses" ? (
-                <label className="pf-switch">
-                  <input type="checkbox" checked={draft.historyImageCompress === true}
-                    onChange={(event) => update({ historyImageCompress: event.currentTarget.checked, imageCompress: false })} />
-                  <span><strong>{t("仅压缩历史工具截图")}</strong>
-                    <small>{t("HTTP Responses 工具内嵌图片合计达到 4 MiB 后，只压缩较早的截图，最长边 960 像素。保留用户图片和最近两批截图。与大图压缩互斥，可能损失细节。")}</small>
-                  </span>
-                </label>
-              ) : null}
-              <label className="pf-switch">
-                  <input
-                    checked={draft.zstdRequestCompression === true}
-                    onChange={(event) => update({ zstdRequestCompression: event.currentTarget.checked })}
-                    type="checkbox"
-                  />
-                  <span>
-                    <strong>{t("上游 Zstd 请求体压缩")}</strong>
-                    <small>{t("仅在上游支持 Zstd 时开启。无损压缩 HTTP JSON 请求，若上游返回 415，将用未压缩的请求重试一次。")}</small>
-                  </span>
-              </label>
-              <div className="pf-field">
-                <span>{t("专属压缩模型")}</span>
-                <AppSelect
-                  ariaLabel={t("专属压缩模型")}
-                  onChange={(value) => update({ compactionModel: value })}
-                  options={[
-                    { value: "", label: t("沿用全局压缩模型（默认）") },
-                    { value: "self", label: t("跟随当前主模型（不切换）") },
-                    ...models.filter((model) => model !== "self" && model !== "off").map((model) => ({ value: model, label: model })),
-                  ]}
-                  placeholder={t("自定义模型")}
-                  size="sm"
-                  value={draft.compactionModel ?? ""}
-                />
-                <Input
-                  aria-label={t("自定义模型 ID")}
-                  value={draft.compactionModel ?? ""}
-                  onChange={(event) => update({ compactionModel: event.currentTarget.value })}
-                  placeholder={t("可填写模型名或供应商 ID/模型名")}
-                />
-                <small>{t("上下文压缩优先使用此模型。留空沿用全局设置，填 self 跟随当前主模型。")}</small>
+          <section className="pf-section pf-advanced-section">
+            <details
+              className="pf-fold"
+              onToggle={(event) => setCompatOpen(event.currentTarget.open)}
+              open={compatOpen ?? compatEnabledCount > 0}
+            >
+              <summary>
+                <ChevronDown aria-hidden="true" className="pf-fold-chevron" />
+                <strong>{t("兼容选项")}</strong>
+                {compatEnabledCount ? <em>{compatEnabledCount}</em> : null}
+                <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
+              </summary>
+              <div className="pf-fold-body pf-compat-list">
+                <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
+                {showCompactionReuse ? (
+                  <label className="pf-switch">
+                    <input
+                      checked={draft.localCompactionPromptAtEnd === true}
+                      onChange={(event) => update({ localCompactionPromptAtEnd: event.currentTarget.checked })}
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>{t("本地压缩缓存复用（实验）")}</strong>
+                      <small>{t("仅在压缩跟随主模型，且会话、供应商、API Key 和模型均相同时补回工具声明。切换线路或密钥后分别记录。可能增加输入费用或影响摘要质量，不保证命中缓存。默认关闭。")}</small>
+                    </span>
+                    <span aria-hidden="true" className="toggle-switch-visual"><span className="toggle-switch-thumb" /></span>
+                  </label>
+                ) : null}
+                {!subscriptionEditing ? (
+                      <>
+                        <div className="pf-field">
+                          <span>{t("Multi Agent 协议")}</span>
+                          <AppSelect
+                            ariaLabel={t("Multi Agent 协议")}
+                            onChange={(value) => update({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
+                            options={[
+                              { value: "auto", label: t("自动（推荐）") },
+                              { value: "v1", label: t("v1（经典，转 Chat / 不兼容加密子代理的中转适用）") },
+                              { value: "v2", label: t("v2（新版，需上游支持加密载荷）") },
+                            ]}
+                            size="sm"
+                            value={draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "auto"}
+                          />
+                          <p className="pf-hint">
+                            {t("子代理协议默认版本；聚合多成员组会自动收敛为 v1，选 v1 时自动压下 [features] multi_agent_v2（重启 Codex 新会话生效）")}
+                          </p>
+                        </div>
+                        <div className="pf-field">
+                          <span>{t("专属压缩模型")}</span>
+                          {(() => {
+                            const current = (draft.compactionModel ?? "").trim();
+                            const presetValues = new Set(["", "self", ...models]);
+                            const selectValue = presetValues.has(current) ? current : "__custom__";
+                            return (
+                              <>
+                                <AppSelect
+                                  ariaLabel={t("专属压缩模型")}
+                                  onChange={(value) => {
+                                    if (value === "__custom__") {
+                                      if (presetValues.has(current)) update({ compactionModel: "" });
+                                      return;
+                                    }
+                                    update({ compactionModel: value });
+                                  }}
+                                  options={[
+                                    { value: "", label: t("沿用全局压缩模型（默认）") },
+                                    { value: "self", label: t("跟随当前主模型（不切换）") },
+                                    ...models.map((m) => ({ value: m, label: m })),
+                                    ...(!presetValues.has(current) ? [{ value: "__custom__", label: tf("自定义：{0}", [current]) }] : []),
+                                  ]}
+                                  size="sm"
+                                  value={selectValue}
+                                />
+                                <Input
+                                  aria-label={t("自定义专属压缩模型")}
+                                  className="pf-mono"
+                                  onChange={(event) => update({ compactionModel: event.currentTarget.value })}
+                                  placeholder={t("可选：留空沿用全局，填本家模型名或 <供应商ID>/<模型>")}
+                                  value={draft.compactionModel ?? ""}
+                                />
+                              </>
+                            );
+                          })()}
+                          <p className="pf-hint">
+                            {t("优先于本地服务全局压缩模型；填本家模型名自动绑定本供应商，填 self 表示始终使用主模型本身。")}
+                          </p>
+                        </div>
+                      </>
+                    ) : null}
               </div>
-              {!subscriptionEditing ? (
-                <label className="pf-switch">
-                  <input
-                    checked={draft.imageCompress === true}
-                    onChange={(event) => update({ imageCompress: event.currentTarget.checked, historyImageCompress: false })}
-                    type="checkbox"
-                  />
-                  <span>
-                    <strong>{t("压缩随请求发送的大图")}</strong>
-                    <small>{t("通过本地代理压缩原样发送的大型内联图片，支持 JPEG、PNG 和静态 WebP。压缩可以减小截图和历史图片占用的请求体，也可能降低图片清晰度。默认关闭。")}</small>
-                  </span>
-                </label>
-              ) : null}
-              {draft.protocol === "responses" ? <>
-              <label className="pf-switch">
-                <input
-                  checked={draft.stripImageGenerationTool === true}
-                  onChange={(event) => update({ stripImageGenerationTool: event.currentTarget.checked })}
-                  type="checkbox"
-                />
-                <span>
-                  <strong>{t("移除请求里的托管生图工具（image_generation）")}</strong>
-                  <small>{t("Codex 每次请求都会带上托管生图工具，不支持生图的中转会整条请求返回 403 或报错。开启后转发给这个供应商前从 tools 里去掉它（及指向它的 tool_choice）。默认关闭。")}</small>
-                </span>
-              </label>
-              <label className="pf-switch">
-                <input
-                  checked={draft.stripResponsesImageDetail === true}
-                  onChange={(event) => update({ stripResponsesImageDetail: event.currentTarget.checked })}
-                  type="checkbox"
-                />
-                <span>
-                  <strong>{t("移除 Responses 图片 detail 字段")}</strong>
-                  <small>{t("部分 Responses 上游不认 OpenAI 的 input_image.detail，只会返回泛化的参数错误。开启后转发前从普通消息和工具输出里的图片块删除 detail。默认关闭。")}</small>
-                </span>
-              </label>
-              <label className="pf-switch">
-                <input
-                  checked={draft.disableToolSearch === true}
-                  onChange={(event) => update({ disableToolSearch: event.currentTarget.checked })}
-                  type="checkbox"
-                />
-                <span>
-                  <strong>{t("不发送 tool_search")}</strong>
-                  <small>{t("上游不认 Codex 的 tool_search 工具（实际聊天会返回 400）时开启：模型目录关闭 supports_search_tool，Codex 改为直接列出 MCP 工具。默认关闭。")}</small>
-                </span>
-              </label>
-              </> : null}
-            </section>
-          ) : null}
-          {/* 自定义请求头（#3075）：和直连模式「高级兼容选项」里的同一套编辑行与规则；订阅账号的请求头由 Codex++ 自己定，不开放。 */}
-          {!subscriptionEditing ? (
-            <section className="pf-section">
-              <div className="pf-field">
-                <span>{t("Multi Agent 协议")}</span>
-                <AppSelect
-                  onChange={(value) => update({ multiAgent: value === "auto" ? "" : value })}
-                  options={[
-                    { value: "auto", label: t("自动（推荐）") },
-                    { value: "v1", label: t("v1（经典，转 Chat 中转适用）") },
-                    { value: "v2", label: t("v2（新版，需上游支持加密载荷）") },
-                  ]}
-                  size="sm"
-                  value={draft.multiAgent || "auto"}
-                />
-              </div>
-              <h4>{t("自定义请求头")}{headerCount ? <em>{headerCount}</em> : null}</h4>
-              <div className="relay-custom-headers">
-                <RelayHeaderRows onChange={(customHeaders) => update({ customHeaders })} rows={draft.customHeaders ?? []} />
-              </div>
-              <p className="pf-hint">{t("测试连接、获取模型和实际请求都会带上。Host、Content-Length 等传输头不能覆盖；配置 Authorization 时以它为准，不再注入 API Key。")}</p>
-            </section>
-          ) : null}
+            </details>
+            {/* 自定义请求头（#3075）：和直连模式「高级兼容选项」里的同一套编辑行与规则；订阅账号的请求头由 Codex++ 自己定，不开放。 */}
+            {!subscriptionEditing ? (
+              <details
+                className="pf-fold"
+                onToggle={(event) => setHeadersOpen(event.currentTarget.open)}
+                open={headersOpen ?? (headerCount > 0 || focusHeaders)}
+                ref={headersRef}
+              >
+                <summary>
+                  <ChevronDown aria-hidden="true" className="pf-fold-chevron" />
+                  <strong>{t("自定义请求头")}</strong>
+                  {headerCount ? <em>{headerCount}</em> : null}
+                  <small>{headerCount ? tf("已配置 {0} 项", [headerCount]) : t("按需附加鉴权或租户请求头")}</small>
+                </summary>
+                <div className="pf-fold-body">
+                  <div className="relay-custom-headers">
+                    <RelayHeaderRows onChange={(customHeaders) => update({ customHeaders })} rows={draft.customHeaders ?? []} />
+                  </div>
+                  <p className="pf-hint">{t("测试连接、获取模型和实际请求都会带上。Host、Content-Length 等传输头不能覆盖；配置 Authorization 时以它为准，不再注入 API Key。")}</p>
+                </div>
+              </details>
+            ) : null}
+          </section>
           {subscriptionEditing ? (
-            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
+            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} onRefreshQuota={onRefreshQuota} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}
-          {credentialSettings}
         </div>
 
         {agentPicks ? <div className="pf-agents">{agentPicks}</div> : null}
         <footer className="pf-foot">
-          <span className="pf-error">{validation ? t(validation) : ""}</span>
-          <Button onClick={onCancel} size="sm" type="button" variant="ghost">{t("取消")}</Button>
-          <Button disabled={busy !== null || Boolean(validation)} size="sm" type="submit">{busy ? t("保存中") : editing ? t("保存") : t("添加到供应商池")}</Button>
+          {validation && (editing || dirty || attempted) ? (
+            <span className="pf-error">{t(validation)}</span>
+          ) : validation && !editing ? (
+            <span className="pf-foot-hint">{t("填写名称、地址与 API Key 后即可添加")}</span>
+          ) : (
+            <span className="pf-error" />
+          )}
+          <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button disabled={busy !== null || Boolean(validation)} size="sm" type="submit">{busy ? t("保存中") : editing ? t("保存") : (submitLabel ?? t("添加供应商"))}</Button>
         </footer>
       </form>
     </div>,
     document.body,
   );
 }
+
+/** 「从上游获取」的勾选列表最多画这么多行，多的靠搜索。 */
+const PICKER_LIMIT = 500;
 
 export type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
 
@@ -490,17 +714,24 @@ export function ModelPicker({
   picker,
   setPicker,
   onApply,
+  autoFocusSearch = true,
 }: {
   picker: PickerState;
   setPicker: (next: PickerState | null) => void;
   onApply: (models: string[], added: number, removed: number) => void;
+  autoFocusSearch?: boolean;
 }) {
-  const visible = useMemo(() => searchFamilies(picker.rows.map(row => row.model), picker.query), [picker.rows, picker.query]);
-  const indexed = new Map(picker.rows.map(row => [row.model, row]));
-  const visibleNew = visible.flatMap(familyIds).filter(id => !indexed.get(id)?.inList);
+  const visible = useMemo(() => filterModels(picker.rows, picker.query, (row) => row.model), [picker.rows, picker.query]);
+  const visibleNew = visible.filter((row) => !row.inList).map((row) => row.model);
   const outcome = pickerOutcome(picker.rows, picker.selected);
   // 勾选列表也是一层：Esc 只收起它，不关掉整个表单。
   useEscapeLayer(true, () => setPicker(null));
+  const toggle = (model: string) => {
+    const selected = new Set(picker.selected);
+    if (selected.has(model)) selected.delete(model);
+    else selected.add(model);
+    setPicker({ ...picker, selected });
+  };
   const tag = (row: PickerRow) => {
     if (row.inList && !picker.selected.has(row.model)) return { text: t("将移除"), tone: "remove" };
     if (row.inList && !row.upstream) return { text: t("上游没有"), tone: "gone" };
@@ -512,7 +743,7 @@ export function ModelPicker({
       <div className="pf-picker-head">
         <Search />
         <input
-          autoFocus
+          autoFocus={autoFocusSearch}
           onChange={(event) => setPicker({ ...picker, query: event.currentTarget.value })}
           onKeyDown={(event) => {
             // 这个搜索框在表单里：回车只是搜索，不能提交整个表单。
@@ -525,23 +756,20 @@ export function ModelPicker({
         <button className="pf-link" disabled={!visibleNew.some((model) => picker.selected.has(model))} onClick={() => setPicker({ ...picker, selected: new Set([...picker.selected].filter((model) => !visibleNew.includes(model))) })} title={t("取消勾选搜索结果里新增的模型，已在列表里的不动")} type="button">{t("全不选新增")}</button>
       </div>
       <div className="pf-picker-list">
-        {visible.slice(0, 500).map(group => {
-          const ids = familyIds(group);
-          const row = indexed.get(ids[0]);
-          const label = ids.length === 1 && row ? tag(row) : null;
-          const checked = ids.every(id => picker.selected.has(id));
-          const picked = ids.some(id => picker.selected.has(id));
+        {visible.slice(0, PICKER_LIMIT).map((row) => {
+          const label = tag(row);
           return (
-            <label data-in-list={ids.some(id => indexed.get(id)?.inList)} key={group.name}>
-              <input checked={checked} ref={el => { if (el) el.indeterminate = picked && !checked; }}
-                onChange={() => setPicker({ ...picker, selected: toggleFamily(picker.selected, ids) })} type="checkbox" />
-              <span title={ids.join(", ")}>{group.name}</span>
-              {group.members.some(m => m.level) && <small className="effort-summary">{group.members.map(m => m.level || t("自动")).join(" · ")}</small>}
+            <label data-in-list={row.inList} key={row.model}>
+              <input checked={picker.selected.has(row.model)} onChange={() => toggle(row.model)} type="checkbox" />
+              <span>{row.model}</span>
               {label ? <span className="pf-picker-tag" data-tone={label.tone}>{label.text}</span> : null}
             </label>
           );
         })}
         {!visible.length ? <span className="pf-picker-empty">{t("没有匹配的模型")}</span> : null}
+        {visible.length > PICKER_LIMIT ? (
+          <span className="pf-picker-empty">{tf("只显示前 {0} 个，共 {1} 个；用搜索缩小范围。", [PICKER_LIMIT, visible.length])}</span>
+        ) : null}
       </div>
       <div className="pf-picker-foot">
         <span className="pf-sync-summary">{tf("新增 {0} · 移除 {1}", [outcome.added, outcome.removed])}</span>

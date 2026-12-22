@@ -1,4 +1,4 @@
-import type { RelayProfile } from "./App";
+import type { RelayProfile } from "./app-types";
 
 export type RelayApiKey = { id: string; name: string; apiKey: string };
 
@@ -52,6 +52,17 @@ export function relayProfileWithNormalizedApiKeys(profile: RelayProfile): RelayP
     ...normalized,
     apiKey: selected?.apiKey ?? profile.apiKey,
   };
+}
+
+// 仅用于本次直连模型目录读取，不切换草稿或运行中会话的凭据。
+// 明确选择的条目失效时不能悄悄换回另一个 Key 发送。
+export function relayProfileForCatalog(profile: RelayProfile, keyId: string): RelayProfile | null {
+  if (!keyId) return profile;
+  if (profile.noAuth || profile.relayMode === "aggregate"
+    || (profile.relayMode === "official" && !profile.officialMixApiKey)) return null;
+  const key = normalizeRelayApiKeys(profile).apiKeys.find(entry => entry.id === keyId);
+  if (!key?.apiKey.trim()) return null;
+  return { ...profile, apiKey: key.apiKey, apiKeys: [key], activeApiKeyId: key.id };
 }
 
 export function relayProfileWithUpdatedApiKey(profile: RelayProfile, apiKey: string): RelayProfile {

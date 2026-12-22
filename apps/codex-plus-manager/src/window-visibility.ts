@@ -5,7 +5,7 @@
  * 宿主事件兜底保证窗口收起到托盘后立刻暂停全部前端轮询、避免后台唤醒主进程。
  */
 import { isTauri } from "@tauri-apps/api/core";
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { listen } from "@tauri-apps/api/event";
 
 export const WINDOW_VISIBILITY_EVENT = "codex-plus-window-visibility";
 
@@ -46,7 +46,7 @@ function ensureWired() {
   }
   try {
     if (isTauri()) {
-      void getCurrentWebviewWindow().listen<boolean>(WINDOW_VISIBILITY_EVENT, (event) => {
+      void listen<boolean>(WINDOW_VISIBILITY_EVENT, (event) => {
         if (typeof event.payload === "boolean") {
           hostVisible = event.payload;
           notifyIfChanged();
@@ -67,6 +67,7 @@ export function subscribeWindowVisibility(listener: Listener): () => void {
   };
 }
 
+/** Poll only while the window is visible, and refresh immediately when it returns to the foreground. */
 export function startVisiblePolling(
   task: () => unknown,
   intervalMs: number,
@@ -91,7 +92,7 @@ export function startVisiblePolling(
     try {
       await task();
     } catch {
-      // 保留上一轮的数据，等下一次刷新。
+      // Keep the last successful snapshot and retry on the next interval.
     } finally {
       running = false;
       schedule();

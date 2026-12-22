@@ -13,17 +13,6 @@ import { fileURLToPath } from "node:url";
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const WINDOWS_HOTFIX_PATTERN = /^(\d+\.\d+\.\d+)\.([1-9]\d*)$/;
-
-export function packageVersionForRelease(version) {
-  const hotfix = WINDOWS_HOTFIX_PATTERN.exec(version);
-  return hotfix && Number(hotfix[2]) <= 65535 ? `${hotfix[1]}+${hotfix[2]}` : version;
-}
-
-export function windowsReleaseVersion(version) {
-  const hotfix = /^(\d+\.\d+\.\d+)\+([1-9]\d*)$/.exec(version);
-  return hotfix && Number(hotfix[2]) <= 65535 ? `${hotfix[1]}.${hotfix[2]}` : version;
-}
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -38,16 +27,23 @@ export const VERSION_FILES = [
   {
     file: "Cargo.lock",
     read: (text) => {
-      const versions = new Set(workspaceLockBlocks(text).map((block) => block.match(/\nversion = "([^"]+)"/)?.[1]));
+      const lineEnding = lockLineEnding(text);
+      const versions = new Set(
+        workspaceLockBlocks(text).map((block) => block.match(new RegExp(`${lineEnding}version = "([^"]+)"`))?.[1]),
+      );
       return versions.size === 1 ? [...versions][0] : undefined;
     },
-    bump: (text, from, to) =>
-      text
-        .split(/(\r?\n\[\[package\]\]\r?\n)/)
+    bump: (text, from, to) => {
+      const lineEnding = lockLineEnding(text);
+      const separator = `${lineEnding}[[package]]${lineEnding}`;
+      const versionLine = `${lineEnding}version = "${from}"`;
+      return text
+        .split(separator)
         .map((block) =>
-          isWorkspaceLockBlock(block) ? block.replace(`\nversion = "${from}"`, `\nversion = "${to}"`) : block,
+          isWorkspaceLockBlock(block) ? block.replace(versionLine, `${lineEnding}version = "${to}"`) : block,
         )
-        .join(""),
+        .join(separator);
+    },
   },
   {
     file: "apps/codex-plus-manager/package.json",
@@ -80,11 +76,16 @@ export const VERSION_FILES = [
 ];
 
 function isWorkspaceLockBlock(block) {
-  return /^name = "codex-plus[^"]*"/m.test(block) && !/\nsource = /.test(block);
+  return /^name = "codex-plus[^"]*"/m.test(block) && !/\r?\nsource = /.test(block);
 }
 
 function workspaceLockBlocks(text) {
-  return text.split(/\r?\n\[\[package\]\]\r?\n/).filter(isWorkspaceLockBlock);
+  const lineEnding = lockLineEnding(text);
+  return text.split(`${lineEnding}[[package]]${lineEnding}`).filter(isWorkspaceLockBlock);
+}
+
+function lockLineEnding(text) {
+  return text.includes("\r\n") ? "\r\n" : "\n";
 }
 
 export function readText(file) {
@@ -128,22 +129,14 @@ export function compareVersions(a, b) {
 function main(argv) {
   const [command, rawVersion] = argv;
   const version = (rawVersion || "").replace(/^v/i, "");
-  if (command === "windows-version" && version) {
-    const display = windowsReleaseVersion(version);
-    if (VERSION_PATTERN.test(display) || (display !== version && packageVersionForRelease(display) === version)) {
-      console.log(display);
-      return 0;
-    }
-  }
-  const expected = packageVersionForRelease(version);
-  if (!["check", "notes"].includes(command) || (!VERSION_PATTERN.test(version) && expected === version)) {
-    console.error("用法：node scripts/release-meta.mjs check|notes|windows-version <版本号>");
+  if (!["check", "notes"].includes(command) || !VERSION_PATTERN.test(version)) {
+    console.error("用法：node scripts/release-meta.mjs check|notes <版本号>");
     return 2;
   }
   if (command === "check") {
-    const mismatched = readVersions().filter((entry) => entry.version !== expected);
+    const mismatched = readVersions().filter((entry) => entry.version !== version);
     for (const { file, version: found } of mismatched) {
-      console.error(`版本号不一致：${file} 是 ${found ?? "（读不出来）"}，期望 ${expected}`);
+      console.error(`版本号不一致：${file} 是 ${found ?? "（读不出来）"}，期望 ${version}`);
     }
     if (mismatched.length) return 1;
     console.error(`版本号一致：${version}`);

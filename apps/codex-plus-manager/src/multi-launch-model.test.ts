@@ -10,9 +10,11 @@ import {
   multiLaunchInstanceRunning,
   multiLaunchInstanceStatus,
   multiLaunchInstanceVisible,
+  restoreWindowRequest,
   runningInstancesForProfile,
   type MultiLaunchInstance,
 } from "./multi-launch-model.ts";
+import { readAppSource } from "./app-source.test-helper.ts";
 
 const instance = (patch: Partial<MultiLaunchInstance> = {}): MultiLaunchInstance => ({
   instanceId: "deepseek",
@@ -135,7 +137,7 @@ describe("Codex 多开运行实例模型", () => {
 });
 
 describe("多开页主 Codex 的停止和重启接到真实入口", () => {
-  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const app = readAppSource();
   const commands = readFileSync(new URL("../src-tauri/src/commands.rs", import.meta.url), "utf8");
 
   it("主行置灰并说明侧栏停止、顶部重启，处理函数不会把 main 交给多开 RPC", () => {
@@ -163,5 +165,21 @@ describe("多开页主 Codex 的停止和重启接到真实入口", () => {
     assert.match(commands, /主 Codex 请使用顶部的「重启 Codex」。/);
     assert.doesNotMatch(commands, /主进程请使用重启 Codex 或退出管理器来结束/);
     assert.doesNotMatch(commands, /主进程请使用顶部的重启 Codex/);
+  });
+});
+
+describe("从托盘恢复指定窗口 #3843", () => {
+  it("主实例、worker 各自保留代次和无损的窗口标识，不信任客户端 PID", () => {
+    for (const isMain of [true, false]) {
+      const row = instance({ instanceId: isMain ? "main" : "worker", isMain, generation: isMain ? 0 : 33,
+        startedAtMs: 1234, debugPort: 19401, windowId: "777-133999999999999999", pid: 42 });
+      assert.deepEqual(restoreWindowRequest(row), {
+        instanceId: row.instanceId, isMain, generation: row.generation, startedAtMs: 1234,
+        debugPort: 19401, windowId: "777-133999999999999999",
+      });
+      for (const bad of [{ isMain: !isMain }, { windowId: "" }, { running: false }, { generation: undefined }]) {
+        assert.equal(restoreWindowRequest({ ...row, ...bad }), null);
+      }
+    }
   });
 });

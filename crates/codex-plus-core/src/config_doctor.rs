@@ -593,7 +593,7 @@ fn check_profile(profile: &RelayProfile, is_active: bool, findings: &mut Vec<Fin
         }
         if path.ends_with("//") || base_url.ends_with('/') {
             findings.push(
-                finding(Level::Info, "profile.base_url.trailing_slash", "接入地址结尾多了斜杠", "多数中转能容忍，但拼出来的路径会变成 `//responses`，个别网关会 404。")
+                finding(Level::Info, "profile.base_url.trailing_slash", "接入地址结尾多了斜杠", "多数中转能容忍，但拼出来的路径会变成 `//responses`，个别本地服务会 404。")
                     .fix("把结尾的 `/` 去掉。")
                     .scope(&scope),
             );
@@ -1493,26 +1493,23 @@ mod tests {
     }
 
     #[test]
-    fn official_login_and_aggregate_profiles_skip_missing_api_endpoint_checks() {
-        for relay_mode in [RelayMode::Official, RelayMode::Aggregate] {
-            let profile = RelayProfile {
-                relay_mode,
-                official_mix_api_key: false,
-                base_url: String::new(),
-                api_key: String::new(),
-                api_keys: Vec::new(),
-                model_list: String::new(),
-                ..RelayProfile::default()
-            };
-            let mut findings = Vec::new();
-            check_profile(&profile, true, &mut findings);
-            assert!(
-                findings.iter().all(|item| !matches!(
-                    item.id.as_str(),
-                    "profile.base_url.empty" | "profile.api_key.missing" | "profile.model_list.empty"
-                )),
-                "不应误报缺少地址、API Key 或模型列表: {findings:?}"
-            );
-        }
+    fn official_login_profile_skips_api_endpoint_checks() {
+        let mut profile = RelayProfile::default();
+        profile.name = "OpenAI Official".into();
+        profile.relay_mode = RelayMode::Official;
+        profile.official_mix_api_key = false;
+        profile.base_url.clear();
+        profile.api_key.clear();
+        profile.model_list.clear();
+        let mut findings = Vec::new();
+        check_profile(&profile, true, &mut findings);
+        assert!(
+            findings.iter().all(|item| {
+                item.id != "profile.base_url.empty"
+                    && item.id != "profile.api_key.missing"
+                    && item.id != "profile.model_list.empty"
+            }),
+            "纯官方登录不应误报缺少地址、API Key 或模型列表: {findings:?}"
+        );
     }
 }

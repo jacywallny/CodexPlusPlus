@@ -1,4 +1,4 @@
-//! #3075：网关供应商池的自定义请求头。
+//! #3075：网关共享供应商的自定义请求头。
 //!
 //! 保存往返（敏感头不回显、没改就沿用、换站点不沿用凭据），以及测试连接、拉模型列表、
 //! 实际转发三处都把头带给上游。Key 池是进程内全局状态：每个用例用自己的供应商名。
@@ -198,7 +198,6 @@ async fn gateway_requests_send_custom_headers() {
         &BackendSettings::default(),
         &plan,
         GatewayRequest {
-            allow_header_backup: false,
             responses_body: json!({
                 "model": model,
                 "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]

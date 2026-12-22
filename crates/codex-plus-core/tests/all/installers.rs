@@ -91,13 +91,7 @@ fn installer_name_helpers_and_legacy_constants_keep_api_compatibility() {
 
 #[test]
 fn windows_workflows_verify_nsis_and_support_both_program_files_directories() {
-    let caller = include_str!("../../../../.github/workflows/pr-build.yml");
-    assert_eq!(
-        caller.matches("uses: ./.github/workflows/windows-packaging.yml").count(),
-        2,
-        "串行和并行构建应使用同一套打包步骤"
-    );
-    for workflow in ["windows-packaging.yml", "release-assets.yml"] {
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
         let text = std::fs::read_to_string(format!("../../.github/workflows/{workflow}"))
             .unwrap()
             .replace("\r\n", "\n");
@@ -155,7 +149,7 @@ fn windows_installer_carries_product_version_resource() {
     assert!(languages < product_version, "版本键要在语言加载之后");
     assert!(nsi.contains("VIProductVersion \"${VI_VERSION}\""), "{nsi}");
     assert!(nsi.contains("!define VI_VERSION \"0.0.0.0\""), "没传时要有兜底");
-    for workflow in ["windows-packaging.yml", "release-assets.yml"] {
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
         let text =
             std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
         assert!(text.contains("\"/DVI_VERSION=$viVersion\""), "{workflow} 要传数字版本");
@@ -166,6 +160,33 @@ fn windows_installer_carries_product_version_resource() {
     for language in ["${LANG_SIMPCHINESE}", "${LANG_ENGLISH}"] {
         assert!(nsi.contains(&format!("CODEX_PLUS_VERSION_KEYS {language}")), "{language}");
     }
+}
+
+#[test]
+fn windows_installer_is_named_by_arch_and_refuses_the_wrong_arch() {
+    // arm64 安装包装在 x64 上启动不了：装前按架构拦下，文件名带架构避免上传时互相覆盖。
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi").unwrap();
+    assert!(nsi.contains("!define ARCH \"x64\""), "没传时默认 x64");
+    assert!(nsi.contains("CodexPlusPlus-${VERSION}-windows-${ARCH}-setup.exe"));
+    assert!(nsi.contains("!include \"x64.nsh\""));
+    let on_init = nsi.split_once("Function .onInit").unwrap().1.split("FunctionEnd").next().unwrap();
+    let (arm64, x64) = on_init.split_once("!else").unwrap();
+    assert!(arm64.contains("!if \"${ARCH}\" == \"arm64\""));
+    assert!(arm64.contains("${IfNot} ${IsNativeARM64}") && arm64.contains("Abort"));
+    // x64 包在 ARM64 上可经模拟运行，不能拦。
+    assert!(x64.contains("${AndIfNot} ${IsNativeARM64}") && x64.contains("Abort"));
+    assert_eq!(on_init.matches("/SD IDOK").count(), 2, "静默安装不能卡在消息框");
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
+        let text =
+            std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
+        assert!(text.contains("\"/DARCH=${{ matrix.windows_arch }}\""), "{workflow} 要传架构");
+    }
+    // 2.9.0 之前的客户端取 latest.json 里第一个 setup.exe：arm64 附件必须排在最后，
+    // 否则 x64 机器会拿到 arm64 安装包，被上面的架构检查中止，自动更新失败。
+    let release = std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
+    let latest = release.split_once("name: Generate latest.json").unwrap().1;
+    assert!(latest.contains("const isArm64 = (name) => /-arm64[-.]/i.test(name);"));
+    assert!(latest.contains(".sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))"));
 }
 
 #[test]
@@ -642,4 +663,36 @@ mod macos_install {
         assert!(error.to_string().contains("不会改写"));
         assert_eq!(snapshot(&files), before);
     }
+}
+
+#[test]
+fn pacman_script_sets_epoch_and_workflows_cache_with_timeout() {
+    let script =
+        std::fs::read_to_string("../../scripts/installer/linux/build-pacman.sh").unwrap();
+    assert!(script.contains("EPOCH=\"1\""), "默认应设 epoch=1 压过 AUR 旧包 1:1.2.47-2");
+    assert!(script.contains("PKGREL=\"1\""), "pkgrel 保持标准默认值 1");
+    assert!(script.contains("\"${DEPENDS[@]}\""), "系统依赖安装应覆盖全部运行时 DEPENDS");
+    assert!(script.contains("epoch=${EPOCH}"), "PKGBUILD 应写入 epoch");
+    assert!(script.contains("FULL_VER=\"${EPOCH}:${VERSION}-${PKGREL}\""));
+
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
+        let text =
+            std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
+        let job = text
+            .split_once("  linux-pacman:\n")
+            .expect("应包含 linux-pacman job")
+            .1;
+        assert!(job.contains("timeout-minutes:"), "{workflow} linux-pacman 必须设超时上限");
+        assert!(job.contains("Swatinem/rust-cache@v2"), "{workflow} linux-pacman 必须启用 Rust 缓存");
+        assert!(job.contains("shared-key: linux-pacman"), "{workflow} linux-pacman 缓存键应独立");
+    }
+    let release =
+        std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
+    let latest_section = release.split_once("  latest-json:\n").unwrap().1;
+    let latest_head = latest_section.split_once("    steps:\n").unwrap().0;
+    assert!(latest_head.contains("- linux-pacman"));
+    assert!(
+        !latest_head.contains("needs.linux-pacman.result == 'success'"),
+        "linux-pacman 失败不应阻塞 Windows/macOS 自动发布"
+    );
 }

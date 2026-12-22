@@ -11,16 +11,16 @@ use serde_json::Value;
 
 use crate::gateway::activity::{InFlight, RouteRecorder};
 use crate::gateway::anthropic_inbound;
-use crate::gateway::http_wait::{self, CodexReconnect, HTTP_ATTEMPT, HeaderWaitError, HttpAttempt};
 use crate::gateway::key_pool::{self, FailureClass, KeyLimitState, KeySlot};
 use crate::gateway::route::{GatewayCandidate, RoutePlan};
-use crate::gateway::stream_health::{self, End as StreamEnd};
 use crate::protocol_proxy::{ForcedRelay, ProxySessionHeaders, UpstreamProxyResponse};
 use crate::request_log::RequestTrace;
 use crate::settings::{BackendSettings, RelayProtocol};
 
 /// 读取失败响应体做分类时的上限。
 const FAILURE_BODY_LIMIT: usize = 256 * 1024;
+/// 400 invalid_json 判定允许检查的错误正文上限（与 protocol_proxy #3804 保持一致）。
+const ZSTD_400_PROBE_LIMIT: usize = 64 * 1024;
 
 /// Anthropic 上游原样转发的结果。
 pub struct NativeAnthropicResponse {
@@ -64,6 +64,14 @@ impl GatewayUpstream {
         self.status_code()
             .is_some_and(|status| (200..300).contains(&status))
     }
+
+    fn is_stream(&self) -> bool {
+        match self {
+            GatewayUpstream::Pipeline(response) => response.is_stream,
+            GatewayUpstream::Native(response) => response.is_stream,
+            GatewayUpstream::Cooling(_) => false,
+        }
+    }
 }
 
 /// 客户端带来的 Anthropic 原始请求，只在 Claude Code 入口存在。
@@ -81,8 +89,6 @@ pub struct GatewayRequest<'a> {
     pub live_request_id: Option<&'a str>,
     pub auto_retry: bool,
     pub is_stream: bool,
-    /// 仅 Codex 的 HTTP Responses 对话入口允许响应头超时后的备用生成。
-    pub allow_header_backup: bool,
     /// 发给上游的 Responses 路径：`/responses`，或旧版 Codex 远程压缩的 `/responses/compact`。
     pub upstream_path: &'a str,
     /// 客户端连接：因本地限速排队时用来发现客户端已断开，不再干等。
@@ -120,8 +126,21 @@ pub async fn open(
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
 ) -> anyhow::Result<GatewayOutcome> {
-    let mut recorder = RouteRecorder::new(plan);
-    let mut result = open_candidates(settings, plan, request, &mut recorder).await;
+    open_with_cache_session(settings, plan, request, None).await
+}
+
+/// 缓存路由标识只给普通 Responses 上游，不能作为客户端身份传给其他候选。
+pub(super) async fn open_with_cache_session(
+    settings: &BackendSettings,
+    plan: &RoutePlan,
+    request: GatewayRequest<'_>,
+    cache_session: Option<&str>,
+) -> anyhow::Result<GatewayOutcome> {
+    if let Some(id) = request.live_request_id {
+        crate::request_log::update_running_context(id, &request.responses_body);
+    }
+    let mut recorder = RouteRecorder::new(plan, request.live_request_id);
+    let mut result = Box::pin(open_candidates(settings, plan, request, &mut recorder, cache_session)).await;
     if let Ok(outcome) = &mut result
         && let GatewayUpstream::Pipeline(response) = &mut outcome.upstream
         && let Some(ready) = response.websocket.as_mut()
@@ -140,27 +159,15 @@ pub async fn open(
 async fn open_candidates(
     settings: &BackendSettings,
     plan: &RoutePlan,
-    request: GatewayRequest<'_>,
+    mut request: GatewayRequest<'_>,
     recorder: &mut RouteRecorder,
+    cache_session: Option<&str>,
 ) -> anyhow::Result<GatewayOutcome> {
     let mut trace = RequestTrace {
         model: plan.source_model.clone(),
         ..RequestTrace::default()
     };
-    let scoped_http = request.is_stream
-        && plan.agent == crate::tools::ToolId::Codex
-        && request.upstream_path == "/responses"
-        && !crate::responses_websocket::active()
-        && super::compaction_model::compaction_kind(&request.responses_body, request.upstream_path)
-            .is_none();
-    let header_deadline = scoped_http.then(|| http_wait::route_deadline(settings)).flatten();
-    let codex_reconnect = request.allow_header_backup && scoped_http;
     let conversation_seed = conversation_seed(&request);
-    let health_routing = settings.gateway_stream_health_routing_enabled
-        && plan.group_id.as_deref().is_some_and(|id| id.starts_with(super::route::AUTO_GROUP_PREFIX))
-        && !depends_on_upstream_response(&request.responses_body)
-        && !crate::extension_gateway::builtin_replaced("builtin:key-breaker")
-        && !crate::extension_gateway::builtin_replaced("builtin:gateway-failover");
     let mut pending = fit_first(&plan.candidates, estimate_tokens(&request));
     // 拓展网关中间件的 route 段：按拓展给的顺序重排 / 筛选候选（供应商 + Key）；gateway.replaces 关掉
     // builtin:gateway-failover 时只试第一个，失败直接回错误，不再换下一个。
@@ -187,34 +194,22 @@ async fn open_candidates(
     if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
         pending.truncate(1);
     }
-    let same_model_group = plan.group_id.is_some()
-        && pending.first().is_some_and(|first| {
-            pending.iter().all(|candidate| candidate.upstream_model == first.upstream_model)
-        });
-    let mut queued = Duration::ZERO;
+    recorder.candidates(&pending);
     if plan.candidates.is_empty() {
         let Some(wait) = plan.cooling else {
-            anyhow::bail!("网关没有可用的上游：请检查绑定的供应商或模型组是否配置了地址和 Key");
+            anyhow::bail!("本地服务没有可用的上游：请检查绑定的供应商或模型组是否配置了地址和 Key");
         };
         // 所有 Key 都在冷却（#2802）：最早的那个很快恢复时等它一等再试，不马上回本地 429——
         // Codex 自己的重试几秒内就用完了，冷却稍长一点就会整轮失败，而直连时这几秒后上游多半已恢复。
-        let cooling_started = Instant::now();
-        let cooling = wait_for_cooling_key(plan, &request);
-        let ready = match header_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, cooling)
-                .await
-                .map_err(|_| http_wait::route_budget_exhausted(
-                    request.live_request_id, "key_cooling", cooling_started.elapsed(),
-                ))??,
-            None => cooling.await?,
-        };
-        match ready {
+        match wait_for_cooling_key(plan, &request).await? {
             Some(ready) => {
-                queued += cooling_started.elapsed();
                 pending = vec![ready];
+                recorder.candidates(&pending);
             }
             None => {
                 recorder.cooling(wait.as_millis() as u64);
+                // 请求没发出去（attempts 仍为 0），但请求日志要能看出本来要发给哪家、哪个模型（#3229）：
+                // 记最早恢复的那个冷却中的候选，也就是本地 429 里「约 N 秒后恢复」说的那个。
                 if let Some(first) = plan.waiting.first() {
                     trace.relay_id = first.candidate.relay.id.clone();
                     trace.relay_name = first.candidate.relay.name.clone();
@@ -230,11 +225,9 @@ async fn open_candidates(
         }
     }
     let mut last_error: Option<anyhow::Error> = None;
-    let mut last_stream_failure = None;
-    let mut stream_cooling: Option<Duration> = None;
-    let mut health_skipped = Vec::new();
     // 主动限速：第一次因为候选都满了而排队的时刻，和累计排了多久。
     let mut queue_started: Option<Instant> = None;
+    let mut queued = Duration::ZERO;
     let mut dispatch_gate = crate::gateway::quota::DispatchGate::default();
     loop {
         // 先登记「有名额释放」的通知再检查名额，检查和等待之间的释放不会漏掉。
@@ -245,20 +238,16 @@ async fn open_candidates(
         // 这一轮因限速满了跳过的候选（按原顺序）：不算失败、不冷却，都试完了再排队等它们。
         let mut deferred: Vec<&GatewayCandidate> = Vec::new();
         for (index, candidate) in pending.into_iter().enumerate() {
-            if header_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                let phase = if queue_started.is_some() { "local_queue" } else { "routing" };
-                return Err(http_wait::route_budget_exhausted(request.live_request_id, phase, queued).into());
-            }
             let gateway = if crate::official_login::member_uses_official_login_transport(
                 &candidate.relay,
             ) {
                 crate::gateway::store::GatewayStore::default()
                     .load()
-                    .map_err(|error| anyhow::anyhow!("读取网关额度策略失败：{error}"))?
+                    .map_err(|error| anyhow::anyhow!("读取本地服务额度策略失败：{error}"))?
             } else {
                 crate::gateway::store::GatewaySettings::default()
             };
-            if let Err(blocked) = dispatch_gate.check(&gateway, &candidate.relay) {
+            if let Err(blocked) = dispatch_gate.check_for(&gateway, &candidate.relay, candidate.key.purpose) {
                 match &blocked.action {
                     &crate::gateway::store::SubscriptionLimitAction::ApiFallback
                     | &crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
@@ -276,36 +265,9 @@ async fn open_candidates(
                 deferred.push(candidate);
                 continue;
             };
-            let mut slot = AttemptSlot {
+            let slot = AttemptSlot {
                 slot: Some(slot),
                 refund: crate::responses_websocket::active(),
-            };
-            let mut stream_attempt = if scoped_http
-                && candidate.relay.protocol == RelayProtocol::Responses
-            {
-                match stream_health::Attempt::acquire(
-                    candidate, request.live_request_id, trace.attempts + 1, health_routing,
-                ) {
-                    Ok(attempt) => Some(attempt),
-                    Err(wait) => {
-                        slot.cancel();
-                        stream_cooling = Some(stream_cooling.map_or(wait, |current| current.min(wait)));
-                        health_skipped.push(candidate.relay.id.as_str());
-                        recorder.step(candidate, "cooling", Some("stream_health"), None);
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "gateway.http_stream_candidate_skipped",
-                            serde_json::json!({
-                                "requestId": request.live_request_id,
-                                "relayId": candidate.relay.id,
-                                "model": candidate.upstream_model,
-                                "retryInMs": wait.as_millis() as u64,
-                            }),
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                None
             };
             let has_more = index + 1 < total || !deferred.is_empty();
             trace.attempts += 1;
@@ -329,7 +291,7 @@ async fn open_candidates(
                         &candidate.relay.id,
                         &candidate.upstream_model,
                     );
-                    log_attempt_failure(request.live_request_id, trace.attempts, candidate, None, Some(&error), has_more);
+                    log_attempt_failure(candidate, None, Some(&error), has_more);
                     last_error = Some(error);
                     continue;
                 }
@@ -344,65 +306,67 @@ async fn open_candidates(
                 slot.cancel();
                 let error = anyhow::anyhow!(reason);
                 recorder.step(candidate, "transport", Some("unsupported_model"), None);
-                log_attempt_failure(request.live_request_id, trace.attempts, candidate, None, Some(&error), has_more);
+                log_attempt_failure(candidate, None, Some(&error), has_more);
                 last_error = Some(error);
                 continue;
             }
+            // 此时已完成故障转移、Key 选择和按模型切换协议。只改本次转发的副本。
+            prepared.relay.local_compaction_prompt_at_end &= plan.agent == crate::tools::ToolId::Codex
+                && prepared.relay.relay_mode == crate::settings::RelayMode::PureApi
+                && prepared.relay.protocol == RelayProtocol::Responses
+                && !prepared.relay.uses_no_auth()
+                && !prepared.relay.api_key.trim().is_empty()
+                && crate::gateway::accounts::relay_account_kind(&prepared.relay).is_none()
+                && !crate::official_login::member_uses_official_login_transport(&prepared.relay)
+                && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             let candidate = &prepared;
             let busy = recorder.begin(candidate);
             let started = Instant::now();
-            trace.attempt_started_at_ms.get_or_insert_with(crate::launcher::current_time_ms);
-            last_stream_failure = None;
-            let forward_native_stream = stream_attempt.is_some()
-                && (health_routing
-                    || settings.gateway_stream_first_output_timeout_secs.is_some_and(|timeout| timeout > 0)
-                    || settings.gateway_stream_body_idle_timeout_secs.is_some_and(|timeout| timeout > 0));
+            // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
+            trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
             // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers 时
             // 改走协议代理链路，鉴权头才由拓展给。
-            let native = request
-                .anthropic
-                .as_ref()
-                .filter(|_| candidate.relay.protocol == RelayProtocol::AnthropicMessages)
-                .filter(|_| !crate::extension_gateway::builtin_replaced("builtin:auth-headers"));
-            let attempt = match native {
-                Some(passthrough) => {
-                    trace.wire_api = "AnthropicMessages".to_string();
-                    attempt_native(candidate, passthrough, &request).await
-                }
-                None => {
-                    let dispatched = Box::pin(attempt_pipeline(
-                        settings, candidate, &request, same_model_group && has_more, has_more,
-                    ));
-                    match scoped_http {
-                        true => {
-                            let attempt = HTTP_ATTEMPT.scope(
-                                HttpAttempt::new(
-                                    settings,
-                                    header_deadline,
-                                    &candidate.relay,
-                                    &candidate.upstream_model,
-                                    request.live_request_id,
-                                    trace.attempts,
-                                    queued,
-                                    forward_native_stream,
-                                ),
-                                dispatched,
-                            );
-                            tokio::select! {
-                                biased;
-                                _ = client_gone(request.client) => {
-                                    if let Some(attempt) = stream_attempt.take() {
-                                        attempt.finish_before_body(StreamEnd::DownstreamCancelled, None);
-                                    }
-                                    recorder.step(candidate, "cancelled", Some("downstream_cancelled"), None);
-                                    // 请求可能已经送达上游，保留这次 RPM，直接结束且不切换候选。
-                                    return Err(DownstreamCancelled.into());
-                                }
-                                result = attempt => result,
-                            }
+            let is_native = request.anthropic.is_some()
+                && candidate.relay.protocol == RelayProtocol::AnthropicMessages
+                && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
+            // 最后一个候选（!has_more）：走 Responses 管道时直接接管 responses_body，走原生 Anthropic 时释放它，
+            // 不再为单候选额外克隆整棵几十 MiB 的 JSON 树（#3362）。
+            let owned_responses_body = if !has_more {
+                let taken = request.responses_body.take();
+                (!is_native).then_some(taken)
+            } else {
+                None
+            };
+            let native = is_native.then(|| request.anthropic.as_ref().expect("checked above"));
+            let client = request.client;
+            let live_request_id = request.live_request_id;
+            let attempt = tokio::select! {
+                res = async {
+                    match native {
+                        Some(passthrough) => {
+                            trace.wire_api = "AnthropicMessages".to_string();
+                            attempt_native(candidate, passthrough, &request).await
                         }
-                        false => dispatched.await,
+                        None => {
+                            Box::pin(attempt_pipeline(
+                                settings,
+                                candidate,
+                                &request,
+                                owned_responses_body,
+                                has_more,
+                                cache_session,
+                            ))
+                            .await
+                        }
                     }
+                } => res,
+                _ = client_gone(client) => {
+                    slot.cancel();
+                    anyhow::bail!("客户端已断开或取消，已主动中断上游请求");
+                }
+                _ = crate::request_log::wait_cancelled(live_request_id) => {
+                    slot.cancel();
+                    anyhow::bail!("请求已在请求日志中手动取消");
                 }
             };
             let failure = match attempt {
@@ -410,8 +374,7 @@ async fn open_candidates(
                     // 限速临时顶替不改原会话粘性；WS 将同一规则保留到响应终态。
                     let same_relay_skipped = deferred
                         .iter()
-                        .any(|skipped| skipped.relay.id == candidate.relay.id)
-                        || health_skipped.contains(&candidate.relay.id.as_str());
+                        .any(|skipped| skipped.relay.id == candidate.relay.id);
                     let conversation = if same_relay_skipped {
                         None
                     } else {
@@ -427,7 +390,9 @@ async fn open_candidates(
                             key_conversation: conversation.map(str::to_string),
                             remember_route: deferred.is_empty(),
                         });
-                        observe_quota_headers(&candidate.relay, &ready.headers);
+                        if candidate.key.purpose == key_pool::RequestPurpose::General {
+                            observe_quota_headers(&candidate.relay, &ready.headers);
+                        }
                         return Ok(GatewayOutcome {
                             upstream,
                             trace,
@@ -436,36 +401,34 @@ async fn open_candidates(
                         });
                     }
                     recorder.step(candidate, "answered", None, upstream.status_code());
-                    let remember_route = deferred.is_empty() && health_skipped.is_empty();
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
                     // （同一家的 Key 粘性、模型组记住的成员都保持原样）。
-                    if let GatewayUpstream::Pipeline(response) = &mut upstream
-                        && response.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses
-                        && response.is_stream
-                        && !response.exec_adapted
-                        && !response.compaction
-                        && !response.native_compaction_passthrough
-                        && let Some(body) = response.response.as_mut()
-                        && let Some(attempt) = stream_attempt.take()
+                    key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
+                    // 流式响应头 200 只说明连上了：流读完时再核对一次，半途断流要补记失败（#3563）。
+                    if upstream.is_stream()
+                        && let Some(id) = request.live_request_id
                     {
-                        attempt.headers(body, settings, stream_health::Completion {
-                            plan: remember_route.then(|| plan.clone()),
-                            candidate: candidate.clone(),
-                            key_conversation: conversation.map(str::to_owned),
-                        });
-                    } else {
-                        key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
-                        crate::gateway::speed::record(
-                            &candidate.relay.id, &candidate.upstream_model, started.elapsed(),
-                        );
-                        if remember_route {
-                            crate::gateway::route::remember_answer(plan, candidate);
-                        }
+                        watch_stream(id, plan, candidate, conversation, deferred.is_empty());
                     }
-                    observe_quota(&candidate.relay, &upstream);
+                    crate::gateway::speed::record(
+                        &candidate.relay.id,
+                        &candidate.upstream_model,
+                        started.elapsed(),
+                    );
+                    if deferred.is_empty() {
+                        crate::gateway::route::remember_answer(plan, candidate);
+                    }
+                    if candidate.key.purpose == key_pool::RequestPurpose::General {
+                        observe_quota(&candidate.relay, &upstream);
+                    }
                     if let GatewayUpstream::Pipeline(response) = &upstream
                         && let Some(inner) = &response.request_trace
                     {
+                        if inner.upstream_model_bound && super::copilot_auto::is_alias(&trace.upstream_model)
+                            && crate::gateway::accounts::relay_account_kind(&candidate.relay).as_deref() == Some("copilot")
+                        {
+                            trace.upstream_model.clone_from(&inner.upstream_model);
+                        }
                         trace.wire_api = inner.wire_api.clone();
                         trace.first_output_at_ms = inner.first_output_at_ms;
                         trace.auto_retries = inner.auto_retries;
@@ -496,26 +459,17 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let scoped_health = health_routing && stream_attempt.is_some();
-                    if let Some(attempt) = stream_attempt.take() {
-                        let end = if matches!(&class, FailureClass::ServerError) {
-                            StreamEnd::HttpUnavailable
-                        } else {
-                            StreamEnd::UpstreamTerminalError
-                        };
-                        attempt.finish_before_body(end, upstream.status_code());
-                    }
-                    let failover = if scoped_health && matches!(&class, FailureClass::ServerError) {
-                        class.should_failover()
-                    } else {
-                        record_key_failure(&candidate.key, &candidate.upstream_model, &class)
-                    };
+                    let failover = record_candidate_failure(
+                        candidate,
+                        &class,
+                        plan.disable_on_auth_error,
+                    );
                     // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
                     crate::gateway::speed::record_failure(
                         &candidate.relay.id,
                         &candidate.upstream_model,
                     );
-                    log_attempt_failure(request.live_request_id, trace.attempts, candidate, Some(&class), None, has_more && failover);
+                    log_attempt_failure(candidate, Some(&class), None, has_more && failover);
                     if !failover || !has_more {
                         return Ok(GatewayOutcome {
                             upstream,
@@ -524,89 +478,31 @@ async fn open_candidates(
                             slot: None,
                         });
                     }
-                    if health_routing {
-                        last_stream_failure = Some(upstream);
-                    }
                     None
                 }
-                Err(AttemptError::Fatal(error)) => return Err(error),
+                Err(AttemptError::Fatal(error)) => {
+                    if error
+                        .downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>()
+                        .is_some()
+                    {
+                        slot.cancel();
+                    }
+                    return Err(error);
+                }
                 Err(AttemptError::Transport(error)) => {
-                    let scoped_health = health_routing && stream_attempt.is_some();
-                    let wait_error = error.downcast_ref::<HeaderWaitError>();
-                    let connect_error = error.downcast_ref::<reqwest::Error>()
-                        .is_some_and(reqwest::Error::is_connect);
-                    let reconnect = if codex_reconnect && connect_error {
-                        Some(CodexReconnect::NotConnected)
-                    } else if codex_reconnect && settings.gateway_replay_before_headers
-                        && matches!(wait_error, Some(HeaderWaitError::Disconnected { .. }))
-                    {
-                        Some(CodexReconnect::ReplayAllowed)
-                    } else {
-                        None
-                    };
-                    let end = match wait_error {
-                        Some(HeaderWaitError::Timeout { scope, .. })
-                            if *scope == http_wait::ROUTE_BUDGET_SCOPE => Some(StreamEnd::RouteHeaderTimeout),
-                        Some(HeaderWaitError::Timeout { .. }) => Some(StreamEnd::HeaderTimeout),
-                        Some(HeaderWaitError::Disconnected { .. }) => Some(StreamEnd::HeaderDisconnect),
-                        None if connect_error => Some(StreamEnd::ConnectError),
-                        _ => None,
-                    };
-                    let reason = reconnect.as_ref().map(CodexReconnect::code)
-                        .or_else(|| wait_error.map(HeaderWaitError::code))
-                        .unwrap_or("server_error");
-                    recorder.step(candidate, "transport", Some(reason), None);
-                    // Recovery is owned by the Codex client for these two errors.
-                    // Do not open the circuit and block its next request.
-                    if reconnect.is_none()
-                        && let (Some(attempt), Some(end)) = (stream_attempt.take(), end)
-                    {
-                        attempt.finish_before_body(end, None);
-                    }
-                    if !matches!(wait_error, Some(HeaderWaitError::BudgetExhausted { .. } | HeaderWaitError::Redirect { .. })) {
-                        if reconnect.is_none() && !(scoped_health && (wait_error.is_some() || connect_error)) {
-                            record_key_failure(&candidate.key, &candidate.upstream_model, &FailureClass::ServerError);
-                        }
-                        if !scoped_health || end != Some(StreamEnd::RouteHeaderTimeout) {
-                            crate::gateway::speed::record_failure(&candidate.relay.id, &candidate.upstream_model);
-                        }
-                    }
-                    log_attempt_failure(
-                        request.live_request_id,
-                        trace.attempts,
-                        candidate,
-                        None,
-                        Some(&error),
-                        has_more && wait_error.is_none(),
+                    recorder.step(candidate, "transport", Some("server_error"), None);
+                    record_key_failure(
+                        &candidate.key,
+                        &candidate.upstream_model,
+                        &FailureClass::ServerError,
+                        plan.disable_on_auth_error,
                     );
-                    if matches!(&reconnect, Some(CodexReconnect::NotConnected)) {
-                        // None of the connect attempts established an upstream connection.
-                        // Let the next request reuse the RPM slot instead of waiting for it.
-                        slot.refund = true;
-                    }
-                    if wait_error.is_some() {
-                        if let Some(reconnect) = reconnect {
-                            return Err(error.context(reconnect));
-                        }
-                        if matches!(wait_error, Some(HeaderWaitError::BudgetExhausted { sent: false, .. })) {
-                            slot.cancel();
-                            return Err(error);
-                        }
-                        if request.allow_header_backup && settings.gateway_header_backup.enabled
-                            && let Some(HeaderWaitError::Timeout { eligible_for_backup: true, upstream_model, .. }) = wait_error
-                        {
-                            drop(slot);
-                            drop(busy);
-                            if let Some(outcome) = Box::pin(open_header_backup(settings, candidate, upstream_model, &request, &trace, recorder)).await {
-                                return Ok(outcome);
-                            }
-                        }
-                        return Err(error);
-                    }
-                    Some(match reconnect {
-                        Some(reconnect) => error.context(reconnect),
-                        None => error,
-                    })
+                    crate::gateway::speed::record_failure(
+                        &candidate.relay.id,
+                        &candidate.upstream_model,
+                    );
+                    log_attempt_failure(candidate, None, Some(&error), has_more);
+                    Some(error)
                 }
             };
             // 失败的响应体已经读完：并发名额马上还回去。
@@ -636,9 +532,6 @@ async fn open_candidates(
             .min();
         let remaining = deadline - now;
         let sleep = retry_in.map_or(remaining, |retry_in| retry_in.min(remaining));
-        let sleep = header_deadline.map_or(sleep, |deadline| {
-            sleep.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
-        });
         if let Some(id) = request.live_request_id {
             crate::request_log::update_running_phase(id, "waiting");
         }
@@ -648,141 +541,39 @@ async fn open_candidates(
             _ = client_gone(request.client) => {
                 anyhow::bail!("客户端已断开，放弃等待 Codex++ 本地限速的名额");
             }
+            _ = crate::request_log::wait_cancelled(request.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消");
+            }
         }
         queued += now.elapsed();
         pending = deferred;
     }
-    if let Some(upstream) = last_stream_failure {
-        return Ok(GatewayOutcome { upstream, trace, busy: None, slot: None });
-    }
-    if trace.attempts == 0 && last_error.is_none() && let Some(wait) = stream_cooling {
-        recorder.cooling(wait.as_millis() as u64);
-        return Ok(GatewayOutcome {
-            upstream: GatewayUpstream::Cooling(wait),
-            trace,
-            busy: None,
-            slot: None,
-        });
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("网关的所有上游都失败了")))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务的所有上游都失败了")))
 }
 
-async fn open_header_backup(
-    settings: &BackendSettings,
-    original: &GatewayCandidate,
-    original_model: &str,
-    request: &GatewayRequest<'_>,
-    original_trace: &RequestTrace,
-    recorder: &mut RouteRecorder,
-) -> Option<GatewayOutcome> {
-    use super::header_backup::{self, RESPONSE_BUDGET_SECS};
-    if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
-        return None;
-    }
-    let target = &settings.gateway_header_backup;
-    if target.provider_id == original.relay.id
-        && target.model.eq_ignore_ascii_case(original_model)
+/// 把候选失败记入 Key 池；若是官方订阅账号的额度耗尽，同时即时更新订阅额度缓存。
+pub(crate) fn record_candidate_failure(
+    candidate: &GatewayCandidate,
+    class: &FailureClass,
+    disable_on_auth_error: bool,
+) -> bool {
+    let failover = record_key_failure(
+        &candidate.key,
+        &candidate.upstream_model,
+        class,
+        disable_on_auth_error,
+    );
+    if let FailureClass::QuotaExhausted { reset_after } = class
+        && candidate.key.purpose == key_pool::RequestPurpose::General
+        && !crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
     {
-        return None;
+        crate::gateway::quota::record_official_limit_reached(&candidate.relay, *reset_after);
     }
-    let mut body = header_backup::portable_request(&request.responses_body)?;
-    let gateway = super::store::GatewayStore::default().load().ok()?.with_extension_providers();
-    if !header_backup::target_available(&gateway, target) {
-        return None;
-    }
-    let plan = super::route::preview_plan(
-        &gateway,
-        &crate::tools::ToolId::Codex,
-        &format!("{}/{}", target.provider_id, target.model),
-        None,
-    ).ok()?;
-    let mut candidate = plan.candidates.into_iter().find(|candidate| {
-        candidate.relay.id == target.provider_id
-            && candidate.upstream_model == target.model
-            && candidate.window.is_none_or(|window| window >= estimate_body_tokens(&body))
-    })?;
-    let slot = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now())?;
-    let slot = AttemptSlot { slot: Some(slot), refund: true };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(RESPONSE_BUDGET_SECS);
-    candidate.relay = tokio::time::timeout_at(deadline, super::accounts::prepare_relay(&candidate.relay))
-        .await.ok()?.ok()?;
-    super::opencode::prepare(&mut candidate.relay, &candidate.upstream_model, None).ok()?;
-    body["model"] = serde_json::json!(target.model);
-    let backup = GatewayRequest {
-        responses_body: body,
-        anthropic: None,
-        user_agent: request.user_agent,
-        session_headers: ProxySessionHeaders::default(),
-        live_request_id: None,
-        auto_retry: false,
-        is_stream: true,
-        allow_header_backup: false,
-        upstream_path: "/responses",
-        client: request.client,
-        queue_timeout: Duration::ZERO,
-    };
-    let busy = recorder.begin(&candidate);
-    let scope = HttpAttempt::new(settings, Some(deadline), &candidate.relay, &candidate.upstream_model,
-        request.live_request_id, original_trace.attempts + 1, Duration::ZERO, true).as_backup();
-    let result = HTTP_ATTEMPT.scope(scope, async {
-        let generation = tokio::time::timeout_at(deadline, async {
-            let attempt = Box::pin(attempt_pipeline(settings, &candidate, &backup, false, false)).await;
-            let mut upstream = match attempt {
-                Ok(Attempt::Success(GatewayUpstream::Pipeline(upstream))) => upstream,
-                Ok(Attempt::Failed { upstream, .. }) => anyhow::bail!("备用供应商返回 {:?}", upstream.status_code()),
-                Ok(_) => anyhow::bail!("备用供应商响应类型无效"),
-                Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
-            };
-            header_backup::validate_response(&mut upstream, &backup.responses_body).await?;
-            Ok(upstream)
-        });
-        let outcome = tokio::select! {
-            biased;
-            _ = client_gone(request.client) => Err(anyhow::anyhow!("客户端已断开")),
-            outcome = generation => outcome.map_err(anyhow::Error::from).and_then(|result| result),
-        };
-        let sent = HTTP_ATTEMPT.with(|scope| scope.sent());
-        (outcome, sent)
-    }).await;
-    let (result, sent) = result;
-    let slot = sent.then(|| slot.take());
-    let _ = crate::diagnostic_log::append_diagnostic_log("gateway.http_header_backup", serde_json::json!({
-        "requestId": request.live_request_id,
-        "originalRelayId": original.relay.id,
-        "originalModel": original_model,
-        "backupRelayId": candidate.relay.id,
-        "backupModel": candidate.upstream_model,
-        "sent": sent,
-        "completed": result.is_ok(),
-    }));
-    if let Some(id) = request.live_request_id {
-        crate::request_log::update_running_phase(id, "waiting");
-    }
-    let mut upstream = match result {
-        Ok(upstream) => upstream,
-        Err(_) => {
-            if sent {
-                recorder.step(&candidate, "failed", Some("header_backup"), None);
-            }
-            return None;
-        }
-    };
-    recorder.step(&candidate, "answered", Some("header_backup"), Some(upstream.status_code));
-    key_pool::record_success(&candidate.key, &candidate.upstream_model, None);
-    let mut trace = upstream.request_trace.take().unwrap_or_default();
-    trace.model = original_trace.model.clone();
-    trace.attempts = original_trace.attempts + 1;
-    trace.retry_reasons.push("header_backup".into());
-    upstream.request_trace = Some(trace.clone());
-    Some(GatewayOutcome {
-        upstream: GatewayUpstream::Pipeline(upstream),
-        trace,
-        busy: Some(busy),
-        slot,
-    })
+    failover
 }
 
-/// 把一次失败记进 Key 池，返回要不要换下一个候选。
+/// 把一次失败记进 Key 池，返回要不要换下一个候选。`upstream_model` 是这次发给上游的模型：
+/// 429 只冷却这个模型（#3229）。
 ///
 /// 拓展用 `gateway.replaces` 关掉 `builtin:key-cooldown` 时 429 / 额度耗尽不再让 Key 冷却，
 /// 关掉 `builtin:key-breaker` 时 5xx / 连接失败不再计入供应商熔断；换不换下一个候选照旧按分类定，
@@ -791,6 +582,7 @@ pub(crate) fn record_key_failure(
     key: &key_pool::KeyRef,
     upstream_model: &str,
     class: &FailureClass,
+    disable_on_auth_error: bool,
 ) -> bool {
     let replaced = match class {
         FailureClass::RateLimited { .. } | FailureClass::QuotaExhausted { .. } => {
@@ -802,7 +594,142 @@ pub(crate) fn record_key_failure(
     if replaced {
         return class.should_failover();
     }
-    key_pool::record_failure(key, upstream_model, class, Instant::now())
+    key_pool::record_failure_with_policy(
+        key,
+        upstream_model,
+        class,
+        disable_on_auth_error,
+        Instant::now(),
+    )
+}
+
+/// 已经按「响应头 200」记了成功、还在转发中的流式请求（按请求日志 id）。
+///
+/// 流读完时由 [`settle_stream`] 核对：上游半途断流（没有完成事件、读流出错、空闲超时）
+/// 要补记成 Key 失败，进冷却 / 熔断，并撤掉刚写下的会话粘性，免得下一次请求接着
+/// 粘到这条刚断流的线路上（#3563）。WS 路径在收到生成终态时自己记账，不走这里。
+struct StreamWatch {
+    key: key_pool::KeyRef,
+    upstream_model: String,
+    disable_on_auth_error: bool,
+    key_conversation: Option<String>,
+    group: Option<(String, String)>,
+    persistent_agent: Option<crate::tools::ToolId>,
+    since: Instant,
+}
+
+/// 同时在转发的流不会很多；没有收尾（静默日志、进程内测试）的条目过一小时清掉。
+const STREAM_WATCH_TTL: Duration = Duration::from_secs(60 * 60);
+
+fn stream_watches() -> &'static std::sync::Mutex<std::collections::HashMap<String, StreamWatch>> {
+    static WATCHES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, StreamWatch>>,
+    > = std::sync::OnceLock::new();
+    WATCHES.get_or_init(Default::default)
+}
+
+fn watch_stream(
+    live_request_id: &str,
+    plan: &RoutePlan,
+    candidate: &GatewayCandidate,
+    key_conversation: Option<&str>,
+    remembered_route: bool,
+) {
+    let id = live_request_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    let group = remembered_route
+        .then(|| plan.group_id.clone().zip(plan.conversation.clone()))
+        .flatten();
+    let now = Instant::now();
+    let mut watches = stream_watches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    watches.retain(|_, watch| now.duration_since(watch.since) < STREAM_WATCH_TTL);
+    watches.insert(
+        id.to_string(),
+        StreamWatch {
+            key: candidate.key.clone(),
+            upstream_model: candidate.upstream_model.clone(),
+            disable_on_auth_error: plan.disable_on_auth_error,
+            key_conversation: key_conversation.map(str::to_string),
+            group,
+            since: now,
+            persistent_agent: plan.persistent_sticky.then(|| plan.agent.clone()),
+        },
+    );
+}
+
+/// 请求日志里的流结果是不是「上游半途断流」：没有完成事件、读流出错、空闲超时。
+///
+/// 上游自己在流里给出的终态（错误事件、incomplete）和本地取消不算：那不是这条线路坏了。
+pub(crate) fn stream_cut_off(outcome: &str) -> bool {
+    let outcome = outcome.trim();
+    if outcome.is_empty()
+        || matches!(
+            outcome,
+            "ok" | "failed" | "incomplete" | "exec stream failed" | "上游返回了流式错误事件"
+        )
+        || outcome.contains("取消")
+        || outcome.contains("客户端")
+    {
+        return false;
+    }
+    let lower = outcome.to_ascii_lowercase();
+    outcome == "上游缺少完成事件"
+        || outcome.contains("完成事件前结束")
+        || outcome.contains("message_stop 之前结束")
+        || outcome.starts_with("上游响应流空闲超时")
+        || lower.contains("error decoding response body")
+        || lower.contains("error reading a body")
+        || lower.contains("body error")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("unexpected eof")
+}
+
+/// 请求日志收尾时调用：流正常结束什么都不做，半途断流补记 Key 失败并撤掉粘性。
+pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome: Option<&str>) {
+    let Some(watch) = stream_watches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(live_request_id.trim())
+    else {
+        return;
+    };
+    if success || !stream_outcome.is_some_and(stream_cut_off) {
+        return;
+    }
+    record_key_failure(
+        &watch.key,
+        &watch.upstream_model,
+        &FailureClass::ServerError,
+        watch.disable_on_auth_error,
+    );
+    crate::gateway::speed::record_failure(&watch.key.relay_id, &watch.upstream_model);
+    if watch.key.purpose == key_pool::RequestPurpose::General && let Some(conversation) = watch.key_conversation.as_deref() {
+        key_pool::unpin_conversation(&watch.key, conversation);
+    }
+    if let Some((group, conversation)) = &watch.group {
+        if let Some(agent) = &watch.persistent_agent {
+            crate::gateway::route::sticky_store::forget(
+                agent, group, conversation, &watch.key.relay_id, &watch.upstream_model,
+            );
+        } else {
+            crate::gateway::route::forget_answer(
+                group, conversation, &watch.key.relay_id, &watch.upstream_model,
+            );
+        }
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.stream_cut_off",
+        serde_json::json!({
+            "relayId": watch.key.relay_id,
+            "upstreamModel": watch.upstream_model,
+            "outcome": stream_outcome,
+        }),
+    );
 }
 
 /// 所有 Key 都在冷却时，最早恢复的那个最多等这么久（#2802）。
@@ -850,9 +777,6 @@ async fn wait_for_cooling_key<'a>(
             return Ok(None);
         };
         if remaining.is_zero() {
-            if let Some(id) = request.live_request_id {
-                crate::request_log::update_running_phase(id, "requesting");
-            }
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "gateway.cooling_wait",
                 serde_json::json!({
@@ -866,13 +790,13 @@ async fn wait_for_cooling_key<'a>(
         if now + remaining > deadline {
             return Ok(None);
         }
-        if let Some(id) = request.live_request_id {
-            crate::request_log::update_running_backoff(id, "key_cooling", remaining);
-        }
         tokio::select! {
             _ = tokio::time::sleep(remaining) => {}
             _ = client_gone(request.client) => {
                 anyhow::bail!("客户端已断开，放弃等待冷却中的上游 Key");
+            }
+            _ = crate::request_log::wait_cancelled(request.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消");
             }
         }
     }
@@ -886,7 +810,7 @@ fn queue_reason(queued: Duration) -> String {
 }
 
 /// 等到客户端断开才返回；没给连接、或客户端还连着（读到了多余数据）时一直挂着。
-async fn client_gone(client: Option<&tokio::net::TcpStream>) {
+pub(crate) async fn client_gone(client: Option<&tokio::net::TcpStream>) {
     let Some(stream) = client else {
         return std::future::pending().await;
     };
@@ -896,10 +820,6 @@ async fn client_gone(client: Option<&tokio::net::TcpStream>) {
         Ok(_) => std::future::pending().await,
     }
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("等待上游流式响应时，Codex 客户端已断开")]
-pub(crate) struct DownstreamCancelled;
 
 /// 所有候选都因 Codex++ 本地限速满了、排队超时：不是上游的错误，回给客户端时用 429。
 #[derive(Debug)]
@@ -932,7 +852,7 @@ impl LocalRateLimited {
         Self {
             message: format!(
                 "Codex++ 本地限速：{} 的 Key 都已达到你设置的请求上限，排队等待 {} 秒仍没有空出名额。\
-                 这是 Codex++ 网关自己的限速，不是上游返回的错误；可以在网关「供应商池」里调高这家的限速上限，或给它添加更多 Key。",
+                 这是 Codex++ 本地服务自己的限速，不是上游返回的错误；可以在网关「共享供应商」里调高这家的限速上限，或给它添加更多 Key。",
                 providers.join("、"),
                 waited.as_secs()
             ),
@@ -965,13 +885,6 @@ fn estimate_tokens(request: &GatewayRequest<'_>) -> u64 {
         .as_ref()
         .map_or(&request.responses_body, |passthrough| passthrough.body);
     estimate_body_tokens(body)
-}
-
-fn depends_on_upstream_response(body: &Value) -> bool {
-    body.get("previous_response_id").is_some_and(|value| !value.is_null())
-        || body.get("input").and_then(Value::as_array).is_some_and(|items| {
-            items.iter().any(|item| item["type"].as_str() == Some("item_reference"))
-        })
 }
 
 /// 同 [`estimate_tokens`]，直接按一个请求体估。
@@ -1008,59 +921,79 @@ enum AttemptError {
     Transport(anyhow::Error),
 }
 
+fn is_local_memory_pressure_response(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 503 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").unwrap_or(&value);
+    error.get("code").and_then(Value::as_str)
+        == Some(crate::protocol_proxy::LOCAL_MEMORY_PRESSURE_CODE)
+}
+
+/// `has_more`：这个候选失败后还有没有别的候选可换。有的话「请求避震」不在本地对 HTTP 错误退避，
+/// 交回这里立即换下一个。
 async fn attempt_pipeline(
     settings: &BackendSettings,
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
-    allow_stream_failover: bool,
-    has_more_candidates: bool,
+    owned_body: Option<Value>,
+    has_more: bool,
+    cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
-    let mut body = request.responses_body.clone();
-    if candidate.auto_priority == Some(false) && let Some(object) = body.as_object_mut() {
-        object.remove("service_tier");
+    let mut response =
+        send_pipeline(settings, candidate, request, owned_body, has_more, cache_session).await?;
+    if response.is_success() {
+        return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
     }
-    if candidate.relay.protocol == RelayProtocol::Responses {
-        anthropic_inbound::strip_unreplayable_reasoning(&mut body);
-    }
-    // Claude Desktop / Claude Code 只会发 low…max：套到这家这个模型实有的档位。
-    if request.anthropic.is_some()
-        && let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str)
+    let class = buffer_failure(&mut response).await;
+    response.response = None;
+    // 本机内存压力拒绝（序列化失败或本机提交余量不足）：立刻短路，不记候选/测速失败，也不故障转移。
+    if response
+        .buffered_body
+        .as_deref()
+        .is_some_and(|body| is_local_memory_pressure_response(response.status_code, body))
     {
-        let levels = crate::gateway::route::model_reasoning_levels(
-            &candidate.relay,
-            &candidate.upstream_model,
-        );
-        body["reasoning"]["effort"] =
-            Value::String(anthropic_inbound::fit_reasoning_effort(effort, &levels));
+        return Err(AttemptError::Fatal(
+            crate::protocol_proxy::LocalMemoryPressure { written_bytes: 0 }.into(),
+        ));
     }
+    Ok(Attempt::Failed {
+        upstream: GatewayUpstream::Pipeline(response),
+        class,
+    })
+}
+
+async fn send_pipeline(
+    settings: &BackendSettings,
+    candidate: &GatewayCandidate,
+    request: &GatewayRequest<'_>,
+    owned_body: Option<Value>,
+    has_more: bool,
+    cache_session: Option<&str>,
+) -> Result<UpstreamProxyResponse, AttemptError> {
+    let auto = super::copilot_auto::resolve(
+        candidate,
+        owned_body.as_ref().unwrap_or(&request.responses_body),
+    )
+    .await
+    .map_err(AttemptError::Transport)?;
+    let candidate = auto.as_ref().unwrap_or(candidate);
     // ChatGPT 订阅后端只服务 Codex 自己的客户端：请求体、请求头都整理成 Codex CLI 发的样子。
     let chatgpt = crate::official_login::member_uses_official_login_transport(&candidate.relay);
     // 拓展用 gateway.replaces 关掉 builtin:official-shaping：请求体、UA 与版本头不再整理成 Codex CLI 的样子，
     // 由拓展在 upstream 段自己整理（上下文里 official 为 true）；会话头与官方凭据仍由 Codex++ 处理。
     let shaping = !crate::extension_gateway::builtin_replaced("builtin:official-shaping");
     let mut relay = candidate.relay.clone();
-    let mut cache_key = String::new();
-    if chatgpt && !shaping {
-        body["model"] = Value::String(candidate.upstream_model.clone());
-        cache_key = body
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-    } else if chatgpt {
+    let chatgpt_prompt = if chatgpt && shaping {
         let home = crate::codex_home::default_codex_home_dir();
         let prompt = crate::gateway::chatgpt_backend::codex_prompt_from_cache(
             &home,
             &candidate.upstream_model,
         );
-        body["model"] = Value::String(candidate.upstream_model.clone());
-        // WS 增量续接要保留续接 ID 与跨响应的工具配对（#3151）。
-        crate::gateway::chatgpt_backend::adapt_request_for_transport(
-            &mut body,
-            prompt.as_deref(),
-            crate::responses_websocket::active(),
-        );
-        let version = crate::gateway::chatgpt_backend::codex_version(&home);
+        let version = crate::gateway::chatgpt_backend::codex_version(&home).await;
         relay.user_agent = crate::gateway::chatgpt_backend::codex_user_agent(&version);
         for (key, value) in [
             ("version", version.as_str()),
@@ -1079,31 +1012,92 @@ async fn attempt_pipeline(
                     });
             }
         }
-        cache_key = body
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-    }
+        Some(prompt)
+    } else {
+        None
+    };
     // ChatGPT API（用 ChatGPT 登录）：直接发 api.openai.com，保留 Agent 自己的指令。
-    let chatgpt_api = !chatgpt
-        && crate::gateway::accounts::relay_account_kind(&candidate.relay).as_deref()
-            == Some("chatgpt-api");
-    if chatgpt_api {
-        body["model"] = Value::String(candidate.upstream_model.clone());
-        if shaping {
-            crate::gateway::chatgpt_backend::adapt_api_request_for_transport(
+    let account_kind = (!chatgpt)
+        .then(|| crate::gateway::accounts::relay_account_kind(&candidate.relay))
+        .flatten();
+    let chatgpt_api = account_kind.as_deref() == Some("chatgpt-api");
+    let use_cache_session = cache_session.is_some()
+        && !chatgpt
+        && account_kind.is_none()
+        && relay.relay_mode == crate::settings::RelayMode::PureApi
+        && relay.protocol == RelayProtocol::Responses;
+
+    // 窄作用域：单候选时直接接管 owned_body，多候选才克隆；序列化成 String 后立刻释放 Value，
+    // 绝不把整棵 JSON 树留在下面的 .await 状态机里（#3362）。
+    let (body_json, cache_key) = {
+        let mut body = owned_body.unwrap_or_else(|| request.responses_body.clone());
+        if auto.is_some() {
+            body["model"] = Value::String(candidate.upstream_model.clone());
+        }
+        if candidate.relay.protocol == RelayProtocol::Responses {
+            anthropic_inbound::strip_unreplayable_reasoning(&mut body);
+        }
+        // Claude Desktop / Claude Code 只会发 low…max：套到这家这个模型实有的档位。
+        if request.anthropic.is_some()
+            && let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str)
+        {
+            let levels = crate::gateway::route::model_reasoning_levels(
+                &candidate.relay,
+                &candidate.upstream_model,
+            );
+            body["reasoning"]["effort"] =
+                Value::String(anthropic_inbound::fit_reasoning_effort(effort, &levels));
+        }
+        let mut cache_key = String::new();
+        if chatgpt && !shaping {
+            body["model"] = Value::String(candidate.upstream_model.clone());
+            cache_key = body
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+        } else if let Some(prompt) = chatgpt_prompt {
+            body["model"] = Value::String(candidate.upstream_model.clone());
+            // WS 增量续接要保留续接 ID 与跨响应的工具配对（#3151）。
+            crate::gateway::chatgpt_backend::adapt_request_for_transport(
                 &mut body,
+                prompt.as_deref(),
                 crate::responses_websocket::active(),
             );
+            cache_key = body
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
         }
-        cache_key = body
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-    }
-    // 后端按 session-id / thread-id 找会话的缓存，键取自 prompt_cache_key。
+        if chatgpt_api {
+            body["model"] = Value::String(candidate.upstream_model.clone());
+            if shaping {
+                crate::gateway::chatgpt_backend::adapt_api_request_for_transport(
+                    &mut body,
+                    crate::responses_websocket::active(),
+                );
+            }
+            cache_key = body
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+        }
+        if !((chatgpt || chatgpt_api) && !cache_key.is_empty())
+            && use_cache_session
+            && let Some(session) = cache_session
+            && body["prompt_cache_key"]
+                .as_str()
+                .is_none_or(|key| key.trim().is_empty())
+        {
+            body["prompt_cache_key"] = Value::String(session.to_string());
+        }
+        let body_json =
+            serde_json::to_string(&body).map_err(|error| AttemptError::Fatal(error.into()))?;
+        (body_json, cache_key)
+    };
+    // 混合协议的模型组里，只有实际选中的普通 Responses 候选需要补缓存键。
     let session_headers = if (chatgpt || chatgpt_api) && !cache_key.is_empty() {
         ProxySessionHeaders {
             session_id: Some(cache_key.as_str()),
@@ -1112,49 +1106,37 @@ async fn attempt_pipeline(
             // ChatGPT 后端的身份头由官方登录通道自己定，不沿用客户端带来的。
             client_identity: &[],
         }
+    } else if use_cache_session
+        && let Some(session) = cache_session
+    {
+        ProxySessionHeaders {
+            session_id: Some(session),
+            thread_id: Some(session),
+            ..request.session_headers
+        }
     } else {
         request.session_headers
     };
-    let pre_output_failover = allow_stream_failover
-        && chatgpt
-        && !crate::responses_websocket::active()
-        && !depends_on_upstream_response(&request.responses_body)
-        && request.responses_body.get("input").is_some_and(|input| {
-            input.as_array().is_some_and(|items| !items.is_empty())
-                || input.as_str().is_some_and(|text| !text.is_empty())
-        });
-    if let Some(priority) = candidate.auto_priority {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "gateway.auto_service_tier",
-            serde_json::json!({
-                "relayId": candidate.relay.id,
-                "upstreamModel": candidate.upstream_model,
-                "requestedServiceTier": "priority",
-                "dispatchedServiceTier": if priority { "priority" } else { "standard" },
-                "transport": if crate::responses_websocket::active() { "websocket" } else { "http" },
-            }),
-        );
-    }
-    let body = serde_json::to_string(&body).map_err(|error| AttemptError::Fatal(error.into()))?;
     let forced = ForcedRelay {
         relay,
         upstream_model: Some(candidate.upstream_model.clone()),
         auto_retry: request.auto_retry,
-        pre_output_failover,
+        // 「请求避震」只对这个候选（这个 Key、这个模型）退避，并让位于 #3229 的冷却。
         gateway_retry: Some(crate::protocol_proxy::GatewayRetryScope {
             key: candidate.key.clone(),
-            upstream_model: candidate.upstream_model.clone(),
-            has_more_candidates,
+            has_more_candidates: has_more,
         }),
     };
-    let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
-        &body,
-        settings.clone(),
-        forced,
-        request.user_agent,
-        request.upstream_path,
-        session_headers,
-        request.live_request_id,
+    let response = match Box::pin(
+        crate::protocol_proxy::open_responses_proxy_request_for_relay(
+            &body_json,
+            settings.clone(),
+            forced,
+            request.user_agent,
+            request.upstream_path,
+            session_headers,
+            request.live_request_id,
+        ),
     )
     .await
     {
@@ -1162,9 +1144,10 @@ async fn attempt_pipeline(
         Err(error) if is_request_rejection(&error) => return Err(AttemptError::Fatal(error)),
         Err(error) => return Err(AttemptError::Transport(error)),
     };
-    if response.is_success() {
-        return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
-    }
+    Ok(response)
+}
+
+async fn buffer_failure(response: &mut UpstreamProxyResponse) -> FailureClass {
     let headers = response
         .response
         .as_ref()
@@ -1177,16 +1160,12 @@ async fn attempt_pipeline(
         None => response.read_body().await.unwrap_or_default(),
     };
     let class = key_pool::classify_failure(response.status_code, &headers, &body);
-    response.response = None;
     response.stream_prefix.clear();
     response.buffered_body = Some(body);
-    Ok(Attempt::Failed {
-        upstream: GatewayUpstream::Pipeline(response),
-        class,
-    })
+    class
 }
 
-/// 只发一次、只发给这个候选（供应商池的「测试」用，见 [`crate::gateway::probe`]）。
+/// 只发一次、只发给这个候选（共享供应商的「测试」用，见 [`crate::gateway::probe`]）。
 ///
 /// 和候选循环里的一次尝试走同一条路（ChatGPT 后端的请求整理、协议转换、代理、认证都一样），
 /// 但调用方要自己先做 `prepare_relay` / OpenCode 的 prepare；这里不占限速名额、不记 Key 冷却 /
@@ -1202,21 +1181,20 @@ pub(crate) async fn attempt_once(
     if crate::official_login::member_uses_official_login_transport(&candidate.relay) {
         let gateway = crate::gateway::store::GatewayStore::default()
             .load()
-            .context("读取网关额度策略失败")?;
-        crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
+            .context("读取本地服务额度策略失败")?;
+        crate::gateway::quota::dispatch_decision_for(&gateway, &candidate.relay, candidate.key.purpose)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false, false).await {
-        Ok(Attempt::Success(upstream)) => (upstream, None),
-        Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
-        Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
-    };
-    match upstream {
-        (GatewayUpstream::Pipeline(response), class) => Ok((response, class)),
-        _ => anyhow::bail!("测试请求只走协议代理链路"),
-    }
+    let mut response = send_pipeline(settings, candidate, request, None, false, None)
+        .await
+        .map_err(|e| match e {
+            AttemptError::Fatal(error) | AttemptError::Transport(error) => error,
+        })?;
+    // 单次测试即使收到 400 也需要读取模型响应头，错误正文仍从缓冲区读取。
+    let class = if response.is_success() { None } else { Some(buffer_failure(&mut response).await) };
+    Ok((response, class))
 }
 
-/// ChatGPT 后端的响应头带着这个账号的额度，顺手记下（模型组「额度优先」、供应商池显示用）。
+/// ChatGPT 后端的响应头带着这个账号的额度，顺手记下（模型组「额度优先」、共享供应商显示用）。
 fn observe_quota(relay: &crate::settings::RelayProfile, upstream: &GatewayUpstream) {
     let headers = match upstream {
         GatewayUpstream::Pipeline(response) => {
@@ -1283,11 +1261,14 @@ fn conversation_seed(request: &GatewayRequest<'_>) -> Option<String> {
     )
 }
 
-/// 这些错误是请求内容本身不被支持（附件、加密内容、原生搜索、缺视觉配置），换上游也一样。
+/// 这些错误是请求内容本身不被支持（附件、加密内容、原生搜索、缺视觉配置）或本机内存压力，换上游也一样。
 fn is_request_rejection(error: &anyhow::Error) -> bool {
     error.is::<crate::responses_websocket::Unsupported>()
         || error.is::<crate::responses_websocket::RequiresHttp>()
         || error.is::<crate::responses_websocket::ContinuationLost>()
+        || error
+            .downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>()
+            .is_some()
         || error
         .downcast_ref::<crate::protocol_proxy::UnsupportedEncryptedAgentContent>()
         .is_some()
@@ -1303,16 +1284,32 @@ fn is_request_rejection(error: &anyhow::Error) -> bool {
         )
 }
 
+/// 上游把 zstd 二进制正文当 JSON 解析失败时的 400 错误特征（对齐 protocol_proxy #3804）。
+fn is_zstd_invalid_json_400(body: &[u8]) -> bool {
+    if body.len() > ZSTD_400_PROBE_LIMIT {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").unwrap_or(&value);
+    let fields = [
+        error.get("code").and_then(Value::as_str).unwrap_or(""),
+        error.get("type").and_then(Value::as_str).unwrap_or(""),
+        error.get("message").and_then(Value::as_str).unwrap_or(""),
+    ];
+    fields.iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("invalid_json") || lower.contains("valid json")
+    })
+}
+
 async fn attempt_native(
     candidate: &GatewayCandidate,
     passthrough: &AnthropicPassthrough<'_>,
     request: &GatewayRequest<'_>,
 ) -> Result<Attempt, AttemptError> {
-    let mut body = passthrough.body.clone();
-    body["model"] = Value::String(candidate.upstream_model.clone());
-    anthropic_inbound::sanitize_for_native_anthropic(&mut body);
     let relay = &candidate.relay;
-    crate::protocol_proxy::compress_embedded_request_images(relay, &mut body).await;
     let endpoint = crate::anthropic_bridge::anthropic_messages_url(relay.base_url.trim());
     let user_agent = if relay.user_agent.trim().is_empty() {
         request.user_agent.unwrap_or_default().to_string()
@@ -1321,10 +1318,8 @@ async fn attempt_native(
     };
     let client = crate::http_client::protocol_proxy_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
-    let build_native_request = |use_zstd: bool| {
-        let mut builder = client
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let build_native_request = |body: &Value, use_zstd: bool| {
+        let mut builder = client.post(&endpoint);
         builder = crate::relay_headers::apply_for_protocol(builder, relay);
         let custom_beta = relay
             .custom_headers
@@ -1345,13 +1340,35 @@ async fn attempt_native(
         }
         crate::protocol_proxy::attach_upstream_json_body(
             builder,
-            &body,
+            body,
             use_zstd,
             &relay.name,
             &endpoint,
         )
     };
-    let (builder, compressed) = build_native_request(relay.compresses_zstd_request_body());
+    // 窄作用域：未压缩时发请求前立刻释放克隆出的 JSON；压缩发送时仅保留到判断 415/400 回退结束（#3362）。
+    let (builder, compressed, mut body_for_fallback) = {
+        let mut body = passthrough.body.clone();
+        body["model"] = Value::String(candidate.upstream_model.clone());
+        anthropic_inbound::sanitize_for_native_anthropic(&mut body);
+        let (builder, compressed) =
+            build_native_request(&body, relay.compresses_zstd_request_body());
+        if crate::gateway::capture::is_enabled()
+            && let Some(id) = request.live_request_id
+            && let Ok(bytes) = serde_json::to_vec(&body)
+        {
+            crate::gateway::capture::record_outbound(
+                id,
+                &endpoint,
+                "anthropic",
+                &relay.id,
+                &relay.name,
+                &candidate.upstream_model,
+                &bytes,
+            );
+        }
+        (builder, compressed, compressed.then_some(body))
+    };
     let mut response = match crate::protocol_proxy::send_upstream_request_for_responses(
         builder,
         request.is_stream,
@@ -1362,17 +1379,44 @@ async fn attempt_native(
         Ok(response) => response,
         Err(error) => return Err(AttemptError::Transport(error)),
     };
-    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+    // 上游明确返回 415 或把 zstd 二进制正文当 JSON 解析报 400 invalid_json 时，
+    // 回退一次未压缩 JSON 重发（对齐 protocol_proxy #3804）。
+    let mut pre_read_error_body: Option<Vec<u8>> = None;
+    let mut fallback_reason: Option<(u16, &'static str)> = None;
+    if compressed {
+        let status = response.status();
+        if status == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            fallback_reason = Some((415, "415"));
+        } else if status == reqwest::StatusCode::BAD_REQUEST {
+            let body = crate::protocol_proxy::read_limited_upstream_body(
+                &mut response,
+                FAILURE_BODY_LIMIT,
+            )
+            .await
+            .unwrap_or_default();
+            if is_zstd_invalid_json_400(&body) {
+                fallback_reason = Some((400, "400-invalid_json"));
+            } else {
+                pre_read_error_body = Some(body);
+            }
+        }
+    }
+    if let Some((status, reason)) = fallback_reason
+        && let Some(fallback_body) = body_for_fallback.take()
+    {
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
             serde_json::json!({
                 "relayId": relay.id,
                 "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
-                "status": 415,
+                "triggerStatus": status,
+                "reason": reason,
+                "status": status,
             }),
         );
         drop(response);
-        let (fallback_builder, _) = build_native_request(false);
+        let (fallback_builder, _) = build_native_request(&fallback_body, false);
+        drop(fallback_body);
         response = match crate::protocol_proxy::send_upstream_request_for_responses(
             fallback_builder,
             request.is_stream,
@@ -1384,6 +1428,7 @@ async fn attempt_native(
             Err(error) => return Err(AttemptError::Transport(error)),
         };
     }
+    drop(body_for_fallback);
     let status_code = response.status().as_u16();
     let content_type = response
         .headers()
@@ -1409,9 +1454,12 @@ async fn attempt_native(
         )));
     }
     let headers = response.headers().clone();
-    let body = crate::protocol_proxy::read_limited_upstream_body(&mut response, FAILURE_BODY_LIMIT)
-        .await
-        .unwrap_or_default();
+    let body = match pre_read_error_body {
+        Some(body) => body,
+        None => crate::protocol_proxy::read_limited_upstream_body(&mut response, FAILURE_BODY_LIMIT)
+            .await
+            .unwrap_or_default(),
+    };
     let class = key_pool::classify_failure(status_code, &headers, &body);
     Ok(Attempt::Failed {
         upstream: GatewayUpstream::Native(NativeAnthropicResponse {
@@ -1427,8 +1475,6 @@ async fn attempt_native(
 }
 
 fn log_attempt_failure(
-    request_id: Option<&str>,
-    attempt: u32,
     candidate: &GatewayCandidate,
     class: Option<&FailureClass>,
     error: Option<&anyhow::Error>,
@@ -1437,15 +1483,12 @@ fn log_attempt_failure(
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "gateway.upstream_failed",
         serde_json::json!({
-            "requestId": request_id,
-            "candidate": attempt,
             "relayId": candidate.relay.id,
             // 账号类供应商的名字里带邮箱，日志里只留打码后的。
             "relayName": crate::gateway::accounts::mask_account_name(&candidate.relay.name),
             "keyId": candidate.key.key_id,
             "upstreamModel": candidate.upstream_model,
-            "autoServiceTier": candidate.auto_priority.map(|priority| if priority { "priority" } else { "standard" }),
-            "class": error.and_then(|error| error.downcast_ref::<HeaderWaitError>()).map(HeaderWaitError::code).or_else(|| class.map(FailureClass::label)),
+            "class": class.map(FailureClass::label),
             "error": error.map(crate::protocol_proxy::error_chain),
             "willFailover": will_failover,
         }),
@@ -1458,16 +1501,6 @@ mod window_tests {
     use crate::gateway::key_pool::KeyRef;
     use serde_json::json;
 
-    #[test]
-    fn provider_bound_continuations_are_not_eligible_for_health_rerouting() {
-        assert!(depends_on_upstream_response(&json!({"previous_response_id": "resp_fixture"})));
-        assert!(depends_on_upstream_response(&json!({"input": [{"type": "item_reference", "id": "fixture"}]})));
-        assert!(!depends_on_upstream_response(&json!({
-            "previous_response_id": null,
-            "input": [{"type": "function_call_output", "call_id": "fixture", "output": "complete"}],
-        })));
-    }
-
     fn candidate(id: &str, window: Option<u64>) -> GatewayCandidate {
         GatewayCandidate {
             relay: crate::settings::RelayProfile {
@@ -1477,12 +1510,12 @@ mod window_tests {
             key: KeyRef {
                 relay_id: id.to_string(),
                 key_id: String::new(),
+                purpose: Default::default(),
                 fingerprint: 0,
             },
             upstream_model: "m".to_string(),
             window,
             limits: Default::default(),
-            auto_priority: None,
         }
     }
 
@@ -1526,101 +1559,6 @@ mod limit_tests {
     use super::*;
     use crate::gateway::key_pool::{KeyLimits, KeyRef};
 
-    #[tokio::test]
-    async fn cancelled_header_wait_closes_upstream_without_trying_backup() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let backup = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let (submitted, submitted_rx) = tokio::sync::oneshot::channel();
-        let address = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            let (mut connection, _) = upstream.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let size = connection.read(&mut buffer).await.unwrap();
-                assert!(size > 0);
-                bytes.extend_from_slice(&buffer[..size]);
-                if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
-                    let length: usize = head.lines()
-                        .find_map(|line| line.strip_prefix("content-length:"))
-                        .unwrap().trim().parse().unwrap();
-                    if bytes.len() >= end + 4 + length { break; }
-                }
-            }
-            submitted.send(()).unwrap();
-            let closed = tokio::time::timeout(Duration::from_secs(3), connection.read(&mut buffer))
-                .await.expect("cancelled request must close upstream before headers");
-            assert!(matches!(closed, Ok(0) | Err(_)));
-        });
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        let make_candidate = |id: &str, url: String| GatewayCandidate {
-            relay: crate::settings::RelayProfile {
-                id: id.to_owned(),
-                name: id.to_owned(),
-                base_url: url.clone(),
-                upstream_base_url: url,
-                api_key: "fixture-key".to_owned(),
-                relay_mode: crate::settings::RelayMode::PureApi,
-                protocol: RelayProtocol::Responses,
-                ..Default::default()
-            },
-            key: KeyRef { relay_id: id.to_owned(), key_id: String::new(), fingerprint: 0 },
-            upstream_model: "gpt-6.2-sol".to_owned(),
-            window: None,
-            limits: Default::default(),
-            auto_priority: None,
-        };
-        let plan = RoutePlan {
-            agent: crate::tools::ToolId::Codex,
-            source_model: "gpt-6.2-sol".to_owned(),
-            model: "gpt-6.2-sol".to_owned(),
-            group_id: None,
-            conversation: None,
-            sticky_ttl: None,
-            sticky_revision: None,
-            preferred: None,
-            hold_on_switch: false,
-            candidates: vec![
-                make_candidate("cancel-header-primary", format!("http://{address}/v1")),
-                make_candidate("cancel-header-backup", format!("http://{}/v1", backup.local_addr().unwrap())),
-            ],
-            cooling: None,
-            waiting: Vec::new(),
-        };
-        let gateway = tokio::spawn(async move {
-            let settings = BackendSettings::default();
-            open(&settings, &plan, GatewayRequest {
-                responses_body: serde_json::json!({"model":"gpt-6.2-sol","input":"fixture","stream":true}),
-                anthropic: None,
-                user_agent: None,
-                session_headers: ProxySessionHeaders::default(),
-                live_request_id: None,
-                auto_retry: false,
-                is_stream: true,
-                allow_header_backup: false,
-                upstream_path: "/responses",
-                client: Some(&server),
-                queue_timeout: Duration::from_secs(5),
-            }).await
-        });
-        tokio::time::timeout(Duration::from_secs(5), submitted_rx).await.unwrap().unwrap();
-        client.shutdown().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(3), gateway).await
-            .expect("gateway must stop waiting immediately").unwrap();
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("cancelled request must not return an upstream response"),
-        };
-        assert!(error.is::<DownstreamCancelled>(), "{error:#}");
-        upstream_task.await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(100), backup.accept()).await.is_err(),
-            "client cancellation must not dispatch a backup request");
-    }
-
     /// 排队时客户端断开：等待马上结束，不再占着连接干等。
     #[tokio::test]
     async fn queue_notices_when_the_client_disconnects() {
@@ -1651,6 +1589,7 @@ mod limit_tests {
             key: KeyRef {
                 relay_id: "slow".to_string(),
                 key_id: "a".to_string(),
+                purpose: Default::default(),
                 fingerprint: 0,
             },
             upstream_model: "m".to_string(),
@@ -1659,7 +1598,6 @@ mod limit_tests {
                 rpm: Some(5),
                 concurrency: Some(1),
             },
-            auto_priority: None,
         };
         let second = GatewayCandidate {
             key: KeyRef {
@@ -1680,6 +1618,249 @@ mod limit_tests {
         assert_eq!(
             queue_reason(Duration::from_millis(1_500)),
             "local_rate_limit_wait_ms:1500"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stream_watch_tests {
+    use super::*;
+    use crate::gateway::key_pool::KeyRef;
+
+    #[test]
+    fn only_upstream_cut_offs_count_as_stream_failures() {
+        for cut in [
+            "上游缺少完成事件",
+            "原生 Responses 上游在完成事件前结束了响应流",
+            "上游在 message_stop 之前结束了响应流",
+            "上游响应流空闲超时（300 秒没有任何数据），放弃这次转发",
+            "error decoding response body",
+        ] {
+            assert!(stream_cut_off(cut), "{cut}");
+        }
+        for not_cut in [
+            "ok",
+            "failed",
+            "incomplete",
+            "上游返回了流式错误事件",
+            "请求已在请求日志中手动取消",
+            "客户端已断开",
+        ] {
+            assert!(!stream_cut_off(not_cut), "{not_cut}");
+        }
+    }
+
+    fn watch(id: &str, relay: &str) -> KeyRef {
+        let key = KeyRef {
+            relay_id: relay.to_string(),
+            key_id: "k1".to_string(),
+            purpose: Default::default(),
+            fingerprint: 0,
+        };
+        stream_watches().lock().unwrap().insert(
+            id.to_string(),
+            StreamWatch {
+                key: key.clone(),
+                upstream_model: "m".to_string(),
+                disable_on_auth_error: false,
+                key_conversation: Some("conv".to_string()),
+                group: None,
+                since: Instant::now(),
+                persistent_agent: None,
+            },
+        );
+        key
+    }
+
+    fn breaker_errors(relay: &str) -> u32 {
+        key_pool::snapshot(Instant::now())
+            .providers
+            .into_iter()
+            .find(|provider| provider.relay_id == relay)
+            .map_or(0, |provider| provider.consecutive_errors)
+    }
+
+    #[test]
+    fn a_stream_cut_after_200_is_booked_as_a_key_failure() {
+        let relay = "stream-watch-cut";
+        let key = watch("req-cut", relay);
+        key_pool::record_success(&key, "m", Some("conv"));
+        settle_stream("req-cut", false, Some("上游缺少完成事件"));
+        assert_eq!(breaker_errors(relay), 1);
+        // 同一个请求只核对一次。
+        settle_stream("req-cut", false, Some("上游缺少完成事件"));
+        assert_eq!(breaker_errors(relay), 1);
+    }
+
+    #[test]
+    fn finished_or_upstream_declared_failures_leave_the_key_alone() {
+        let relay = "stream-watch-ok";
+        let key = watch("req-ok", relay);
+        key_pool::record_success(&key, "m", None);
+        settle_stream("req-ok", true, Some("ok"));
+        watch("req-declared", relay);
+        settle_stream("req-declared", false, Some("上游返回了流式错误事件"));
+        assert_eq!(breaker_errors(relay), 0);
+        assert!(stream_watches().lock().unwrap().get("req-declared").is_none());
+    }
+
+    #[test]
+    fn native_zstd_400_detector_matches_invalid_json_signals_only() {
+        assert!(is_zstd_invalid_json_400(
+            br#"{"error":{"code":"invalid_json","message":"[code=invalid_json] The request body must be valid JSON.","type":"invalid_json"}}"#
+        ));
+        assert!(is_zstd_invalid_json_400(
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"The request body is not valid JSON"}}"#
+        ));
+        assert!(is_zstd_invalid_json_400(br#"{"code":"invalid_json"}"#));
+        assert!(!is_zstd_invalid_json_400(
+            br#"{"error":{"type":"invalid_request_error","message":"max_tokens is required"}}"#
+        ));
+        assert!(!is_zstd_invalid_json_400(b"not json"));
+        assert!(!is_zstd_invalid_json_400(&vec![b' '; ZSTD_400_PROBE_LIMIT + 1]));
+    }
+
+    #[test]
+    fn local_memory_pressure_detector_matches_503_code_only() {
+        assert!(is_local_memory_pressure_response(
+            503,
+            br#"{"error":{"type":"server_error","code":"local_memory_pressure","message":"oom"}}"#
+        ));
+        assert!(is_local_memory_pressure_response(
+            503,
+            br#"{"type":"error","error":{"type":"api_error","code":"local_memory_pressure","message":"oom"}}"#
+        ));
+        assert!(!is_local_memory_pressure_response(
+            500,
+            br#"{"error":{"code":"local_memory_pressure"}}"#
+        ));
+        assert!(!is_local_memory_pressure_response(
+            503,
+            br#"{"error":{"code":"server_overloaded"}}"#
+        ));
+        assert!(!is_local_memory_pressure_response(503, b"service unavailable"));
+    }
+
+    #[tokio::test]
+    async fn local_memory_pressure_short_circuits_without_failover_or_failure_recording() {
+        use crate::gateway::route;
+        use crate::gateway::store::{
+            AgentBinding, GatewayGroup, GatewayProvider, GatewaySettings, GroupMember,
+        };
+        use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+        use crate::tools::ToolId;
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let primary = MockServer::start().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "error": {
+                    "type": "server_error",
+                    "code": crate::protocol_proxy::LOCAL_MEMORY_PRESSURE_CODE,
+                    "message": "本机内存不足，本次请求尚未转发"
+                }
+            })))
+            .mount(&primary)
+            .await;
+
+        let backup = MockServer::start().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp_backup",
+                "object": "response",
+                "model": "m",
+                "status": "completed",
+                "output": []
+            })))
+            .mount(&backup)
+            .await;
+
+        let primary_id = "mem-pressure-primary-3362";
+        let backup_id = "mem-pressure-backup-3362";
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: primary_id.into(),
+                name: "primary".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{}/v1", primary.uri()),
+                api_key: "sk-primary".into(),
+                model_list: "m".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: backup_id.into(),
+                name: "backup".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{}/v1", backup.uri()),
+                api_key: "sk-backup".into(),
+                model_list: "m".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.groups.push(GatewayGroup {
+            id: "mem-short-circuit".into(),
+            name: "mem-short-circuit".into(),
+            members: vec![
+                GroupMember { model: format!("{primary_id}/m"), weight: 1 },
+                GroupMember { model: format!("{backup_id}/m"), weight: 1 },
+            ],
+            ..Default::default()
+        });
+        gateway.bindings.insert(
+            "codex".into(),
+            AgentBinding {
+                enabled: true,
+                model: "group/mem-short-circuit".into(),
+                ..Default::default()
+            },
+        );
+
+        let plan =
+            route::resolve_plan(&gateway, &ToolId::Codex, "group/mem-short-circuit", None).unwrap();
+        let error = match open(
+            &BackendSettings::default(),
+            &plan,
+            GatewayRequest {
+                responses_body: json!({"model": "group/mem-short-circuit", "input": []}),
+                anthropic: None,
+                user_agent: None,
+                session_headers: Default::default(),
+                live_request_id: None,
+                auto_retry: false,
+                is_stream: false,
+                upstream_path: "/responses",
+                client: None,
+                queue_timeout: Duration::ZERO,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("应返回 LocalMemoryPressure 短路错误"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>()
+                .is_some(),
+            "应返回 LocalMemoryPressure，实际为：{error:#}"
+        );
+        assert_eq!(primary.received_requests().await.unwrap().len(), 1);
+        assert!(
+            backup.received_requests().await.unwrap().is_empty(),
+            "本地内存压力短路时不应故障转移到下一个候选"
+        );
+        assert_eq!(
+            breaker_errors(primary_id),
+            0,
+            "本地内存压力不应记入候选熔断/失败"
         );
     }
 }

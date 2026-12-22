@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod antigravity_windows;
+pub mod discussion;
 mod dsh;
 pub mod executor;
 pub mod integration;
@@ -18,11 +19,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::gateway::store::{AgentRole, GatewayStore};
+
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_TASKS: usize = 1000;
 const WORKER_LEASE_MS: u64 = 30 * 1000;
 const QUEUED_LEASE_MS: u64 = 60 * 1000;
+const APPROVAL_LEASE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// 排队任务由提交它的进程定期续租；间隔远小于 QUEUED_LEASE_MS，进程失联后才会过期。
 const QUEUE_HEARTBEAT_MS: u64 = 10 * 1000;
 /// 同一 Agent 运行中的任务达到并发上限时新任务排队，最多排这么多个（不含正在运行的，#2772）。
@@ -106,6 +110,9 @@ pub struct CollaborationConfig {
     pub enabled: bool,
     #[serde(default = "default_agent_id")]
     pub default_agent_id: String,
+    /// 仅为显式提供的角色选择外部 CLI。空映射不写入旧版配置。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_agents: BTreeMap<String, String>,
     pub agents: Vec<AgentConfig>,
     /// 单个子 Agent 任务的运行上限（分钟）。旧配置没有此字段时取默认 10 分钟（#2618）。
     /// 取默认值时不写出：v1.10.0 的结构带 `deny_unknown_fields`，回退旧版本时
@@ -130,28 +137,38 @@ fn is_default_max_runtime_minutes(value: &u32) -> bool {
     *value == DEFAULT_MAX_RUNTIME_MINUTES
 }
 
+// 同一份白名单供新配置、旧库升级、任务校验和 MCP 参数声明使用。
+const BUILTIN_AGENTS: [(&str, &str); 6] = [
+    ("codex", "Codex"),
+    ("deepseek", "DeepSeek Harness"),
+    ("claude", "Claude Code"),
+    ("antigravity", "Google Antigravity"),
+    ("workbuddy", "WorkBuddy Code"),
+    ("trae", "TRAE CLI"),
+];
+
+fn supported_agent(id: &str) -> bool {
+    BUILTIN_AGENTS.iter().any(|(known, _)| *known == id)
+}
+
 impl Default for CollaborationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             default_agent_id: default_agent_id(),
-            agents: [
-                ("codex", "Codex"),
-                ("deepseek", "DeepSeek Harness"),
-                ("claude", "Claude Code"),
-                ("antigravity", "Google Antigravity"),
-            ]
-            .into_iter()
-            .map(|(id, name)| AgentConfig {
-                id: id.to_string(),
-                name: name.to_string(),
-                executable: String::new(),
-                enabled: false,
-                model: String::new(),
-                reuse_saved_auth: false,
-                max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            })
-            .collect(),
+            role_agents: BTreeMap::new(),
+            agents: BUILTIN_AGENTS
+                .into_iter()
+                .map(|(id, name)| AgentConfig {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    executable: String::new(),
+                    enabled: false,
+                    model: String::new(),
+                    reuse_saved_auth: false,
+                    max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
+                })
+                .collect(),
             max_runtime_minutes: DEFAULT_MAX_RUNTIME_MINUTES,
         }
     }
@@ -165,6 +182,18 @@ pub struct TaskRequest {
     pub cwd: String,
     #[serde(default)]
     pub continue_task_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<AgentRole>,
+    /// 可选的模型组 ID；只对显式启用 Gateway 路由的 Codex CLI 生效。
+    #[serde(default)]
+    pub model_group: Option<String>,
+    /// 管理器显式提交时可设为 false；MCP 请求默认为需人工批准。
+    #[serde(default = "default_true")]
+    pub requires_approval: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,8 +210,22 @@ pub struct TaskRecord {
     pub parent_task_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub queued_at_ms: u64,
     pub cancel_requested: bool,
     pub progress: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+    /// 与 role、agent_id 一起记录创建任务时实际命中的映射，后续改配置不改派。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub role_mapped: bool,
+    /// 仅 ask_model 使用。按次记录目标 CLI 的模型，要求单独人工确认，不复用普通任务的授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -220,6 +263,29 @@ pub fn now_ms() -> u64 {
 
 pub fn is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "interrupted")
+}
+
+// 选择方式由入口决定，MCP 调用者不能传入或伪造。
+enum AgentSelection {
+    Explicit,
+    Delegate,
+    RolePreview,
+    ModelQuestion(String),
+}
+
+fn validate_cli_model(agent: &str, model: &str) -> anyhow::Result<()> {
+    if !matches!(agent, "workbuddy" | "trae") {
+        bail!("单次模型问答仅支持 WorkBuddy Code 和 TRAE CLI");
+    }
+    // 作为单个 --model 值传入；Windows 上 CLI 也可能由 .cmd 启动。
+    if model.len() > 128
+        || model.trim() != model
+        || !model.starts_with(char::is_alphanumeric)
+        || !model.chars().all(|ch| ch.is_alphanumeric() || " _-.:/+@".contains(ch))
+    {
+        bail!("请提供有效的目标 CLI 模型 ID（最多 128 字节）");
+    }
+    Ok(())
 }
 
 impl Store {
@@ -417,7 +483,7 @@ impl Store {
                 {
                     task.cancel_requested = true;
                     task.updated_at_ms = now_ms();
-                    if task.status == "queued" {
+                    if matches!(task.status.as_str(), "queued" | "awaiting_approval") {
                         task.status = "cancelled".to_string();
                         task.progress = "协作已关闭，任务未启动".to_string();
                     }
@@ -465,38 +531,100 @@ impl Store {
     }
 
     pub fn submit(&self, request: TaskRequest) -> anyhow::Result<TaskRecord> {
+        self.submit_inner(request, AgentSelection::Explicit)
+    }
+
+    /// 管理器按角色提交时携带预览的目标，配置变化时请用户重新确认。
+    pub fn submit_by_role(&self, request: TaskRequest) -> anyhow::Result<TaskRecord> {
+        self.submit_inner(request, AgentSelection::RolePreview)
+    }
+
+    fn submit_model_question(
+        &self,
+        agent_id: String,
+        model: String,
+        prompt: String,
+    ) -> anyhow::Result<TaskRecord> {
+        validate_cli_model(&agent_id, &model)?;
+        self.submit_inner(
+            TaskRequest {
+                agent_id,
+                prompt,
+                cwd: String::new(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: true,
+            },
+            AgentSelection::ModelQuestion(model),
+        )
+    }
+
+    fn submit_inner(
+        &self,
+        mut request: TaskRequest,
+        selection: AgentSelection,
+    ) -> anyhow::Result<TaskRecord> {
         if request.prompt.trim().is_empty()
             || request.prompt.len() > MAX_PROMPT_BYTES
             || request.prompt.contains('\0')
         {
             bail!("任务内容不能为空，且不能超过 64 KiB 或包含空字符");
         }
-        if !matches!(
-            request.agent_id.as_str(),
-            "codex" | "deepseek" | "claude" | "antigravity"
-        ) {
-            bail!("不支持的 agent；仅支持 codex、deepseek、claude、antigravity");
-        }
-        let path = Path::new(&request.cwd);
-        if !path.is_absolute() || !path.is_dir() {
-            bail!("工作目录必须是已存在的绝对目录");
-        }
-        let cwd = std::fs::canonicalize(path).context("无法确认任务工作目录")?;
-        let cwd = cwd
-            .to_str()
-            .context("工作目录必须是有效 UTF-8 路径")?
-            .to_string();
+        let cwd = if matches!(selection, AgentSelection::ModelQuestion(_)) {
+            // 请求中不接受工作区。批准后由执行器为本次问答准备空目录。
+            String::new()
+        } else {
+            let path = Path::new(&request.cwd);
+            if !path.is_absolute() || !path.is_dir() {
+                bail!("工作目录必须是已存在的绝对目录");
+            }
+            std::fs::canonicalize(path)
+                .context("无法确认任务工作目录")?
+                .to_str()
+                .context("工作目录必须是有效 UTF-8 路径")?
+                .to_string()
+        };
+        let role = request
+            .role
+            .unwrap_or_else(|| infer_role(&request.prompt));
         self.with_state(|state| {
             if !state.config.enabled {
                 bail!("请先在 Codex++ 中开启 agent 协作");
+            }
+            // 推断角色仍可用于模型组，但不能据此更换执行器。选择与入队共用配置快照。
+            let routes = &state.config.role_agents;
+            let mapped = request.role.and_then(|role| routes.get(role.as_str()));
+            let role_mapped = match &selection {
+                AgentSelection::Explicit | AgentSelection::ModelQuestion(_) => false,
+                AgentSelection::Delegate => {
+                    if request.role.is_none() && !routes.is_empty() {
+                        bail!("已配置角色执行器，请明确指定 role 或 agentId");
+                    }
+                    request.agent_id.clone_from(mapped.unwrap_or(&state.config.default_agent_id));
+                    mapped.is_some()
+                }
+                AgentSelection::RolePreview => {
+                    if mapped != Some(&request.agent_id) {
+                        bail!("角色执行器未设置或已变化，请刷新后重新确认");
+                    }
+                    true
+                }
+            };
+            let requires_approval = role_mapped || request.requires_approval;
+            if !supported_agent(&request.agent_id) {
+                bail!("不支持的 agent 配置");
             }
             let agent = state
                 .config
                 .agents
                 .iter()
                 .find(|agent| agent.id == request.agent_id && agent.enabled)
-                .context("此 agent 尚未启用")?;
-            executor::resolve_executable(agent).context("未找到此 agent 的 CLI 可执行文件")?;
+                .with_context(|| format!("此 agent 尚未启用（{}）", request.agent_id))?;
+            executor::resolve_executable(agent)
+                .with_context(|| format!("未找到此 agent 的 CLI 可执行文件（{}）", agent.id))?;
+            let model_group =
+                resolve_task_model_group(agent, role, request.model_group.as_deref())?;
             if state.tasks.len() >= MAX_TASKS {
                 bail!("协作记录已达到 1000 条上限，请使用新的协作状态文件");
             }
@@ -504,7 +632,10 @@ impl Store {
             let queued = state
                 .tasks
                 .iter()
-                .filter(|task| task.agent_id == request.agent_id && task.status == "queued")
+                .filter(|task| {
+                    task.agent_id == request.agent_id
+                        && matches!(task.status.as_str(), "queued" | "awaiting_approval")
+                })
                 .count();
             if queued >= MAX_QUEUED_PER_AGENT {
                 bail!(
@@ -548,15 +679,32 @@ impl Store {
                 agent_id: request.agent_id,
                 prompt: request.prompt,
                 cwd,
-                status: "queued".to_string(),
+                status: if requires_approval {
+                    "awaiting_approval".to_string()
+                } else {
+                    "queued".to_string()
+                },
                 answer: String::new(),
                 error: String::new(),
                 session_id,
                 parent_task_id,
                 created_at_ms: timestamp,
                 updated_at_ms: timestamp,
+                queued_at_ms: if requires_approval { 0 } else { timestamp },
                 cancel_requested: false,
-                progress: queue_progress(ahead),
+                progress: if requires_approval {
+                    "等待用户批准后启动".to_string()
+                } else {
+                    queue_progress(ahead)
+                },
+                role: (!matches!(selection, AgentSelection::ModelQuestion(_))).then_some(role),
+                role_mapped,
+                cli_model: match selection {
+                    AgentSelection::ModelQuestion(model) => Some(model),
+                    _ => None,
+                },
+                model_group,
+                requires_approval,
             };
             state.tasks.push(task.clone());
             Ok(task)
@@ -565,6 +713,51 @@ impl Store {
 
     pub fn task(&self, id: &str) -> anyhow::Result<TaskRecord> {
         self.with_state(|state| Ok(find_task(state, id)?.clone()))
+    }
+
+    pub fn approve(&self, id: &str) -> anyhow::Result<TaskRecord> {
+        self.approve_checked(id, None)
+    }
+
+    /// 普通批准和旧版自动批准都不能启动按次指定模型的请求。
+    pub fn approve_model(&self, id: &str, agent: &str, model: &str) -> anyhow::Result<TaskRecord> {
+        validate_cli_model(agent, model)?;
+        self.approve_checked(id, Some((agent, model)))
+    }
+
+    fn approve_checked(
+        &self,
+        id: &str,
+        expected: Option<(&str, &str)>,
+    ) -> anyhow::Result<TaskRecord> {
+        self.with_state(|state| {
+            let task = find_task(state, id)?;
+            if task.status != "awaiting_approval" {
+                bail!("只有等待批准的任务才能启动");
+            }
+            if task.cli_model.as_deref().map(|model| (task.agent_id.as_str(), model)) != expected {
+                bail!("请手动核对并确认本次模型问答的 Agent 和模型");
+            }
+            task.status = "queued".to_string();
+            task.progress = "用户已批准，等待启动 CLI".to_string();
+            task.updated_at_ms = now_ms();
+            task.queued_at_ms = task.updated_at_ms;
+            Ok(task.clone())
+        })
+    }
+
+    pub fn reject(&self, id: &str) -> anyhow::Result<TaskRecord> {
+        self.with_state(|state| {
+            let task = find_task(state, id)?;
+            if task.status != "awaiting_approval" {
+                bail!("只有等待批准的任务才能拒绝");
+            }
+            task.status = "cancelled".to_string();
+            task.error = "用户未批准，任务没有启动".to_string();
+            task.progress = "用户未批准，任务没有启动".to_string();
+            task.updated_at_ms = now_ms();
+            Ok(task.clone())
+        })
     }
 
     /// 事务内竞争唯一执行权，重复 spawn 不会重复运行同一任务；未轮到时返回 false。
@@ -658,6 +851,9 @@ impl Store {
             .iter()
             .find(|task| task.id == id)
             .context("找不到协作任务")?;
+        if task.cli_model.is_some() {
+            return Ok(0);
+        }
         let same_agent_parallel = concurrency_limit(&state.config, &task.agent_id) > 1;
         Ok(state
             .tasks
@@ -751,7 +947,7 @@ impl Store {
                 } else {
                     bounded_text(error, 8192)
                 };
-                if !session_id.is_empty() {
+                if task.cli_model.is_none() && !session_id.is_empty() {
                     task.session_id = session_id.to_string();
                 }
                 task.updated_at_ms = now_ms();
@@ -770,16 +966,48 @@ impl Store {
         self.with_state(|state| {
             let task = find_task(state, id)?;
             if !is_terminal(&task.status) {
-                task.cancel_requested = true;
                 task.updated_at_ms = now_ms();
-                if task.status == "queued" {
+                if matches!(task.status.as_str(), "queued" | "awaiting_approval") {
                     task.status = "cancelled".to_string();
                     task.progress = "任务尚未启动，已取消".to_string();
                 } else {
+                    task.cancel_requested = true;
                     task.progress = "正在停止 CLI；已发生的操作不会撤销".to_string();
                 }
             }
             Ok(task.clone())
+        })
+    }
+
+    /// 批量删除已结束的历史任务记录（#3521）。仍在排队或执行中的任务不允许删除。
+    pub fn delete_tasks(&self, ids: &[String]) -> anyhow::Result<usize> {
+        let targets: std::collections::HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            bail!("请先选择要删除的任务记录");
+        }
+        self.with_state(|state| {
+            let mut matched_active = false;
+            let before = state.tasks.len();
+            state.tasks.retain(|task| {
+                if !targets.contains(task.id.as_str()) {
+                    return true;
+                }
+                if !is_terminal(&task.status) {
+                    matched_active = true;
+                    return true;
+                }
+                false
+            });
+            let deleted = before - state.tasks.len();
+            if deleted == 0 && matched_active {
+                bail!("正在执行或排队中的任务无法删除，请先取消后再删");
+            }
+            Ok(deleted)
         })
     }
 
@@ -818,13 +1046,20 @@ impl Store {
 /// 任务按提交顺序追加且不删除，向量顺序即排队顺序；index 可以等于 tasks.len()（尚未写入的新任务）。
 fn tasks_ahead(tasks: &[TaskRecord], agent_id: &str, index: usize, limit: usize) -> usize {
     let (mut running, mut earlier_queued) = (0usize, 0usize);
+    let target_queue_at = tasks
+        .get(index)
+        .map(|task| task.queued_at_ms)
+        .unwrap_or_else(now_ms);
     for (position, task) in tasks.iter().enumerate() {
         if position == index || task.agent_id != agent_id || is_terminal(&task.status) {
             continue;
         }
-        if task.status != "queued" {
+        if task.status == "running" {
             running += 1;
-        } else if position < index {
+        } else if task.status == "queued"
+            && (task.queued_at_ms < target_queue_at
+                || (task.queued_at_ms == target_queue_at && position < index))
+        {
             earlier_queued += 1;
         }
     }
@@ -851,7 +1086,7 @@ fn running_in_same_cwd(tasks: &[TaskRecord], index: usize) -> usize {
             *position != index
                 && task.cwd == *cwd
                 && !is_terminal(&task.status)
-                && task.status != "queued"
+                && task.status == "running"
         })
         .count()
 }
@@ -882,20 +1117,16 @@ fn parse_state(payload: Option<&str>) -> anyhow::Result<State> {
         Some(payload) => serde_json::from_str(payload).context("协作记录损坏，未覆盖现有数据")?,
         None => State::default(),
     };
-    // 旧记录没有新适配器：补入默认关闭项，保留原有目标、模型和任务。
-    if !state
-        .config
-        .agents
-        .iter()
-        .any(|agent| agent.id == "antigravity")
-    {
-        state.config.agents.push(
-            CollaborationConfig::default()
-                .agents
-                .into_iter()
-                .find(|agent| agent.id == "antigravity")
-                .unwrap(),
-        );
+    for task in &mut state.tasks {
+        if task.queued_at_ms == 0 && task.status == "queued" {
+            task.queued_at_ms = task.created_at_ms;
+        }
+    }
+    // 旧记录补入默认关闭项，保留用户原有的顺序、目标、模型和任务。
+    for builtin in CollaborationConfig::default().agents {
+        if !state.config.agents.iter().any(|agent| agent.id == builtin.id) {
+            state.config.agents.push(builtin);
+        }
     }
     Ok(state)
 }
@@ -920,11 +1151,8 @@ fn normalize_config(config: CollaborationConfig) -> anyhow::Result<Collaboration
     let mut normalized = CollaborationConfig::default();
     normalized.enabled = config.enabled;
     normalized.default_agent_id = config.default_agent_id.trim().to_string();
-    if !matches!(
-        normalized.default_agent_id.as_str(),
-        "codex" | "deepseek" | "claude" | "antigravity"
-    ) {
-        bail!("默认子 Agent 必须是 Codex、DeepSeek Harness、Claude Code 或 Google Antigravity");
+    if !supported_agent(&normalized.default_agent_id) {
+        bail!("默认子 Agent 必须是支持的协作执行器");
     }
     if !(1..=MAX_RUNTIME_MINUTES_LIMIT).contains(&config.max_runtime_minutes) {
         bail!("子 Agent 运行上限必须在 1 到 {MAX_RUNTIME_MINUTES_LIMIT} 分钟之间");
@@ -973,7 +1201,110 @@ fn normalize_config(config: CollaborationConfig) -> anyhow::Result<Collaboration
         }
         *target = agent;
     }
+    for (role, id) in &config.role_agents {
+        if !matches!(role.as_str(), "coordinator" | "worker" | "reviewer") {
+            bail!("执行器角色仅支持 coordinator、worker、reviewer");
+        }
+        if !normalized.agents.iter().any(|agent| agent.enabled && agent.id == *id) {
+            bail!("{role} 只能选择已启用的执行器，请先调整角色映射");
+        }
+    }
+    normalized.role_agents = config.role_agents;
     Ok(normalized)
+}
+
+fn infer_role(prompt: &str) -> AgentRole {
+    let prompt = prompt.to_lowercase();
+    if [
+        "review",
+        "审查",
+        "审核",
+        "安全检查",
+        "漏洞",
+        "风险评估",
+    ]
+    .iter()
+    .any(|word| prompt.contains(word))
+    {
+        AgentRole::Reviewer
+    } else if [
+        "planning",
+        "complex",
+        "design",
+        "architecture",
+        "architect",
+        "decompose",
+        "coordinate",
+        "synthesize",
+        "plan ",
+        "high-level plan",
+        "复杂",
+        "规划",
+        "架构",
+        "设计",
+        "整体设计",
+        "技术方案",
+        "方案设计",
+        "架构设计",
+        "拆解",
+        "任务分解",
+        "协调",
+        "综合分析",
+    ]
+    .iter()
+    .any(|word| prompt.contains(word))
+    {
+        AgentRole::Coordinator
+    } else {
+        AgentRole::Worker
+    }
+}
+
+fn resolve_task_model_group(
+    agent: &AgentConfig,
+    role: AgentRole,
+    override_group: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if agent.id != "codex" {
+        if override_group.is_some() {
+            bail!("模型组路由只允许显式启用 Codex++ Gateway 的 Codex CLI");
+        }
+        return Ok(None);
+    }
+    let gateway_store = GatewayStore::default();
+    let gateway_json = match std::fs::read_to_string(&gateway_store.path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && override_group.is_none() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("无法读取 Codex++ Gateway 模型组配置"),
+    };
+    let route_codex_cli_tasks = serde_json::from_str::<Value>(&gateway_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/multiAgentRouting/routeCodexCliTasks")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    if !route_codex_cli_tasks {
+        if override_group.is_some() {
+            bail!("请先在 Codex++ 中启用 Codex CLI 角色模型路由");
+        }
+        return Ok(None);
+    }
+    let gateway = gateway_store
+        .load()
+        .context("无法读取 Codex++ Gateway 模型组配置")?;
+    let group_id = match override_group {
+        Some(group_id) => group_id.trim(),
+        None => gateway.multi_agent_routing.group_for(role).trim(),
+    };
+    if group_id.is_empty() {
+        bail!("此角色尚未配置 Gateway 模型组");
+    }
+    gateway.codex_cli_role_model(group_id)?;
+    Ok(Some(group_id.to_string()))
 }
 
 fn bounded_text(text: &str, max: usize) -> String {
@@ -1001,12 +1332,19 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
             .any(|task| task.id == *id && task.status == "queued")
     });
     for task in tasks.iter_mut() {
-        let lease = if task.status == "queued" {
-            QUEUED_LEASE_MS
-        } else {
-            WORKER_LEASE_MS
+        let lease = match task.status.as_str() {
+            "queued" => QUEUED_LEASE_MS,
+            "awaiting_approval" => APPROVAL_LEASE_MS,
+            _ => WORKER_LEASE_MS,
         };
         if !is_terminal(&task.status) && timestamp.saturating_sub(task.updated_at_ms) > lease {
+            if task.status == "awaiting_approval" {
+                task.status = "failed".to_string();
+                task.error = "待批准任务超过 7 天未处理，已过期且没有启动。".to_string();
+                task.progress = "批准请求已过期".to_string();
+                task.updated_at_ms = timestamp;
+                continue;
+            }
             if task.status == "queued" {
                 // 租约过期不一定是进程没了：电脑睡眠或进程卡顿也会让续租停下。持有进程还在
                 // 就继续等它下一次轮询续租，不能把它的任务判成失联（#2772）。
@@ -1040,5 +1378,66 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
             task.progress = "执行进程已失联".to_string();
             task.updated_at_ms = timestamp;
         }
+    }
+}
+
+#[cfg(test)]
+mod delete_tasks_tests {
+    use super::*;
+
+    #[test]
+    fn delete_tasks_removes_only_terminal_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("collab.json"));
+        let mut cfg = store.config().unwrap();
+        cfg.enabled = true;
+        for agent in &mut cfg.agents {
+            agent.enabled = true;
+        }
+        // 本用例只验证删除规则，不应依赖 CI 上是否装了 codex CLI：把可执行文件指向测试进程本身。
+        if let Some(agent) = cfg.agents.iter_mut().find(|agent| agent.id == "codex") {
+            agent.executable = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        }
+        store.save_config(cfg).unwrap();
+
+        let dir = temp.path().to_string_lossy().to_string();
+        let finished = store
+            .submit(TaskRequest {
+                agent_id: "codex".into(),
+                prompt: "done task".into(),
+                cwd: dir.clone(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
+            })
+            .unwrap();
+        store
+            .finish(&finished.id, "completed", "ok", "", "sess-1")
+            .unwrap();
+
+        let running = store
+            .submit(TaskRequest {
+                agent_id: "codex".into(),
+                prompt: "still running".into(),
+                cwd: dir,
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
+            })
+            .unwrap();
+
+        // 只选运行中任务时应拒绝删除。
+        assert!(store.delete_tasks(&[running.id.clone()]).is_err());
+
+        // 混合选择时仅删已结束任务，保留运行中任务。
+        let deleted = store
+            .delete_tasks(&[finished.id.clone(), running.id.clone()])
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let remaining = store.snapshot().unwrap()["tasks"].as_array().unwrap().clone();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], running.id);
     }
 }

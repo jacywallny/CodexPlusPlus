@@ -2,14 +2,49 @@
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|arg| arg == "--codex-plus-project-mcp") {
-        match codex_plus_core::project_mcp::run_legacy_bridge(&args[2..]) {
-            Ok(code) => std::process::exit(code),
+    // Skydive 按需透明路由守护进程（LaunchDaemon），必须在 GUI、单实例锁和日志之前处理。
+    #[cfg(unix)]
+    if args.get(1).is_some_and(|arg| {
+        arg == codex_plus_core::gateway::skydive::route_watchdog::WATCHDOG_FLAG
+    }) {
+        let socket = args
+            .get(2)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    codex_plus_core::gateway::skydive::route_watchdog::DEFAULT_SOCKET_PATH,
+                )
+            });
+        let split_port = args
+            .get(3)
+            .and_then(|arg| arg.to_str())
+            .and_then(|text| text.parse::<u16>().ok())
+            .unwrap_or(codex_plus_core::gateway::skydive::bridge::DEFAULT_SPLIT_PORT);
+        let allowed_uid = args
+            .get(4)
+            .and_then(|arg| arg.to_str())
+            .and_then(|text| text.parse::<u32>().ok());
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
             Err(error) => {
-                eprintln!("项目 MCP 启动失败：{error:#}");
+                eprintln!("Skydive 透明路由守护进程运行时初始化失败：{error:#}");
                 std::process::exit(1);
             }
+        };
+        if let Err(error) = runtime.block_on(
+            codex_plus_core::gateway::skydive::route_watchdog::run_watchdog_daemon(
+                &socket,
+                split_port,
+                allowed_uid,
+            ),
+        ) {
+            eprintln!("Skydive 透明路由守护进程退出：{error:#}");
+            std::process::exit(1);
         }
+        return;
     }
     // MCP 是独立 stdio 进程，必须在 GUI、单实例锁和启动日志之前处理。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-cu-mcp") {
@@ -41,6 +76,22 @@ fn main() {
         }
         return;
     }
+    // DeepSeek 工具（联网搜索 / 网页读取）的 MCP：由 Codex、Claude Code 等客户端拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::deepseek_tools::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::deepseek_tools::run_mcp(&args[2..]) {
+            eprintln!("DeepSeek 工具 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // 生图 MCP：把本地服务里的生图模型交给 Claude Code 等客户端，由它们按 MCP 配置拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::image_mcp::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::image_mcp::run_mcp(&args[2..]) {
+            eprintln!("生图 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Claude Code 的 Stop / SubagentStop 钩子调用：只往 spool 里记一行，不启动 GUI。
     // 第二个参数是安装时固化的 state 目录（钩子不继承 CODEX_PLUS_STATE_DIR）。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-browser-turn-end") {
@@ -57,6 +108,8 @@ fn main() {
     // 卸载器在删除主程序前调用：config.toml 仍指向本机代理时恢复官方配置（issue #406）。
     // 结果只写诊断日志，失败也以 0 退出，不能让卸载器卡住。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-uninstall-cleanup") {
+        // 若此前异常退出遗留了 Skydive Tasks 隔离指向，卸载前恢复为官方目录。
+        codex_plus_core::gateway::skydive::vault::recover_stale_relay_profile();
         // 先把走网关的 Agent（Codex / Claude Code / Grok）恢复成直连：卸载后网关不在了。
         // 失败只记日志，万一 panic 也接住，不影响下面的清理。
         let _ = std::panic::catch_unwind(codex_plus_manager_lib::restore_gateway_for_uninstall);
@@ -173,6 +226,10 @@ fn main() {
             if codex_plus_manager_lib::handle_dream_skin_url(&arg) {
                 codex_plus_manager_lib::focus_existing_manager_window();
             }
+        } else if codex_plus_manager_lib::handle_extension_install_url(&arg) {
+            codex_plus_manager_lib::focus_existing_manager_window();
+        } else if codex_plus_manager_lib::handle_resource_import_url(&arg) {
+            codex_plus_manager_lib::focus_existing_manager_window();
         } else if codex_plus_manager_lib::handle_provider_import_url(&arg) {
             codex_plus_manager_lib::focus_existing_manager_window();
         }
@@ -282,4 +339,11 @@ mod tests {
             false
         ));
     }
+}
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
 }

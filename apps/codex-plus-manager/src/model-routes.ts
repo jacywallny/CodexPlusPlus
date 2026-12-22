@@ -9,7 +9,7 @@ export type RelayModelRouteProfile = {
   name: string;
   baseUrl: string;
   apiKey: string;
-  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "geminiNative";
+  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "gemini";
   relayMode: "official" | "mixedApi" | "pureApi" | "aggregate";
   officialMixApiKey: boolean;
   noAuth?: boolean;
@@ -18,11 +18,10 @@ export type RelayModelRouteProfile = {
   strictResponsesReasoning?: boolean;
   stripImageGenerationTool?: boolean;
   stripResponsesImageDetail?: boolean;
-  imageCompress?: boolean;
-  historyImageCompress?: boolean;
+  stripResponsesOutputEncryptedContent?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   zstdRequestCompression?: boolean;
   pureApiImageGeneration?: boolean;
-  autoReviewModel?: string;
   modelMetadata?: string;
   modelRoutes?: RelayModelRoute[];
 };
@@ -135,11 +134,30 @@ export function stripResponsesImageDetailEnabled(
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
 }
 
-/** 图片压缩需要第三方请求经过本地代理。 */
-export function imageCompressEnabled(
-  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "imageCompress">,
+/** 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`，只对第三方 Responses 上游生效。 */
+export function stripResponsesOutputEncryptedContentEnabled(
+  profile: Pick<RelayModelRouteProfile, "protocol" | "relayMode" | "officialMixApiKey" | "stripResponsesOutputEncryptedContent">,
 ): boolean {
-  return profile.imageCompress === true
+  return profile.stripResponsesOutputEncryptedContent === true
+    && profile.protocol === "responses"
+    && profile.relayMode !== "aggregate"
+    && (profile.relayMode !== "official" || profile.officialMixApiKey);
+}
+
+/** 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不限协议，聚合与官方直连不处理。 */
+export function imageCompressEnabled(
+  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "imageCompress" | "protocol">,
+): boolean {
+  return (profile.imageCompress === true || (profile.imageCompress === "history" && profile.protocol === "responses"))
+    && profile.relayMode !== "aggregate"
+    && (profile.relayMode !== "official" || profile.officialMixApiKey);
+}
+
+/** 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前以 Zstd 无损压缩；聚合与官方直连不处理。 */
+export function zstdRequestCompressionEnabled(
+  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "zstdRequestCompression">,
+): boolean {
+  return profile.zstdRequestCompression === true
     && profile.relayMode !== "aggregate"
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
 }
@@ -151,32 +169,28 @@ export function pureApiImageGenerationEnabled(
   return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
 }
 
-/** 与 Rust 的协议转换和请求处理条件一致，也用于尚未提交的供应商草稿。 */
-export function profileRequiresLocalProxy(profile: RelayModelRouteProfile): boolean {
-  if (profile.relayMode === "aggregate") return true;
-  if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-  return profile.protocol !== "responses"
-    || (profile.relayMode === "pureApi" && profile.noAuth === true)
-    || independentProxyEnabled(profile)
-    || webSearchHistoryCompatEnabled(profile)
-    || localCompactionPromptAtEndEnabled(profile)
-    || requestCompatibilityEnabled(profile)
-    || stripImageGenerationToolEnabled(profile)
-    || stripResponsesImageDetailEnabled(profile)
-    || imageCompressEnabled(profile)
-    || (profile.protocol === "responses" && profile.historyImageCompress === true)
-    || profile.zstdRequestCompression === true
-    || pureApiImageGenerationEnabled(profile)
-    || Boolean(profile.autoReviewModel?.trim())
-    || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
-}
-
 export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): boolean {
   if (settings.enhancementsEnabled) return true;
   const active = settings.relayProfiles.find((profile) => profile.id === settings.activeRelayId)
     ?? settings.relayProfiles[0];
   if (!active) return false;
-  return profileRequiresLocalProxy(active) || (active.relayMode === "official" && active.officialMixApiKey);
+  return active.relayMode === "aggregate"
+    || active.protocol === "chatCompletions"
+    || (active.relayMode === "pureApi" && active.noAuth === true)
+    || (active.relayMode === "official" && active.officialMixApiKey)
+    || independentProxyEnabled(active)
+    || webSearchHistoryCompatEnabled(active)
+    || localCompactionPromptAtEndEnabled(active)
+    || requestCompatibilityEnabled(active)
+    || stripImageGenerationToolEnabled(active)
+    || stripResponsesImageDetailEnabled(active)
+    || stripResponsesOutputEncryptedContentEnabled(active)
+    || imageCompressEnabled(active)
+    || zstdRequestCompressionEnabled(active)
+    || pureApiImageGenerationEnabled(active)
+    || normalizeRelayModelRoutes(active.modelRoutes).some(
+      (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),
+    );
 }
 
 export function requestCompatibilityEnabled(profile: Pick<RelayModelRouteProfile, "protocol" | "relayMode" | "officialMixApiKey" | "strictResponsesReasoning" | "modelMetadata">): boolean {

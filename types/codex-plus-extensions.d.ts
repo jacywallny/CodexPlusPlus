@@ -18,6 +18,7 @@ type CodexPlusExtensionRoute =
   | "/thread-usage-history"
   | "/usage/history"
   | "/usage/executions"
+  | "/usage/execution-detail"
   | "/usage/archive"
   | "/archived-thread"
   | "/export-markdown"
@@ -30,6 +31,7 @@ type CodexPlusExtensionRoute =
   | "/thread-usage-live"
   | "/backend/status"
   | "/settings/public"
+  | "/provider-prices/public"
   | "/model-catalog/public"
   | "/agent-pet/catalog"
   | "/agent-pet/image"
@@ -40,6 +42,40 @@ type CodexPlusExtensionRoute =
   | "/whale/history"
   | "/whale/session"
   | "/image-overlay/image";
+
+/** 每百万 Token 的网关配置价；0 可能是未填写，也可能是免费。 */
+interface CodexPlusProviderPrice {
+  currency: string;
+  input: number;
+  cachedInput: number;
+  output: number;
+}
+
+interface CodexPlusProviderPrices {
+  providers: Array<{
+    id: string;
+    name: string;
+    price: CodexPlusProviderPrice | null;
+    modelPrices: Record<string, CodexPlusProviderPrice | undefined>;
+  }>;
+}
+
+interface CodexPlusUsageHistoryBreakdown {
+  model: string;
+  provider: string;
+  providerName: string | null;
+  role: string;
+  recordCount: number;
+  usage: CodexPlusUsagePricingTokens & { cachedKnown: boolean; totalTokens: number };
+  /** 缓存部分未知时，只含缓存已知记录的用量；已包含在 usage 中。 */
+  priceableUsage?: CodexPlusUsagePricingTokens;
+}
+
+interface CodexPlusUsagePricingTokens {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}
 
 interface CodexPlusToastOptions {
   type?: CodexPlusToastType;
@@ -103,9 +139,11 @@ interface CodexPlusPageDefinition {
   /**
    * 每次打开页面都会重新调用，且容器会被重建。
    * 不要缓存 container，也不要假设上一次插入的节点还在。
+   * 整页内容只渲染在 container 内，不要另建全屏遮罩或抬高全局叠层。
    */
   render(context: {
     container: HTMLElement;
+    /** 关闭本页；支持原生路由时返回上一页。 */
     close: () => void;
     script: string;
   }): void;
@@ -149,6 +187,17 @@ interface CodexPlusExtensionApi {
   readonly version: string;
   /** 接口契约版本。后端契约变化时增加，脚本可据此提示用户升级。 */
   readonly apiVersion: number;
+  /**
+   * 当前宿主：Codex 里是 `"codex"`，Claude Desktop 里（清单的 `claudeDesktop.renderer`）是 `"claudeDesktop"`。
+   * 老版本没有这个成员，判断时写 `codexPlus.host ?? "codex"`。
+   */
+  readonly host: "codex" | "claudeDesktop";
+  /**
+   * 某个接口 / 挂载点在当前宿主可不可用，例如 `supports("registerComposerAction")`、
+   * `supports("registerSlot:composer.above")`。Claude Desktop 里有些挂载点没有对应位置：注册它们不会报错，
+   * 只是不出现；要按有没有来走不同的路时先问这里。
+   */
+  supports(name: string): boolean;
   /** 当前脚本的标识，形如 `user:my-script.js`；拓展包附带清单，单文件脚本为 null。 */
   readonly script: { readonly key: string; readonly manifest: CodexPlusExtensionManifest | null };
 
@@ -387,6 +436,7 @@ interface CodexPlusSettingsSectionDefinition {
   title: string;
   icon?: string;
   order?: number;
+  /** close() 关闭设置页；支持原生路由时返回上一页。 */
   render(context: { container: HTMLElement; close: () => void }): void | (() => void);
 }
 
@@ -510,6 +560,7 @@ interface CodexPlusSessionQuery {
   listSessions(options?: { archived?: boolean; limit?: number; offset?: number }): Promise<CodexPlusSession[]>;
   filterSessions(filters: { id?: string; cwd?: string; archived?: boolean; createdAfter?: number; createdBefore?: number; limit?: number }): Promise<CodexPlusSession[]>;
   readSession(id: string): Promise<{ session: CodexPlusSession; events: CodexPlusSessionEvent[] }>;
+  /** 优先返回侧栏名称，无名称时返回数据库标题。 */
   readTitle(id: string): Promise<string>;
   listEvents(id: string, options?: { types?: string[]; offset?: number; limit?: number; fromEnd?: boolean }): Promise<CodexPlusSessionEvent[]>;
   filterEvents(id: string, filters?: { types?: string[]; text?: string; limit?: number }): Promise<CodexPlusSessionEvent[]>;
@@ -639,8 +690,8 @@ interface CodexPlusSessionContextSelection {
 interface CodexPlusSessionContext {
   read(): CodexPlusSessionContextSelection | null;
   refresh(): Promise<CodexPlusSessionContextSelection | null>;
-  /** null 清除覆盖。立即恢复会话时返回 true，无需恢复或延后时返回 null。 */
-  set(threadId: string, model: string, value: number | null): Promise<true | null>;
+  /** null 清除覆盖；applied 已恢复，unchanged 无需恢复，deferred 下次发送前应用。 */
+  set(threadId: string, model: string, value: number | null): Promise<{ status: "applied" | "unchanged" | "deferred" }>;
 }
 
 interface CodexPlusExtensionContext {
@@ -674,7 +725,7 @@ interface CodexPlusExtensionContext {
   /** inject 了 sessions 时可用：新建、分叉、改名、追加条目、发起 / 插话 / 中断一轮、压缩。 */
   readonly sessions?: CodexPlusSessions;
   /** 仅管理当前本机会话及其所选模型的上下文窗口。 */
-  readonly "codexpp.sessionContext"?: CodexPlusSessionContext;
+  readonly sessionContext?: CodexPlusSessionContext;
   /** 调模型。 */
   readonly llm: CodexPlusLlm;
   /** 主题。 */
@@ -685,7 +736,7 @@ interface CodexPlusExtensionContext {
   /** 提供服务：服务名全局唯一，重名抛错；随实例卸载撤销，依赖它的拓展随之卸载。 */
   provide(name: string, value: unknown): CodexPlusDispose;
   /** 取服务，不存在时为 undefined（可选依赖）。 */
-  get(name: "codexpp.sessionContext"): CodexPlusSessionContext | undefined;
+  get(name: "sessionContext"): CodexPlusSessionContext | undefined;
   get<T = unknown>(name: string): T | undefined;
   /** 子作用域：deps 齐全时以子 ctx 调用 apply；服务消失时卸载、回来时重新应用。 */
   inject(deps: CodexPlusInject, apply: (ctx: CodexPlusExtensionContext) => void | Promise<void>): CodexPlusExtensionFiber;
@@ -791,7 +842,7 @@ interface CodexPlusManagerRouteGroup {
 interface CodexPlusManagerPanelApi {
   config: {
     get(): Promise<Record<string, unknown>>;
-    /** 只能写清单 config 里声明过的项；保存后返回最新配置。 */
+    /** 只能写清单 config 里声明过的项；只覆盖给出的项，其余已存的值保留；保存后返回最新配置。 */
     set(values: Record<string, unknown>): Promise<Record<string, unknown>>;
     onChange(handler: (config: Record<string, unknown>) => void): () => void;
   };
@@ -809,6 +860,8 @@ interface CodexPlusManagerPanelApi {
   data(name: "requestFlow" | "requestLogs" | "gatewayUsage" | "localSessions", params?: Record<string, unknown>): Promise<unknown>;
   /** 跳到管理器的另一个页面：路由 id（如 "hub"），或 "ext:<拓展 key>" 打开另一个拓展页面。 */
   navigate(target: string): Promise<null>;
+  /** 调本拓展清单 `permissions.routes` 声明过、且开放给拓展页面的 Codex++ 数据路由（目前是 `/agent-pet/*`）。 */
+  call<T = unknown>(route: string, payload?: Record<string, unknown>): Promise<T>;
 }
 
 interface Window {

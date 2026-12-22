@@ -108,6 +108,7 @@ pub fn owner_peer(linked_user_id: &str, allow_from: &str) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Help,
     Jiajia,
     Direct,
     Status,
@@ -119,12 +120,16 @@ pub enum Command {
     Switch(String),
     /// 新开会话并专注：`[项目] 任务`。
     NewSession(String),
+    Discuss(String),
+    StopDiscussion,
     /// 退出专注。
     Exit,
 }
 
 /// 命令字 → 是否带参数。中文命令带数字参数时可以不加空格（`/进入3`）。
 const COMMANDS: &[(&str, bool)] = &[
+    ("帮助", false),
+    ("help", false),
     ("加加", false),
     ("jiajia", false),
     ("直连", false),
@@ -139,12 +144,17 @@ const COMMANDS: &[(&str, bool)] = &[
     ("switch", true),
     ("新会话", true),
     ("new", true),
+    ("讨论", true),
+    ("discuss", true),
+    ("停止讨论", false),
+    ("stop-discussion", false),
     ("退出", false),
     ("exit", false),
 ];
 
-/// `/加加` `/直连` `/状态` `/会话` `/进入 N` `/切换 N` `/新会话 [项目] 任务` `/退出`
+/// `/help` `/加加` `/直连` `/状态` `/会话` `/进入 N` `/切换 N` `/新会话 [项目] 任务` `/退出`
 /// （也认英文 `/jiajia` `/direct` `/status` `/sessions` `/focus` `/switch` `/new` `/exit` 和全角斜杠）。命令不发给模型。
+/// 多模型讨论用 `/讨论`、`/停止讨论` 或 `/discuss`、`/stop-discussion`。讨论只对绑定本人开放。
 /// 不带参数的命令后面跟了别的字就不算命令（「/加加 帮我看看」照常当消息）。
 pub fn parse_command(text: &str) -> Option<Command> {
     let text = text.trim();
@@ -165,6 +175,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         }
         let arg = arg.to_string();
         return Some(match *word {
+            "帮助" | "help" => Command::Help,
             "加加" | "jiajia" => Command::Jiajia,
             "直连" | "direct" => Command::Direct,
             "状态" | "status" => Command::Status,
@@ -172,6 +183,8 @@ pub fn parse_command(text: &str) -> Option<Command> {
             "进入" | "focus" => Command::Focus(arg),
             "切换" | "switch" => Command::Switch(arg),
             "新会话" | "new" => Command::NewSession(arg),
+            "讨论" | "discuss" => Command::Discuss(arg),
+            "停止讨论" | "stop-discussion" => Command::StopDiscussion,
             _ => Command::Exit,
         });
     }
@@ -379,8 +392,6 @@ pub struct BridgeState {
     pub focus: BTreeMap<String, focus::FocusState>,
     /// 专注模式：联系人最近一次 /会话 列出的编号（/进入 N 用）。
     pub session_lists: BTreeMap<String, focus::SessionList>,
-    /// 专注模式：联系人上次专注 / 新开会话用的项目目录（/新会话 不写项目时用）。
-    pub last_projects: BTreeMap<String, String>,
 }
 
 // ---------- 加加的接口 ----------
@@ -554,7 +565,11 @@ struct Cursor {
     max_id: u64,
 }
 
+#[path = "jiajia_discussion.rs"]
+mod discussion;
+
 struct Inner {
+    discussion: Option<super::AbortOnDrop>,
     state: BridgeState,
     tokens: HashMap<String, TokenInfo>,
     /// 本人最近一次在微信里发给加加的时间（判断「正在对话」）。
@@ -570,14 +585,17 @@ struct Inner {
     focus_polled_at: i64,
     focus_sent_at: i64,
     focus_busy: bool,
+    focus_exports: VecDeque<focus::FocusExport>,
 }
 
 pub struct JiajiaBridge {
     port: Arc<dyn JiajiaPort>,
     /// 专注模式用的会话操作（远程控制的会话），测试里换成假的。
     sessions: Arc<dyn focus::SessionPort>,
-    /// 微信连接配置的工作目录（/新会话 没写项目、也没用过项目时用）。
+    /// 微信连接启动时配置的目录和新会话项目。
     work_dir: String,
+    project_id: String,
+    outbound: super::outbound::OutboundPolicy,
     client: WeixinClient,
     path: PathBuf,
     owner: Option<String>,
@@ -603,6 +621,8 @@ impl JiajiaBridge {
             port,
             sessions: Arc::new(focus::LiveSessions),
             work_dir: String::new(),
+            project_id: String::new(),
+            outbound: super::outbound::OutboundPolicy::new(false, "", ""),
             client,
             path,
             owner,
@@ -610,6 +630,7 @@ impl JiajiaBridge {
             fallback,
             log,
             inner: Mutex::new(Inner {
+                discussion: None,
                 state,
                 tokens: HashMap::new(),
                 last_weixin_at: None,
@@ -620,14 +641,17 @@ impl JiajiaBridge {
                 focus_polled_at: 0,
                 focus_sent_at: 0,
                 focus_busy: false,
+                focus_exports: VecDeque::new(),
             }),
         }
     }
 
-    /// 专注模式用的会话操作和默认工作目录。
-    pub fn with_focus(mut self, sessions: Arc<dyn focus::SessionPort>, work_dir: &str) -> Self {
+    /// 专注模式用的会话操作和默认工作区。
+    pub fn with_focus(mut self, sessions: Arc<dyn focus::SessionPort>, work_dir: &str, project_id: &str, outbound: super::outbound::OutboundPolicy) -> Self {
         self.sessions = sessions;
         self.work_dir = work_dir.trim().to_string();
+        self.project_id = project_id.to_string();
+        self.outbound = outbound;
         self
     }
 
@@ -686,19 +710,28 @@ impl JiajiaBridge {
         self.note_token(peer, token);
         let is_owner = self.is_owner(peer);
         let approval = (is_owner && !message.has_attachments()).then(|| parse_approval(text)).flatten();
-        if approval.is_none() && parse_command(text).is_none() {
+        let command = parse_command(text);
+        if approval.is_none() && command.is_none() {
             // 本人说了别的：之后光秃秃的数字不再默认指卡片。
             self.inner().card_prompt = false;
         }
         if is_owner {
             self.flush_pending(peer).await;
         }
-        if !message.has_attachments()
-            && let Some(command) = parse_command(text)
-        {
-            let reply = self.run_command(peer, command).await;
-            self.reply(peer, token, &reply).await;
-            return Inbound::Handled;
+        if let Some(command) = command {
+            let reply = match command {
+                Command::Discuss(_) | Command::StopDiscussion if message.has_attachments() => {
+                    Some("讨论只接受纯文字，请去掉附件后重试。".to_string())
+                }
+                Command::Discuss(arg) => Some(self.discuss(peer, token, Some(arg))),
+                Command::StopDiscussion => Some(self.discuss(peer, token, None)),
+                other if !message.has_attachments() => Some(self.run_command(peer, other).await),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                self.reply(peer, token, &reply).await;
+                return Inbound::Handled;
+            }
         }
         // 直连会话自己的命令（/reset 等）不管什么模式都照旧交给直连处理。
         if text.trim_start().starts_with("/reset") {
@@ -773,6 +806,30 @@ impl JiajiaBridge {
 
     async fn run_command(&self, peer: &str, command: Command) -> String {
         match command {
+            Command::Help => {
+                let mut help = String::from(
+                    "微信命令\n\
+                     /help（/帮助）：查看命令说明。\n\
+                     /status（/状态）：查看当前模式与连接状态。\n\
+                     /direct（/直连）：将默认模式切为直连。\n\
+                     /reset（/reset-session）：清除直连会话的模型和推理强度覆盖值，下一条直连消息新开会话；保留原历史。\n\
+                     /reset-attachments：在已允许回传的工作区内，下次直连时新开带附件工具的会话。",
+                );
+                if self.is_owner(peer) {
+                    help.push_str(
+                        "\n\n仅扫码绑定的本人可用\n\
+                         /jiajia（/加加）：将默认模式切为加加。\n\
+                         /discuss（/讨论）：查看可用模型及用法。指定提案、审阅、裁判模型和议题后依次调用三次，后续模型会收到之前的回答。\n\
+                         /stop-discussion（/停止讨论）：中止当前讨论。\n\
+                         /sessions（/会话）：列出最近的会话。\n\
+                         /focus 编号（/进入 编号）：专注到指定会话。\n\
+                         /switch 编号（/切换 编号）：切到另一个会话。\n\
+                         /new（/新会话）：创建并专注到新会话，可带上项目与任务。\n\
+                         /exit（/退出）：退出专注，回到原来的模式。",
+                    );
+                }
+                help
+            }
             Command::Jiajia => {
                 if !self.is_owner(peer) {
                     return if self.owner.is_none() {
@@ -841,7 +898,7 @@ impl JiajiaBridge {
                 lines.push(format!("还有 {} 条推送没送达，你发消息时会补发", inner.state.pending.len()));
             }
         }
-        lines.push(if self.is_owner(peer) { "命令：/加加 /直连 /状态 /会话 /进入 编号 /新会话 任务 /退出".to_string() } else { "命令：/加加 /直连 /状态".to_string() });
+        lines.push(if self.is_owner(peer) { "命令：/help /加加 /直连 /状态 /会话 /进入 编号 /新会话 任务 /退出 /讨论 /停止讨论".to_string() } else { "命令：/help /直连 /状态".to_string() });
         lines.join("\n")
     }
 
@@ -879,16 +936,24 @@ impl JiajiaBridge {
             return format!("卡片 #{} 可以回复：{}", card.no, options_line(&card.options));
         };
         // 和网页端一样，先核对这张卡片的请求还是当前待处理的请求：已处理 / 过期的不再发。
-        match self.port.live_requests(&card.thread_id).await {
-            Ok(live) if !live.contains(&card.request_id.to_string()) => {
-                self.finish_card(&card);
-                return "这个请求已经处理过了。".into();
+        let result = if card.focus {
+            if let Err(error) = self.sessions.check_access() {
+                return error.to_string();
             }
-            Ok(_) => {}
-            Err(error) => return format!("没能确认这个请求的状态：{}", events::clip(&format!("{error:#}"), 120)),
-        }
-        match self.port.respond(&card.thread_id, &card.request_id, &option.body).await {
-            Ok(()) => {
+            self.sessions.respond(&card.thread_id, &card.request_id, &option.body).await
+        } else {
+            match self.port.live_requests(&card.thread_id).await {
+                Ok(live) if !live.contains(&card.request_id.to_string()) => Ok(false),
+                Ok(_) => self.port.respond(&card.thread_id, &card.request_id, &option.body).await.map(|_| true),
+                Err(error) => return format!("没能确认这个请求的状态：{}", events::clip(&format!("{error:#}"), 120)),
+            }
+        };
+        match result {
+            Ok(false) => {
+                self.finish_card(&card);
+                "这个请求已经处理过了。".into()
+            }
+            Ok(true) => {
                 self.finish_card(&card);
                 let title = if card.title.is_empty() { "未命名会话" } else { card.title.as_str() };
                 if card.focus {

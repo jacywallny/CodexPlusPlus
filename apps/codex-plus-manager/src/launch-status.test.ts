@@ -1,62 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveLaunchStatus, launchCompletionNotice, pollLaunchCompletion } from "./launch-status.ts";
-
-test("restart polling ignores the previous run and waits for a slow Windows launch", async () => {
-  let elapsedMs = 0;
-  const ready = { status: "running", message: "ready", started_at_ms: 100 };
-  const result = await pollLaunchCompletion(
-    100,
-    async () => elapsedMs >= 56_000 ? ready : elapsedMs === 0
-      ? { status: "running", message: "previous", started_at_ms: 99 }
-      : { status: "starting", message: "syncing history", started_at_ms: 100 },
-    async (ms) => { elapsedMs += ms; },
-    () => elapsedMs,
-  );
-  assert.equal(result, ready);
-  assert.equal(elapsedMs, 56_000);
-});
-
-test("restart polling gives up when the current launch never reaches a result", async () => {
-  let elapsedMs = 0;
-  const result = await pollLaunchCompletion(
-    100,
-    async () => ({ status: "starting", message: "starting", started_at_ms: 100 }),
-    async (ms) => { elapsedMs += ms; },
-    () => elapsedMs,
-  );
-  assert.equal(result, null);
-  assert.equal(elapsedMs, 120_000);
-});
-
-test("restart waits for the current result through transient reads and stops on every terminal status", async () => {
-  for (const status of ["failed", "crashed", "stopped", "running_degraded", "running"]) {
-    let elapsedMs = 0;
-    let calls = 0;
-    const terminal = { status, message: "current", started_at_ms: 101 };
-    const result = await pollLaunchCompletion(100, async () => {
-      calls++;
-      if (calls === 1 || calls === 2 || calls === 4) throw new Error("busy");
-      if (calls === 3) return null;
-      if (calls === 5) return { ...terminal, started_at_ms: 99 };
-      if (calls === 6) return { ...terminal, started_at_ms: Number.NaN };
-      return terminal;
-    }, async (ms) => { elapsedMs += ms; }, () => elapsedMs);
-    assert.equal(result, terminal);
-    assert.equal(calls, 7);
-    assert.equal(elapsedMs, 3000);
-  }
-});
-
-test("repeated read errors do not hold the launch controls for two minutes", async () => {
-  let elapsedMs = 0;
-  const result = await pollLaunchCompletion(100, async () => { throw new Error("unavailable"); },
-    async (ms) => { elapsedMs += ms; }, () => elapsedMs);
-  assert.equal(result, null);
-  assert.equal(elapsedMs, 1000);
-  assert.equal(launchCompletionNotice(result, 100).status, "accepted");
-});
+import {
+  resolveLaunchStatus,
+  launchCompletionNotice,
+  classifyCodexExitNotice,
+} from "./launch-status.ts";
 
 test("completion notice never reports pending or stale launch as successful", () => {
   for (const snapshot of [null, { status: "starting", message: "starting", started_at_ms: 100 },
@@ -65,6 +14,7 @@ test("completion notice never reports pending or stale launch as successful", ()
   }
   assert.equal(launchCompletionNotice({ status: "failed", message: "failure", started_at_ms: 101 }, 100).message, "failure");
   assert.equal(launchCompletionNotice({ status: "running", message: "ready", started_at_ms: 101 }, 100).status, "ok");
+  assert.equal(launchCompletionNotice({ status: "running_degraded", message: "waiting", started_at_ms: 101 }, 100).status, "accepted");
 });
 
 test("launch status ignores a terminal result from an older request", () => {
@@ -112,4 +62,112 @@ test("launch status surfaces current background failures", () => {
     ),
     "failed",
   );
+});
+
+test("codex auto-update handover does not trigger unexpected stop notice (#3823)", () => {
+  // 场景 1：launcher 已识别退出码 0 + 新版本 Codex 运行并写入 phase = updated_handover
+  const handover = classifyCodexExitNotice(
+    "running",
+    {
+      status: "stopped",
+      phase: "updated_handover",
+      message: "Codex exited cleanly after updating to a new process",
+      started_at_ms: 1000,
+    },
+    {
+      codex_app: { status: "running" },
+      debugger: { status: "disconnected" },
+      codex_unattached: true,
+    },
+    null,
+  );
+  assert.equal(handover.kind, "updated_handover");
+  assert.ok(handover.nextHandledTerminalKey);
+
+  // 场景 2：旧持久化状态仍写普通 stopped（无 phase），但实时检测到新 Codex 进程正在运行
+  const staleStoppedButLiveRunning = classifyCodexExitNotice(
+    "running",
+    {
+      status: "stopped",
+      phase: null,
+      message: "Codex target is no longer available; launcher stopped.",
+      started_at_ms: 1000,
+    },
+    {
+      codex_app: { status: "running" },
+      debugger: { status: "disconnected" },
+    },
+    null,
+  );
+  assert.equal(staleStoppedButLiveRunning.kind, "updated_handover");
+
+  // 场景 3：真正崩溃（非零退出/进程消失且无替代进程）仍应提示意外停止
+  const realCrash = classifyCodexExitNotice(
+    "running",
+    {
+      status: "stopped",
+      phase: null,
+      message: "Codex target is no longer available; launcher stopped.",
+      started_at_ms: 2000,
+    },
+    {
+      codex_app: { status: "stopped" },
+      debugger: { status: "disconnected" },
+    },
+    null,
+  );
+  assert.equal(realCrash.kind, "unexpected_stop");
+  assert.ok(realCrash.nextHandledTerminalKey);
+
+  // 场景 4：同一个旧终态事件即使再次刷新（或后台切回聚焦）也不得重复弹窗
+  const duplicateTerminal = classifyCodexExitNotice(
+    "running",
+    {
+      status: "stopped",
+      phase: null,
+      message: "Codex target is no longer available; launcher stopped.",
+      started_at_ms: 2000,
+    },
+    {
+      codex_app: { status: "stopped" },
+      debugger: { status: "disconnected" },
+    },
+    realCrash.nextHandledTerminalKey,
+  );
+  assert.equal(duplicateTerminal.kind, "none");
+
+  // 场景 5：用户主动停止不弹意外停止提示
+  const userStopped = classifyCodexExitNotice(
+    "running",
+    {
+      status: "stopped",
+      phase: "user_stopped",
+      message: "Codex 已停止。",
+      started_at_ms: 3000,
+    },
+    {
+      codex_app: { status: "stopped" },
+      debugger: { status: "disconnected" },
+    },
+    null,
+  );
+  assert.equal(userStopped.kind, "none");
+
+  // 场景 6：首次水合（prevStatus === null）看到历史终态不弹意外停止提示
+  const initialHydration = classifyCodexExitNotice(
+    null,
+    {
+      status: "stopped",
+      phase: null,
+      message: "Codex target is no longer available; launcher stopped.",
+      started_at_ms: 4000,
+    },
+    {
+      codex_app: { status: "stopped" },
+      debugger: { status: "disconnected" },
+    },
+    null,
+  );
+  assert.equal(initialHydration.kind, "none");
+  assert.ok(initialHydration.nextHandledTerminalKey);
 });

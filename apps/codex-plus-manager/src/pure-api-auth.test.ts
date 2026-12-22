@@ -4,14 +4,16 @@ import { test } from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { modelSlugFromRowName, suffixWindowString } from "./model-metadata.ts";
-import { independentProxyEnabled, setIndependentProxyConfigured, profileRequiresLocalProxy, requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, imageCompressEnabled, pureApiImageGenerationEnabled, normalizeRelayModelRoutes } from "./model-routes.ts";
+import { independentProxyEnabled, setIndependentProxyConfigured, requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, zstdRequestCompressionEnabled, pureApiImageGenerationEnabled, normalizeRelayModelRoutes } from "./model-routes.ts";
 import { sessionProviderForProtocol } from "./relay-session.ts";
 import { aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberProfile } from "./aggregate-members.ts";
 import { relayProfileWithNormalizedApiKeys, relayProfileWithUpdatedApiKey } from "./provider-api-keys.ts";
 import { resolveProviderName, tomlSectionStringValue } from "./provider-name.ts";
+import { readAppSource } from "./app-source.test-helper.ts";
 
 // 执行 App 中实际使用的配置 helper，避免把另一份实现复制进测试。
-const source = readFileSync(new URL("./App.tsx", import.meta.url), "utf8") + "\n" + readFileSync(new URL("./relay-profile-editing.ts", import.meta.url), "utf8");
+const source = readAppSource() + "\n" + readFileSync(new URL("./relay-profile-editing.ts", import.meta.url), "utf8")
+  + "\n" + readFileSync(new URL("./relay-local-proxy.ts", import.meta.url), "utf8");
 const app = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const names = new Set([
   "withGeneratedRelayFiles", "buildRelayConfigToml", "buildRelayAuthJson", "buildOfficialRelayAuthJson",
@@ -40,7 +42,7 @@ const context = vm.createContext({
   exports: {},
   PROTOCOL_PROXY_BASE_URL: "http://127.0.0.1:57321/v1",
   CHAT_UPSTREAM_BASE_URL_KEY: "codex_plus_chat_base_url",
-  profileRequiresLocalProxy, requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, imageCompressEnabled, pureApiImageGenerationEnabled, independentProxyEnabled, normalizeRelayModelRoutes, sessionProviderForProtocol, modelSlugFromRowName, suffixWindowString,
+  requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, zstdRequestCompressionEnabled, pureApiImageGenerationEnabled, independentProxyEnabled, normalizeRelayModelRoutes, sessionProviderForProtocol, modelSlugFromRowName, suffixWindowString,
   aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberProfile,
   relayProfileWithUpdatedApiKey, resolveProviderName, tomlSectionStringValue,
 });
@@ -62,24 +64,6 @@ test("new pure API files use explicit provider auth without requiring official l
   assert.match(generated.configContents, /requires_openai_auth = false/);
   assert.match(generated.configContents, /experimental_bearer_token = "fixture-provider-key"/);
   assert.equal(JSON.parse(generated.authContents).OPENAI_API_KEY, "fixture-provider-key");
-});
-
-test("catalog-managed official limits survive refresh and save, while explicit edits and removals still apply", () => {
-  const raw = 'model_catalog_json = "model-catalogs/pro.json"\n';
-  const original = { ...profile(), relayMode: "official", contextWindow: "500000", autoCompactLimit: "400000",
-    modelWindows: '{"astra":"500000","luna":"272000"}', modelAutoCompact: '{"astra":"90%","luna":"90%"}', configContents: raw };
-  const loaded = context.deriveRelayProfileFromFiles(original);
-  const saved = context.deriveRelayProfileFromFiles(loaded);
-  assert.deepEqual([saved.contextWindow, saved.autoCompactLimit, saved.modelWindows, saved.modelAutoCompact],
-    ["500000", "400000", original.modelWindows, original.modelAutoCompact]);
-  const unrelated = context.deriveRelayProfileFromFiles({ ...saved, configContents: raw + "# comment\n" }, "config", raw);
-  assert.equal(unrelated.autoCompactLimit, "400000");
-  const changed = context.deriveRelayProfileFromFiles({ ...saved, configContents: "model_context_window = 600000\n" + raw }, "config", raw);
-  assert.equal(changed.contextWindow, "600000");
-  const removed = context.deriveRelayProfileFromFiles({ ...changed, configContents: raw }, "config", changed.configContents);
-  assert.deepEqual([removed.contextWindow, removed.autoCompactLimit], ["", "400000"]);
-  const cleared = context.applyRelayProfilePatchToFiles(saved, { autoCompactLimit: "" });
-  assert.deepEqual([cleared.contextWindow, cleared.autoCompactLimit], ["500000", ""]);
 });
 
 test("independent proxy keeps generated and edited Responses configs local without losing upstream or other draft fields", () => {

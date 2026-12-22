@@ -323,12 +323,26 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codexpp_extension_screenshot",
-            "description": "截取用户正在运行的 Codex 页面：给 selector 截那个元素（可加 padding 留边），不给截整个窗口。写完拓展后用它确认效果。",
+            "description": "截取用户正在运行的 Codex 页面：给 selector 截那个元素（可加 padding 留边），不给截整个窗口。写完拓展后用它确认效果；传 saveAs（如 assets/preview.png）与 setPreview: true 可直接保存成当前拓展的封面预览图并写入 codexpp.json。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "selector": {"type": "string", "description": "要截取的元素的 CSS 选择器；省略则截整个窗口"},
-                    "padding": {"type": "integer", "minimum": 0, "maximum": 400, "description": "元素四周留出的像素，默认 16"}
+                    "padding": {"type": "integer", "minimum": 0, "maximum": 400, "description": "元素四周留出的像素，默认 16"},
+                    "saveAs": {"type": "string", "description": "可选：将截图直接保存到本对话关联拓展的相对路径（必须位于 assets/ 下且以 .png 结尾，例如 assets/preview.png）"},
+                    "setPreview": {"type": "boolean", "description": "配合 saveAs 使用：设为 true 时同时将 codexpp.json 的 preview 指向该截图，让拓展市场展示封面图"}
+                },
+                "additionalProperties": false,
+            },
+            "annotations": writes,
+        },
+        {
+            "name": "codexpp_extension_publish_check",
+            "description": "对本对话关联的拓展包（或指定 id）执行发布前体检：检查名称、描述、版本号、预览图、许可证与密钥扫描，帮助用户在发布到社区拓展市场前补全信息。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "拓展 id；省略使用本对话关联"}
                 },
                 "additionalProperties": false,
             },
@@ -345,11 +359,17 @@ fn tool_definitions() -> Value {
                     "newExtension": {"type": "boolean", "description": "仅当用户明确要求新建另一个拓展时为 true，必须提供未占用的 id；成功后本对话改为关联新拓展。默认 false"},
                     "description": {"type": "string", "description": "一句话说明拓展做什么"},
                     "version": {"type": "string", "description": "版本号，默认 0.1.0"},
+                    "author": {"type": "string", "description": "作者显示名（用于拓展市场展示）"},
+                    "homepage": {"type": "string", "description": "主页地址（可选）"},
+                    "license": {"type": "string", "description": "SPDX 许可证标识，例如 MIT"},
+                    "keywords": {"type": "array", "items": {"type": "string"}, "description": "搜索关键词标签，例如 [\"ui\", \"usage\"]"},
+                    "preview": {"type": "string", "description": "封面预览图（包内相对路径如 assets/preview.png 或 GitHub 图片地址）"},
+                    "screenshots": {"type": "array", "items": {"type": "string"}, "description": "多张效果截图路径数组（最多 6 张）"},
                     "routes": {"type": "array", "items": {"type": "string"}, "description": "拓展需要通过 ctx.call 调用的后端路由，只能从指南列出的可用路由里选；不需要就省略"},
                     "renderer": {"type": ["array", "string"], "items": {"type": "string"}, "description": "按顺序执行的页面入口文件；省略时若 files 里有 renderer.js 就用它，只声明 hooks 的拓展可以没有页面入口"},
                     "hooks": {"type": "object", "description": "Codex 钩子声明，例如 {\"PreToolUse\": [{\"matcher\": \"^Bash$\", \"script\": \"hooks/guard.mjs\", \"timeout\": 30}]}；写法见指南「Codex 钩子」"},
                     "toolPipeline": {"type": "object", "description": "工具管道声明，例如 {\"preExecute\": [{\"matcher\": \"^Bash$\", \"script\": \"tools/pre.mjs\"}], \"execute\": [...], \"postExecute\": [...]}：preExecute 改参数或拦截，execute 代为执行，postExecute 改写工具结果。写法见指南「工具管道」"},
-                    "providers": {"type": "array", "description": "模型供应商，例如 [{\"id\": \"myrelay\", \"protocol\": \"chat\", \"baseUrl\": \"https://…/v1\", \"apiKey\": {\"config\": \"apiKey\"}, \"models\": [\"m1\"]}]：并入 Codex++ 网关供应商池，模型名是 <id>/<模型>。写法见指南「模型供应商」"},
+                    "providers": {"type": "array", "description": "模型供应商，例如 [{\"id\": \"myrelay\", \"protocol\": \"chat\", \"baseUrl\": \"https://…/v1\", \"apiKey\": {\"config\": \"apiKey\"}, \"models\": [\"m1\"]}]：并入 Codex++ 本地服务共享供应商，模型名是 <id>/<模型>。写法见指南「模型供应商」"},
                     "skills": {"type": "array", "items": {"type": "string"}, "description": "技能目录（包内含 SKILL.md 的目录），例如 [\"skills/review\"]；省略时自动收 skills/*/SKILL.md。启用后装进 ~/.codex/skills，新开对话可用"},
                     "agents": {"type": "array", "description": "子 agent 预设，例如 [{\"name\": \"reviewer\", \"description\": \"代码审查\", \"instructions\": \"prompts/reviewer.md\", \"model\": \"gpt-5\", \"reasoningEffort\": \"high\"}]：写成 Codex 的 agents 角色"},
                     "mcpServers": {"type": "object", "description": "外部 MCP 服务器，例如 {\"weather\": {\"command\": \"node\", \"args\": [\"${extensionDir}/mcp/server.mjs\"], \"env\": {\"KEY\": \"${config.apiKey}\"}}} 或 {\"docs\": {\"url\": \"https://…/mcp\"}}：写进 Codex 配置"},
@@ -389,7 +409,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "codexpp_extension_set_enabled",
-            "description": "启用或停用一个拓展包并热重载。用户不想要某个拓展时用它停用（本工具不删除文件）。",
+            "description": "启用或停用本对话关联的拓展包并热重载。用户不想要某个拓展时用它停用（本工具不删除文件）。要动别的拓展，先在用户明确要求下 read(id, select: true) 关联它。",
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}, "enabled": {"type": "boolean"}},
@@ -427,6 +447,18 @@ struct WriteArguments {
     description: String,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    author: Option<Value>,
+    #[serde(default)]
+    homepage: Option<Value>,
+    #[serde(default)]
+    license: Option<Value>,
+    #[serde(default)]
+    keywords: Option<Value>,
+    #[serde(default)]
+    preview: Option<Value>,
+    #[serde(default)]
+    screenshots: Option<Value>,
     #[serde(default)]
     routes: Vec<String>,
     #[serde(default, deserialize_with = "string_or_list")]
@@ -552,12 +584,23 @@ struct InspectArguments {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ScreenshotArguments {
     #[serde(default)]
     selector: Option<String>,
     #[serde(default)]
     padding: Option<u32>,
+    #[serde(default)]
+    save_as: Option<String>,
+    #[serde(default)]
+    set_preview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishCheckArguments {
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -635,7 +678,7 @@ fn prepare_conversation_write(
     manager: &UserScriptManager,
     bindings: &context::Bindings,
     thread_id: &str,
-    arguments: Value,
+    arguments: &Value,
 ) -> anyhow::Result<WriteArguments> {
     #[derive(Deserialize)]
     struct Selection {
@@ -674,22 +717,9 @@ fn prepare_conversation_write(
         if manifest.get("id").and_then(Value::as_str) != Some(&id) {
             anyhow::bail!("当前拓展清单 id 与关联不一致，未覆盖");
         }
-        // 更新只继承省略的声明；显式传值仍可替换。源码由 agent 读回后在原功能上修改。
-        for key in [
-            "name", "description", "version", "renderer", "hooks", "gateway", "tools", "config",
-            "backend", "toolPipeline", "providers", "skills", "agents", "mcpServers", "instructions",
-            "schedules", "prompts", "resources", "manager", "preload", "launch", "replaces", "instances", "dsh",
-        ] {
-            if !arguments.contains_key(key) {
-                if let Some(value) = manifest.get(key) {
-                    arguments.insert(key.to_owned(), value.clone());
-                }
-            }
-        }
-        if !arguments.contains_key("routes") {
-            if let Some(routes) = existing.pointer("/manifest/permissions/routes") {
-                arguments.insert("routes".into(), routes.clone());
-            }
+        // name 是创建参数的必填项；其余省略项直接保留磁盘上的原值。
+        if !arguments.contains_key("name") {
+            arguments.insert("name".into(), manifest.get("name").cloned().unwrap_or_else(|| json!(id)));
         }
     }
     arguments.insert("id".into(), json!(id));
@@ -700,7 +730,8 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
     let thread_id = required_thread_id(meta)?;
     // 目标解析、写包和保存关联在同一把跨进程锁内；异步热重载前释放。
     let mut bindings = context::Bindings::lock(&creator.manager)?;
-    let arguments = prepare_conversation_write(&creator.manager, &bindings, &thread_id, arguments)?;
+    let supplied = arguments;
+    let arguments = prepare_conversation_write(&creator.manager, &bindings, &thread_id, &supplied)?;
     let mut files = BTreeMap::new();
     let mut assets = BTreeMap::new();
     let mut copied_text = std::collections::BTreeSet::new();
@@ -721,7 +752,7 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
             anyhow::bail!("文件 {} 重复出现", file.path);
         }
     }
-    let written = creator.manager.write_extension_package(&ExtensionWrite {
+    let written = creator.manager.write_extension_fields(&ExtensionWrite {
         id: arguments.id.clone(),
         name: arguments.name,
         version: arguments.version,
@@ -736,6 +767,12 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
         tool_pipeline: arguments.tool_pipeline,
         providers: arguments.providers,
         extra: [
+            ("author", arguments.author),
+            ("homepage", arguments.homepage),
+            ("license", arguments.license),
+            ("keywords", arguments.keywords),
+            ("preview", arguments.preview),
+            ("screenshots", arguments.screenshots),
             ("skills", arguments.skills),
             ("agents", arguments.agents),
             ("mcpServers", arguments.mcp_servers),
@@ -757,7 +794,7 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
         assets,
         copied_text,
         max_file_bytes: None,
-    })?;
+    }, supplied.as_object())?;
     bindings.bind(&thread_id, &arguments.id)?;
     let conversation = conversation_view(&thread_id, Some(&arguments.id));
     Ok((arguments.id, written, conversation))
@@ -818,6 +855,16 @@ async fn call_tool(creator: &ExtensionCreator, name: &str, arguments: Value, met
             if !creator.manager.has_extension_package(&arguments.id) {
                 anyhow::bail!("没有 id 为 {} 的用户拓展包", arguments.id);
             }
+            // 和写入、改配置同一条规矩：只能动本对话关联的拓展。否则一句被注入的指令就能停掉别的拓展
+            // （比如拦危险命令的钩子拓展），或把用户特意停用的拓展重新打开。
+            let thread_id = required_thread_id(meta)?;
+            if context::Bindings::lock(&creator.manager)?.get(&thread_id) != Some(arguments.id.as_str()) {
+                anyhow::bail!(
+                    "本对话没有关联拓展 {id}，未改动它的启停。用户明确要{verb}它时先 read(id, select: true) 关联，再调用本工具。",
+                    id = arguments.id,
+                    verb = if arguments.enabled { "启用" } else { "停用" },
+                );
+            }
             let key = user_scripts::extension_package_key(&arguments.id);
             creator.manager.set_script_enabled(&key, arguments.enabled)?;
             reload_and_report(creator, &key).await
@@ -841,8 +888,9 @@ async fn call_tool(creator: &ExtensionCreator, name: &str, arguments: Value, met
         "codexpp_extension_screenshot" => {
             let arguments: ScreenshotArguments =
                 serde_json::from_value(arguments).context("codexpp_extension_screenshot 参数无效")?;
-            screenshot(&creator.debug_ports, arguments).await
+            screenshot(creator, arguments, meta).await
         }
+        "codexpp_extension_publish_check" => publish_check_for_conversation(creator, arguments, meta),
         _ => anyhow::bail!("未知工具 {name}"),
     }
 }
@@ -1036,8 +1084,8 @@ async fn evaluate_value(websocket: &str, expression: &str) -> anyhow::Result<Val
         .unwrap_or(Value::Null))
 }
 
-async fn screenshot(ports: &[u16], arguments: ScreenshotArguments) -> anyhow::Result<Value> {
-    let websocket = codex_page_websocket(ports).await?;
+async fn screenshot(creator: &ExtensionCreator, arguments: ScreenshotArguments, meta: &Value) -> anyhow::Result<Value> {
+    let websocket = codex_page_websocket(&creator.debug_ports).await?;
     let padding = f64::from(arguments.padding.unwrap_or(16));
     // 只读：取元素或视口的位置，不改页面。选择器作为 JSON 字符串传入，不拼进代码。
     let probe = format!(
@@ -1083,12 +1131,116 @@ async fn screenshot(ports: &[u16], arguments: ScreenshotArguments) -> anyhow::Re
         .and_then(Value::as_str)
         .filter(|data| !data.is_empty())
         .context("Codex 页面没有返回截图")?;
+    let saved = if let Some(save_as) = arguments.save_as.as_deref().map(str::trim).filter(|path| !path.is_empty()) {
+        Some(save_screenshot_into_extension(&creator.manager, meta, save_as, arguments.set_preview, data)?)
+    } else {
+        None
+    };
+    let mut info = json!({
+        "selector": arguments.selector,
+        "clip": { "x": x.round(), "y": y.round(), "width": width.round(), "height": height.round() },
+        "scale": scale,
+    });
+    if let Some(saved) = saved {
+        info["saved"] = saved;
+    }
     Ok(json!({
         MCP_CONTENT_KEY: [
             { "type": "image", "data": data, "mimeType": "image/png" },
-            { "type": "text", "text": json!({ "selector": arguments.selector, "clip": { "x": x.round(), "y": y.round(), "width": width.round(), "height": height.round() }, "scale": scale }).to_string() },
+            { "type": "text", "text": info.to_string() },
         ]
     }))
+}
+
+/// 将截图 PNG 写入本对话关联拓展的 `assets/*.png` 并按需更新 `codexpp.json` 的 `preview` / `screenshots`。
+fn save_screenshot_into_extension(
+    manager: &UserScriptManager,
+    meta: &Value,
+    save_as: &str,
+    set_preview: bool,
+    base64_png: &str,
+) -> anyhow::Result<Value> {
+    use base64::Engine as _;
+    let normalized = save_as.trim().trim_start_matches("./");
+    if !normalized.starts_with("assets/")
+        || !normalized.to_ascii_lowercase().ends_with(".png")
+        || normalized.contains("..")
+        || normalized.contains('\\')
+        || normalized.contains(':')
+    {
+        anyhow::bail!("saveAs 必须位于 assets/ 目录下且以 .png 结尾，例如 assets/preview.png");
+    }
+    let thread_id = required_thread_id(meta)?;
+    let bindings = context::Bindings::lock(manager)?;
+    let id = bindings
+        .get(&thread_id)
+        .context("本对话尚未关联拓展，请先创建或 read(id, select: true) 选择拓展后再保存预览图")?
+        .to_string();
+    drop(bindings);
+    let package_dir = manager.user_dir().join(&id);
+    let manifest_path = package_dir.join(user_scripts::EXTENSION_MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        anyhow::bail!("没有找到拓展 {id} 的目录或清单");
+    }
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_png)
+        .context("截图内容解码失败")?;
+    if png_bytes.len() > 2 * 1024 * 1024 {
+        anyhow::bail!("截图超过 2 MiB，请传更小的 selector 区域");
+    }
+    let target = package_dir.join(normalized);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::settings::atomic_write(&target, &png_bytes)?;
+    if set_preview {
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)
+            .context("拓展清单不是合法 JSON")?;
+        if let Some(map) = manifest.as_object_mut() {
+            map.insert("preview".into(), json!(normalized));
+            let mut list: Vec<String> = map
+                .get("screenshots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if !list.iter().any(|item| item == normalized) {
+                list.insert(0, normalized.to_string());
+                list.truncate(6);
+            }
+            map.insert("screenshots".into(), json!(list));
+            crate::settings::atomic_write(&manifest_path, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+        }
+    }
+    Ok(json!({
+        "extensionId": id,
+        "path": normalized,
+        "bytes": png_bytes.len(),
+        "previewUpdated": set_preview,
+    }))
+}
+
+/// 对话内发布前体检：复用 `extension_publish::check`，帮作者查漏补缺。
+fn publish_check_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &Value) -> anyhow::Result<Value> {
+    let arguments: PublishCheckArguments =
+        serde_json::from_value(arguments).context("codexpp_extension_publish_check 参数无效")?;
+    let thread_id = context::thread_id(meta)?;
+    let bindings = thread_id.as_ref().map(|_| context::Bindings::lock(&creator.manager)).transpose()?;
+    let current = thread_id.as_deref().and_then(|thread| bindings.as_ref()?.get(thread));
+    let id = arguments.id.as_deref().or(current).context("本对话尚未关联拓展，请提供要体检的拓展 id")?;
+    let config_dir = creator.manager.user_dir().parent().unwrap_or_else(|| std::path::Path::new("."));
+    let report = crate::extension_publish::check(&creator.manager, config_dir, id)?;
+    let mut payload = serde_json::to_value(&report)?;
+    payload["nextStep"] = json!(if !report.errors.is_empty() {
+        "请先修复 errors 列出的必填项或移除疑似密钥，再重新体检。"
+    } else if !report.has_preview {
+        "已通过基础校验！建议调用 codexpp_extension_screenshot(saveAs: \"assets/preview.png\", setPreview: true) 自动生成封面图，再到 Codex 侧栏或 Codex++ 管理器「拓展 → 本地 → 更多操作 → 发布到 GitHub」发布。"
+    } else {
+        "已准备就绪！请引导用户在 Codex 侧栏或 Codex++ 管理器「拓展 → 本地 → 更多操作 → 发布到 GitHub」完成发布与分享。"
+    });
+    Ok(payload)
 }
 
 async fn live_status(ports: &[u16]) -> Option<(u16, Value)> {
@@ -1125,9 +1277,13 @@ fn summarize_items(inventory: &Value, only: Option<&str>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// 清单里的拓展配置交给模型前把 secret 项打码。
+/// 对话摘要不复制卡片上的图片数据，拓展配置里的 secret 项打码。
 fn mask_package_secrets(package: &Value) -> Value {
-    let mut package = package.clone();
+    let Some(fields) = package.as_object() else { return Value::Null };
+    let mut package = Value::Object(fields.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "preview" | "screenshots"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect());
     if package.get("config").is_some() {
         package["config"] = user_scripts::mask_secret_config(&package["configSchema"], &package["config"]);
     }

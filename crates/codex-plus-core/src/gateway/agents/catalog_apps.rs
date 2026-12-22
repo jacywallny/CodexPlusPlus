@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 use crate::gateway::agents::catalog_core::{opencode_provider, output_limit};
 use crate::gateway::agents::files::{parse_jsonc, strip_jsonc, yaml_block};
 use crate::gateway::agents::{
-    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, Wiring, object_entry,
+    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, PreferenceKind,
+    Preferences, Wiring, object_entry,
 };
 
 pub static SPECS: &[AgentSpec] = &[
@@ -33,6 +34,9 @@ pub static SPECS: &[AgentSpec] = &[
     T3_CODE,
     ASTRBOT,
     OPENCLAW,
+    OPENBOT,
+    LOBEHUB,
+    OPENAI_COMPAT,
 ];
 
 // ---------------------------------------------------------------- 公用小工具
@@ -410,13 +414,14 @@ fn desktop_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const CLAUDE_DESKTOP: AgentSpec = AgentSpec {
     id: "claude-desktop",
+    preferences: Preferences::ReadOnly,
     name: "Claude Desktop",
     binary: "",
     wire: AgentWire::Anthropic,
     detect: desktop_detect,
     config_path: desktop_path,
     write: desktop_write,
-    hint: "完全退出并重新打开 Claude Desktop 后生效（Code 与 Cowork 走网关，无需 Anthropic 登录）；非 Claude 模型在它的选择器里以真实名字显示（底层 id 是 claude-gw- / mythos-gw- 开头的别名），有思考档位的模型带思考等级菜单，选中的档位按模型实有档位套用",
+    hint: "完全退出并重新打开 Claude Desktop 后生效（Code 与 Cowork 走本地服务，无需 Anthropic 登录）；非 Claude 模型在它的选择器里以真实名字显示（底层 id 是 claude-gw- / mythos-gw- 开头的别名），有思考档位的模型带思考等级菜单，选中的档位按模型实有档位套用",
 };
 
 fn desktop_local_path(env: &AgentEnv) -> PathBuf {
@@ -438,13 +443,14 @@ fn desktop_local_write(
 
 pub static CLAUDE_DESKTOP_LOCAL: AgentSpec = AgentSpec {
     id: "claude-desktop-local",
+    preferences: Preferences::ReadOnly,
     name: "Claude Desktop 本地模式",
     binary: "",
     wire: AgentWire::Anthropic,
     detect: |env| env.os == Os::Mac && desktop_detect(env),
     config_path: desktop_local_path,
     write: desktop_local_write,
-    hint: "从 Codex++ 启动原版 Claude Desktop 后生效；本地兼容服务通过进程环境连接网关，不修改官方应用或部署模式",
+    hint: "从 Codex++ 启动原版 Claude Desktop 后生效；本地兼容服务通过进程环境连接本地服务，不修改官方应用或部署模式",
 };
 
 // ---------------------------------------------------------------- Zed
@@ -499,6 +505,13 @@ fn zed_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const ZED: AgentSpec = AgentSpec {
     id: "zed",
+    preferences: Preferences::Editable {
+        section: None,
+        fields: &[
+            ("ui_font_size", PreferenceKind::PositiveNumber),
+            ("buffer_font_size", PreferenceKind::PositiveNumber),
+        ],
+    },
     name: "Zed",
     binary: "zed",
     wire: AgentWire::Chat,
@@ -509,7 +522,7 @@ pub const ZED: AgentSpec = AgentSpec {
     },
     config_path: zed_path,
     write: zed_write,
-    hint: "在 Zed 的 Agent 面板模型菜单里选 codexplus 下的模型；Zed 首次会要 API Key（存在系统钥匙串里），填这个 Agent 的网关 token",
+    hint: "在 Zed 的 Agent 面板模型菜单里选 codexplus 下的模型；Zed 首次会要 API Key（存在系统钥匙串里），填这个 Agent 的本地服务 token",
 };
 
 // ---------------------------------------------------------------- VS Code 系
@@ -805,28 +818,31 @@ fn vscode_write(
 
 pub const VSCODE: AgentSpec = AgentSpec {
     id: "vscode",
+    preferences: Preferences::VSCODE_CHAT,
     name: "VS Code Chat",
     binary: "code",
     wire: AgentWire::Chat,
     detect: |env| vscode_user(env, &STABLE).is_dir() || env.has_binary("code"),
     config_path: |env| vscode_user(env, &STABLE).join("chatLanguageModels.json"),
     write: |env, wiring, set| vscode_write(env, &STABLE, wiring, set),
-    hint: "在 Chat 的模型选择器里选 codexplus 分组下的模型（需 VS Code 1.122+）；没出现时执行 Developer: Reload Window",
+    hint: "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。",
 };
 
 pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
     id: "vscode-insiders",
+    preferences: Preferences::VSCODE_CHAT,
     name: "VS Code Insiders Chat",
     binary: "code-insiders",
     wire: AgentWire::Chat,
     detect: |env| vscode_user(env, &INSIDERS).is_dir() || env.has_binary("code-insiders"),
     config_path: |env| vscode_user(env, &INSIDERS).join("chatLanguageModels.json"),
     write: |env, wiring, set| vscode_write(env, &INSIDERS, wiring, set),
-    hint: "在 Chat 的模型选择器里选 codexplus 分组下的模型；没出现时执行 Developer: Reload Window",
+    hint: "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。",
 };
 
 pub const VSCODIUM: AgentSpec = AgentSpec {
     id: "vscodium",
+    preferences: Preferences::VSCODE,
     name: "VSCodium Chat",
     binary: "codium",
     wire: AgentWire::Chat,
@@ -903,6 +919,7 @@ fn zoo_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const ZOO_CODE: AgentSpec = AgentSpec {
     id: "zoo-code",
+    preferences: Preferences::ReadOnly,
     name: "Zoo Code",
     binary: "",
     wire: AgentWire::Chat,
@@ -960,13 +977,14 @@ fn air_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const JETBRAINS_AIR: AgentSpec = AgentSpec {
     id: "jetbrains-air",
+    preferences: Preferences::ReadOnly,
     name: "JetBrains Air",
     binary: "",
     wire: AgentWire::Chat,
     detect: |env| air_dir(env).is_dir(),
     config_path: |env| air_dir(env).join("acp.json"),
     write: air_write,
-    hint: "在 Air 新建任务时从 Agent 菜单选 Codex++，模型菜单里是网关的模型；需要本机装有 OpenCode",
+    hint: "在 Air 新建任务时从 Agent 菜单选 Codex++，模型菜单里是本地服务的模型；需要本机装有 OpenCode",
 };
 
 // ---------------------------------------------------------------- Copilot (JetBrains)
@@ -1054,6 +1072,7 @@ fn copilot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const COPILOT_JETBRAINS: AgentSpec = AgentSpec {
     id: "copilot-jetbrains",
+    preferences: Preferences::ReadOnly,
     name: "Copilot (JetBrains)",
     binary: "",
     wire: AgentWire::Chat,
@@ -1103,6 +1122,7 @@ fn pencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const PENCIL: AgentSpec = AgentSpec {
     id: "pencil",
+    preferences: Preferences::ReadOnly,
     name: "Pencil",
     binary: "",
     wire: AgentWire::Chat,
@@ -1170,6 +1190,7 @@ fn openpencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyho
 
 pub const OPENPENCIL: AgentSpec = AgentSpec {
     id: "openpencil",
+    preferences: Preferences::ReadOnly,
     name: "OpenPencil",
     binary: "",
     wire: AgentWire::Chat,
@@ -1354,6 +1375,7 @@ fn raycast_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const RAYCAST: AgentSpec = AgentSpec {
     id: "raycast",
+    preferences: Preferences::ReadOnly,
     name: "Raycast",
     binary: "",
     wire: AgentWire::Chat,
@@ -1445,6 +1467,7 @@ fn t3_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resul
 
 pub const T3_CODE: AgentSpec = AgentSpec {
     id: "t3code",
+    preferences: Preferences::ReadOnly,
     name: "T3 Code",
     binary: "",
     wire: AgentWire::Anthropic,
@@ -1555,6 +1578,7 @@ fn astrbot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const ASTRBOT: AgentSpec = AgentSpec {
     id: "astrbot",
+    preferences: Preferences::ReadOnly,
     name: "AstrBot",
     binary: "astrbot",
     wire: AgentWire::Chat,
@@ -1678,6 +1702,7 @@ fn openclaw_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const OPENCLAW: AgentSpec = AgentSpec {
     id: "openclaw",
+    preferences: Preferences::ReadOnly,
     name: "OpenClaw",
     binary: "openclaw",
     wire: AgentWire::Chat,
@@ -1687,6 +1712,127 @@ pub const OPENCLAW: AgentSpec = AgentSpec {
     config_path: openclaw_path,
     write: openclaw_write,
     hint: "OpenClaw 会自动重新加载；已经选过模型的会话发 /model default 切到 Codex++ 的主模型",
+};
+
+// ---------------------------------------------------------------- OpenBot (#3424)
+
+fn openbot_dir(env: &AgentEnv) -> PathBuf {
+    env.app_config().join("OpenBot")
+}
+
+fn openbot_path(env: &AgentEnv) -> PathBuf {
+    openbot_dir(env).join("codex-plus-env.json")
+}
+
+fn openbot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let root = set.json(&openbot_path(env))?;
+    root.insert("provider".to_string(), json!(PROVIDER_ID));
+    root.insert("name".to_string(), json!(PROVIDER_NAME));
+    root.insert("baseUrl".to_string(), json!(wiring.v1()));
+    root.insert("anthropicBaseUrl".to_string(), json!(wiring.root));
+    root.insert("apiKey".to_string(), json!(wiring.token));
+    root.insert("defaultModel".to_string(), json!(wiring.default_model));
+    root.insert(
+        "env".to_string(),
+        json!({
+            "OPENAI_BASE_URL": wiring.v1(),
+            "OPENAI_API_KEY": wiring.token,
+            "ANTHROPIC_BASE_URL": wiring.root,
+            "ANTHROPIC_AUTH_TOKEN": wiring.token,
+        }),
+    );
+    root.insert(
+        "models".to_string(),
+        json!(wiring.model_ids().collect::<Vec<_>>()),
+    );
+    Ok(())
+}
+
+pub const OPENBOT: AgentSpec = AgentSpec {
+    id: "openbot",
+    preferences: Preferences::ReadOnly,
+    name: "OpenBot",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |env| {
+        openbot_dir(env).is_dir() || mac_app(env, &["OpenBot.app"])
+    },
+    config_path: openbot_path,
+    write: openbot_write,
+    hint: "在 OpenBot「Settings → Providers → Environment」填入上方地址（/gw/openbot/v1）与 Token；Codex / Claude 环境变量已同步写入 OpenBot 目录下的 codex-plus-env.json",
+};
+
+// ---------------------------------------------------------------- LobeHub (#3304)
+
+fn lobehub_dir(env: &AgentEnv) -> PathBuf {
+    env.app_config().join("LobeHub")
+}
+
+fn lobehub_path(env: &AgentEnv) -> PathBuf {
+    lobehub_dir(env).join("codex-plus-provider.json")
+}
+
+fn lobehub_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let root = set.json(&lobehub_path(env))?;
+    root.insert("provider".to_string(), json!(PROVIDER_ID));
+    root.insert("name".to_string(), json!(PROVIDER_NAME));
+    root.insert("format".to_string(), json!("openai"));
+    root.insert("proxyUrl".to_string(), json!(wiring.v1()));
+    root.insert("apiKey".to_string(), json!(wiring.token));
+    root.insert("defaultModel".to_string(), json!(wiring.default_model));
+    root.insert(
+        "models".to_string(),
+        json!(wiring.model_ids().collect::<Vec<_>>()),
+    );
+    Ok(())
+}
+
+pub const LOBEHUB: AgentSpec = AgentSpec {
+    id: "lobehub",
+    preferences: Preferences::ReadOnly,
+    name: "LobeHub",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |env| {
+        lobehub_dir(env).is_dir()
+            || env.app_config().join("LobeChat").is_dir()
+            || mac_app(env, &["LobeHub.app", "LobeChat.app"])
+    },
+    config_path: lobehub_path,
+    write: lobehub_write,
+    hint: "在 LobeHub「设置 → AI 服务商 → 添加自定义服务商」选 OpenAI 格式，填入 Proxy URL（/gw/lobehub/v1）与 API Key，再点击获取模型列表即可",
+};
+
+// ---------------------------------------------------------------- 通用 OpenAI 兼容客户端 (#3304)
+
+fn openai_compat_path(env: &AgentEnv) -> PathBuf {
+    env.home_path(".codex-plus/openai-compat-client.json")
+}
+
+fn openai_compat_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let root = set.json(&openai_compat_path(env))?;
+    root.insert("provider".to_string(), json!(PROVIDER_ID));
+    root.insert("name".to_string(), json!(PROVIDER_NAME));
+    root.insert("baseUrl".to_string(), json!(wiring.v1()));
+    root.insert("apiKey".to_string(), json!(wiring.token));
+    root.insert("defaultModel".to_string(), json!(wiring.default_model));
+    root.insert(
+        "models".to_string(),
+        json!(wiring.model_ids().collect::<Vec<_>>()),
+    );
+    Ok(())
+}
+
+pub const OPENAI_COMPAT: AgentSpec = AgentSpec {
+    id: "openai-compat",
+    preferences: Preferences::ReadOnly,
+    name: "OpenAI 兼容客户端",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |_| true,
+    config_path: openai_compat_path,
+    write: openai_compat_write,
+    hint: "适用于任意支持 OpenAI 兼容接口（/v1/models、/v1/chat/completions）的桌面或命令行客户端：填入上方地址与 API Key 即可独立计费与分账",
 };
 
 #[cfg(test)]
@@ -1707,12 +1853,20 @@ mod tests {
                     display_name: "ds/deepseek-chat".to_string(),
                     context_window: Some(128_000),
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
                     display_name: "group/daily".to_string(),
                     context_window: None,
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
             ],
         }
@@ -1882,6 +2036,8 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["name"], "mine");
         assert_eq!(list[1]["name"], "codexplus");
+        assert_eq!(list[1]["vendor"], "customendpoint");
+        assert_eq!(list[1]["apiType"], "chat-completions");
         // VS Code 自己写进分组的设置保留。
         assert_eq!(list[1]["settings"]["x"], 1);
         assert_eq!(
@@ -1929,6 +2085,26 @@ mod tests {
             "cpx-gw-vscodium-1"
         );
         assert!(group["models"][0].get("contextWindow").is_none());
+    }
+
+    #[test]
+    fn vscode_harnesses_are_configured_separately() {
+        for spec in [&VSCODE, &VSCODE_INSIDERS] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = AgentEnv::at(temp.path());
+            let files = connect(spec, &env, spec.id);
+            let root = (spec.config_path)(&env);
+            let models = json_of(&files[&root]);
+            assert_eq!(models[0]["vendor"], "customendpoint");
+            assert_eq!(models[0]["apiType"], "chat-completions");
+            let settings = json_of(&files[&root.with_file_name("settings.json")]);
+            assert_eq!(settings.as_object().unwrap().len(), 1);
+            assert!(settings.get("chat.defaultModel").is_some());
+            assert_eq!(files.len(), 2);
+            for harness in ["Copilot", "Claude", "Codex"] {
+                assert!(spec.hint.contains(harness));
+            }
+        }
     }
 
     #[test]
@@ -2197,6 +2373,25 @@ mod tests {
                     change.path.display()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn openbot_lobehub_and_openai_compat_write_valid_gateway_configs() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = AgentEnv::at(temp.path()).with_os(Os::Linux);
+        for spec in [&OPENBOT, &LOBEHUB, &OPENAI_COMPAT] {
+            let changes = connect(spec, &env, spec.id);
+            assert_eq!(changes.len(), 1, "{} should write 1 config file", spec.id);
+            let (_, body) = changes.iter().next().unwrap();
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["provider"], PROVIDER_ID);
+            assert_eq!(parsed["apiKey"], format!("cpx-gw-{}-1", spec.id));
+            assert!(
+                parsed["baseUrl"].as_str().or_else(|| parsed["proxyUrl"].as_str())
+                    == Some(&format!("http://127.0.0.1:57321/gw/{}/v1", spec.id)),
+                "unexpected url in {body}"
+            );
         }
     }
 }

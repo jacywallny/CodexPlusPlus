@@ -15,6 +15,9 @@ async function start() {
     createRoot(app).render(<FlowDemo />);
     return;
   }
+  // 和正式版 main.tsx 一样，渲染前先加载英文词典（只有英文才加载）；不等它，?lang=en 首屏全是中文。
+  const { loadLanguagePack } = await import("../src/i18n");
+  await loadLanguagePack();
   if (new URLSearchParams(window.location.search).has("flowPreview")) {
     window.localStorage.setItem("codex-plus-tray-tab", "flow");
   }
@@ -28,7 +31,15 @@ async function start() {
     return;
   }
   const { App } = await import("../src/App");
-  // 和正式版一样，Cursor 风格层在组件样式之后加载。
+  // 和正式版 main.tsx 一样，先补齐按需页面共用的组件样式，再加载 Cursor 风格层，避免首屏缺少 .gw-switch 等规则。
+  await Promise.all([
+    import("../src/GatewayPage.css"),
+    import("../src/ProviderQuotaPanel.css"),
+    import("../src/ProviderFormDialog.css"),
+    import("../src/NativeAuthControls.css"),
+    import("../src/CommunityExtensionsPanel.css"),
+    import("../src/ManagementPages.css"),
+  ]);
   await import("../src/cursor-ui.css");
   await Promise.all([import("../src/cx-pages-gateway.css"), import("../src/cx-pages-resources.css"), import("../src/cx-pages-agents.css"), import("../src/cx-pages-settings.css")]);
   // 和正式版 main.tsx 一样判断是否去掉系统标题栏；预览里用 ?macTitlebar=1 模拟。

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bodyEnabledState, editedEnabledState, mcpCount, mcpOn, mcpPresent, mergeMcpRows } from "./agent-mcp-model.ts";
+import { readAppSource } from "./app-source.test-helper.ts";
 
 const entry = (id: string, enabled = true, tomlBody = `command = "${id}"\n`) => ({ id, enabled, tomlBody });
 
@@ -25,17 +26,28 @@ test("停用的条目算「在」但不算「在用」，计数只数在用的",
   assert.equal(mcpCount(rows, "claude"), 0);
 });
 
-test("MCP 页按 Agent 三列管理，Claude / Grok 走后端命令且命令已注册", async () => {
+test("MCP 动态列可独立合并、显示与筛选已有目标", () => {
+  const rows = mergeMcpRows([], { opencode: [entry("docs")], "gemini-cli": [entry("docs", false)] });
+  assert.deepEqual(mcpPresent(rows[0]), ["opencode", "gemini-cli"]);
+  assert.deepEqual(mcpPresent(rows[0], ["gemini-cli", "vscode"]), ["gemini-cli"]);
+  assert.equal(mcpOn(rows[0], "gemini-cli"), false);
+});
+
+test("MCP 页按统一管理清单读写，路径与配置命令均已注册", async () => {
   const { readFileSync } = await import("node:fs");
   const page = readFileSync(new URL("./ManagementPages.tsx", import.meta.url), "utf8");
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  // 按使用模式去掉隐藏的 Agent 列（只管理 Codex 时只剩 Codex），隐藏的 Agent 也不读配置。
-  assert.match(page, /visibleManagementAgents\(focus, MCP_AGENTS, hiddenAgents\)/);
-  assert.match(page, /const agents: McpAgentId\[\] = kind === "mcp" \? shownAgents : \["codex"\];/);
-  assert.match(page, /\["claude", "grok"\] as const\)\.filter\(\(item\) => item === "claude" \? showClaude : showGrok\)/);
+  assert.match(page, /useAgentColumns\("mcp", managementAgents, connectedAgents,/);
+  assert.match(page, /configPath: agentConfigs\[agent\]\.configPath/);
+  // 各 Agent 的配置并行读取，读完之前页面显示读取中而不是「还没有 MCP 服务器」。
+  assert.match(page, /const results = await Promise\.all\(targets\.map\(/);
+  // 读取中是和列表行一样高的占位，不是一行文字（数据到了高度不跳）。
+  assert.match(page, /kind === "mcp" && agentsLoading\n?\s*\? <CxLoading label=\{t\("正在读取各 Agent 的 MCP 配置…"\)\} \/>/);
+  // 删除确认用危险样式，不用品牌主色。
+  assert.match(page, /<Action danger disabled=\{busy\}[\s\S]*?>\{t\("确认删除"\)\}<\/Action>/);
   assert.match(page, /invoke<Result & \{ config\?: AgentMcpConfig; backupPath\?: string \}>\("save_agent_mcp"/);
   assert.match(page, /const base = enabledBody\(body, true\);/, "编辑时先统一成启用，避免写到 Claude 被当成移除");
-  for (const command of ["agent_mcp_commands::load_agent_mcp", "agent_mcp_commands::save_agent_mcp"]) assert.ok(lib.includes(command), command);
+  for (const command of ["load_agent_mcp", "save_agent_mcp", "list_management_agents", "save_management_agent_paths"]) assert.ok(lib.includes(`agent_mcp_commands::${command}`), command);
 });
 
 test("表体的启停只认根字段，子表里的 enabled 不算", () => {
@@ -65,8 +77,8 @@ test("#3115：保存时 Codex 以编辑器里改过的启停为准，不再一�
 
 test("#3115：「切换时保留」在连接页对直连和网关都可见，不再藏在直连供应商编辑里", async () => {
   const { readFileSync } = await import("node:fs");
-  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-  assert.equal(app.match(/relayPreserveNonproviderSettings: event\.currentTarget\.checked/g)?.length, 1);
+  const app = readAppSource();
+  assert.equal(app.match(/relayPreserveNonproviderSettings:\s*(?:event\.currentTarget\.checked|!\(normalized\.relayPreserveNonproviderSettings === true\))/g)?.length, 1);
   const row = app.indexOf('className="cx-preserve-row"');
   assert.ok(row > 0);
   // 只受配置切换总开关控制，不受「被网关接管」影响。

@@ -42,9 +42,12 @@ fn api_backend_for(profile: &RelayProfile) -> anyhow::Result<&'static str> {
     Ok(match profile.protocol {
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat_completions",
-        RelayProtocol::GeminiNative => bail!("Grok 直连不支持 Gemini 原生协议，请经网关接入"),
         RelayProtocol::AnthropicMessages => bail!(
             "Grok 不支持 Anthropic Messages 上游「{}」；请为 Grok 选择 Responses 或 Chat Completions 协议的供应商",
+            profile.name
+        ),
+        RelayProtocol::Gemini => bail!(
+            "Grok 不支持 Gemini 上游「{}」；请为 Grok 选择 Responses 或 Chat Completions 协议的供应商",
             profile.name
         ),
     })

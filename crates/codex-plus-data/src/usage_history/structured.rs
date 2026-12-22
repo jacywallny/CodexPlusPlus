@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+mod append_guard;
 mod execution_observations;
 mod index_budget;
 mod live_receipts;
@@ -2634,6 +2635,7 @@ struct TokenDaySpan {
 #[derive(Default)]
 struct FileState {
     pending_response: Option<PendingUsageReceipt>,
+    append_guard: Option<Box<append_guard::AppendGuard>>,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     offset: u64,
     resume_pending: bool,
@@ -2821,6 +2823,7 @@ fn homes() -> &'static HistoryCaches {
 }
 
 enum ProviderCapture {
+    AwaitingConsent(codex_plus_core::request_log::RequestLogCapture),
     Running { settings: PathBuf, _worker: provider_capture::ProviderCollector },
 }
 
@@ -2837,11 +2840,10 @@ fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
         return Ok(());
     }
     // 切换写者先等待旧线程退出；授权迁移则直接交接日志保护，避免轮转空档。
-    let log = codex_plus_core::request_log::request_log_path();
-    // 个人版的历史授权只覆盖用量元数据。先取得轮转保护，再交给采集线程；
-    // 不把未授权的工具原文视为已授权，也不要求额外授权才能保留已有回执。
-    let retention = Some(codex_plus_core::request_log::RequestLogCapture::new(log.clone())?);
-    collectors.remove(home);
+    let retention = match collectors.remove(home) {
+        Some(ProviderCapture::AwaitingConsent(guard)) => Some(guard),
+        _ => None,
+    };
     let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -2850,7 +2852,7 @@ fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
         home.to_owned(),
         sqlite_home,
         settings.to_owned(),
-        log,
+        codex_plus_core::request_log::request_log_path(),
         retention,
     )?;
     collectors.insert(home.to_owned(), ProviderCapture::Running {
@@ -2861,8 +2863,14 @@ fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
 }
 
 pub(super) fn sync_provider_capture(home: &Path, settings: &Path) -> anyhow::Result<()> {
-    if read_history_enabled(settings)? {
+    use codex_plus_core::request_log::{RequestLogCapture, request_log_path};
+    let grants = read_history_settings(settings)?;
+    if grants.usage_history_enabled && grants.execution_detail_enabled {
         ensure_provider_capture(home, settings)?;
+    } else if grants.usage_history_enabled {
+        // 旧授权只保护现有网关日志，沿用应急上限和缺口标记，不启动历史读取或建库。
+        let hold = RequestLogCapture::new(request_log_path())?;
+        stop_history(home, CaptureAction::Await(hold));
     } else {
         clear(home);
     }
@@ -2894,12 +2902,13 @@ pub(super) fn clear(home: &Path) {
 }
 
 pub(super) fn clear_query_cache(home: &Path) {
-    stop_history(home, CaptureAction::PreserveCollector);
+    stop_history(home, CaptureAction::PreservePending);
 }
 
 enum CaptureAction {
     Stop,
-    PreserveCollector,
+    PreservePending,
+    Await(codex_plus_core::request_log::RequestLogCapture),
 }
 
 fn stop_history(home: &Path, action: CaptureAction) {
@@ -2910,8 +2919,14 @@ fn stop_history(home: &Path, action: CaptureAction) {
         stop_cache(cache);
     }
     let mut captures = collectors().lock().unwrap_or_else(|error| error.into_inner());
-    if matches!(action, CaptureAction::Stop) {
-        captures.remove(home);
+    if matches!(action, CaptureAction::PreservePending)
+        && matches!(captures.get(home), Some(ProviderCapture::AwaitingConsent(_)))
+    {
+        return;
+    }
+    captures.remove(home);
+    if let CaptureAction::Await(guard) = action {
+        captures.insert(home.to_owned(), ProviderCapture::AwaitingConsent(guard));
     }
     // 并发 clear 也须等待已移除缓存的后台任务退出。
     drop(homes);
@@ -2943,22 +2958,20 @@ fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {
         codex_plus_core::settings::USAGE_HISTORY_MIN_STORAGE_MIB,
         codex_plus_core::settings::USAGE_HISTORY_MAX_STORAGE_MIB,
     );
+    limits.precise_days = limits.precise_days.clamp(
+        1,
+        codex_plus_core::settings::USAGE_HISTORY_MAX_PRECISE_DAYS,
+    );
     Ok(limits)
 }
 
 fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    // 个人版只向拓展提供用量元数据，不把原有的元数据授权升级为原文授权。
-    Ok(read_history_settings(settings)?.usage_history_enabled)
+    let grants = read_history_settings(settings)?;
+    Ok(grants.usage_history_enabled && grants.execution_detail_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
-    require_history_grant(settings, false)
-}
-
-fn require_history_grant(settings: &Path, raw_detail: bool) -> Result<(), Value> {
-    match read_history_settings(settings).map(|grants| {
-        grants.usage_history_enabled && (!raw_detail || grants.execution_detail_enabled)
-    }) {
+    match read_history_enabled(settings) {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(error) if error.downcast_ref::<io::Error>()
@@ -3059,7 +3072,7 @@ pub(super) fn query_execution_detail(home: &Path, request: &Value) -> Value {
 }
 
 fn query_execution_detail_with_settings(home: &Path, request: &Value, settings: &Path) -> Value {
-    if let Err(denied) = require_history_grant(settings, true) {
+    if let Err(denied) = require_history_enabled(settings) {
         return denied;
     }
     let request = match token_checkpoint::DetailQuery::parse(request) {
@@ -3068,7 +3081,7 @@ fn query_execution_detail_with_settings(home: &Path, request: &Value, settings: 
     };
     let storage = provider_cache::storage_dir(home, settings);
     let response = token_checkpoint::read_execution_detail(&storage, home, &request);
-    match require_history_grant(settings, true) {
+    match require_history_enabled(settings) {
         Ok(()) => response,
         Err(denied) => denied,
     }
@@ -4618,8 +4631,25 @@ impl FileState {
                 false,
             ));
         }
-        let replaced = self.source_replaced(stamp, compressed);
+        let mut replaced = self.source_replaced(stamp, compressed);
+        if !replaced && self.offset != 0
+            && let Some(guard) = &mut self.append_guard
+            && (self.stamp != Some(stamp) || guard.needs_seed())
+        {
+            // 从已核对过身份的同一文件取样。剩余输入配额不足时，留待下一批。
+            let probe = guard.probe_bytes(self.offset);
+            if budget.source_left <= probe {
+                return Ok((false, false));
+            }
+            let file = file.as_mut().ok_or_else(|| io::Error::other("missing rollout reader"))?;
+            let id = stamp.2.ok_or_else(|| io::Error::other("missing rollout identity"))?;
+            budget.source_left -= probe;
+            replaced = !guard.verify(file, id, self.offset)?;
+        }
         if replaced {
+            let sample = !compressed
+                && (self.append_guard.is_some()
+                    || (self.executions.is_some() && !self.replay_tool_activity));
             let executions = self
                 .executions
                 .take()
@@ -4629,6 +4659,9 @@ impl FileState {
                 });
             *self = Self::default();
             self.executions = executions;
+            if sample {
+                self.append_guard = Some(Box::default());
+            }
             meter = index_budget::Meter::new(self);
             meter.refresh(self, 0);
         }
@@ -4678,11 +4711,15 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if (self.pending.last() == Some(&b'\n')
-                    || self.oversized.as_ref().is_some_and(|spool| spool.complete))
-                    && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
+                if self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|spool| spool.complete)
                 {
-                    return Ok(false);
+                    if !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)? {
+                        return Ok(false);
+                    }
+                    if let Some(guard) = &mut self.append_guard {
+                        guard.commit_line();
+                    }
                 }
                 if !budget.can_read(self) {
                     return Ok(false);
@@ -4733,6 +4770,12 @@ impl FileState {
                     }
                     self.pending.clear();
                 }
+                if let Some(guard) = &mut self.append_guard {
+                    guard.extend(part);
+                    if complete && self.skipping {
+                        guard.commit_line();
+                    }
+                }
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
                 budget.charge_read(length);
@@ -4745,7 +4788,7 @@ impl FileState {
             }
         })();
         budget.source_left = cursor.allowance();
-        match result {
+        let outcome = match result {
             // WouldBlock 是输入预算耗尽，不是损坏流；保留解压器内部状态供下轮续读。
             Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
                 self.reader = Some(cursor);
@@ -4775,7 +4818,50 @@ impl FileState {
                 meter.refresh(self, 0);
                 other.map(|complete| (complete, replaced))
             }
+        };
+        if outcome.is_ok() {
+            let committed = self.committed_offset();
+            let observed = self.offset;
+            let skipping = self.skipping;
+            let expected_id = self.stamp.and_then(|(_, _, id)| id);
+            if let Some(guard) = &mut self.append_guard {
+                let need_committed = !skipping && committed > 0 && guard.needs_capture(committed);
+                let need_observed = observed > 0
+                    && !(need_committed && committed == observed)
+                    && guard.needs_observed_capture(observed);
+                if need_committed || need_observed {
+                    let expected_id = expected_id
+                        .ok_or_else(|| io::Error::other("missing rollout identity"))?;
+                    if fs::canonicalize(path)? != path {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "rollout path changed",
+                        ));
+                    }
+                    let mut sample_file = File::open(path)?;
+                    let actual_id = Some(codex_plus_core::codex_sqlite::opened_file_identity(
+                        &sample_file,
+                    )?);
+                    if actual_id != Some(expected_id) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "rollout identity changed",
+                        ));
+                    }
+                    if need_committed {
+                        guard.capture_committed(
+                            &mut sample_file,
+                            committed,
+                            committed == observed,
+                        )?;
+                    }
+                    if need_observed {
+                        guard.capture_observed(&mut sample_file, observed)?;
+                    }
+                }
+            }
         }
+        outcome
     }
 
     fn source_stamp(path: &Path) -> io::Result<(u64, Option<SystemTime>, Option<(u64, u64)>)> {

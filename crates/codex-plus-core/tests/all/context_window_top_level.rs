@@ -70,7 +70,6 @@ fn gateway_per_model_windows_win_over_common_config_top_level_limits() {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
-            agy_efforts: Default::default(),
             name: "系统默认".into(),
             base_url: "https://relay.example.test/v1".into(),
             protocol: RelayProtocol::Responses,
@@ -83,11 +82,12 @@ fn gateway_per_model_windows_win_over_common_config_top_level_limits() {
             strip_image_generation_tool: None,
             subscription_policy: None,
             strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
             image_compress: None,
-            history_image_compress: None,
             zstd_request_compression: None,
             compaction_model: None,
             disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
         },

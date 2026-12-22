@@ -40,7 +40,7 @@
       { id: "history-turn-recovery", name: "历史轮次补全" },
       { id: "capacity-auto-retry", name: "容量不足自动重试", apply: codexPlusCapacityAutoRetryExtension },
       { id: "model-picker-groups", name: "模型分组", apply: codexPlusModelPickerGroupsExtension },
-      { id: "dream-skin", name: "梦皮主题", apply: codexPlusDreamSkinExtension },
+      { id: "dream-skin", name: "皮肤主题", apply: codexPlusDreamSkinExtension },
       { id: "plugin-market-unlock", name: "插件市场解锁", apply: codexPlusPluginMarketUnlockExtension },
       { id: "instance-identity", name: "多开身份提示", apply: codexPlusInstanceIdentityExtension },
       { id: "session-title-hook", name: "会话标题中间件", apply: codexPlusSessionTitleExtension },
@@ -54,6 +54,7 @@
       { id: "prompt-args", name: "自定义 prompt 参数", apply: codexPlusPromptArgsExtension },
       { id: "shell-command", name: "! 命令", apply: codexPlusShellCommandExtension },
       { id: "context-tuning", name: "上下文与压缩", apply: codexPlusContextTuningExtension },
+      { id: "daily-ui", name: "界面与日常操作", apply: codexPlusDailyUiExtension },
       { id: "offline-auto-review", name: "拿不到远程开关时补开「替我审批」", apply: codexPlusOfflineAutoReviewExtension },
       { id: "statsig-overrides", name: "Statsig 界面增强", apply: codexPlusStatsigOverridesExtension },
       { id: "weixin-desktop-sync", name: "微信会话同步", apply: codexPlusWeixinDesktopSyncExtension },
@@ -70,7 +71,7 @@
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },
-      { id: "force-chinese-locale", name: "强制中文界面" },
+      { id: "force-chinese-locale", name: "Codex 界面语言" },
       { id: "native-browser-identification", name: "原生 Edge / Chrome 请求标识兼容" },
       { id: "standalone-quota-unlock", name: "官方额度解锁" },
     ];
@@ -188,9 +189,38 @@
     codexPlusAlignWith(ctx, () => window.__codexPlusModelPickerGroupsRuntime?.sync?.());
   }
 
-  /** 梦皮主题：主界面重建时补皮肤，设置变了就重装或清理。 */
+  /** 梦皮主题：主界面重建时补皮肤，设置变了就重装或清理；Codex++ 设置页里的「皮肤」分区也由它登记。 */
+  let detachCodexPlusDreamSkinRuntime = null;
   function codexPlusDreamSkinExtension(ctx) {
-    codexPlusAlignWith(ctx, refreshDreamSkin, { settings: "heartbeat", scan: "deferred" });
+    // 未安装时只留下本地安装入口。运行时是宿主按设置拼入的独立模块。
+    if (typeof refreshDreamSkin === "function") {
+      const run = () => {
+        if (typeof codexPlusBackendSettings !== "undefined" && codexPlusBackendSettings.codexAppDreamSkinInstalled === false
+            && !codexPlusBackendSettings.codexAppDreamSkinEnabled) {
+          detachCodexPlusDreamSkinRuntime?.();
+          return;
+        }
+        runScanStep(refreshDreamSkin);
+      };
+      const off = [ctx.onScan(refreshDreamSkin), ctx.on("settings/loaded", run), ctx.on("settings/changed", run)];
+      detachCodexPlusDreamSkinRuntime = () => {
+        for (const stop of off.splice(0)) stop();
+        detachCodexPlusDreamSkinRuntime = null;
+        if (typeof cleanupDreamSkin !== "function" || window.__CODEX_PLUS_CLEAR_DREAM_SKIN__ !== cleanupDreamSkin) return;
+        runScanStep(cleanupDreamSkin);
+        delete window.__CODEX_PLUS_CLEAR_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_APPLY_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_THEME__;
+      };
+      ctx.effect(() => {
+        run();
+        return () => { if (off.length) run(); };
+      });
+    }
+    ctx.registerSettingsSection({ id: "dream-skin", title: "皮肤", order: 40, render: codexPlusDreamSkinPageRender });
   }
 
   /** 插件市场解锁：补丁装上后撤不掉，停用后刷新页面才完全恢复。 */
@@ -356,7 +386,12 @@
 
   /** 微信会话同步：微信写入的会话通知桌面目录，读到设置（含心跳）时按设置里的待同步清单跑一次。 */
   function codexPlusWeixinDesktopSyncExtension(ctx) {
-    ctx.on("settings/loaded", () => void syncWeixinDesktopThreads());
+    const sync = () => void syncWeixinDesktopThreads();
+    ctx.on("settings/loaded", sync);
+    ctx.effect(() => {
+      codexPlusWeixinSyncHeartbeat = sync;
+      return () => { codexPlusWeixinSyncHeartbeat = null; };
+    });
   }
 
   /**

@@ -20,6 +20,20 @@ pub const EXTENSION_API_VERSION: u64 = 1;
 /// 拓展包的清单文件名。目录里有它，目录才被当成拓展包。
 pub const EXTENSION_MANIFEST_FILE: &str = "codexpp.json";
 
+// 只通知管理器重新读取，配置值和运行时对象不经过跨进程事件。
+static USER_SCRIPTS_CHANGED: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn on_user_scripts_changed(listener: impl Fn(bool) + Send + Sync + 'static) {
+    assert!(USER_SCRIPTS_CHANGED.set(Box::new(listener)).is_ok());
+}
+
+pub fn notify_user_scripts_changed(published_changed: bool) {
+    if let Some(listener) = USER_SCRIPTS_CHANGED.get() {
+        listener(published_changed);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("用户脚本热重载请求超时，执行结果尚未确认，请检查实际效果后再操作。")]
 pub struct ReloadOutcomeUnknown;
@@ -47,6 +61,14 @@ pub async fn reload_live_scripts(
     reload_scripts_at(websocket, manager).await
 }
 
+pub async fn notify_live_publication(debug_port: u16) -> anyhow::Result<()> {
+    let targets = crate::cdp::list_targets(debug_port).await?;
+    let target = live_runtime_target(&targets)?;
+    let websocket = target.web_socket_debugger_url.as_deref().context("Codex renderer has no WebSocket URL")?;
+    crate::bridge::evaluate_script(websocket, "window.__codexPlusUserScripts?.publishedChanged?.()").await?;
+    Ok(())
+}
+
 /// 拓展配置改了以后先试着原地生效：页面里这个拓展的所有实例都用 `ctx.onConfigUpdate` 接住新配置时返回 `"applied"`，
 /// 不必整体热重载；任何一个实例没接（或页面不支持）时返回 `"reload"`，由调用方照常热重载。
 pub async fn update_live_config(debug_port: u16, manager: &UserScriptManager, key: &str) -> anyhow::Result<String> {
@@ -70,7 +92,15 @@ pub async fn reload_scripts_at(
     let bundle = manager.build_reload_bundle()?;
     // 拓展重载后旧后台的方法表、配置都过期了：先全部停掉，下次调用按新代码重起。
     crate::extension_backend::stop_all(manager).await;
-    apply_scripts_at(websocket, manager, &bundle, Some(Duration::from_secs(15))).await
+    let inventory = apply_scripts_at(websocket, manager, bundle, Some(Duration::from_secs(15)), |broken| {
+        manager.reload_bundle(broken)
+    })
+    .await?;
+    // 页内重载成功：拓展又在跑了。退回整页刷新（mode 为 page）的由新页面的初始化去记。
+    if inventory["reload_mode"] != "page" {
+        manager.end_skipped_session()?;
+    }
+    Ok(inventory)
 }
 
 pub async fn load_scripts_at(
@@ -79,41 +109,83 @@ pub async fn load_scripts_at(
 ) -> anyhow::Result<Value> {
     // 页面重新加载：上一个页面的后台不再有人用。
     crate::extension_backend::stop_all(manager).await;
-    apply_scripts_at(websocket, manager, &manager.build_initial_bundle()?, None).await
+    // 跳过标记只消费一次：注入包因语法错误重拼时沿用这次的结果。
+    let skip = manager.consume_skip_next_start()?;
+    let bundle = manager.initial_bundle(skip, &BrokenScripts::new())?;
+    let inventory = apply_scripts_at(websocket, manager, bundle, None, |broken| manager.initial_bundle(skip, broken)).await?;
+    if let Some(ran) = inventory.get("initial_ran").and_then(Value::as_bool) {
+        manager.settle_initial_load(inventory["reload_mode"] == "skipped", ran)?;
+    }
+    Ok(inventory)
 }
 
+/// 把注入包交给页面执行。`rebuild`：注入包整体解析失败时，按「语法有错的脚本」表重拼一份。
 async fn apply_scripts_at(
     websocket: &str,
     manager: &UserScriptManager,
-    bundle: &str,
+    bundle: String,
     reload_timeout: Option<Duration>,
+    rebuild: impl Fn(&BrokenScripts) -> anyhow::Result<String>,
 ) -> anyhow::Result<Value> {
-    let response = if let Some(timeout) = reload_timeout {
-        crate::bridge::evaluate_script_with_await_promise_timeout(websocket, bundle, false, timeout)
-            .await
-            .map_err(|error| {
-                if error.is::<crate::bridge::CdpCommandTimeout>() {
-                    error.context(ReloadOutcomeUnknown)
-                } else {
-                    error
-                }
-            })?
-    } else {
-        crate::bridge::evaluate_script(websocket, bundle).await?
+    let response = match evaluate_bundle(websocket, &bundle, reload_timeout).await {
+        // 所有脚本拼在同一段里求值：任何一个脚本有语法错误，整段都解析不了，一个拓展也加载不上。
+        // 页面逐个编译能找出语法有错的脚本，就说明整段确实没解析过去、一行也没执行，可以放心重来：
+        // 把出错的换成报错占位后再执行一次。找不出来的是别的异常（比如旧脚本不支持页内重载），照原样报。
+        Err(error) if error.is::<crate::bridge::RuntimeEvaluateException>() => {
+            let broken = find_syntax_errors(websocket, manager).await;
+            if broken.is_empty() {
+                return Err(error);
+            }
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "user_scripts.syntax_error_isolated",
+                json!({ "scripts": broken }),
+            );
+            evaluate_bundle(websocket, &rebuild(&broken)?, reload_timeout).await?
+        }
+        outcome => outcome?,
     };
-    if let Some(exception) = response.pointer("/result/exceptionDetails") {
-        anyhow::bail!(
-            "脚本重载失败：{}",
-            exception
-                .pointer("/exception/description")
-                .and_then(Value::as_str)
-                .unwrap_or("renderer exception")
-        );
-    }
     let result = parse_live_runtime_status_response(&response)?;
     let mut inventory = manager.inventory_with_runtime_status(result.get("scripts"))?;
     inventory["reload_mode"] = result["mode"].clone();
+    // 首个页面的注入包会报告这次有没有真的初始化页面（见 build_initial_bundle）。
+    if let Some(ran) = result.get("ran") {
+        inventory["initial_ran"] = ran.clone();
+    }
     Ok(inventory)
+}
+
+async fn evaluate_bundle(websocket: &str, bundle: &str, reload_timeout: Option<Duration>) -> anyhow::Result<Value> {
+    let Some(timeout) = reload_timeout else {
+        return crate::bridge::evaluate_script(websocket, bundle).await;
+    };
+    crate::bridge::evaluate_script_with_await_promise_timeout(websocket, bundle, false, timeout)
+        .await
+        .map_err(|error| {
+            if error.is::<crate::bridge::CdpCommandTimeout>() {
+                error.context(ReloadOutcomeUnknown)
+            } else {
+                error
+            }
+        })
+}
+
+/// 让页面逐个编译（只编译、不执行）启用中的脚本，返回语法有错的那些：脚本 key → 报错。
+///
+/// 做法是把脚本包进一个不调用的函数里求值：语法有错时页面报 SyntaxError，没错时得到一个函数、一行也不执行。
+/// 不用 `Runtime.compileScript`：它要求连接先 `Runtime.enable`，而这里每条命令都是新连接，会直接报
+/// 「Runtime agent is not enabled」（在真实的 Chromium 上验证过）。
+/// 问不到页面（连接失败、命令超时）的脚本当作没问题，交给后面的整包执行去报错。
+async fn find_syntax_errors(websocket: &str, manager: &UserScriptManager) -> BrokenScripts {
+    let mut broken = BrokenScripts::new();
+    for (key, block) in manager.enabled_script_blocks().unwrap_or_default() {
+        let probe = format!("void (function(){{\n{block}\n}})");
+        if let Err(error) = crate::bridge::evaluate_script(websocket, &probe).await
+            && let Some(exception) = error.downcast_ref::<crate::bridge::RuntimeEvaluateException>()
+        {
+            broken.insert(key, exception.summary().to_string());
+        }
+    }
+    broken
 }
 
 /// Query the live renderer-side user-script registry through a one-shot CDP
@@ -151,6 +223,12 @@ fn parse_live_runtime_status_response(response: &Value) -> anyhow::Result<Value>
     Ok(status)
 }
 
+/// 见 [`UserScriptManager::lock_for_update`]。文件关闭时文件锁随之释放。
+struct ConfigUpdateGuard<'a> {
+    _process: std::sync::MutexGuard<'a, ()>,
+    _file: fs::File,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UserScriptConfig {
     pub enabled: bool,
@@ -159,11 +237,23 @@ pub struct UserScriptConfig {
     pub claude_scripts: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_next_start: bool,
+    /// 这一场 Codex 会话是带着「跳过拓展」启动的：页面里没有加载任何拓展。
+    /// `skip_next_start` 在页面初始化时就消费掉了，之后靠这一项记住「拓展没在跑」，
+    /// 否则被顶替的内置功能会既没人接管、又被按「关」处理。拓展真正加载进页面（新页面初始化、热重载）时清掉。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped_session: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub market: BTreeMap<String, MarketScriptInstall>,
     /// 拓展包的配置值，键是脚本 key（`user:<id>`）。只存清单 schema 里声明过的键。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub configs: BTreeMap<String, Map<String, Value>>,
+}
+
+impl UserScriptConfig {
+    /// 拓展这次不加载：等着下次启动跳过，或这一场会话已经是跳过拓展启动的。
+    pub fn extensions_skipped(&self) -> bool {
+        self.skip_next_start || self.skipped_session
+    }
 }
 
 impl Default for UserScriptConfig {
@@ -173,6 +263,7 @@ impl Default for UserScriptConfig {
             scripts: BTreeMap::new(),
             claude_scripts: BTreeMap::new(),
             skip_next_start: false,
+            skipped_session: false,
             market: BTreeMap::new(),
             configs: BTreeMap::new(),
         }
@@ -203,11 +294,6 @@ pub struct UserScriptManager {
     settings_path: Option<PathBuf>,
     /// 随 Codex++ 发布的官方拓展包所在目录（来源 `bundled`），见 [`crate::bundled_extensions`]。
     bundled_dir: Option<PathBuf>,
-}
-
-struct ConfigUpdateGuard<'a> {
-    _process: std::sync::MutexGuard<'a, ()>,
-    _file: fs::File,
 }
 
 impl UserScriptManager {
@@ -242,14 +328,13 @@ impl UserScriptManager {
         )
     }
 
-    /// 原来的打字特效、背景图、用量状态栏、请求状态条也改成了官方拓展包：第一次见到时按旧设置写入配置与启停，迁移过就不再动。
+    /// 原来的打字特效、背景图、请求状态条也改成了官方拓展包：第一次见到时按旧设置写入配置与启停，迁移过就不再动。
+    /// （官方「用量状态栏」已下架，不再写入迁移状态。）
     pub fn migrate_bundled_builtins(&self, settings: &crate::settings::BackendSettings) -> anyhow::Result<()> {
         let (config, enabled) = crate::bundled_extensions::typing_effects_migration(settings);
         self.migrate_bundled(crate::bundled_extensions::TYPING_EFFECTS_KEY, config, enabled)?;
         let (config, enabled) = crate::bundled_extensions::image_overlay_migration(settings);
         self.migrate_bundled(crate::bundled_extensions::IMAGE_OVERLAY_KEY, config, enabled)?;
-        let (config, enabled) = crate::bundled_extensions::usage_statusline_migration(settings);
-        self.migrate_bundled(crate::bundled_extensions::USAGE_STATUSLINE_KEY, config, enabled)?;
         let (config, enabled) = crate::bundled_extensions::proxy_request_status_migration(settings);
         self.migrate_bundled(crate::bundled_extensions::PROXY_REQUEST_STATUS_KEY, config, enabled)?;
         Ok(())
@@ -303,6 +388,7 @@ impl UserScriptManager {
         self.config_from_raw(&raw)
     }
 
+    /// 所有写入都持有同一把文件锁，避免独立管理器改写同一个临时文件。
     fn lock_for_update(&self) -> anyhow::Result<ConfigUpdateGuard<'_>> {
         let process = self.config_lock.lock().unwrap();
         let mut path = self.config_path.clone().into_os_string();
@@ -389,14 +475,6 @@ impl UserScriptManager {
 
     fn save_config_unlocked(&self, config: &UserScriptConfig) -> anyhow::Result<()> {
         crate::extension_backend::invalidate_scan_cache();
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed to create user script config directory {}",
-                    parent.display()
-                )
-            })?;
-        }
         crate::settings::atomic_write(
             &self.config_path,
             serde_json::to_string_pretty(config)?.as_bytes(),
@@ -430,6 +508,43 @@ impl UserScriptManager {
         config.skip_next_start = false;
         self.save_config_unlocked(&config)?;
         Ok(true)
+    }
+
+    /// 首个页面的注入包执行完之后，按页面里实际发生的事记账（`ran`：这次真的初始化了页面，而不是桥接恢复时的重复请求）。
+    ///
+    /// - 初始化了、且是跳过拓展的空包：这一场会话没有拓展，记下 `skipped_session`；
+    /// - 初始化了、加载的是正常的拓展包：拓展在跑了，清掉 `skipped_session`；
+    /// - 没初始化（页面早就初始化过）却消费了跳过标记：这次什么也没跳过，把标记还回去，留给真正的下一次启动。
+    pub fn settle_initial_load(&self, skipped: bool, ran: bool) -> anyhow::Result<()> {
+        self.update_skip_state(|config| match (ran, skipped) {
+            (true, skipped) => config.skipped_session = skipped,
+            (false, true) => config.skip_next_start = true,
+            (false, false) => {}
+        })
+    }
+
+    /// 拓展重新加载进页面了（热重载成功），或新的一次启动开始：这一场会话不再算「跳过拓展」。
+    pub fn end_skipped_session(&self) -> anyhow::Result<()> {
+        self.update_skip_state(|config| config.skipped_session = false)
+    }
+
+    /// 改「跳过拓展」的两个标记；有变化才写盘，并让顶替状态的缓存立刻失效。
+    fn update_skip_state(&self, update: impl FnOnce(&mut UserScriptConfig)) -> anyhow::Result<()> {
+        let changed = {
+            let _guard = self.lock_for_update()?;
+            let mut config = self.load_config_for_update()?;
+            let before = (config.skip_next_start, config.skipped_session);
+            update(&mut config);
+            let changed = before != (config.skip_next_start, config.skipped_session);
+            if changed {
+                self.save_config_unlocked(&config)?;
+            }
+            changed
+        };
+        if changed {
+            crate::builtin_takeover::invalidate();
+        }
+        Ok(())
     }
 
     pub fn set_script_enabled(&self, key: &str, enabled: bool) -> anyhow::Result<UserScriptConfig> {
@@ -480,6 +595,10 @@ impl UserScriptManager {
 
     pub fn delete_user_script(&self, key: &str) -> anyhow::Result<UserScriptConfig> {
         self.delete_user_script_with_trash(key, &default_extension_trash_dir())
+    }
+
+    fn community_store(&self) -> crate::extension_discovery::CommunityStore {
+        crate::extension_discovery::CommunityStore::new(self.user_dir.parent().unwrap_or(&self.user_dir))
     }
 
     /// 同 [`Self::delete_user_script`]，拓展包（文件夹）移进 `trash_dir`。测试用它指定临时废纸篓。
@@ -534,6 +653,10 @@ impl UserScriptManager {
         config.claude_scripts.remove(key);
         config.market.remove(key);
         self.save_config_unlocked(&config)?;
+        if !file_name.ends_with(".js") {
+            // 同名目录以后可能是另一个本地项目，不能继承已删除包的仓库和版本。
+            self.community_store().forget_install(file_name)?;
+        }
         Ok(config)
     }
 
@@ -636,7 +759,7 @@ impl UserScriptManager {
                     .assets
                     .iter()
                     .filter(|(relative, _)| markdown.contains(relative.as_str()))
-                    .map(|(relative, url)| (relative.clone(), Value::String(url.clone())))
+                    .map(|(relative, asset)| (relative.clone(), Value::String(asset.url.clone())))
                     .collect::<Map<String, Value>>()
             })
             .unwrap_or_default();
@@ -718,8 +841,29 @@ impl UserScriptManager {
         package
             .assets
             .get(&format!("assets/{normalized}"))
-            .cloned()
+            .map(|asset| asset.url.clone())
             .with_context(|| format!("拓展包里没有资源 {path}"))
+    }
+
+    /// 只允许读取当前清单登记的预览图，不接受调用方传入任意文件路径。
+    pub fn extension_preview(&self, src: &str) -> anyhow::Result<String> {
+        let (key, revision) = src.strip_prefix("codexpp-preview:").and_then(|s| s.rsplit_once(':'))
+            .context("预览图引用无效")?;
+        let (source, name) = key.split_once(':').context("拓展来源无效")?;
+        let directory = match source {
+            "user" => &self.user_dir,
+            "builtin" => &self.builtin_dir,
+            crate::bundled_extensions::BUNDLED_SOURCE => self.bundled_dir.as_ref().context("未配置随附拓展目录")?,
+            _ => anyhow::bail!("拓展来源无效"),
+        };
+        if std::path::Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) || name.contains(['\\', '/', ':']) {
+            anyhow::bail!("拓展目录名无效");
+        }
+        let package = load_extension_package(&directory.join(name));
+        package.previews.iter().filter_map(|path| package.image_asset(path))
+            .find(|asset| asset.revision == revision)
+            .map(|asset| asset.url.clone())
+            .context("预览图已更改或不存在")
     }
 
     pub fn set_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
@@ -825,21 +969,62 @@ impl UserScriptManager {
             .filter(|script| config.claude_scripts.get(&script.key).copied().unwrap_or(true))
             .filter_map(|script| {
                 let package = script.package.filter(|package| package.error.is_none())?;
+                // 只有页面部分的包不进 Mods 插件；页面部分由注入计划下发（见 enabled_claude_page_packages）。
+                let declaration = package.claude_desktop.filter(|declaration| declaration.has_mods())?;
                 Some(crate::extension_claude::EnabledClaudeExtension {
                     key: script.key,
                     name: package.name.unwrap_or_else(|| package.id.clone()),
                     id: package.id,
-                    declaration: package.claude_desktop?,
+                    declaration: declaration.mods_only(),
                 })
             })
             .collect())
     }
 
     /// 每次 Claude 调用都重新确认宿主开关、拓展身份与清单方法白名单，不沿用 Codex 的扫描缓存。
+    /// 启用中的 Claude 页面拓展包：声明了 `claudeDesktop.renderer` / `styles` 的包，交给 claude-local 并进注入计划。
+    /// 和 Mods 那边同一套开关：Claude 总开关、每个拓展的 Claude 开关、清单无误。
+    pub fn enabled_claude_page_packages(&self) -> Vec<claude_local::extensions::HostPagePackage> {
+        if !self.claude_extensions_enabled() {
+            return Vec::new();
+        }
+        let config = self.load_config();
+        let Ok(scripts) = self.scan_script_files(&config) else {
+            return Vec::new();
+        };
+        scripts
+            .into_iter()
+            .filter(|script| config.claude_scripts.get(&script.key).copied().unwrap_or(true))
+            .filter_map(|script| {
+                let package = script.package.filter(|package| package.error.is_none())?;
+                let page = package.claude_desktop.as_ref()?.page.clone()?;
+                Some(claude_local::extensions::HostPagePackage {
+                    data_dir: crate::extension_backend::claude_data_dir(self, &package.id),
+                    key: script.key,
+                    name: package.name.clone().unwrap_or_else(|| package.id.clone()),
+                    version: package.version.clone(),
+                    description: package.description.clone(),
+                    root: package.root.clone()?,
+                    scripts: page.scripts,
+                    styles: page.styles,
+                    methods: page.methods,
+                    routes: package.routes.clone(),
+                    backend: package.backend.clone(),
+                    config: package.config.clone(),
+                    config_schema: package.config_schema.clone(),
+                    id: package.id,
+                })
+            })
+            .collect()
+    }
+
+    /// `page` 为真是 Claude 页面里的拓展脚本在调（只能调 `claudeDesktop.methods` 里的），否则是 Code 会话里的
+    /// 按钮、工具、事件在调（只能调它们各自声明的方法）。
     pub(crate) fn enabled_claude_extension_backend(
         &self,
         key: &str,
         method: &str,
+        page: bool,
     ) -> anyhow::Result<(String, PathBuf, Value)> {
         if !self.claude_extensions_enabled() {
             anyhow::bail!("Claude Desktop 拓展已关闭");
@@ -857,7 +1042,7 @@ impl UserScriptManager {
             anyhow::bail!("拓展包清单有误：{error}");
         }
         let declaration = package.claude_desktop.context("拓展没有声明 claudeDesktop")?;
-        if !declaration.permits(method) {
+        if !(if page { declaration.permits_page(method) } else { declaration.permits(method) }) {
             anyhow::bail!("Claude Desktop 无权调用拓展 {key} 的方法 {method}");
         }
         Ok((
@@ -1097,6 +1282,10 @@ impl UserScriptManager {
     /// 清单最后写，写入中途失败时旧清单仍在。不删除包里已有的其他文件。
     /// 返回脚本 key 与清单校验结果（`error` 非空表示包写好了但不会被加载）。
     pub fn write_extension_package(&self, write: &ExtensionWrite) -> anyhow::Result<Value> {
+        self.write_extension_fields(write, None)
+    }
+
+    pub(crate) fn write_extension_fields(&self, write: &ExtensionWrite, supplied: Option<&Map<String, Value>>) -> anyhow::Result<Value> {
         validate_extension_id(&write.id)?;
         crate::extension_backend::invalidate_scan_cache();
         let file_count = write.files.len() + write.assets.len();
@@ -1176,29 +1365,37 @@ impl UserScriptManager {
             .canonicalize()
             .context("无法解析用户脚本目录")?;
         let directory = root.join(&write.id);
-        match fs::symlink_metadata(&directory) {
+        let fresh_manifest = || json!({"id": write.id, "engines": {"codexpp": EXTENSION_API_VERSION}});
+        let (mut manifest, supplied) = match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 anyhow::bail!("{} 已存在且不是普通目录，未写入", directory.display());
             }
             Ok(_) => {
                 let manifest = directory.join(EXTENSION_MANIFEST_FILE);
-                let existing_id = fs::read_to_string(&manifest)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
-                if existing_id.as_deref() != Some(write.id.as_str()) {
+                let bytes = fs::read(&manifest).with_context(|| format!(
+                    "{} 已存在但不是 id 为 {} 的拓展包，未覆盖", directory.display(), write.id
+                ))?;
+                let existing: Value = serde_json::from_slice(&bytes).context("已有拓展清单不是合法 JSON，未覆盖")?;
+                if existing["id"].as_str() != Some(write.id.as_str()) {
                     anyhow::bail!(
                         "{} 已存在但不是 id 为 {} 的拓展包，未覆盖",
                         directory.display(),
                         write.id
                     );
                 }
+                // 只有对话增量编辑才继承省略的声明；整包替换不能复活已经撤销的钩子和任务。
+                if supplied.is_some() { (existing, supplied) } else { (fresh_manifest(), None) }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&directory)
                     .with_context(|| format!("无法创建拓展目录 {}", directory.display()))?;
+                (fresh_manifest(), None)
             }
             Err(error) => return Err(error).context("无法检查拓展目录"),
+        };
+        let provided = |key: &str| supplied.is_none_or(|fields| fields.contains_key(key));
+        if provided("routes") && !manifest["permissions"].is_null() && !manifest["permissions"].is_object() {
+            anyhow::bail!("已有清单的 permissions 不是对象，未覆盖");
         }
         for (path, content) in &write.files {
             let target = directory.join(path);
@@ -1232,16 +1429,21 @@ impl UserScriptManager {
             }
             crate::settings::atomic_write(&target, bytes).with_context(|| format!("无法写入 {path}"))?;
         }
-        let manifest = json!({
-            "id": write.id,
-            "name": write.name,
-            "version": if write.version.trim().is_empty() { "0.1.0" } else { write.version.trim() },
-            "description": write.description,
-            "engines": { "codexpp": EXTENSION_API_VERSION },
-            "renderer": renderer,
-            "permissions": { "routes": write.routes },
-        });
-        let mut manifest = manifest;
+        if provided("name") {
+            manifest["name"] = json!(write.name);
+        }
+        if provided("version") {
+            manifest["version"] = json!(if write.version.trim().is_empty() { "0.1.0" } else { write.version.trim() });
+        }
+        if provided("description") {
+            manifest["description"] = json!(write.description);
+        }
+        if provided("renderer") {
+            manifest["renderer"] = json!(renderer);
+        }
+        if provided("routes") {
+            manifest["permissions"]["routes"] = json!(write.routes);
+        }
         if let Some(hooks) = &write.hooks {
             manifest["hooks"] = hooks.clone();
         }
@@ -1264,7 +1466,8 @@ impl UserScriptManager {
             manifest["providers"] = providers.clone();
         }
         for (key, item) in &write.extra {
-            if matches!(key.as_str(), "skills" | "agents" | "mcpServers" | "instructions" | "schedules" | "prompts" | "resources" | "manager" | "preload" | "launch" | "replaces" | "instances" | "dsh" | "claudeDesktop") {
+            if matches!(key.as_str(), "author" | "homepage" | "license" | "keywords" | "preview" | "screenshots"
+                | "skills" | "agents" | "mcpServers" | "instructions" | "schedules" | "prompts" | "resources" | "manager" | "preload" | "launch" | "replaces" | "instances" | "dsh" | "claudeDesktop") {
                 manifest[key.as_str()] = item.clone();
             }
         }
@@ -1336,10 +1539,10 @@ impl UserScriptManager {
     }
 
     /// 启用中、清单无误的拓展包声明的页面最早期脚本：(脚本 key, 拓展 id, 生效配置, 脚本)，以及有没有拓展要求启动后重载一次。
-    /// 用户脚本总开关关着、或「下次启动跳过拓展」开着时没有（不消费跳过标记，那由页面注入包消费）。
+    /// 用户脚本总开关关着、「下次启动跳过拓展」开着、或这一场会话已经跳过拓展时没有（不消费跳过标记，那由页面注入包消费）。
     pub fn enabled_preloads(&self) -> anyhow::Result<(Vec<(String, String, Value, Vec<PathBuf>)>, bool)> {
         let config = self.load_config();
-        if !config.enabled || config.skip_next_start {
+        if !config.enabled || config.extensions_skipped() {
             return Ok((Vec::new(), false));
         }
         let mut reload = false;
@@ -1359,7 +1562,7 @@ impl UserScriptManager {
     /// 启用中、清单无误的拓展包声明的启动前后：(拓展 id, 生效配置, launch)。
     pub fn enabled_launches(&self) -> anyhow::Result<Vec<(String, Value, crate::extension_launch::ExtensionLaunch)>> {
         let config = self.load_config();
-        if !config.enabled || config.skip_next_start {
+        if !config.enabled || config.extensions_skipped() {
             return Ok(Vec::new());
         }
         Ok(self
@@ -1403,7 +1606,15 @@ impl UserScriptManager {
     /// 内置拓展的停用 / 顶替状态：`{ disabled: [id], replacedBy: { id: 拓展 key } }`。
     /// `disabled` 只含没有设置字段、在用户脚本配置里停用的项；有设置字段的由功能自己读设置判断，
     /// 页面上切设置立刻生效，不必等注入包重发。
+    ///
+    /// 拓展这次没加载（等着跳过、或这一场会话已经跳过）时谁也没被顶替：内置功能照常生效。
     pub fn builtin_extension_state(&self) -> anyhow::Result<Value> {
+        self.builtin_extension_state_with(true)
+    }
+
+    /// `respect_skip` 为 false：给注入包用。注入包只在拓展正要加载进页面时才拼，此时顶替一定算数，
+    /// 不能被上一场会话留下的「已跳过」标记影响（那个标记要等注入包执行完才清）。
+    fn builtin_extension_state_with(&self, respect_skip: bool) -> anyhow::Result<Value> {
         let config = self.load_config();
         let disabled = crate::settings_catalog::builtin_extension_defs()
             .iter()
@@ -1412,7 +1623,7 @@ impl UserScriptManager {
             .filter(|id| config.scripts.get(&builtin_extension_key(id)) == Some(&false))
             .collect::<Vec<_>>();
         let mut replaced_by = Map::new();
-        if config.enabled {
+        if config.enabled && !(respect_skip && config.extensions_skipped()) {
             for script in self.scan_script_files(&config)? {
                 let Some(package) = script.package.as_ref().filter(|package| script.enabled && package.error.is_none()) else {
                     continue;
@@ -1470,11 +1681,34 @@ impl UserScriptManager {
     }
 
     pub fn build_enabled_bundle(&self) -> anyhow::Result<String> {
+        self.build_enabled_bundle_with(&BrokenScripts::new())
+    }
+
+    /// 启用中的每个脚本各自包好的那一段（脚本 key → 注入包里的原文）。注入包整体解析失败时，
+    /// 逐段交给页面编译，找出是哪个脚本的语法有错。
+    pub fn enabled_script_blocks(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let config = self.load_config();
+        if !config.enabled {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .scan_script_files(&config)?
+            .into_iter()
+            .filter_map(|script| {
+                let source = enabled_script_source(&script)?;
+                Some((script.key.clone(), wrap_script(&script, &source)))
+            })
+            .collect())
+    }
+
+    /// `broken`：语法有错的脚本（key → 报错）。它们的源码不进注入包，换成一句抛出该报错的占位，
+    /// 于是只有这一个脚本显示为加载失败，其余照常加载。
+    fn build_enabled_bundle_with(&self, broken: &BrokenScripts) -> anyhow::Result<String> {
         let config = self.load_config();
         // 内置拓展的停用 / 顶替状态总要下发（用户脚本总开关关着也一样），页面据此装上 / 卸下内置功能。
         let builtin_state = format!(
             "window.__codexPlusBuiltinExtensionState = {}; try {{ window.__codexPlusSyncBuiltinExtensions?.(); }} catch {{}}",
-            self.builtin_extension_state().unwrap_or_else(|_| json!({}))
+            self.builtin_extension_state_with(false).unwrap_or_else(|_| json!({}))
         );
         if !config.enabled {
             return Ok(builtin_state);
@@ -1492,16 +1726,16 @@ impl UserScriptManager {
             Value::Array(services)
         ));
         for script in self.scan_script_files(&config)? {
-            if !script.enabled {
+            let Some(source) = enabled_script_source(&script) else {
                 continue;
-            }
-            let source = match &script.package {
-                // 清单不合法或版本不兼容的包不注入，原因在管理页显示。
-                Some(package) if package.error.is_some() => continue,
-                Some(package) => package_source(package),
-                None => fs::read_to_string(&script.path).unwrap_or_else(|error| {
-                    format!("throw new Error({});", json!(error.to_string()))
-                }),
+            };
+            let source = match broken.get(&script.key) {
+                // 占位自己的调用栈对写拓展的人没用：只留这一句话。
+                Some(error) => format!(
+                    "{{ const error = new Error({}); error.stack = error.message; throw error; }}",
+                    json!(format!("脚本有语法错误，没有加载：{error}"))
+                ),
+                None => source,
             };
             blocks.push(wrap_script(&script, &source));
         }
@@ -1511,20 +1745,29 @@ impl UserScriptManager {
     /// 页面启动与桥接恢复只能初始化一次，不能清理旧脚本或触发刷新。
     pub fn build_initial_bundle(&self) -> anyhow::Result<String> {
         let skip_next_start = self.consume_skip_next_start()?;
+        self.initial_bundle(skip_next_start, &BrokenScripts::new())
+    }
+
+    /// 首个页面的注入包。`skip`：这次跳过拓展（跳过标记由调用方消费，重拼时不再消费第二次）。
+    fn initial_bundle(&self, skip_next_start: bool, broken: &BrokenScripts) -> anyhow::Result<String> {
         let bundle = if skip_next_start {
             String::new()
         } else {
-            self.build_enabled_bundle()?
+            self.build_enabled_bundle_with(broken)?
         };
         Ok(format!(
             r#"(() => {{
   {RUNTIME_SCRIPT}
   const runtime = window.__codexPlusUserScripts;
-  if (!runtime.initialized && !runtime.refreshPending && !Object.keys(runtime.scripts).length) {{
+  let ran = false;
+  // 桥接等待期间可能换页，必须以执行注入包的页面为准。
+  if (typeof window.codexPlus?.extension === "function"
+      && !runtime.initialized && !runtime.refreshPending && !Object.keys(runtime.scripts).length) {{
     runtime.initialized = true;
+    ran = true;
     {bundle}
   }}
-  return JSON.stringify({{ mode: "{mode}", scripts: runtime.scripts }});
+  return JSON.stringify({{ mode: "{mode}", ran, scripts: runtime.scripts }});
 }})()"#,
             mode = if skip_next_start {
                 "skipped"
@@ -1536,13 +1779,18 @@ impl UserScriptManager {
 
     /// 即便全部禁用也必须清理上一次运行的脚本。
     pub fn build_reload_bundle(&self) -> anyhow::Result<String> {
-        let bundle = self.build_enabled_bundle()?;
+        self.reload_bundle(&BrokenScripts::new())
+    }
+
+    fn reload_bundle(&self, broken: &BrokenScripts) -> anyhow::Result<String> {
+        let bundle = self.build_enabled_bundle_with(broken)?;
         Ok(format!(
             r#"(() => {{
   {RUNTIME_SCRIPT}
   const mode = window.__codexPlusUserScripts.prepareReload();
   if (mode === "page") return JSON.stringify({{ mode }});
   {bundle}
+  window.__codexPlusUserScripts.inventoryChanged?.();
   return JSON.stringify({{ mode, scripts: window.__codexPlusUserScripts.scripts }});
 }})()"#
         ))
@@ -1556,6 +1804,7 @@ impl UserScriptManager {
         let runtime_scripts = runtime_status
             .and_then(|value| value.get("scripts").or(Some(value)))
             .and_then(Value::as_object);
+        let installs = crate::extension_discovery::installed_records(&self.community_store(), self);
         Ok(self
             .scan_script_files(config)?
             .into_iter()
@@ -1565,6 +1814,7 @@ impl UserScriptManager {
                     .package
                     .as_ref()
                     .and_then(|package| package.error.as_deref());
+                let compat_warning = script.compat_warning.as_deref();
                 let fallback_status = if !config.enabled || !script.enabled {
                     "disabled"
                 } else if package_error.is_some() {
@@ -1592,7 +1842,11 @@ impl UserScriptManager {
                     "name": script.name,
                     "source": script.source,
                     "kind": if script.package.is_some() { "package" } else { "script" },
-                    "package": script.package.as_ref().map(|package| package.summary()),
+                    "package": script.package.as_ref().map(|package| {
+                        let installed = installs.get(&package.id)
+                            .filter(|_| script.key == extension_package_key(&package.id));
+                        package.summary(&script.key, installed)
+                    }),
                     "enabled": script.enabled,
                     "claude_enabled": script.package.as_ref()
                         .filter(|package| package.claude_desktop.is_some())
@@ -1600,6 +1854,11 @@ impl UserScriptManager {
                     "replacedBy": script.replaced_by,
                     "status": status,
                     "error": error,
+                    // 非阻塞兼容性提示（#3495）：脚本照常注入，仅在管理页给出提示。
+                    "compatWarning": compat_warning.unwrap_or(""),
+                    // 只是清单本身的问题（坏 JSON、版本不兼容……）。`error` 还混着页面里运行时报的错，
+                    // 管理器判断「这个拓展的清单能不能用」（它的管理器页面、侧栏入口）要看这一项。
+                    "manifestError": package_error.unwrap_or(""),
                     "market_id": market.as_ref().map(|item| item.id.as_str()).unwrap_or(""),
                     "version": market.as_ref().map(|item| item.version.as_str()).unwrap_or(""),
                     "installed": market.is_some(),
@@ -1691,6 +1950,14 @@ impl UserScriptManager {
                 package.config = resolve_extension_config(&package.config_schema, config.configs.get(&key));
                 package
             });
+            // 单文件脚本的 React 文本节点覆写检查（#3495）：非阻塞，仅在管理页提示，拓展包豁免。
+            let compat_warning = if package.is_none() {
+                fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|script_source| react_text_override_warning(&script_source))
+            } else {
+                None
+            };
             scripts.push(UserScriptFile {
                 enabled: config.scripts.get(&key).copied().unwrap_or(true),
                 key,
@@ -1701,6 +1968,7 @@ impl UserScriptManager {
                 source: source.to_string(),
                 path,
                 package,
+                compat_warning,
                 replaced_by: None,
             });
         }
@@ -1716,6 +1984,8 @@ struct UserScriptFile {
     path: PathBuf,
     enabled: bool,
     package: Option<ExtensionPackage>,
+    /// 单文件脚本的兼容性提示（非阻塞，脚本照常注入）。
+    compat_warning: Option<String>,
     /// 官方拓展包被哪个启用中的拓展包顶替（那个包的 `replaces` 写了它接替的原内置拓展 id）；顶替时 `enabled` 为 false。
     replaced_by: Option<String>,
 }
@@ -1730,7 +2000,10 @@ struct ExtensionPackage {
     name: Option<String>,
     version: String,
     description: String,
-    /// 图标（codexpp.json 的 `icon`）：包内 `assets/` 下的图片，或 https 地址。见 [`ExtensionPackage::icon_url`]。
+    author: String,
+    repo: Option<String>,
+    previews: Vec<String>,
+    /// 图标（codexpp.json 的 `icon`）：包内 `assets/` 下的图片，或 https 地址。
     icon: Option<String>,
     engine: u64,
     routes: Vec<String>,
@@ -1759,12 +2032,12 @@ struct ExtensionPackage {
     backend_http: bool,
     /// 定时调用后台方法（codexpp.json 的 `schedules`）。
     schedules: Vec<ExtensionSchedule>,
-    /// 拓展声明的模型供应商（codexpp.json 的 `providers`），并入网关的供应商池。
+    /// 拓展声明的模型供应商（codexpp.json 的 `providers`），并入网关的共享供应商。
     providers: Vec<ExtensionProvider>,
     /// 包内 `locale/<语言>.json`：语言 id → 词条（`meta.title` / `meta.description` 是本地化的名称与描述）。
     locales: std::collections::BTreeMap<String, Value>,
     /// 包内 `assets/` 的资源：包内路径 → data URL，交给页面的 `ctx.asset(path)`。
-    assets: std::collections::BTreeMap<String, String>,
+    assets: BTreeMap<String, Arc<AssetCacheEntry>>,
     /// 超出大小上限而没有下发的资源。
     skipped_assets: Vec<String>,
     /// 技能、子 agent、外部 MCP 服务器、全局指令（同步进 Codex home）。
@@ -1788,111 +2061,13 @@ struct ExtensionPackage {
     error: Option<String>,
 }
 
-/// 拓展配置项（codexpp.json 的 `config.<key>`）。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExtensionConfigField {
-    pub key: String,
-    /// string / text（多行）/ number / boolean / select / array / object
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// 字符串，或 `{ en, zh, ... }` 多语言文本（管理器按界面语言显示）。
-    pub title: Value,
-    pub description: Value,
-    pub default: Value,
-    /// select 的可选值：[{ value, label }]
-    pub options: Vec<Value>,
-    /// 界面上按密码框显示。值仍以明文存在本机 user_scripts.json。
-    pub secret: bool,
-    /// number 的取值范围。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
-    /// array 的元素类型（键为空的字段）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub items: Option<Box<ExtensionConfigField>>,
-    /// object 的子字段。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub properties: Vec<ExtensionConfigField>,
-    /// string 的输入方式：`file` 表示本机文件路径，管理器显示「选择…」按钮。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
-    /// `format: "file"` 时选择器只列这些扩展名（不带点）；空表示不限。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub extensions: Vec<String>,
-}
-
-impl ExtensionConfigField {
-    /// 校验一个值是否合乎类型；select 必须是可选值之一；对象可以缺键（缺的取默认），不能有未声明的键。
-    fn accepts(&self, value: &Value) -> bool {
-        match self.kind.as_str() {
-            "string" | "text" => value.is_string(),
-            "number" => value.as_f64().is_some_and(|number| {
-                self.min.is_none_or(|min| number >= min) && self.max.is_none_or(|max| number <= max)
-            }),
-            "boolean" => value.is_boolean(),
-            "select" => self.options.iter().any(|option| option.get("value") == Some(value)),
-            "array" => value.as_array().is_some_and(|items| {
-                items.len() <= 200 && self.items.as_ref().is_some_and(|field| items.iter().all(|item| field.accepts(item)))
-            }),
-            "object" => value.as_object().is_some_and(|map| {
-                map.iter().all(|(key, item)| {
-                    self.properties.iter().find(|field| &field.key == key).is_some_and(|field| field.accepts(item))
-                })
-            }),
-            _ => false,
-        }
-    }
-
-    /// 生效值：合法的已存值，对象逐个子字段合并默认值；否则取默认值。
-    fn resolve(&self, stored: Option<&Value>) -> Value {
-        match (self.kind.as_str(), stored) {
-            ("object", Some(Value::Object(map))) if self.accepts(&Value::Object(map.clone())) => {
-                Value::Object(self.properties.iter().map(|field| (field.key.clone(), field.resolve(map.get(&field.key)))).collect())
-            }
-            ("object", _) => self.default.clone(),
-            (_, Some(value)) if self.accepts(value) => value.clone(),
-            _ => self.default.clone(),
-        }
-    }
-}
-
-/// 交给模型前 secret 配置项显示成的打码值。
-pub const SECRET_MASK: &str = "******";
-
-/// 把配置里 secret 项（含对象子字段、数组元素里的）换成打码值。`schema` 是序列化后的字段数组，
-/// 交给模型的清单、配置结果都要过一遍，免得 API Key 进模型上下文和会话记录。
-pub fn mask_secret_config(schema: &Value, config: &Value) -> Value {
-    fn mask_field(field: &Value, value: &Value) -> Value {
-        if field["secret"].as_bool() == Some(true) {
-            return match value {
-                Value::Null => Value::Null,
-                Value::String(text) if text.is_empty() => value.clone(),
-                _ => Value::String(SECRET_MASK.into()),
-            };
-        }
-        match (field["type"].as_str(), value) {
-            (Some("object"), Value::Object(_)) => mask_secret_config(&field["properties"], value),
-            (Some("array"), Value::Array(items)) => Value::Array(items.iter().map(|item| mask_field(&field["items"], item)).collect()),
-            _ => value.clone(),
-        }
-    }
-    let (Some(fields), Some(map)) = (schema.as_array(), config.as_object()) else {
-        return config.clone();
-    };
-    Value::Object(
-        map.iter()
-            .map(|(key, value)| {
-                let masked = fields.iter().find(|field| field["key"] == *key).map_or_else(|| value.clone(), |field| mask_field(field, value));
-                (key.clone(), masked)
-            })
-            .collect(),
-    )
-}
+// 拓展配置项的声明、校验、默认值合并和密钥打码在 claude-local 里（ClaudeMom 与 Codex++ 共用一份规则）。
+pub use claude_local::extensions::config::{
+    ExtensionConfigField, SECRET_MASK, mask_secret_config, parse_extension_config_schema, resolve_extension_config,
+};
 
 /// README 最多读这么多字节，超出的截断（页面上提示）。
-const EXTENSION_README_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const EXTENSION_README_MAX_BYTES: usize = 512 * 1024;
 /// 按这个顺序找 README（不分大小写）：中文版优先，其次通用版。
 const EXTENSION_README_NAMES: &[&str] = &["readme.zh-cn.md", "readme.zh.md", "readme.md", "readme.markdown", "readme"];
 
@@ -1907,15 +2082,6 @@ fn find_extension_readme(root: &std::path::Path) -> Option<PathBuf> {
     EXTENSION_README_NAMES
         .iter()
         .find_map(|name| files.iter().find(|(file, _)| file == name).map(|(_, path)| path.clone()))
-}
-
-/// 生效配置：每个声明的键取已存且合法的值，否则取默认值（对象按子字段合并）。
-fn resolve_extension_config(schema: &[ExtensionConfigField], stored: Option<&Map<String, Value>>) -> Value {
-    let mut resolved = Map::new();
-    for field in schema {
-        resolved.insert(field.key.clone(), field.resolve(stored.and_then(|values| values.get(&field.key))));
-    }
-    Value::Object(resolved)
 }
 
 /// 拓展声明的一个模型工具（codexpp.json 的 `tools[]`），由 Codex++ 拓展 MCP 对外提供。
@@ -1994,13 +2160,13 @@ pub fn default_user_scripts_config_dir() -> PathBuf {
         if let Some(roaming) = std::env::var_os("APPDATA") {
             return PathBuf::from(roaming).join("Codex++");
         }
-        if let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+        if let Some(home) = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
             return home.join("AppData").join("Roaming").join("Codex++");
         }
     }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config")))
+        .or_else(|| crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"))
         .join("Codex++")
 }
@@ -2213,27 +2379,46 @@ pub const EXTENSION_HOOK_EVENTS: &[&str] = &[
 pub const EXTENSION_HOOK_MAX_TIMEOUT_SECS: u64 = 100;
 
 impl ExtensionPackage {
-    /// 页面能直接用的图标地址：https 地址原样给；包内路径（写不写 `assets/` 前缀都认）换成 `assets/` 里那张图的 data URL。
-    /// 找不到、不是图片、超出资源大小上限都当没有图标，界面回退默认字形。
-    fn icon_url(&self) -> Option<String> {
-        let icon = self.icon.as_deref()?;
-        if icon.starts_with("https://") {
-            return Some(icon.to_string());
-        }
-        let normalized = icon.trim_start_matches("./");
-        let normalized = normalized.strip_prefix("assets/").unwrap_or(normalized);
-        self.assets
-            .get(&format!("assets/{normalized}"))
-            .filter(|url| url.starts_with("data:image/"))
-            .cloned()
+    /// 仅返回包内缓存的图片，路径可省略 `assets/` 前缀。
+    fn image_asset(&self, path: &str) -> Option<&AssetCacheEntry> {
+        let normalized = path.trim_start_matches("./");
+        self.assets.get(normalized).or_else(|| self.assets.get(&format!("assets/{normalized}")))
+            .filter(|asset| asset.url.starts_with("data:image/")).map(Arc::as_ref)
     }
 
-    fn summary(&self) -> Value {
+    fn summary(&self, key: &str, installed: Option<&crate::extension_discovery::InstallRecord>) -> Value {
+        let repo = self.repo.as_deref().or_else(|| installed.map(|r| r.repo.as_str())).unwrap_or_default();
+        let channel = installed.filter(|r| r.matches(repo, &self.version))
+            .map_or(crate::extension_discovery::CHANNEL_LOCAL, |r| r.channel.as_str());
+        let icon = self.icon.as_deref().and_then(|value| {
+            if value.starts_with("https://") { Some(value) } else { self.image_asset(value).map(|asset| asset.url.as_str()) }
+        });
+        // 清单会随设置和开关变化反复下发，只给出本地引用；仓库里的 docs/ 等路径只给地址。
+        let mut images = Vec::new();
+        for path in &self.previews {
+            let url = if let Some(asset) = self.image_asset(path) {
+                format!("codexpp-preview:{key}:{}", asset.revision)
+            } else if !repo.is_empty() {
+                crate::extension_discovery::resolve_github_asset_url(path, "https://raw.githubusercontent.com", repo, "HEAD")
+            } else if path.starts_with("https://") {
+                path.clone()
+            } else {
+                continue;
+            };
+            if !url.is_empty() && !images.contains(&url) {
+                images.push(url);
+            }
+        }
         json!({
             "id": self.id,
             "version": self.version,
             "description": self.description,
-            "icon": self.icon_url(),
+            "author": self.author,
+            "repo": repo,
+            "channel": channel,
+            "preview": images.first().map_or("", String::as_str),
+            "screenshots": images.get(1..).unwrap_or_default(),
+            "icon": icon,
             "engine": self.engine,
             "routes": self.routes,
             "renderer": self.renderer.len(),
@@ -2296,7 +2481,7 @@ impl ExtensionPackage {
             "config": self.config,
             "instances": self.instances,
             "locales": self.locales,
-            "assets": self.assets,
+            "assets": self.assets.iter().map(|(path, asset)| (path, &asset.url)).collect::<BTreeMap<_, _>>(),
         })
     }
 }
@@ -2372,65 +2557,89 @@ pub(crate) fn extension_asset_mime(path: &str) -> Option<&'static str> {
     })
 }
 
-/// 读包内 `assets/` 下的资源，转成 data URL 交给页面（`ctx.asset(path)`）。超限的跳过并记下原因。
-fn load_extension_assets(root: &std::path::Path) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
+/// 除 assets/ 外只读清单指定的包内图片，不递归扫描源码和文档目录。
+fn load_extension_assets<'a>(root: &std::path::Path, images: impl Iterator<Item = &'a String>) -> (BTreeMap<String, Arc<AssetCacheEntry>>, Vec<String>) {
     use base64::Engine;
+    use std::hash::{DefaultHasher, Hash, Hasher};
     let mut assets = std::collections::BTreeMap::new();
     let mut skipped = Vec::new();
     let mut total = 0usize;
-    let mut stack = vec![root.join("assets")];
-    while let Some(directory) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
+    let mut stack = images.filter_map(|item| {
+        let relative = item.trim_start_matches("./");
+        if relative.starts_with("assets/") || relative.contains([':', '\\'])
+            || !extension_asset_mime(relative)?.starts_with("image/") {
+            return None;
+        }
+        let path = resolve_package_path(root, relative).ok()?;
+        (path.is_file() && path == root.join(relative)).then_some(path)
+    }).collect::<Vec<_>>();
+    stack.push(root.join("assets"));
+    while let Some(path) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let mut entries = entries.flatten().collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let Some(relative) = path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/")) else {
-                continue;
-            };
-            let Some(mime) = extension_asset_mime(&relative) else {
-                continue;
-            };
-            let size = metadata.len() as usize;
-            if size > EXTENSION_ASSET_MAX_BYTES || total + size > EXTENSION_ASSET_MAX_TOTAL_BYTES {
-                skipped.push(relative);
-                continue;
-            }
-            // 每次扫描都会走到这里：按（路径, 大小, 修改时间）缓存编码结果，文件没变就不重读。
-            let modified = metadata.modified().ok();
-            let cached = ASSET_CACHE.lock().unwrap().get(&path).filter(|entry| entry.0 == metadata.len() && entry.1 == modified).map(|entry| entry.2.clone());
-            let data_url = match cached {
-                Some(data_url) => data_url,
-                None => {
-                    let Ok(bytes) = fs::read(&path) else {
-                        continue;
-                    };
-                    let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-                    ASSET_CACHE.lock().unwrap().insert(path.clone(), (metadata.len(), modified, data_url.clone()));
-                    data_url
-                }
-            };
-            total += size;
-            assets.insert(relative, data_url);
+        if metadata.file_type().is_symlink() {
+            continue;
         }
+        if metadata.is_dir() {
+            if let Ok(entries) = fs::read_dir(path) {
+                let mut paths = entries.flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+                paths.sort();
+                stack.extend(paths.into_iter().rev());
+            }
+            continue;
+        }
+        let Some(relative) = path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/")) else {
+            continue;
+        };
+        if assets.contains_key(&relative) {
+            continue;
+        }
+        let Some(mime) = extension_asset_mime(&relative) else {
+            continue;
+        };
+        let size = metadata.len() as usize;
+        if size > EXTENSION_ASSET_MAX_BYTES || total + size > EXTENSION_ASSET_MAX_TOTAL_BYTES {
+            skipped.push(relative);
+            continue;
+        }
+        // 每次扫描都会走到这里：按（路径, 大小, 修改时间）缓存编码结果，文件没变就不重读。
+        let modified = metadata.modified().ok();
+        let cached = ASSET_CACHE.lock().unwrap().get(&path)
+            .filter(|entry| entry.size == size && entry.modified == modified).cloned();
+        let asset = match cached {
+            Some(asset) => asset,
+            None => {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                // 管理器和侧栏可能由不同进程扫描，同一份文件要产生相同的引用。
+                let mut revision = DefaultHasher::new();
+                (&relative, size, modified).hash(&mut revision);
+                let asset = Arc::new(AssetCacheEntry {
+                    size,
+                    modified,
+                    revision: format!("{:016x}", revision.finish()),
+                    url: format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
+                });
+                ASSET_CACHE.lock().unwrap().insert(path, Arc::clone(&asset));
+                asset
+            }
+        };
+        total += size;
+        assets.insert(relative, asset);
     }
     (assets, skipped)
 }
 
-type AssetCacheEntry = (u64, Option<std::time::SystemTime>, String);
-static ASSET_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, AssetCacheEntry>>> = std::sync::LazyLock::new(Default::default);
+#[derive(Debug)]
+struct AssetCacheEntry {
+    size: usize,
+    modified: Option<std::time::SystemTime>,
+    revision: String,
+    url: String,
+}
+static ASSET_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, Arc<AssetCacheEntry>>>> = std::sync::LazyLock::new(Default::default);
 /// 读回拓展包时的上限：只读文本、跳过大文件，避免把整个目录塞进对话。
 const EXTENSION_READ_MAX_TOTAL_BYTES: usize = 512 * 1024;
 
@@ -2520,6 +2729,9 @@ fn load_extension_package(directory: &std::path::Path) -> ExtensionPackage {
         name: None,
         version: String::new(),
         description: String::new(),
+        author: String::new(),
+        repo: None,
+        previews: Vec::new(),
         icon: None,
         engine: EXTENSION_API_VERSION,
         routes: Vec::new(),
@@ -2562,13 +2774,17 @@ fn load_extension_package(directory: &std::path::Path) -> ExtensionPackage {
 /// 管理器面板页的大小上限：页面整份读进 iframe 的 srcdoc，资源另经 `asset()` 取。
 const EXTENSION_MANAGER_PAGE_MAX_BYTES: u64 = 1024 * 1024;
 
-/// 管理器里能被拓展页面顶替的内置页面（管理器的路由 id）。「万物皆拓展」「内置拓展」「设置」三页不开放：
+/// 管理器里能被拓展页面顶替的内置页面（管理器的路由 id）。「万物皆拓展」「启动急救」「设置」三页不开放：
 /// 它们是停用、改回拓展的入口，顶替后可能回不去。被顶替的页面上方仍有「查看内置页面」。
+/// [`MANAGER_RETIRED_PAGES`] 里的旧 id 仍留在这里，只为老清单不报错。
 pub const MANAGER_REPLACEABLE_PAGES: &[&str] = &[
     "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog",
     "overview", "relay", "multiLaunch", "relayEnvironment", "claude", "sessions", "context", "skills", "weixin",
     "dreamSkin", "pluginMarket", "recommendations", "agentCache", "agentCollaboration", "computerUse",
 ];
+/// 已经并进别的页面的旧 id（代理设置并进「连接与供应商」、推荐内容并进首页、皮肤急救并进「启动急救」）。
+/// 清单里写了不报错，但也不再顶替任何页面：不记进 `replaces`，界面上就不会声称它顶替了什么。
+pub const MANAGER_RETIRED_PAGES: &[&str] = &["relayEnvironment", "recommendations", "dreamSkin"];
 /// 拓展的设置页 / 管理器面板经 `codexPlusManager.call(route, payload)` 能调的数据路由（还要清单声明）。
 pub const EXTENSION_PAGE_ROUTES: &[&str] = &crate::agent_pet::ROUTES;
 /// 拓展页面经 `codexPlusManager.data(name, params)` 能读的管理器数据（都是只读、不含凭据）。
@@ -2684,7 +2900,8 @@ fn parse_extension_manager_page(
         }
         Ok(list)
     };
-    let replaces = names("replaces", MANAGER_REPLACEABLE_PAGES)?;
+    let mut replaces = names("replaces", MANAGER_REPLACEABLE_PAGES)?;
+    replaces.retain(|id| !MANAGER_RETIRED_PAGES.contains(&id.as_str()));
     let data = names("data", MANAGER_DATA_SOURCES)?;
     Ok(Some(ExtensionManagerPage { path, title, nav, icon, replaces, data }))
 }
@@ -2703,6 +2920,13 @@ fn parse_extension_manifest(
     package.name = string_field(&raw, "name");
     package.version = string_field(&raw, "version").unwrap_or_default();
     package.description = string_field(&raw, "description").unwrap_or_default();
+    package.author = string_field(&raw, "author").unwrap_or_default();
+    package.repo = raw.get("repository").and_then(Value::as_str)
+        .and_then(crate::extension_discovery::manifest_repository).map(str::to_owned);
+    package.previews = raw.get("preview").into_iter()
+        .chain(raw.get("screenshots").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
+        .take(7).map(str::to_owned).collect();
     package.icon = string_field(&raw, "icon").map(|icon| icon.trim().to_string()).filter(|icon| !icon.is_empty());
     package.id = string_field(&raw, "id").unwrap_or_default();
     if package.id.is_empty()
@@ -2753,13 +2977,15 @@ fn parse_extension_manifest(
     let launch_declared = raw.get("launch").is_some();
     let pipeline_declared = raw.get("toolPipeline").is_some();
     let providers_declared = raw.get("providers").is_some_and(|value| value.as_array().is_some_and(|list| !list.is_empty()));
+    // 只给 Claude Desktop 用的包（claudeDesktop 里的页面脚本、样式）在 Codex 这边没有别的入口，也是一个合法的包。
+    let claude_declared = raw.get("claudeDesktop").is_some();
     let root = directory
         .canonicalize()
         .with_context(|| format!("无法解析拓展目录 {}", directory.display()))?;
     package.root = Some(root.clone());
     package.codex = crate::extension_codex::parse(&root, &raw)?;
-    if entries.is_empty() && !dsh_declared && !hooks_declared && !gateway_declared && !tools_declared && !backend_declared && !pipeline_declared && !providers_declared && !manager_declared && !preload_declared && !launch_declared && package.codex.is_empty() {
-        anyhow::bail!("清单没有声明 renderer 入口，也没有声明 hooks、gateway、tools、toolPipeline、providers、backend、manager、preload、launch、skills、agents、mcpServers 或 instructions");
+    if entries.is_empty() && !dsh_declared && !hooks_declared && !gateway_declared && !tools_declared && !backend_declared && !pipeline_declared && !providers_declared && !manager_declared && !preload_declared && !launch_declared && !claude_declared && package.codex.is_empty() {
+        anyhow::bail!("清单没有声明 renderer 入口，也没有声明 hooks、gateway、tools、toolPipeline、providers、backend、manager、preload、launch、skills、agents、mcpServers、instructions 或 claudeDesktop");
     }
     package.preload = crate::extension_launch::parse_preload(&root, raw.get("preload"))?;
     package.launch = crate::extension_launch::parse_launch(&root, raw.get("launch"))?;
@@ -2814,7 +3040,8 @@ fn parse_extension_manifest(
     package.claude_desktop = raw.get("claudeDesktop")
         .map(crate::extension_claude::ClaudeDesktopExtension::parse)
         .transpose()?;
-    if package.claude_desktop.is_some() && package.backend.is_none() {
+    // 只有页面脚本和样式的包不需要后台；声明了按钮、事件、工具或页面可调的方法才需要。
+    if package.claude_desktop.as_ref().is_some_and(|declaration| declaration.needs_backend()) && package.backend.is_none() {
         anyhow::bail!("claudeDesktop 调用后台方法，需要同时声明 backend.script");
     }
     package.replaces = parse_extension_replaces(raw.get("replaces"))?;
@@ -2835,7 +3062,7 @@ fn parse_extension_manifest(
     }
     package.locales = load_extension_locales(&root)?;
     package.providers = parse_extension_providers(raw.get("providers"), &package.config_schema)?;
-    (package.assets, package.skipped_assets) = load_extension_assets(&root);
+    (package.assets, package.skipped_assets) = load_extension_assets(&root, package.previews.iter().chain(&package.icon));
     // 版本校验放在最后：清单本身的格式错误更具体，优先报。
     if let Some(range) = engine_range {
         let current = crate::extension_semver::codexpp_version();
@@ -3162,147 +3389,6 @@ fn parse_gateway_replaces(value: Option<&Value>) -> anyhow::Result<Vec<String>> 
         .collect()
 }
 
-/// 解析 `config`：`{ "minutes": { "type": "number", "title": "时长", "default": 25 } }`。
-fn parse_extension_config_schema(value: Option<&Value>) -> anyhow::Result<Vec<ExtensionConfigField>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    let map = value.as_object().context("config 必须是对象：{ 键: { type, title, default } }")?;
-    if map.len() > 32 {
-        anyhow::bail!("config 最多 32 项");
-    }
-    map.iter().map(|(key, field)| parse_config_field(key, &format!("config.{key}"), field, 0)).collect()
-}
-
-/// 解析一个配置字段。`path` 用于报错（如 `config.proxy.host`），`depth` 限制对象嵌套层数。
-fn parse_config_field(key: &str, path: &str, field: &Value, depth: usize) -> anyhow::Result<ExtensionConfigField> {
-    if !key.is_empty() && !key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
-        anyhow::bail!("配置键 {key:?} 只能包含字母、数字、_、-");
-    }
-    let field = field.as_object().with_context(|| format!("{path} 必须是对象"))?;
-    let kind = field.get("type").and_then(Value::as_str).unwrap_or("string").to_string();
-    if !["string", "text", "number", "boolean", "select", "array", "object"].contains(&kind.as_str()) {
-        anyhow::bail!("{path}.type 只能是 string、text、number、boolean、select、array、object");
-    }
-    // title / description：字符串，或 { 语言: 文本 } 多语言对象。
-    let text = |name: &str, fallback: &str| -> anyhow::Result<Value> {
-        match field.get(name) {
-            None => Ok(json!(fallback)),
-            Some(Value::String(text)) => Ok(json!(text)),
-            Some(Value::Object(map)) if !map.is_empty() && map.values().all(Value::is_string) => Ok(Value::Object(map.clone())),
-            Some(_) => anyhow::bail!("{path}.{name} 必须是字符串或 {{ 语言: 文本 }}"),
-        }
-    };
-    let options = match field.get("options") {
-        None => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| match item {
-                Value::Object(object) if object.contains_key("value") => Ok(json!({
-                    "value": object["value"],
-                    "label": object.get("label").and_then(Value::as_str).map(str::to_owned)
-                        .unwrap_or_else(|| object["value"].to_string().trim_matches('"').to_string()),
-                })),
-                Value::String(_) | Value::Number(_) | Value::Bool(_) => Ok(json!({ "value": item, "label": item.to_string().trim_matches('"') })),
-                _ => anyhow::bail!("{path}.options 的每一项要么是值，要么是 {{ value, label }}"),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?,
-        Some(_) => anyhow::bail!("{path}.options 必须是数组"),
-    };
-    if kind == "select" && options.is_empty() {
-        anyhow::bail!("{path} 是 select，必须给 options");
-    }
-    let bound = |name: &str| -> anyhow::Result<Option<f64>> {
-        match field.get(name) {
-            None => Ok(None),
-            Some(value) => value.as_f64().map(Some).with_context(|| format!("{path}.{name} 必须是数字")),
-        }
-    };
-    let items = if kind == "array" {
-        let items = field.get("items").with_context(|| format!("{path} 是 array，必须给 items（元素类型）"))?;
-        let item = parse_config_field("", &format!("{path}.items"), items, depth + 1)?;
-        if matches!(item.kind.as_str(), "array" | "object") {
-            anyhow::bail!("{path}.items 只能是简单类型（string、text、number、boolean、select）");
-        }
-        Some(Box::new(item))
-    } else {
-        None
-    };
-    let properties = if kind == "object" {
-        if depth >= 2 {
-            anyhow::bail!("{path} 嵌套过深（对象最多 3 层）");
-        }
-        let map = field
-            .get("properties")
-            .and_then(Value::as_object)
-            .filter(|map| !map.is_empty())
-            .with_context(|| format!("{path} 是 object，必须给 properties（子字段）"))?;
-        if map.len() > 32 {
-            anyhow::bail!("{path}.properties 最多 32 项");
-        }
-        map.iter()
-            .map(|(child, value)| parse_config_field(child, &format!("{path}.{child}"), value, depth + 1))
-            .collect::<anyhow::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let format = match field.get("format") {
-        None => None,
-        Some(Value::String(format)) if format == "file" && kind == "string" => Some(format.clone()),
-        Some(_) => anyhow::bail!("{path}.format 目前只支持 \"file\"，且只能用在 string 上"),
-    };
-    let extensions = match field.get("extensions") {
-        None => Vec::new(),
-        Some(Value::Array(items)) if format.is_some() && items.len() <= 20 => items
-            .iter()
-            .map(|item| match item.as_str() {
-                Some(name) if !name.is_empty() && name.len() <= 10 && name.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
-                    Ok(name.to_ascii_lowercase())
-                }
-                _ => anyhow::bail!("{path}.extensions 的每一项是不带点的扩展名，如 \"png\""),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?,
-        Some(_) => anyhow::bail!("{path}.extensions 只能和 format: \"file\" 一起用，最多 20 项"),
-    };
-    let mut result = ExtensionConfigField {
-        key: key.to_string(),
-        kind: kind.clone(),
-        title: text("title", key)?,
-        description: text("description", "")?,
-        default: Value::Null,
-        options,
-        secret: field.get("secret").and_then(Value::as_bool).unwrap_or(false),
-        min: bound("min")?,
-        max: bound("max")?,
-        items,
-        properties,
-        format,
-        extensions,
-    };
-    result.default = match kind.as_str() {
-        // 对象的默认值由子字段默认值组成；清单里写的 default 只用来覆盖其中的键。
-        "object" => {
-            let given = field.get("default").and_then(Value::as_object).cloned().unwrap_or_default();
-            Value::Object(result.properties.iter().map(|child| (child.key.clone(), child.resolve(given.get(&child.key)))).collect())
-        }
-        _ => {
-            let fallback = match kind.as_str() {
-                "number" => match result.min { Some(min) if min > 0.0 => json!(min), _ => json!(0) },
-                "boolean" => json!(false),
-                "select" => result.options[0]["value"].clone(),
-                "array" => json!([]),
-                _ => json!(""),
-            };
-            match field.get("default") {
-                Some(value) if result.accepts(value) => value.clone(),
-                Some(_) => anyhow::bail!("{path}.default 与 type 不符"),
-                None => fallback,
-            }
-        }
-    };
-    Ok(result)
-}
-
 /// 解析 `tools`：`[{ "name": "lookup", "description": "…", "inputSchema": {…}, "script": "tools/lookup.mjs", "timeout": 30 }]`。
 fn parse_extension_tools(
     root: &std::path::Path,
@@ -3399,6 +3485,23 @@ fn resolve_package_entry(root: &std::path::Path, entry: &str) -> anyhow::Result<
         anyhow::bail!("renderer 入口 {entry} 必须是包内的文件");
     }
     Ok(resolved)
+}
+
+/// 语法有错、没有进注入包的脚本：脚本 key → 页面编译时的报错。
+type BrokenScripts = BTreeMap<String, String>;
+
+/// 一个脚本进注入包的源码；停用的、清单不合法或版本不兼容的包不注入（原因在管理页显示），返回 None。
+fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
+    if !script.enabled {
+        return None;
+    }
+    match &script.package {
+        Some(package) if package.error.is_some() => None,
+        Some(package) => Some(package_source(package)),
+        None => Some(fs::read_to_string(&script.path).unwrap_or_else(|error| {
+            format!("throw new Error({});", json!(error.to_string()))
+        })),
+    }
 }
 
 /// 包的各个入口按清单顺序拼进同一个作用域，相当于一次简单打包。
@@ -3504,6 +3607,7 @@ fn config_from_object(raw: &Map<String, Value>) -> UserScriptConfig {
             })
             .unwrap_or_default(),
         skip_next_start,
+        skipped_session: raw.get("skipped_session").and_then(Value::as_bool).unwrap_or(false),
         market,
         configs,
     }
@@ -3560,6 +3664,339 @@ fn current_unix_timestamp_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs().to_string())
         .unwrap_or_else(|_| "0".to_string())
+}
+
+const REACT_TEXT_OVERRIDE_WARNING: &str =
+    "该单文件脚本监听页面变化并直接改写页面原生文本节点，可能导致 Codex 界面报错；如遇异常请停用此脚本。";
+
+/// 检查单文件用户脚本是否同时使用 `MutationObserver` 并改写非自建节点的文本/DOM 属性（#3495）。
+/// 返回非阻塞提示文案，不会阻止脚本加载。
+fn react_text_override_warning(source: &str) -> Option<String> {
+    let cleaned = strip_js_comments_and_strings(source);
+    if !contains_identifier(&cleaned, "MutationObserver") {
+        return None;
+    }
+    let self_created = self_created_element_receivers(&cleaned);
+    let props = [".innerText", ".textContent", ".innerHTML", ".outerHTML"];
+    let bytes = cleaned.as_bytes();
+    for prop in props {
+        let mut cursor = 0;
+        while let Some(rel) = cleaned[cursor..].find(prop) {
+            let start = cursor + rel;
+            let after_prop = start + prop.len();
+            cursor = after_prop;
+            // 确保属性名完整（后面不是标识符字符）。
+            if bytes.get(after_prop).is_some_and(|&b| is_js_ident_char(b)) {
+                continue;
+            }
+            // 跳过空白后必须是单个 `=`（排除 `==` / `===`）。
+            let mut eq_idx = after_prop;
+            while eq_idx < bytes.len() && bytes[eq_idx].is_ascii_whitespace() {
+                eq_idx += 1;
+            }
+            if bytes.get(eq_idx) != Some(&b'=') || bytes.get(eq_idx + 1) == Some(&b'=') {
+                continue;
+            }
+            let receiver = extract_receiver_before(&cleaned, start);
+            if receiver.is_empty() || !self_created.contains(&receiver) {
+                return Some(REACT_TEXT_OVERRIDE_WARNING.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn contains_identifier(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(ident) {
+        let start = cursor + rel;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_js_ident_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_js_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+/// 剥除 JS 单行/块注释与字符串字面量内容，避免注释和文本常量造成启发式误报。
+fn strip_js_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            out.push(' ');
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if c == quote {
+                    out.push(quote as char);
+                    i += 1;
+                    break;
+                }
+                if c == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = source[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// 提取 `x = document.createElement(...)` / `obj.prop = document.createElementNS(...)` 左侧的接收者表达式。
+fn self_created_element_receivers(cleaned: &str) -> std::collections::HashSet<String> {
+    let mut receivers = std::collections::HashSet::new();
+    let bytes = cleaned.as_bytes();
+    for call in ["createElement(", "createElementNS("] {
+        let mut cursor = 0;
+        while let Some(rel) = cleaned[cursor..].find(call) {
+            let start = cursor + rel;
+            cursor = start + call.len();
+            // 要求紧邻 `document.`（支持成员链前有空白）。
+            let before_call = cleaned[..start].trim_end();
+            let Some(before_dot) = before_call.strip_suffix('.') else {
+                continue;
+            };
+            let before_doc = before_dot.trim_end();
+            let Some(before_rhs) = before_doc.strip_suffix("document") else {
+                continue;
+            };
+            if before_rhs
+                .as_bytes()
+                .last()
+                .is_some_and(|&b| is_js_ident_char(b))
+            {
+                continue;
+            }
+            let before_eq = before_rhs.trim_end();
+            let Some(lhs_part) = before_eq.strip_suffix('=') else {
+                continue;
+            };
+            // 排除 `==` / `!=` / `<=` / `>=` / `=>`。
+            if lhs_part
+                .as_bytes()
+                .last()
+                .is_some_and(|&b| matches!(b, b'=' | b'!' | b'<' | b'>'))
+            {
+                continue;
+            }
+            let receiver = extract_receiver_before(cleaned, lhs_part.len());
+            if !receiver.is_empty() {
+                receivers.insert(receiver);
+            }
+        }
+    }
+    let _ = bytes;
+    receivers
+}
+
+/// 从 `end` 往前提取成员访问链（如 `btn`、`ui.badge`、`this.panel`）。
+fn extract_receiver_before(text: &str, end: usize) -> String {
+    let prefix = text[..end].trim_end();
+    let bytes = prefix.as_bytes();
+    let mut idx = bytes.len();
+    while idx > 0 {
+        let b = bytes[idx - 1];
+        if is_js_ident_char(b) || b == b'.' || b.is_ascii_whitespace() {
+            // 遇到非链式空白（如 `const btn` 中 `const` 和 `btn` 之间的空格）时停在变量名起点。
+            if b.is_ascii_whitespace() {
+                let mut probe = idx - 1;
+                while probe > 0 && bytes[probe - 1].is_ascii_whitespace() {
+                    probe -= 1;
+                }
+                let next_is_dot = bytes.get(idx) == Some(&b'.');
+                let prev_is_dot = probe > 0 && bytes[probe - 1] == b'.';
+                if !next_is_dot && !prev_is_dot {
+                    break;
+                }
+            }
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    prefix[idx..]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string()
+}
+
+#[cfg(test)]
+mod react_text_override_tests {
+    use super::*;
+
+    #[test]
+    fn detects_native_text_overrides_and_handles_minified_and_property_receivers() {
+        // 标准原生节点文本覆写：命中。
+        assert!(react_text_override_warning(
+            "new MutationObserver(f).observe(document.body,{subtree:true});if(el.innerText===a)el.innerText=b;"
+        )
+        .is_some());
+
+        // 压缩单行脚本：前面有自建节点赋值、后面有原生节点覆写，不能被短路漏检。
+        let minified = r#"new MutationObserver(function(){const btn=document.createElement("button");btn.textContent="x";el.textContent=to;}).observe(document.body,{subtree:true});"#;
+        assert!(
+            react_text_override_warning(minified).is_some(),
+            "压缩单行脚本不应因前一个自建节点赋值而漏检"
+        );
+
+        // 对象属性接收者 + createElementNS：自建节点不误报。
+        let prop_receiver = r#"
+            const ui = {};
+            new MutationObserver(() => {
+              ui.badge = document.createElement("span");
+              ui.badge.textContent = "1";
+              ui.icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+              ui.icon.innerHTML = "<path />";
+            }).observe(document.body, { childList: true, subtree: true });
+        "#;
+        assert!(
+            react_text_override_warning(prop_receiver).is_none(),
+            "属性接收者自建节点不应误报"
+        );
+
+        // 单行/块注释与字符串字面量不误报。
+        let commented = r#"
+            new MutationObserver(() => {
+              // el.innerText = to;
+              /* el.textContent = to; */
+              const doc = "el.innerHTML = to";
+              if (el.textContent === "a") return;
+            }).observe(document.body, { childList: true });
+        "#;
+        assert!(
+            react_text_override_warning(commented).is_none(),
+            "注释、字符串或相等比较不应误报"
+        );
+    }
+
+    #[test]
+    fn flagged_scripts_are_still_injected_and_surface_a_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("user");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("zh-translate.user.js"),
+            "new MutationObserver(translate).observe(document.body, { childList: true, subtree: true });\nif (el.innerText === from) el.innerText = to;\n",
+        )
+        .unwrap();
+        fs::write(user_dir.join("harmless.user.js"), "window.__ok = true;\n").unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user_dir,
+            temp.path().join("config.json"),
+        );
+
+        let blocks = manager.enabled_script_blocks().unwrap();
+        let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(keys.iter().any(|key| key.contains("zh-translate.user.js")));
+        assert!(keys.iter().any(|key| key.contains("harmless.user.js")));
+
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        let script_list = listed["scripts"].as_array().expect("scripts array");
+        let flagged = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("zh-translate"))
+            .expect("flagged script listed");
+        assert_eq!(flagged["status"], "not_loaded");
+        assert_eq!(flagged["compatWarning"], REACT_TEXT_OVERRIDE_WARNING);
+
+        let quiet = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("harmless"))
+            .expect("harmless script listed");
+        assert_eq!(quiet["compatWarning"], "");
+    }
+
+    #[test]
+    fn extension_packages_are_exempt_from_the_compat_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("user");
+        let root = user_dir.join("zh-demo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("codexpp.json"),
+            json!({
+                "id": "zh-demo",
+                "name": "Demo",
+                "renderer": ["renderer.js"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("renderer.js"),
+            "new MutationObserver(translate).observe(document.body, { childList: true, subtree: true });\nif (el.innerText === from) el.innerText = to;\n",
+        )
+        .unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user_dir,
+            temp.path().join("config.json"),
+        );
+
+        let blocks = manager.enabled_script_blocks().unwrap();
+        let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(keys.iter().any(|key| key.contains("zh-demo")));
+
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        let script_list = listed["scripts"].as_array().expect("scripts array");
+        let package = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("zh-demo"))
+            .expect("package listed");
+        assert_eq!(package["kind"], "package");
+        assert_eq!(package["compatWarning"], "");
+        assert_eq!(package["status"], "not_loaded");
+    }
 }
 
 #[cfg(test)]

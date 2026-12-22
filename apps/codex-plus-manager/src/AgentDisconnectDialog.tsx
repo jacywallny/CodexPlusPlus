@@ -6,8 +6,7 @@ import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import type { GatewayAgentView, GatewayDisconnectPreview, PickerItem } from "./gateway-model";
 import { disconnectFileLabel, disconnectPreviewReady, fullSwitchReady } from "./gateway-agent-safety";
-import { useEscapeLayer } from "./use-escape-layer";
-import { useModalFocus } from "./use-modal-focus";
+import { useModalShell } from "./use-modal-shell";
 
 type PreviewResult = { status: string; message: string; preview?: GatewayDisconnectPreview | null };
 type Loaded = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; preview: GatewayDisconnectPreview };
@@ -18,6 +17,7 @@ export function AgentDisconnectDialog({
   busy,
   onApply,
   onFullSwitch,
+  onAddDirectProvider,
   onClose,
 }: {
   agent: Pick<GatewayAgentView, "agent" | "name">;
@@ -26,16 +26,16 @@ export function AgentDisconnectDialog({
   onApply: (previewToken: string) => Promise<boolean>;
   /** 没法逐项预览时的「完整切换并断开」（disable_gateway_binding_full_switch）；不传就不提供这条路。 */
   onFullSwitch?: (previewToken: string) => Promise<boolean>;
+  onAddDirectProvider?: () => void;
   onClose: () => void;
 }) {
   const [loaded, setLoaded] = useState<Loaded>({ state: "loading" });
   const [applying, setApplying] = useState(false);
   const latest = useRef(0);
   const applyingRef = useRef(false);
-  const rootRef = useRef<HTMLDivElement>(null);
   const close = () => { if (!busy && !applyingRef.current) onClose(); };
-  useEscapeLayer(true, close);
-  useModalFocus(rootRef);
+  const title = ownModel ? tf("断开并直连 {0}", [agent.name]) : tf("断开 {0} 并还原", [agent.name]);
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: close, ariaLabel: title });
 
   const load = async () => {
     if (applyingRef.current) return;
@@ -85,11 +85,9 @@ export function AgentDisconnectDialog({
       }
     }
   };
-  const title = ownModel ? tf("断开并直连 {0}", [agent.name]) : tf("断开 {0} 并还原", [agent.name]);
-
   return createPortal(
-    <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-      <div aria-busy={blocked || loaded.state === "loading"} aria-label={title} aria-modal="true" className="gw-modal gw-disconnect-modal" ref={rootRef} role="dialog" tabIndex={-1}>
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div aria-busy={blocked || loaded.state === "loading"} className="gw-modal gw-disconnect-modal" {...dialogProps}>
         <header>
           <Unplug aria-hidden="true" className="h-4 w-4" />
           <strong>{title}</strong>
@@ -109,6 +107,9 @@ export function AgentDisconnectDialog({
           {preview ? (
             <>
               {preview.warnings.length ? <ul className="gw-disconnect-warnings">{preview.warnings.map((warning, index) => <li key={index}>{t(warning)}</li>)}</ul> : null}
+              {agent.agent === "codex" && preview.needsDirectProvider && onAddDirectProvider ? (
+                <Button disabled={blocked} onClick={() => { close(); onAddDirectProvider(); }} size="sm" type="button" variant="secondary">{t("添加直连供应商")}</Button>
+              ) : null}
               {preview.files.map((file, index) => (
                 <section className="gw-disconnect-file" key={`${file.path}:${index}`}>
                   <div className="gw-disconnect-file-head">

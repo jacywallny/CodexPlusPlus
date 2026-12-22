@@ -467,7 +467,7 @@
       }
       if (!codexPlusBackendSettings.providerSyncEnabled && sourceProvider !== targetProvider
           && sourceProvider !== "codex_plus_managed" && targetProvider !== "codex_plus_managed") {
-        throw new Error("会话供应商与当前网关不一致，请开启供应商同步后重试");
+        throw new Error("会话供应商与当前本地服务不一致，请开启供应商同步后重试");
       }
       if (needsIndex) {
         const result = await postJson("/thread-provider/prepare", {
@@ -527,17 +527,41 @@
         signal?.throwIfAborted();
         let resumeParams = codexThreadProviderResumeParams(threadId, targetProvider, params, current.thread);
         if (managed) resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, hostId);
+        let appliedContext = null;
+        if (typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled()
+            && typeof codexThreadRuntimeContext === "function" && typeof codexThreadContextConfig === "function") {
+          try {
+            const modelHint = String(resumeParams.model || current.thread?.model || "").trim();
+            appliedContext = await codexThreadRuntimeContext(
+              modelHint ? { ...resumeParams, threadId, model: modelHint } : { ...resumeParams, threadId },
+              true,
+            );
+            signal?.throwIfAborted();
+            if (appliedContext) {
+              resumeParams = { ...resumeParams, config: codexThreadContextConfig(resumeParams.config, appliedContext) };
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            appliedContext = null;
+          }
+        }
         state.resuming = ++codexThreadProviderResumeSequence;
         try {
-          const resumed = await resumeCodexThreadAfterClose(sendRequest, resumeParams,
-            { ...options, __codexPlusProviderResume: state.resuming }, "provider", signal, () => {
-              if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
-            });
+          const resumed = await sendRequest("thread/resume", resumeParams,
+            { ...options, __codexPlusProviderResume: state.resuming });
           signal?.throwIfAborted();
           if (resumed.modelProvider !== targetProvider) throw new Error("会话尚未切换到目标供应商，请重试");
           if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
           state.client = client;
           state.preparedProvider = targetProvider;
+          if (appliedContext) {
+            const actualModel = String(resumed?.model || resumed?.thread?.model || "").trim();
+            if (!actualModel || actualModel === appliedContext.model) {
+              const contexts = window.__codexPlusThreadContexts ||= new Map();
+              contexts.set(threadId, appliedContext.signature);
+              if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+            }
+          }
         } finally {
           state.resuming = null;
         }
@@ -545,7 +569,7 @@
           const currentGateway = await readCodexGatewayGenerationForRecovery();
           signal?.throwIfAborted();
           if (currentGateway && (!currentGateway.active || currentGateway.generation !== gateway.generation)) {
-            throw new Error("网关连接已变化，请重新发送");
+            throw new Error("本地服务连接已变化，请重新发送");
           }
           if (currentGateway) {
             const connection = codexGatewayPreparations.get(threadId) || { tail: null };
@@ -594,7 +618,7 @@
       codexBridgePreparationReadTimeoutMs);
     if (connection?.status !== "ok" || typeof connection.active !== "boolean"
         || typeof connection.generation !== "string") {
-      throw new Error(connection?.message || "读取网关连接状态失败，请稍后重试");
+      throw new Error(connection?.message || "读取本地服务连接状态失败，请稍后重试");
     }
     return connection;
   }
@@ -692,7 +716,7 @@
             || cached?.threadRuntimeStatus?.type === "active") {
           sendCodexPlusDiagnostic("gateway_recovery_active", {});
           if (typeof showToast === "function") {
-            showToast("网关连接已变化；活动回复会继续，此时发送可能仍使用旧连接。", { type: "warn" });
+            showToast("本地服务连接已变化；活动回复会继续，此时发送可能仍使用旧连接。", { type: "warn" });
           }
           return;
         }
@@ -708,7 +732,7 @@
         if (read.thread.modelProvider !== provider) {
           sendCodexPlusDiagnostic("gateway_recovery_provider_mismatch", {});
           if (typeof showToast === "function") {
-            showToast("当前会话供应商与网关不一致，消息将交由原生会话处理，可能仍使用旧连接。", { type: "warn" });
+            showToast("当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。", { type: "warn" });
           }
           return;
         }
@@ -737,15 +761,26 @@
             model: settings?.model ?? params.model ?? read.thread.model ?? null,
             config: effort === null ? {} : { model_reasoning_effort: effort },
           };
+          let appliedContext = null;
+          if (typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled()
+              && typeof codexThreadRuntimeContext === "function" && typeof codexThreadContextConfig === "function") {
+            try {
+              const modelHint = String(resumeParams.model || read.thread?.model || "").trim();
+              appliedContext = await codexThreadRuntimeContext(
+                modelHint ? { ...resumeParams, threadId, model: modelHint } : { ...resumeParams, threadId },
+                true,
+              );
+              signal.throwIfAborted();
+              if (appliedContext) {
+                resumeParams.config = codexThreadContextConfig(resumeParams.config, appliedContext);
+              }
+            } catch (error) {
+              signal.throwIfAborted();
+              appliedContext = null;
+            }
+          }
           let unloaded = read.thread.status.type === "notLoaded";
           let resumed;
-          const resumeGateway = () => resumeCodexThreadAfterClose(sendRequest, resumeParams,
-            { ...options, __codexPlusProviderResume: state.resuming }, "gateway", signal, async () => {
-              const current = await readCodexGatewayGenerationForRecovery();
-              if (!current?.active || current.generation !== gateway.generation) {
-                throw new Error("网关连接已变化，请重新发送");
-              }
-            });
           if (client && !unloaded) {
             subscription = client.subscribe({
               type: "notification", key: { hostId: "local" }, methods: ["thread/status/changed"],
@@ -770,7 +805,7 @@
           if (!unloaded && client && read.thread.status.type === "idle") {
             mayContinueNatively = false;
             state.resuming = --codexGatewayResumeSequence;
-            resumed = await resumeGateway();
+            resumed = await sendRequest("thread/resume", resumeParams, { ...options, __codexPlusProviderResume: state.resuming });
             signal.throwIfAborted();
             await new Promise((resolve) => setTimeout(resolve, 0));
             signal.throwIfAborted();
@@ -788,14 +823,22 @@
             if (!unloaded) await new Promise((resolve) => setTimeout(resolve, 500));
             signal.throwIfAborted();
           }
-          if (!unloaded) throw new Error("会话仍被占用，无法重新连接网关，请稍后重新发送");
+          if (!unloaded) throw new Error("会话仍被占用，无法重新连接本地服务，请稍后重新发送");
           if (!resumed) {
             mayContinueNatively = false;
             state.resuming = --codexGatewayResumeSequence;
-            resumed = await resumeGateway();
+            resumed = await sendRequest("thread/resume", resumeParams, { ...options, __codexPlusProviderResume: state.resuming });
             signal.throwIfAborted();
           }
           if (resumed.modelProvider !== provider) throw new Error("会话尚未切换到目标供应商，请重试");
+          if (appliedContext) {
+            const actualModel = String(resumed?.model || resumed?.thread?.model || "").trim();
+            if (!actualModel || actualModel === appliedContext.model) {
+              const contexts = window.__codexPlusThreadContexts ||= new Map();
+              contexts.set(threadId, appliedContext.signature);
+              if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+            }
+          }
           if (effort === null) {
             const collaborationMode = params.collaborationMode?.mode
               ? params.collaborationMode : resumed.collaborationMode;
@@ -814,7 +857,7 @@
           signal.throwIfAborted();
           if (!currentGateway) return;
           if (!currentGateway.active || currentGateway.generation !== gateway.generation) {
-            throw new Error("网关连接已变化，请重新发送");
+            throw new Error("本地服务连接已变化，请重新发送");
           }
           state.generation = gateway.generation;
         } finally {
@@ -829,7 +872,7 @@
             || window.__codexPlusConnectionRecoveryPending?.has(threadId)) throw error;
         sendCodexPlusDiagnostic("gateway_recovery_preflight_failed", { errorMessage: String(error?.message || error) });
         if (typeof showToast === "function") {
-          showToast("网关连接检查未完成，本次消息将交由原生会话处理，可能仍使用旧连接。", { type: "warn" });
+          showToast("本地服务连接检查未完成，本次消息将交由原生会话处理，可能仍使用旧连接。", { type: "warn" });
         }
       } finally {
         release();
@@ -842,35 +885,13 @@
     try {
       await Promise.race([work, new Promise((_, reject) => {
         timer = setTimeout(() => {
-          const error = new Error("网关连接准备超时，请重新发送");
+          const error = new Error("本地服务连接准备超时，请重新发送");
           controller.abort(error);
           reject(error);
         }, codexGatewayPreparationTimeoutMs);
       })]);
     } finally {
       clearTimeout(timer);
-    }
-  }
-
-  // notLoaded / needs_resume 可能早于后台关闭完成。仅重试服务端明确拒绝的同一条恢复请求。
-  // 不重放退订、配置迁移或用户消息。超时和未知结果必须直接交还调用方。
-  async function resumeCodexThreadAfterClose(sendRequest, params, options, source, signal, beforeRetry) {
-    const threadId = params.threadId;
-    const closing = `thread ${threadId} is closing; retry thread/resume after the thread is closed`;
-    const delays = [100, 250, 500, 1000];
-    for (let attempt = 0; ; attempt++) {
-      signal?.throwIfAborted();
-      try {
-        return await sendRequest("thread/resume", params, options);
-      } catch (error) {
-        if (!threadId || String(error?.message ?? error).trim() !== closing) throw error;
-        const delayMs = delays[attempt];
-        sendCodexPlusDiagnostic("thread_resume_closing", { threadId, source, attempt: attempt + 1, delayMs: delayMs ?? null });
-        if (delayMs === undefined) throw error;
-        await new Promise(resolve => setTimeout(resolve, delayMs));
-        signal?.throwIfAborted();
-        await beforeRetry?.();
-      }
     }
   }
 
@@ -1112,11 +1133,9 @@
 
   async function reloadCodexManagedSessionConnection(threadId, read, turnParams, sendRequest, options, signature) {
     const recoveryOptions = codexManagedSessionRecoveryOptions(options);
-    const resume = params => resumeCodexThreadAfterClose(sendRequest, params, recoveryOptions,
-      "managed", options?.signal, () => assertCodexManagedSessionConnection(signature));
     // 已加载 resume 不改配置，可用于读取运行时设置；不拉取整段聊天历史。
     const current = read.thread.status.type === "idle"
-      ? await resume({ threadId, excludeTurns: true }) : null;
+      ? await sendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions) : null;
     if (current?.thread?.status && current.thread.status.type !== "idle") {
       throw new Error("请先停止当前回复，再恢复连接");
     }
@@ -1126,8 +1145,7 @@
     // 已加载 resume 忽略连接覆盖，必须先卸载空闲会话再恢复。
     await sendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
     assertCodexManagedSessionConnection(signature);
-    const result = await resume(protectedParams);
-    assertCodexManagedSessionConnection(signature);
+    const result = await sendRequest("thread/resume", protectedParams, recoveryOptions);
     if (result?.modelProvider !== "codex_plus_managed") throw new Error("会话未采用受管连接配置");
     return result;
   }
@@ -1676,12 +1694,11 @@
         codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
         nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
       });
-      // 只投影开关和选中的档案 ID，预测凭据由后端解析。
+      // 原生输入预测只接收自己的开关和本机 API 布尔投影。
       globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
-        nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
       });
     } catch (_) {
       return false;

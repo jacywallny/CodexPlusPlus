@@ -1,4 +1,4 @@
-import { agentPayload, trayAgents } from "./gateway-scope";
+import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
 /**
@@ -17,6 +17,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   ChartColumn,
   Radio,
   Check,
@@ -24,7 +25,6 @@ import {
   ChevronRight,
   ExternalLink,
   House,
-  Layers,
   MessagesSquare,
   Play,
   Plug,
@@ -39,11 +39,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { t, tf } from "./i18n";
-import { startVisiblePolling } from "./window-visibility";
 import { useEscapeLayer } from "./use-escape-layer";
 import { ModelList, Floating, ownCurrent } from "./GatewayAgents";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import {
+  glanceAgents,
   agentName,
   bindingFromDraft,
   disabledGroup,
@@ -66,11 +66,12 @@ import {
   maskAccountName,
   visibleOwnModels,
 } from "./gateway-model";
-import { AGENT_ICONS, APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gateway-ui";
+import { APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gateway-ui";
 import { HubTopology } from "./HubOverview";
 import type { HubLink } from "./hub-overview-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
-import { busyLinks, liveFlowRoutes, flowAgent, flowColumns, flowStatus } from "./request-flow-model";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
+import { busyLinks, liveFlowRoutes, flowColumns, flowStatus } from "./request-flow-model";
 import {
   activeRelayItem,
   codexEnhanced,
@@ -93,13 +94,11 @@ import {
   type TraySettings,
   type TrayTabId,
 } from "./tray-panel-model";
-import { agentVisible, providersHidden, singleAgent, visibleAgents } from "./agent-focus-model";
-import { useAgentFocus } from "./agent-focus-store";
-import { applyResolvedTheme, loadThemePreference, observeThemeStorage, resolveTheme, restoreManagerTheme, systemPrefersDark, watchSystemTheme } from "./theme-mode";
+import { applyResolvedTheme, loadThemePreference, resolveTheme, systemPrefersDark, watchSystemTheme } from "./theme-mode";
 import "./GatewayPage.css";
 import "./TrayPanel.css";
 
-/** 系统外观变化时，使用面板当前偏好重新计算颜色。 */
+/** 面板与主窗口共用主题设置（主窗口写在 localStorage 里），跟随系统时按当前系统外观。 */
 function applyTheme() {
   applyResolvedTheme(resolveTheme(loadThemePreference(), systemPrefersDark()));
 }
@@ -132,7 +131,8 @@ const REQUEST_TIMEOUT_MS = 90_000;
 const TAB_META: Record<TrayTabId, { label: string; icon: LucideIcon }> = {
   home: { label: "概览", icon: House },
   usage: { label: "用量", icon: ChartColumn },
-  gateway: { label: "网关", icon: Waypoints },
+  // 各 Agent 经本地服务用的模型（原「网关」页签）。
+  gateway: { label: "模型", icon: Waypoints },
   flow: { label: "实时", icon: Radio },
 };
 
@@ -140,10 +140,7 @@ type Pending = { id: string; kind: TrayRequest["kind"]; target?: string };
 type Flash = { tone: "ok" | "error"; text: string };
 
 export function TrayPanel() {
-  const [storedTab, setTabState] = useState<TrayTabId>(() => readStoredTrayTab());
-  // 只用增强功能：用量、网关、请求流都和供应商有关，只留「概览」，也不画页签条。
-  const enhanceOnly = providersHidden(useAgentFocus());
-  const tab: TrayTabId = enhanceOnly ? "home" : storedTab;
+  const [tab, setTabState] = useState<TrayTabId>(() => readStoredTrayTab());
   const [overview, setOverview] = useState<TrayOverview | null>(null);
   const [settings, setSettings] = useState<TraySettings | null>(null);
   const [payload, setPayload] = useState<GatewayPayload | null>(null);
@@ -156,6 +153,7 @@ export function TrayPanel() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [flash, setFlash] = useState<Flash | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [confirmingQuit, setConfirmingQuit] = useState(false);
   const pendingRef = useRef<Pending | null>(null);
   const tabRef = useRef(tab);
   const rangeRef = useRef(range);
@@ -218,7 +216,7 @@ export function TrayPanel() {
   /** 只读当前页签用得到的数据；Codex 状态在页头也要用，每次都读。 */
   const loadTab = async (which: TrayTabId) => {
     const jobs: Array<Promise<void>> = [loadOverview()];
-    if (which === "home") jobs.push(loadSettings(), loadUsage("today"));
+    if (which === "home") jobs.push(loadSettings(), loadUsage("today"), loadGateway());
     if (which === "usage") jobs.push(loadUsage(rangeRef.current), loadGateway());
     if (which === "gateway") jobs.push(loadGateway(), loadLogs());
     if (which === "flow") jobs.push(loadUsage("today"), loadGateway());
@@ -234,15 +232,16 @@ export function TrayPanel() {
   useEffect(() => {
     applyTheme();
     void loadTab(tabRef.current);
+    const onStorage = () => applyTheme();
     const onFocus = () => {
-      void restoreManagerTheme(false);
+      applyTheme();
       void loadTab(tabRef.current);
     };
-    window.addEventListener("storage", observeThemeStorage);
+    window.addEventListener("storage", onStorage);
     window.addEventListener("focus", onFocus);
     const stopWatchingSystemTheme = watchSystemTheme(() => applyTheme());
     return () => {
-      window.removeEventListener("storage", observeThemeStorage);
+      window.removeEventListener("storage", onStorage);
       window.removeEventListener("focus", onFocus);
       stopWatchingSystemTheme();
     };
@@ -251,7 +250,33 @@ export function TrayPanel() {
   }, []);
 
   useEffect(() => {
-    return startVisiblePolling(() => loadTab(tab), REFRESH_MS[tab], false);
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const startTimer = () => {
+      if (timer === undefined && isWindowVisible()) {
+        timer = window.setInterval(() => {
+          if (isWindowVisible()) void loadTab(tab);
+        }, REFRESH_MS[tab]);
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        void loadTab(tab);
+        startTimer();
+      } else {
+        clearTimer();
+      }
+    });
+    startTimer();
+    return () => {
+      clearTimer();
+      unsubscribe();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
@@ -280,6 +305,18 @@ export function TrayPanel() {
     const timer = window.setTimeout(() => setFlash(null), 4000);
     return () => window.clearTimeout(timer);
   }, [flash]);
+
+  const needsQuitConfirm = Boolean(payload?.helperRunning || logs.some((entry) => entry.state === "running"));
+
+  useEffect(() => {
+    if (!confirmingQuit) return;
+    if (!needsQuitConfirm) {
+      setConfirmingQuit(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setConfirmingQuit(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingQuit, needsQuitConfirm]);
 
   const finishPending = (current: Pending, ok: boolean, message?: string) => {
     pendingRef.current = null;
@@ -326,7 +363,10 @@ export function TrayPanel() {
     void invoke("tray_panel_action", { action: "open" });
   };
 
-  const action = (name: "open" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
+  const action = (name: "open" | "windows" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
+
+  // 面板靠失焦收起；没拿到焦点时不会失焦，就一直置顶关不掉（#3213）。给一个收起按钮，Esc 也收起。
+  // 面板里的弹层后登记、排在上面，Esc 先关它们。
   useEscapeLayer(true, () => action("hide"));
 
   const refreshNow = async () => {
@@ -352,17 +392,17 @@ export function TrayPanel() {
           </span>
         </div>
         <button aria-label={t("刷新")} className="gw-icon-button" onClick={() => void refreshNow()} title={t("刷新")} type="button">
-          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+          <RefreshCw aria-hidden="true" className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
         </button>
         <button aria-label={t("打开 Codex++")} className="gw-icon-button" onClick={() => action("open")} title={t("打开 Codex++")} type="button">
-          <ExternalLink className="h-4 w-4" />
+          <ExternalLink aria-hidden="true" className="h-4 w-4" />
         </button>
         <button aria-label={t("收起面板")} className="gw-icon-button" onClick={() => action("hide")} title={t("收起面板")} type="button">
-          <X className="h-4 w-4" />
+          <X aria-hidden="true" className="h-4 w-4" />
         </button>
       </header>
 
-      {enhanceOnly ? null : <nav aria-label={t("快捷面板页签")} className="tp-tabs" role="tablist">
+      <nav aria-label={t("快捷面板页签")} className="tp-tabs" role="tablist">
         {TRAY_TABS.map((id) => {
           const meta = TAB_META[id];
           const Icon = meta.icon;
@@ -371,11 +411,11 @@ export function TrayPanel() {
             <button aria-selected={tab === id} className="tp-tab" data-active={tab === id} key={id} onClick={() => setTab(id)} role="tab" type="button">
               <Icon aria-hidden="true" />
               <span>{t(meta.label)}</span>
-              {badge ? <i className="tp-tab-badge" title={t("有 Agent 已接入网关")} /> : null}
+              {badge ? <i className="tp-tab-badge" title={t("有 Agent 已接入本地服务")} /> : null}
             </button>
           );
         })}
-      </nav>}
+      </nav>
 
       <div className="tp-body" role="tabpanel">
         {tab === "home" ? (
@@ -421,8 +461,39 @@ export function TrayPanel() {
           <Settings aria-hidden="true" />
           {t("设置")}
         </button>
+        {!confirmingQuit && enhancementPlatformFromUserAgent(navigator.userAgent) === "windows" ? (
+          <button className="tp-foot-button" onClick={() => action("windows")} type="button">
+            <AppWindow aria-hidden="true" />
+            {t("Codex 窗口")}
+          </button>
+        ) : null}
         <span />
-        <button className="tp-foot-button" onClick={() => action("quit")} type="button">{t("退出")}</button>
+        {confirmingQuit ? (
+          <div className="tp-quit-confirm" role="group" aria-label={t("确认退出")}>
+            <button className="tp-foot-button" onClick={() => setConfirmingQuit(false)} type="button">{t("取消")}</button>
+            <button
+              className="tp-foot-button tp-foot-danger"
+              onClick={() => {
+                setConfirmingQuit(false);
+                action("quit");
+              }}
+              type="button"
+            >
+              {t("确认退出？")}
+            </button>
+          </div>
+        ) : (
+          <button
+            className="tp-foot-button"
+            onClick={() => {
+              if (needsQuitConfirm) setConfirmingQuit(true);
+              else action("quit");
+            }}
+            type="button"
+          >
+            {t("退出")}
+          </button>
+        )}
       </footer>
     </div>
   );
@@ -462,18 +533,10 @@ function LinkButton({ label, onClick }: { label: string; onClick: () => void }) 
 
 /* —————————————— 概览 —————————————— */
 
-/** 只用增强功能时的快速打开：只有和供应商无关的页面。 */
-const ENHANCE_QUICK_LINKS: Array<{ route: TrayRoute; label: string; icon: LucideIcon }> = [
-  { route: "overview", label: "Codex 概览", icon: House },
-  { route: "sessions", label: "会话", icon: MessagesSquare },
-  { route: "settings", label: "设置", icon: Settings },
-];
-
 const QUICK_LINKS: Array<{ route: TrayRoute; label: string; icon: LucideIcon }> = [
   { route: "sessions", label: "会话", icon: MessagesSquare },
   { route: "requestLog", label: "请求日志", icon: ScrollText },
-  { route: "gateway", label: "网关接入", icon: Waypoints },
-  { route: "gatewayProviders", label: "供应商池", icon: Layers },
+  { route: "gateway", label: "Agent 接入", icon: Waypoints },
   { route: "gatewayRouting", label: "路由", icon: Split },
   { route: "gatewayUsage", label: "用量统计", icon: Activity },
 ];
@@ -496,27 +559,23 @@ function HomeTab({
   onShowUsage: () => void;
 }) {
   const state = codexState(overview);
+  const enhanced = codexEnhanced(overview);
   const active = activeRelayItem(settings);
   const glance = usageGlance(today);
   const busy = pending !== null;
   const busyKind = pending && pending.kind !== "navigate" ? pending.kind : null;
-  // 没勾选 Codex 时不放 Codex 的状态卡和启停按钮。
-  const focus = useAgentFocus();
-  const showCodex = agentVisible(focus, "codex");
-  // 只用增强功能：不讲供应商连接，不放用量速览，快速打开只给和供应商无关的页面。
-  const enhanceOnly = providersHidden(focus);
   const connection = settings?.relayProfilesEnabled === false
     ? t("供应商配置已关闭")
     : !active
       ? t("还没有配置供应商")
       : active.kind === "gateway"
-        ? t("经 Codex++ 网关")
+        ? t("经 Codex++ 本地服务")
         : tf("直连 · {0}", [active.name || t("未命名供应商")]);
   return (
     <>
-      {showCodex ? <div className="tp-card tp-codex">
+      <div className="tp-card tp-codex">
         <div className="tp-codex-top">
-          <img alt="" src={AGENT_ICONS.codexApp} />
+          <AgentIcon agent="codex" className="tp-codex-icon" />
           <div className="tp-codex-name">
             <strong>Codex</strong>
             <small>{overview?.codex_version ? `v${overview.codex_version}` : state === "missing" ? t("没有找到 Codex 应用") : "—"}</small>
@@ -527,16 +586,14 @@ function HomeTab({
           </span>
         </div>
         <div className="tp-codex-facts">
-          {enhanceOnly ? null : (
-            <span title={active?.detail}>
-              <Plug aria-hidden="true" />
-              {connection}
-            </span>
-          )}
+          <span title={active?.detail}>
+            <Plug aria-hidden="true" />
+            {connection}
+          </span>
           {state === "running" ? (
-            <span>
-              <Check aria-hidden="true" />
-              {codexEnhanced(overview) ? t("增强功能已生效") : t("增强功能未连接")}
+            <span data-tone={enhanced ? "ok" : "warn"}>
+              {enhanced ? <Check aria-hidden="true" /> : <AlertTriangle aria-hidden="true" />}
+              {enhanced ? t("增强功能已生效") : t("增强功能未连接")}
             </span>
           ) : null}
         </div>
@@ -545,32 +602,37 @@ function HomeTab({
             <>
               <button className="tp-button" data-variant="primary" disabled={busy} onClick={() => void onRequest({ kind: "restart" })} type="button">
                 <RotateCw aria-hidden="true" className={busyKind === "restart" ? "animate-spin" : ""} />
-                {busyKind === "restart" ? t("正在重启…") : t("重启 Codex")}
+                {busyKind === "restart" ? t("正在重启…") : enhanced ? t("重启 Codex") : t("重启并挂载")}
               </button>
               <button className="tp-button" disabled={busy} onClick={() => void onRequest({ kind: "stop" })} type="button">
                 <Square aria-hidden="true" />
                 {busyKind === "stop" ? t("正在停止…") : t("停止")}
               </button>
             </>
+          ) : state === "missing" ? (
+            <button className="tp-button" data-variant="primary" onClick={() => void onOpenRoute("settings")} type="button">
+              <Settings aria-hidden="true" />
+              {t("选择 Codex 路径")}
+            </button>
           ) : (
-            <button className="tp-button" data-variant="primary" disabled={busy || state === "missing"} onClick={() => void onRequest({ kind: "launch" })} type="button">
+            <button className="tp-button" data-variant="primary" disabled={busy} onClick={() => void onRequest({ kind: "launch" })} type="button">
               <Play aria-hidden="true" />
               {busyKind === "launch" ? t("正在启动…") : t("启动 Codex")}
             </button>
           )}
         </div>
-      </div> : null}
+      </div>
 
-      {enhanceOnly ? null : <button className="tp-card tp-today" onClick={onShowUsage} title={t("查看用量")} type="button">
+      <button className="tp-card tp-today" onClick={onShowUsage} title={t("查看用量")} type="button">
         <Stat label={t("今日请求")} value={glance ? String(glance.calls) : "—"} />
         <Stat label="Token" value={glance ? formatTokens(glance.inputTokens + glance.outputTokens) : "—"} />
         <Stat label={t("成功率")} value={glance?.successRate != null ? `${Math.round(glance.successRate * 100)}%` : "—"} />
         <ChevronRight aria-hidden="true" className="tp-today-arrow" />
-      </button>}
+      </button>
 
       <Section title={t("快速打开")}>
         <div className="tp-quick">
-          {(enhanceOnly ? ENHANCE_QUICK_LINKS : QUICK_LINKS).map((link) => {
+          {QUICK_LINKS.map((link) => {
             const Icon = link.icon;
             return (
               <button className="tp-quick-item" key={link.route} onClick={() => void onOpenRoute(link.route)} type="button">
@@ -623,12 +685,14 @@ function UsageTab({
   const hasPool = Boolean(payload?.pool.length);
   return (
     <>
-      <div className="tp-range" role="tablist">
-        {(["today", "7d"] as const).map((id) => (
-          <button aria-selected={range === id} data-active={range === id} key={id} onClick={() => onRange(id)} role="tab" type="button">
-            {id === "today" ? t("今天") : t("7 天")}
-          </button>
-        ))}
+      <div className="tp-range">
+        <div aria-label={t("统计范围")} className="tp-range-tabs" role="tablist">
+          {(["today", "7d"] as const).map((id) => (
+            <button aria-selected={range === id} data-active={range === id} key={id} onClick={() => onRange(id)} role="tab" type="button">
+              {id === "today" ? t("今天") : t("7 天")}
+            </button>
+          ))}
+        </div>
         <span />
         <LinkButton label={t("完整统计")} onClick={() => void onOpenRoute("gatewayUsage")} />
       </div>
@@ -657,7 +721,7 @@ function UsageTab({
           </div>
         </Section>
       ) : null}
-      {glance && glance.calls === 0 ? <p className="tp-note">{t("只统计经过 Codex++ 的请求（网关或协议转换）。直连时请求不经过 Codex++，这里不会有记录。")}</p> : null}
+      {glance && glance.calls === 0 ? <p className="tp-note">{t("只统计经过 Codex++ 的请求（本地服务或协议转换）。直连时请求不经过 Codex++，这里不会有记录。")}</p> : null}
 
       {quotas.length ? (
         <Section title={t("订阅额度")}>
@@ -697,7 +761,7 @@ function UsageTab({
           {balancesFailed ? (
             <p className="tp-note">{t("余额查询失败，请稍后重试。")}</p>
           ) : balances === null ? (
-            <p className="tp-note">{t("会联网查询网关供应商池里中转站和 DeepSeek 等厂商的余额。")}</p>
+            <p className="tp-note">{t("会联网查询共享供应商里中转站和 DeepSeek 等厂商的余额。")}</p>
           ) : balances.length === 0 ? (
             <p className="tp-note">{t("没有可以查询余额的供应商。")}</p>
           ) : (
@@ -733,8 +797,6 @@ function GatewayTab({
   onOpenRoute: (route: TrayRoute) => Promise<void>;
 }) {
   const [message, setMessage] = useState("");
-  const focus = useAgentFocus();
-  const solo = singleAgent(focus);
   const run = async (command: string, args: Record<string, unknown>) => {
     try {
       const result = await invoke<GatewayResult>(command, args);
@@ -751,37 +813,34 @@ function GatewayTab({
     return (
       <div className="tp-card tp-intro">
         <Waypoints aria-hidden="true" className="tp-intro-icon" />
-        <strong>{t("还没用上网关")}</strong>
-        <p>{solo
-          ? tf("网关把 {0} 接到 Codex++ 的供应商池：一处管理 Key 和模型，在这里就能随时换模型。", [agentName(solo)])
-          : t("网关把 Codex、Claude Code、Grok 接到同一个供应商池：一处管理 Key 和模型，在这里就能随时给每个 Agent 换模型。")}</p>
+        <strong>{t("还没用上本地服务")}</strong>
+        <p>{t("本地服务把 Codex、Claude Code、Grok 接到同一个共享供应商：一处管理 Key 和模型，在这里就能随时给每个 Agent 换模型。")}</p>
         <div className="tp-intro-actions">
-          <button className="tp-button" data-variant="primary" onClick={() => void onOpenRoute("gatewayProviders")} type="button">{t("添加供应商")}</button>
-          <button className="tp-button" onClick={() => void onOpenRoute("gateway")} type="button">{t("了解网关")}</button>
+          <button className="tp-button" data-variant="primary" onClick={() => void onOpenRoute("addDirectProvider")} type="button">{t("添加供应商")}</button>
+          <button className="tp-button" onClick={() => void onOpenRoute("gateway")} type="button">{t("了解本地服务")}</button>
         </div>
       </div>
     );
   }
 
   const now = Date.now();
-  const recent = logs.filter((entry) => agentVisible(focus, entry.agent || "codex")).slice(0, 8);
-  const active = visibleAgents(focus, trayAgents(payload));
+  const recent = logs.slice(0, 8);
   return (
     <>
       <div className="tp-gateway-status">
         <i className="tp-dot" data-tone={payload?.helperRunning ? "on" : "off"} />
-        <span>{payload?.helperRunning ? tf("网关运行中 · 127.0.0.1:{0}", [payload.port]) : t("网关没有运行")}</span>
+        <span>{payload?.helperRunning ? tf("本地服务运行中 · 127.0.0.1:{0}", [payload.port]) : t("本地服务没有运行")}</span>
         <LinkButton label={t("管理")} onClick={() => void onOpenRoute("gateway")} />
       </div>
 
-      {active.length > 0 ? <Section title={solo ? tf("{0} 用的模型", [agentName(solo)]) : t("各 Agent 用的模型")}>
+      <Section title={t("各 Agent 用的模型")}>
         <div className="tp-card tp-list">
-          {active.map((agent) => (
-            <PanelAgentRow agent={agent} key={agent.agent} onRun={run} payload={agentPayload(payload, agent.agent)} />
+          {glanceAgents(payload?.agents).map((agent) => (
+            <PanelAgentRow agent={agent} key={agent.agent} onRun={run} payload={payload} onAddDirectProvider={() => void onOpenRoute("addDirectProvider")} />
           ))}
         </div>
         {message ? <p className="tp-error">{message}</p> : null}
-      </Section> : null}
+      </Section>
 
       <Section aside={<LinkButton label={t("全部")} onClick={() => void onOpenRoute("requestLog")} />} title={t("最近请求")}>
         <div className="tp-card tp-list">
@@ -793,7 +852,9 @@ function GatewayTab({
             const tokens = entry.usage ? `${formatTokens(entry.usage.inputTokens)} → ${formatTokens(entry.usage.outputTokens)}` : "";
             return (
               <div className="tp-log" key={entry.id}>
-                <img alt="" data-agent-icon={agent} src={AGENT_ICONS[agent === "codex" ? "codexApp" : agent] ?? AGENT_ICONS.codexApp} title={agentName(agent)} />
+                <span className="tp-log-icon-wrap" title={agentName(agent)}>
+                  <AgentIcon agent={agent} className="tp-log-icon" />
+                </span>
                 <div className="tp-log-main">
                   <strong>{groupDisplayName(payload, entry.upstreamModel || entry.model || "") ?? (entry.upstreamModel || entry.model || "—")}</strong>
                   <small>{[maskAccountName(entry.relayName ?? ""), tokens, entry.durationMs ? `${(entry.durationMs / 1000).toFixed(1)}s` : ""].filter(Boolean).join(" · ")}</small>
@@ -820,9 +881,7 @@ function GatewayTab({
  * 回答完再走回来（成功绿、失败红），进行中的连线一直流动。下面是最近的请求。
  */
 function FlowTab({ today, payload, onOpenRoute }: { today: UsageSummary | null; payload: GatewayPayload | null; onOpenRoute: (route: TrayRoute) => Promise<void> }) {
-  const focus = useAgentFocus();
-  const { entries, loaded } = useRequestFlow(FLOW_REFRESH_MS);
-  const visible = entries.filter((entry) => agentVisible(focus, flowAgent(entry)));
+  const { entries: visible, loaded } = useRequestFlow(FLOW_REFRESH_MS);
   const columns = flowColumns(visible);
   const runningCount = visible.filter((entry) => flowStatus(entry) === "running").length;
   const maxCount = Math.max(1, ...columns.agents.map((node) => node.count), ...columns.providers.map((node) => node.count));
@@ -890,17 +949,28 @@ function FlowTab({ today, payload, onOpenRoute }: { today: UsageSummary | null; 
 
 /** 一个 Agent：名字 + 当前模型下拉；选模型即接入，选「默认」即断开。 */
 function PanelAgentRow({
+  onAddDirectProvider,
   agent,
   payload,
   onRun,
 }: {
+  onAddDirectProvider: () => void;
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
   onRun: (command: string, args: Record<string, unknown>) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
   const [disconnectTarget, setDisconnectTarget] = useState<PickerItem | "disconnect" | null>(null);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const runDisconnect = async (command: string, args: Record<string, unknown>) => {
+    setDisconnectBusy(true);
+    try {
+      return await onRun(command, args);
+    } finally {
+      setDisconnectBusy(false);
+    }
+  };
   const binding = payload?.gateway.bindings[agent.agent];
   const draft = draftFromBinding(binding);
   const inactive = disabledGroup(payload, draft.model, binding?.defaultModelSelection);
@@ -924,9 +994,9 @@ function PanelAgentRow({
       ? { ...baseDisplay, issue: undefined }
       : baseDisplay;
   const inactiveHint = inactive && agent.enabled
-    ? tf("原模型组「{0}」已停用，网关默认回退为 {1}", [inactive.name, display.title || t("未设置")])
+    ? tf("原模型组「{0}」已停用，本地服务默认回退为 {1}", [inactive.name, display.title || t("未设置")])
     : unavailable && agent.enabled
-      ? tf("原默认模型「{0}」不可用，网关默认回退为 {1}", [original.title, display.title || t("未设置")])
+      ? tf("原默认模型「{0}」不可用，本地服务默认回退为 {1}", [original.title, display.title || t("未设置")])
     : undefined;
   // 没接入、用着自带的某个模型（直连）：按钮上显示它。
   const own = agent.enabled ? null : ownCurrent(agent);
@@ -980,12 +1050,13 @@ function PanelAgentRow({
       </Floating>
       {disconnectTarget ? (
         <AgentDisconnectDialog
+          onAddDirectProvider={onAddDirectProvider}
           agent={agent}
-          busy={false}
+          busy={disconnectBusy}
           onApply={(previewToken) => disconnectTarget === "disconnect"
-            ? onRun("disable_gateway_binding", { agent: agent.agent, previewToken })
-            : onRun("use_gateway_own_model", { agent: agent.agent, model: disconnectTarget.model, previewToken })}
-          onFullSwitch={(previewToken) => onRun("disable_gateway_binding_full_switch", { agent: agent.agent, previewToken })}
+            ? runDisconnect("disable_gateway_binding", { agent: agent.agent, previewToken })
+            : runDisconnect("use_gateway_own_model", { agent: agent.agent, model: disconnectTarget.model, previewToken })}
+          onFullSwitch={(previewToken) => runDisconnect("disable_gateway_binding_full_switch", { agent: agent.agent, previewToken })}
           onClose={() => setDisconnectTarget(null)}
           ownModel={disconnectTarget === "disconnect" ? null : disconnectTarget}
         />

@@ -3,7 +3,14 @@
     document.addEventListener("compositionstart", onConversationViewCompositionStart, true);
     document.addEventListener("compositionend", onConversationViewCompositionEnd, true);
     conversationViewState.ro = conversationViewState.ro || new ResizeObserver(() => scheduleConversationViewAlign());
-    conversationViewState.mo = conversationViewState.mo || new MutationObserver(() => scheduleConversationViewAlign());
+    conversationViewState.mo = conversationViewState.mo || new MutationObserver((records) => {
+      // 跳过只发生在 Codex++ 自身节点内的变更，避免自喂排程。
+      const touchesHost = records.some((record) => {
+        const el = record.target?.nodeType === Node.ELEMENT_NODE ? record.target : record.target?.parentElement;
+        return !el?.closest?.("[data-codex-plus-ext]");
+      });
+      if (touchesHost) scheduleConversationViewAlign();
+    });
     if (document.body && !conversationViewState.moObserved) {
       conversationViewState.mo.observe(document.body, {
         childList: true,
@@ -127,13 +134,17 @@
       if (!officialUsageWindowActive || !officialUsageWindowHidden) return;
       const changedContainers = new Set();
       for (const record of records) {
+        const target = record.target?.nodeType === Node.ELEMENT_NODE ? record.target : record.target?.parentElement;
+        // 跳过自身节点及会话正文流式输出区（官方用量提示位于侧栏/状态区，不在消息正文里），避免打字流期间反复全树遍历。
+        if (target?.closest?.("[data-codex-plus-ext], .thread-scroll-container")) continue;
         // React 可只更新已有文本或插入卡片内部节点，因此也检查变更目标的祖先。
-        let parent = record.target?.nodeType === Node.ELEMENT_NODE ? record.target : record.target?.parentElement;
+        let parent = target;
         for (; parent; parent = parent.parentElement) {
           if (parent.matches?.(`[role="status"], aside, [${officialUsageWindowMarker}]`)) changedContainers.add(parent);
         }
         for (const node of record.addedNodes || []) {
           if (node?.nodeType !== Node.ELEMENT_NODE) continue;
+          if (node.hasAttribute?.("data-codex-plus-ext")) continue;
           hideOfficialUsageWindowsWithin(node);
         }
       }
@@ -188,7 +199,6 @@
   }
 
   function scanLightweight() {
-    pruneCodexPlusCommandHints();
     // 轻量扫描里的拓展步骤（轮次回退、滚动位置恢复……），同样经 ctx.onScan 登记。
     runCodexPlusScanSteps("light");
     installStyle();
@@ -203,6 +213,7 @@
     }
     // 拓展注册的图标栏入口也在这里补（见 installCodexPlusNavigationEntries）。
     installCodexPlusNavigationEntries();
+    installCodexPlusProjectFolderPicker();
     // 输入区 footer 会随会话切换、首页与对话页切换而重建，拓展的输入区按钮每轮补一次（按指纹幂等）。
     refreshCodexPlusComposerActions();
     // 消息插槽与侧边面板：消息、顶栏都会重建，按指纹幂等补齐；对话内容变化由插槽自己的观察器跟。
@@ -243,16 +254,27 @@
     return hasOfficialLogin && hasApiKey;
   }
 
+  function officialUsageExternalProviderSession() {
+    if (!codexPlusBackendSettingsLoaded || codexPlusBackendSettings.relayProfilesEnabled !== false
+        || codexPlusBackendSettings.codexMultiInstance === true || typeof codexModelCatalog === "undefined"
+        || codexModelCatalog?.status !== "ok") return false;
+    if (typeof codexModelCatalogRuntime !== "undefined" && codexModelCatalogRuntime?.failure) return false;
+    const provider = codexModelCatalog.externalApiProvider;
+    return typeof provider === "string" && !!provider && provider === codexModelCatalog.model_provider
+      && !["openai", "codex_plus_managed", "codex-plus-gateway"].includes(provider.toLowerCase())
+      && !(Array.isArray(codexPlusBackendSettings.relayProfiles)
+        && codexPlusBackendSettings.relayProfiles.some(p => p?.id === provider));
+  }
+
   function officialUsagePolicy() {
     // 新一代设置尚未返回时沿用最后一次真实配置，避免重新注入短暂恢复额度锁。
     if (!codexPlusBackendSettingsLoaded && officialUsageRuntime.lastPolicy) return officialUsageRuntime.lastPolicy;
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const direct = profile?.relayMode === "pureApi"
-      && codexPlusBackendSettings.directApiUsesNativeLogin === true;
-    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || direct;
-    const mixed = aggregateMixed || gateway || direct || (official && profile?.officialMixApiKey === true);
+    const external = officialUsageExternalProviderSession();
+    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || external;
+    const mixed = aggregateMixed || gateway || external || (official && profile?.officialMixApiKey === true);
     const policy = {
       official,
       hideAlerts: mixed,
@@ -628,6 +650,7 @@
     // 内置拓展登记的扫描步骤（桌宠与大肥鱼、梦皮、侧聊保存……）：拓展卸下时步骤跟着撤掉，不再由扫描循环直接点名调用。
     // 已删会话的行过滤（会话删除）、对话宽度、滚动位置恢复也都是内置拓展经公开的 ctx.onScan 登记的步骤。
     runCodexPlusScanSteps();
+    runScanStep(syncLocalContinuationButton);
     // 会话行的操作按钮组、归档页的行按钮是删除、导出与第三方拓展 rowAction 共用的宿主，留在内核里扫描。
     const layouts = [];
     for (const row of sessionRows()) tryAttachButton(row, layouts);

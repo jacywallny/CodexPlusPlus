@@ -9,7 +9,6 @@ use anyhow::{Context, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -35,39 +34,6 @@ const PREDICTIONS_PREFIXES: &[&str] = &[
     "general-settings-",
 ];
 
-fn rspack_prediction_assets(app_asar: &Path) -> anyhow::Result<Vec<String>> {
-    use crate::remote_control::versions::{open_asar_node, read_asar_entry};
-    // 新版 Windows 包将网页资源独立放在 webview.asar，主进程仍在 app.asar。
-    let webview_asar = app_asar.with_file_name("webview.asar");
-    let asar = if webview_asar.is_file() {
-        &webview_asar
-    } else {
-        app_asar
-    };
-    let (mut file, data_start, node) = open_asar_node(asar, "webview/assets/async")?;
-    let entries = node["files"].as_object().context("missing async asset directory")?;
-    let mut candidates = Vec::new();
-    for (name, entry) in entries {
-        if !rspack_asset_name(name) || entry["unpacked"] == true {
-            continue;
-        }
-        let Some(size) = entry["size"].as_u64() else { continue };
-        if size > SOURCE_LIMIT as u64 {
-            continue;
-        }
-        let contents = read_asar_entry(&mut file, data_start, entry, SOURCE_LIMIT as u64)?;
-        let Ok(source) = std::str::from_utf8(&contents) else { continue };
-        // 设置面板开关可以独立成块，不一定与配置读取或预测调用在同一个文件。
-        if source.contains("4290031608")
-            || source.contains("requestUserMessagePrediction")
-            || (source.contains("globallyEnabled:") && source.contains("\"panel\""))
-        {
-            candidates.push(format!("app://-/assets/async/{name}"));
-        }
-    }
-    Ok(candidates)
-}
-
 #[derive(Default)]
 struct InterceptorState {
     script_id: Option<String>,
@@ -77,7 +43,7 @@ struct InterceptorState {
     failure_reason: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ModuleSettings {
     fast: crate::native_fast::RuntimeSettings,
     predictions: crate::native_predictions::RuntimeSettings,
@@ -144,7 +110,7 @@ pub(super) async fn install(
     let mut state = InterceptorState::default();
     let module_settings = ModuleSettings::load(&settings);
     let prefixes = module_settings.prefixes();
-    let bootstrap = bootstrap_script(module_settings.clone());
+    let bootstrap = bootstrap_script(module_settings);
     let initialized = async {
         let location = evaluate(&mut session, "location.protocol").await?;
         if location
@@ -152,33 +118,7 @@ pub(super) async fn install(
             .and_then(Value::as_str)
             == Some("app:")
         {
-            let prediction_assets = if module_settings.predictions.codex_app_native_predictions {
-                let app_path = settings.codex_app_path.clone();
-                tokio::task::spawn_blocking(move || {
-                    let Some(app) = crate::app_paths::resolve_codex_app_dir_with_saved(None, Some(&app_path)) else {
-                        diagnostic("bridge.native_prediction_assets", json!({ "status": "app-not-found" }));
-                        return Vec::new();
-                    };
-                    let asar = crate::remote_control::versions::app_asar_path(&app);
-                    match rspack_prediction_assets(&asar) {
-                        Ok(candidates) => {
-                            diagnostic("bridge.native_prediction_assets", json!({
-                                "status": "scanned",
-                                "candidates": candidates.len(),
-                            }));
-                            candidates
-                        }
-                        Err(_) => {
-                            diagnostic("bridge.native_prediction_assets", json!({ "status": "asar-scan-failed" }));
-                            Vec::new()
-                        }
-                    }
-                })
-                .await?
-            } else {
-                Vec::new()
-            };
-            initialize_module_with_assets(&mut session, &mut state, &bootstrap, &generation, &prediction_assets).await
+            initialize_module(&mut session, &mut state, &bootstrap, &generation).await
         } else {
             initialize(&mut session, &mut state, &bootstrap, &prefixes).await
         }
@@ -216,22 +156,11 @@ pub(super) async fn install(
 
 // 旧版模块继续走 import map。新版 Rspack 的 CSP 不允许 blob 模块，
 // 用 Fetch 在同源 URL 回填已验证的分块，不更改 CSP 或原始模块图。
-#[cfg(test)]
 async fn initialize_module(
     session: &mut Session,
     state: &mut InterceptorState,
     bootstrap: &str,
     generation: &BridgeGeneration,
-) -> anyhow::Result<()> {
-    initialize_module_with_assets(session, state, bootstrap, generation, &[]).await
-}
-
-async fn initialize_module_with_assets(
-    session: &mut Session,
-    state: &mut InterceptorState,
-    bootstrap: &str,
-    generation: &BridgeGeneration,
-    prediction_assets: &[String],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         bridge_generation_is_current(generation),
@@ -245,21 +174,13 @@ async fn initialize_module_with_assets(
     );
     let current_bootstrap =
         bootstrap.replace("window.__codexPlusNativeFastAssetPatchReady=true;", "");
-    let prepare = if prediction_assets.is_empty() {
-        "window.__codexPlusNativeFastUnlock.prepareDocumentModules().then(r=>({ok:r.ok===true,modules:r.ok===true?r.modules:[],diagnostics:r.diagnostics??null}))".to_owned()
-    } else {
-        format!(
-            "window.__codexPlusNativeFastUnlock.prepareDocumentModules({}).then(r=>({{ok:r.ok===true,modules:r.ok===true?r.modules:[],diagnostics:r.diagnostics??null}}))",
-            json!({ "predictionAssets": prediction_assets })
-        )
-    };
     let mut navigation_retries = 0;
     let prepared = loop {
         let preparation = async {
             evaluate(session, &current_bootstrap).await?;
             evaluate_with_timeout(
                 session,
-                &prepare,
+                "window.__codexPlusNativeFastUnlock.prepareDocumentModules().then(r=>({ok:r.ok===true,modules:r.ok===true?r.modules:[],diagnostics:r.diagnostics??null}))",
                 Duration::from_secs(30),
             )
             .await
@@ -304,7 +225,7 @@ async fn initialize_module_with_assets(
             .as_str()
             .context("native module URL is missing")?;
         anyhow::ensure!(
-            is_local_asset(url, ANY_MODULE) || is_rspack_prediction_url(url),
+            is_local_asset(url, ANY_MODULE),
             "native module must be a local asset"
         );
         let source = module["patchedSource"]
@@ -326,24 +247,16 @@ async fn initialize_module_with_assets(
         .unwrap_or_else(|| json!({}));
     let rspack = value.pointer("/diagnostics/format").and_then(Value::as_str) == Some("rspack");
     let script = if rspack {
-        let mut entry_url = None;
-        for module in modules {
-            let url = module["url"].as_str().context("Rspack URL is missing")?;
-            anyhow::ensure!(
-                is_rspack_registration_url(url) || is_rspack_prediction_url(url),
-                "invalid Rspack asset URL"
-            );
-            let source = module["patchedSource"].as_str().context("Rspack source is missing")?;
-            if source.contains(MODULE_COMPLETION_MARKER) {
-                anyhow::ensure!(entry_url.replace(url).is_none(), "multiple Rspack entries");
-            }
-            let previous = state.prepared_responses.insert(
-                url.to_owned(),
-                base64::engine::general_purpose::STANDARD.encode(source),
-            );
-            anyhow::ensure!(previous.is_none(), "duplicate Rspack response");
-        }
-        let url = entry_url.context("Rspack entry is missing")?;
+        // Rspack wires all replacements through one registration chunk. Never arm a partial graph.
+        anyhow::ensure!(modules.len() == 1, "expected one Rspack registration chunk");
+        let entry = &modules[0];
+        let url = entry["url"].as_str().context("Rspack URL is missing")?;
+        anyhow::ensure!(is_rspack_registration_url(url), "invalid Rspack asset URL");
+        let source = entry["patchedSource"].as_str().context("Rspack source is missing")?;
+        state.prepared_responses.insert(
+            url.to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(source),
+        );
         // 页面侧守护：回填没发生或补丁没执行时，超时发布 failed（与 import map 通道的 30 秒一致）。
         format!(
             "{bootstrap}\n;window.__codexPlusNativeFastUnlock.armResponseModule({});",
@@ -527,15 +440,8 @@ fn is_local_asset(url: &str, prefixes: &[&str]) -> bool {
 }
 
 fn is_rspack_registration_url(url: &str) -> bool {
-    url.strip_prefix("app://-/assets/").is_some_and(rspack_asset_name)
-}
-
-fn is_rspack_prediction_url(url: &str) -> bool {
-    url.strip_prefix("app://-/assets/async/").is_some_and(rspack_asset_name)
-}
-
-fn rspack_asset_name(name: &str) -> bool {
-    name.strip_suffix(".js")
+    url.strip_prefix("app://-/assets/")
+        .and_then(|path| path.strip_suffix(".js"))
         .and_then(|path| path.split_once('.'))
         .is_some_and(|(id, hash)| {
             !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())
@@ -888,46 +794,6 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     #[test]
-    fn discovers_rspack_prediction_assets_in_both_archive_layouts() -> anyhow::Result<()> {
-        let resources = tempfile::tempdir()?;
-        let app_asar = resources.path().join("app.asar");
-        let webview_asar = resources.path().join("webview.asar");
-
-        let write_archive = |path: &Path, name: &str, source: &[u8]| -> anyhow::Result<()> {
-            let mut node = json!({"size": source.len(), "offset": "0"});
-            for component in [name, "async", "assets", "webview"] {
-                node = json!({"files": {(component): node}});
-            }
-            let header = node.to_string();
-            let json_size = u32::try_from(header.len())?;
-            let header_size = 8 + json_size.next_multiple_of(4);
-            let mut asar = Vec::new();
-            for value in [4, header_size, header_size - 4, json_size] {
-                asar.extend(value.to_le_bytes());
-            }
-            asar.extend(header.as_bytes());
-            asar.resize((8 + header_size) as usize, 0);
-            asar.extend(source);
-            std::fs::write(path, asar)?;
-            Ok(())
-        };
-
-        write_archive(&app_asar, "123.abc.js", b"requestUserMessagePrediction")?;
-        assert_eq!(
-            rspack_prediction_assets(&app_asar)?,
-            ["app://-/assets/async/123.abc.js"]
-        );
-        write_archive(&webview_asar, "456.def.js", b"globallyEnabled:v")?;
-        assert!(rspack_prediction_assets(&app_asar)?.is_empty());
-        write_archive(&webview_asar, "456.def.js", br#"get(r.item,"panel");fn({globallyEnabled:v})"#)?;
-        assert_eq!(
-            rspack_prediction_assets(&app_asar)?,
-            ["app://-/assets/async/456.def.js"]
-        );
-        Ok(())
-    }
-
-    #[test]
     fn module_diagnostics_preserve_gate_counts_on_success_and_failure() {
         for (ok, reason, ui_count) in [
             (true, "modules-prepared", 1),
@@ -997,7 +863,6 @@ mod tests {
                 enhancements_enabled: true,
                 codex_app_native_predictions: predictions,
                 native_predictions_local_api_configured: local_api,
-                native_predictions_independent_relay_id: String::new(),
             },
         }
     }
@@ -1527,7 +1392,6 @@ mod tests {
                 "codexAppNativePredictions": true,
                 "enhancementsEnabled": true,
                 "nativePredictionsLocalApiConfigured": true,
-                "nativePredictionsIndependentRelayId": "",
             })
         );
         assert!(bootstrap.contains("__codexPlusNativeFastPatchState='armed'"));

@@ -445,10 +445,6 @@ impl BackupStore {
         Ok(())
     }
 
-    pub(crate) fn open_file_backup_blob(&self, token: &str, entry: &Value) -> anyhow::Result<File> {
-        Ok(File::open(self.blob_path(token, entry)?)?)
-    }
-
     pub(crate) fn source_file_unchanged(&self, entry: &Value) -> anyhow::Result<()> {
         let path = Path::new(
             entry["path"]

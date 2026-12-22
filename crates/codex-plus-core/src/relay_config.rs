@@ -508,6 +508,22 @@ fn sync_managed_session_provider(doc: &mut DocumentMut, needed: bool) -> bool {
         if let Some(url) = doc.get(OPENAI_BASE_URL_KEY).and_then(Item::as_str) {
             provider["base_url"] = toml_edit::value(url);
         }
+        // 当 active == "openai" 且托管的 [model_providers.custom] 指向本地网关/代理并显式启用了
+        // supports_websockets = true 时，同步到 [model_providers.codex_plus_managed]（不影响 official_http）。
+        let propagate_ws = doc
+            .get("model_providers")
+            .and_then(|providers| providers.get(RELAY_PROVIDER))
+            .and_then(Item::as_table_like)
+            .is_some_and(|custom| {
+                custom.get("supports_websockets").and_then(Item::as_bool) == Some(true)
+                    && custom
+                        .get("base_url")
+                        .and_then(Item::as_str)
+                        .is_some_and(is_local_codex_gateway_or_proxy_url)
+            });
+        if propagate_ws {
+            provider["supports_websockets"] = toml_edit::value(true);
+        }
     }
     if doc
         .get("model_providers")
@@ -769,7 +785,6 @@ pub fn apply_relay_config_to_home_with_session_provider(
     proxy_port: u16,
     session_provider: RelaySessionProvider,
 ) -> anyhow::Result<RelayApplyResult> {
-    validate_live_config_for_profile_apply(home)?;
     let base_url = base_url.trim();
     if base_url.is_empty() {
         anyhow::bail!("中转 Base URL 不能为空");
@@ -792,7 +807,6 @@ pub fn apply_relay_config_to_home_with_session_provider(
     // 保留 live auth.json 里已有的其它凭据（尤其是官方 OAuth `tokens`）：
     // 整体覆盖成只含代理 Key 的 JSON 会清掉登录态，重启后 Codex 退回登录页
     // （issue #1604 / PR #1813 的数据完整性风险）。
-    let updated = preserve_unmanaged_live_context_entries(home, &updated, "")?;
     let auth_contents = auth_contents_with_proxy_key(home, "", bearer_token, None)?;
     let backup_path =
         write_codex_live_atomic(home, Some(&updated), Some(auth_contents.as_bytes()))?;
@@ -823,27 +837,13 @@ pub fn apply_relay_files_to_home(
     config_contents: &str,
     auth_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
-    apply_relay_files(home, config_contents, auth_contents, false)
-}
-
-fn apply_relay_files(
-    home: &Path,
-    config_contents: &str,
-    auth_contents: &str,
-    direct_api: bool,
-) -> anyhow::Result<RelayApplyResult> {
     if config_contents.trim().is_empty() {
         anyhow::bail!("config.toml 内容不能为空");
     }
     std::fs::create_dir_all(home)?;
 
-    let backup_path = write_codex_live_atomic_with_options(
-        home,
-        Some(config_contents),
-        Some(auth_contents.as_bytes()),
-        direct_api,
-        crate::settings::atomic_write,
-    )?;
+    let backup_path =
+        write_codex_live_atomic(home, Some(config_contents), Some(auth_contents.as_bytes()))?;
 
     let status = relay_config_status_from_home(home);
     Ok(RelayApplyResult {
@@ -885,14 +885,15 @@ pub fn apply_relay_profile_files_to_home_with_context(
     profile: &RelayProfile,
     common_config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
-    validate_live_config_for_profile_apply(home)?;
     let selected_common = if profile.use_common_config {
         prepare_common_config_for_apply(common_config_contents)?
     } else {
         String::new()
     };
-    let profile_config = provider_config_without_mcp(&complete_relay_profile_config(profile)?)?;
+    let profile_config = complete_relay_profile_config(profile)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
+    let config_with_common =
+        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
     let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
@@ -942,6 +943,20 @@ fn align_profile_model_with_active_goal_thread(home: &Path, profile: &RelayProfi
     }
     let declared = relay_profile_model(profile).trim().to_string();
     if !declared.is_empty() && declared != model_list_head(profile) && declared != goal_model {
+        return profile.clone();
+    }
+    // issue #3441：这次 apply 带着用户明确选择的模型（写进 profile.model 字段、
+    // 与 live 根 model 不同）时，即使它恰好等于 model_list 第一条，也不得被目标
+    // 任务对齐拉回旧模型——否则切到列表第一条后请求仍走旧模型。显式意图只认
+    // profile.model 字段；config_contents 里的根 model = 是工具写入区（#1097/
+    // #2264 的固化污染都在那里），不作为显式切换的依据。live 根 model 为空
+    // （尚无 config.toml）时同样没有「切换前的旧状态」，维持 #2264 对齐。
+    let explicit = profile.model.trim();
+    if !explicit.is_empty()
+        && !live_root_model(home).trim().is_empty()
+        && explicit != goal_model
+        && explicit != live_root_model(home)
+    {
         return profile.clone();
     }
     let mut next = profile.clone();
@@ -1049,6 +1064,14 @@ pub fn align_live_config_model_with_goal_thread(
     if goal_model == live {
         return Ok(false);
     }
+    // issue #3441：待迁移记录说明用户刚把默认模型明确切到 pending.to。live 与
+    // 之一致时，这次启动不得再用目标任务模型把它拉回旧模型（否则切到
+    // model_list 第一条后，重启又请求旧模型）。记录随后由
+    // apply_pending_thread_model_migration 消费，启动器必须先跑这里再消费。
+    let pending_migration_to = crate::codex_sqlite::peek_pending_thread_model_migration_to(home);
+    if pending_migration_to.is_some_and(|to| to == live) {
+        return Ok(false);
+    }
     let mut doc = parse_toml_document(&text)?;
     doc["model"] = toml_edit::value(goal_model.as_str());
     crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
@@ -1086,34 +1109,13 @@ pub fn apply_relay_profile_with_preservation(
     if !preserve_nonprovider {
         return apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, profile, common, proxy_port);
     }
-    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
-        validate_live_config_for_profile_apply(home)?;
-    }
     let mut effective = profile.clone();
-    // The inner writer filters template MCPs. Apply the public MCP layer
-    // there, after preserving other live settings on this snapshot.
-    let provider_config = provider_config_without_mcp(&profile.config_contents)?;
-    let selected_common = if profile.use_common_config {
-        let mut common = parse_toml_document(&prepare_common_config_for_apply(common)?)?;
-        common.as_table_mut().remove("mcp_servers");
-        normalize_optional_toml(common)
-    } else {
-        String::new()
-    };
     let config = if profile.use_common_config {
-        merge_common_config_into_config(&provider_config, &selected_common)?
-    } else {
-        provider_config
-    };
+        merge_common_config_into_config(&profile.config_contents, &prepare_common_config_for_apply(common)?)?
+    } else { profile.config_contents.clone() };
     effective.config_contents = preserve_live_nonprovider_settings(home, &config)?;
-    let mut context = DocumentMut::new();
-    if profile.use_common_config
-        && let Some(servers) = parse_toml_document(common)?.get("mcp_servers")
-    {
-        context["mcp_servers"] = servers.clone();
-    }
-    let context = context.to_string();
-    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, &context, proxy_port)
+    effective.use_common_config = false;
+    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, common, proxy_port)
 }
 
 /// 多开实例专用（issue #2794）：把纯 API 供应商整理成「只用供应商 Key」的形态。
@@ -1215,9 +1217,6 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_proxy_port(
     common_config_contents: &str,
     proxy_port: u16,
 ) -> anyhow::Result<RelayApplyResult> {
-    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
-        validate_live_config_for_profile_apply(home)?;
-    }
     let resolved_profile = crate::native_auth::resolve_profile_credentials(profile)?;
     let profile = &resolved_profile;
     let previous_model = live_root_model(home);
@@ -1255,14 +1254,6 @@ fn live_root_model(home: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn validate_live_config_for_profile_apply(home: &Path) -> anyhow::Result<()> {
-    let config_path = home.join("config.toml");
-    let live = read_optional_text(&config_path)?;
-    parse_toml_document(&live)
-        .map(|_| ())
-        .map_err(|_| anyhow::anyhow!("{} 不是有效 TOML，已保留原文件", config_path.display()))
-}
-
 fn apply_relay_profile_to_home_inner(
     home: &Path,
     profile: &RelayProfile,
@@ -1279,10 +1270,10 @@ fn apply_relay_profile_to_home_inner(
     } else {
         String::new()
     };
-    let profile_config = provider_config_without_mcp(
-        &complete_relay_profile_config_with_proxy_port(profile, proxy_port)?,
-    )?;
+    let profile_config = complete_relay_profile_config_with_proxy_port(profile, proxy_port)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
+    let config_with_common =
+        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
     let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
@@ -1304,13 +1295,7 @@ fn apply_relay_profile_to_home_inner(
             // 用户表现为「本来能用，某天开始报 unsupported Codex auth method: apikey」，
             // 且没有任何配置报错。
             let auth_contents = pure_api_auth_contents_with_live_login(home, profile)?;
-            apply_relay_files(
-                home,
-                &compatible_config,
-                &auth_contents,
-                profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-                    && is_external_api_endpoint(&relay_profile_base_url(profile)),
-            )
+            apply_relay_files_to_home(home, &compatible_config, &auth_contents)
         } else if profile.relay_mode == crate::settings::RelayMode::Aggregate {
             // 聚合模式的实际请求发往本地代理，它需要 API 模式的凭据。
             // 不能走 Official 分支删 OPENAI_API_KEY，否则 auth.json 会被清成空文件/空对象，
@@ -1350,16 +1335,15 @@ pub fn apply_relay_profile_config_to_home_with_context(
     profile: &RelayProfile,
     common_config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
-    validate_live_config_for_profile_apply(home)?;
     let selected_common = if profile.use_common_config {
         prepare_common_config_for_apply(common_config_contents)?
     } else {
         String::new()
     };
-    let profile_config = provider_config_without_mcp(&complete_relay_profile_config(profile)?)?;
+    let profile_config = complete_relay_profile_config(profile)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
-        preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
+        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
         &profile.context_window,
@@ -1421,7 +1405,6 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
     proxy_port: u16,
     session_provider: RelaySessionProvider,
 ) -> anyhow::Result<RelayApplyResult> {
-    validate_live_config_for_profile_apply(home)?;
     let base_url = base_url.trim();
     if base_url.is_empty() {
         anyhow::bail!("中转 Base URL 不能为空");
@@ -1441,16 +1424,13 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
         false,
         session_provider,
     )?;
-    let updated = preserve_unmanaged_live_context_entries(home, &updated, "")?;
     let auth_contents = serde_json::to_string_pretty(&json!({
         "OPENAI_API_KEY": bearer_token
     }))?;
-    let backup_path = write_codex_live_atomic_with_options(
+    let backup_path = write_codex_live_atomic(
         home,
         Some(&updated),
         Some(auth_contents.as_bytes()),
-        is_external_api_endpoint(base_url),
-        crate::settings::atomic_write,
     )?;
     let status = relay_config_status_from_home(home);
     Ok(RelayApplyResult {
@@ -1497,23 +1477,22 @@ pub async fn test_relay_profile(
         crate::anthropic_bridge::CLAUDE_CODE_USER_AGENT
     } else if !profile.user_agent.trim().is_empty() { profile.user_agent.trim() }
     else { "CodexPlusPlus/RelayTest" };
-    let client = crate::http_client::relay_client_for_request(
-        user_agent, profile, base_url, profile.protocol != RelayProtocol::GeminiNative,
-    )?;
-    let wire_model = crate::gemini_native::wire_model(profile, model.trim(), None);
-    let model = wire_model.as_str();
+    let client = crate::http_client::proxied_client_for_relay(user_agent, &profile)?;
+    let test_model = model.trim();
+    if test_model.is_empty() {
+        anyhow::bail!("测试模型不能为空");
+    }
+
     let endpoint = match profile.protocol {
-        RelayProtocol::GeminiNative => crate::gemini_native::endpoint(base_url, model.trim(), false)?,
         RelayProtocol::Responses => crate::protocol_proxy::responses_url(base_url),
         RelayProtocol::ChatCompletions => crate::protocol_proxy::chat_completions_url(base_url),
         RelayProtocol::AnthropicMessages => {
             crate::anthropic_bridge::anthropic_messages_url(base_url)
         }
+        RelayProtocol::Gemini => {
+            crate::gemini_bridge::gemini_generate_url(base_url, test_model, false)
+        }
     };
-    let test_model = model.trim();
-    if test_model.is_empty() {
-        anyhow::bail!("测试模型不能为空");
-    }
 
     let payload = relay_profile_test_payload(profile.protocol, test_model);
     let response = relay_test_request(&client, &endpoint, profile, api_key, &payload)
@@ -1524,16 +1503,23 @@ pub async fn test_relay_profile(
     // 如果 404 且 base_url 末尾没有 /v1，尝试自动补 /v1 后再发一次。
     // 许多上游（中转站、自建代理）暴露的路径以 /v1/ 开头，
     // 用户容易遗漏这个前缀，导致 /responses 或 /chat/completions 404。
-    let complete_endpoint = ["/responses", "/chat/completions", "/messages"].iter()
+    let complete_endpoint = ["/responses", "/chat/completions", "/messages", ":generatecontent", ":streamgeneratecontent"].iter()
         .any(|suffix| base_url.trim_end_matches('#').to_ascii_lowercase().ends_with(suffix));
-    if profile.protocol != RelayProtocol::GeminiNative && http_status == 404 && !base_url.ends_with("/v1") && !base_url.ends_with('#') && !complete_endpoint {
+    if http_status == 404
+        && profile.protocol != RelayProtocol::Gemini
+        && !base_url.ends_with("/v1")
+        && !base_url.ends_with('#')
+        && !complete_endpoint
+    {
         let v1_url = format!("{base_url}/v1");
         let v1_endpoint = match profile.protocol {
-            RelayProtocol::GeminiNative => unreachable!(),
             RelayProtocol::Responses => crate::protocol_proxy::responses_url(&v1_url),
             RelayProtocol::ChatCompletions => crate::protocol_proxy::chat_completions_url(&v1_url),
             RelayProtocol::AnthropicMessages => {
                 crate::anthropic_bridge::anthropic_messages_url(&v1_url)
+            }
+            RelayProtocol::Gemini => {
+                crate::gemini_bridge::gemini_generate_url(&v1_url, test_model, false)
             }
         };
         let v1_response = relay_test_request(&client, &v1_endpoint, profile, api_key, &payload)
@@ -1574,10 +1560,6 @@ pub fn validate_relay_test_response(protocol: RelayProtocol, status: u16, text: 
     let Ok(value) = serde_json::from_str::<Value>(text) else { return failed(); };
     if value.get("error").is_some_and(|v| !v.is_null()) { return failed(); }
     let state = match protocol {
-        RelayProtocol::GeminiNative => match value.pointer("/candidates/0/finishReason").and_then(Value::as_str) {
-            Some("STOP" | "MAX_TOKENS") => "completed",
-            _ => return failed(),
-        },
         RelayProtocol::Responses => {
             if value.get("output").and_then(Value::as_array).is_none() { return failed(); }
             // 测试请求自己把输出限制在 16 token，推理模型因此截断属正常，不算告警（#2638）
@@ -1604,6 +1586,17 @@ pub fn validate_relay_test_response(protocol: RelayProtocol, status: u16, text: 
             match value.get("stop_reason").and_then(Value::as_str) {
                 Some("end_turn" | "stop_sequence" | "tool_use" | "max_tokens") => "completed",
                 Some("pause_turn" | "refusal") => "incomplete",
+                _ => return failed(),
+            }
+        },
+        RelayProtocol::Gemini => {
+            let root = value.get("response").filter(|v| v.is_object()).unwrap_or(&value);
+            let Some(candidates) = root.get("candidates").and_then(Value::as_array).filter(|v| !v.is_empty()) else { return failed(); };
+            match candidates[0].get("finishReason").and_then(Value::as_str) {
+                Some("STOP" | "MAX_TOKENS") => "completed",
+                Some("SAFETY" | "RECITATION" | "OTHER") => "incomplete",
+                // 部分 Gemini 兼容网关在短响应里省略 finishReason 但返回了 content.parts。
+                None if candidates[0].pointer("/content/parts").and_then(Value::as_array).is_some() => "completed",
                 _ => return failed(),
             }
         },
@@ -1637,9 +1630,6 @@ fn relay_profile_test_payload(protocol: RelayProtocol, model: &str) -> Value {
             "input": "hi",
             "max_output_tokens": 16
         }),
-        RelayProtocol::GeminiNative => crate::gemini_native::request(&serde_json::json!({
-            "messages": [{"role":"user","content":"Reply only with OK."}], "max_tokens": 256
-        }), model),
         RelayProtocol::ChatCompletions => serde_json::json!({
             "model": model,
             "messages": [
@@ -1654,6 +1644,14 @@ fn relay_profile_test_payload(protocol: RelayProtocol, model: &str) -> Value {
             ],
             "max_tokens": 16
         }),
+        RelayProtocol::Gemini => serde_json::json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "hi" }] }
+            ],
+            "generationConfig": {
+                "maxOutputTokens": 16
+            }
+        }),
     }
 }
 
@@ -1661,7 +1659,7 @@ fn codex_base_url_for_protocol(base_url: &str, protocol: RelayProtocol, proxy_po
     match protocol {
         RelayProtocol::Responses => base_url.to_string(),
         // 需要协议转换的上游一律让 Codex 连本机代理，由代理决定真实上游协议。
-        RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages | RelayProtocol::GeminiNative => {
+        RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages | RelayProtocol::Gemini => {
             crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
         }
     }
@@ -1728,6 +1726,7 @@ pub fn relay_session_provider_from_config(contents: &str) -> RelaySessionProvide
         .unwrap_or_default()
 }
 
+// 网关和协议代理共用端口。只认本工具的当前或历史端口，不能按路径接管用户的中转。
 fn is_managed_codex_gateway_url(value: &str) -> bool {
     value
         .trim()
@@ -1738,18 +1737,78 @@ fn is_managed_codex_gateway_url(value: &str) -> bool {
         })
 }
 
-fn remove_managed_gateway_overrides(table: &mut dyn TableLike) {
-    for key in [OPENAI_BASE_URL_KEY, "chatgpt_base_url"] {
-        if table.get(key).and_then(Item::as_str).is_some_and(is_managed_codex_gateway_url) {
-            table.remove(key);
-        }
+/// 判断 `base_url` 是否指向本地 Codex 网关（含 WSL 网卡地址的 `/gw/codex`）或本地协议代理（回环 `/v1`）。
+pub(crate) fn is_local_codex_gateway_or_proxy_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    if crate::protocol_proxy::is_managed_protocol_proxy_base_url(trimmed)
+        || is_managed_codex_gateway_url(trimmed)
+    {
+        return true;
     }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized_host = host.trim_start_matches('[').trim_end_matches(']');
+    let parsed_ip = normalized_host.parse::<std::net::IpAddr>().ok();
+    let host_is_loopback = normalized_host.eq_ignore_ascii_case("localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback());
+    let host_is_private_v4 = matches!(
+        parsed_ip,
+        Some(std::net::IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local()
+    );
+    let path = url.path().trim_end_matches('/');
+    if matches!(path, "/gw/codex" | "/gw/codex/v1") {
+        host_is_loopback || host_is_private_v4
+    } else if path == "/v1" {
+        host_is_loopback && url.port().is_some()
+    } else {
+        false
+    }
+}
+
+fn is_local_chatgpt_compat_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint.trim()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.path().trim_end_matches('/'), "/backend-api" | "/backend-api/codex")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host_str().is_some_and(|host| {
+                let bare = host.trim_start_matches('[').trim_end_matches(']');
+                bare.eq_ignore_ascii_case("localhost")
+                    || bare
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+            })
+    })
 }
 
 fn remove_managed_remote_control_openai_base_url(contents: &str) -> anyhow::Result<String> {
     let mut doc = parse_toml_document(contents)?;
-    remove_managed_gateway_overrides(doc.as_table_mut());
-    update_remote_control_openai_base_url(&mut doc, false);
+    // 旧版无独立快照时只清受管代理、网关及已知的本地 ChatGPT 兼容路径。
+    // 仅凭主机是回环地址，无法认定这是切换前残留的覆盖。
+    for key in [OPENAI_BASE_URL_KEY, "chatgpt_base_url"] {
+        if doc.get(key).and_then(Item::as_str).is_some_and(|url| {
+            crate::protocol_proxy::is_managed_protocol_proxy_base_url(url)
+                || is_managed_codex_gateway_url(url)
+                || is_local_chatgpt_compat_endpoint(url)
+        }) {
+            doc.as_table_mut().remove(key);
+        }
+    }
+    sync_managed_session_provider(&mut doc, false);
     Ok(normalize_optional_toml(doc))
 }
 
@@ -1774,47 +1833,6 @@ pub fn clear_managed_proxy_config_for_uninstall(home: &Path) -> anyhow::Result<b
 pub fn clear_relay_config_to_home_with_auth(
     home: &Path,
     auth_contents: Option<&str>,
-) -> anyhow::Result<RelayApplyResult> {
-    write_official_live_config(home, auth_contents, Ok)
-}
-
-/// Restart from the live configuration so the selected model, official HTTP
-/// transport and unrelated desktop settings survive a provider sync.
-pub fn sync_official_profile_on_restart(
-    home: &Path,
-    profile: &RelayProfile,
-) -> anyhow::Result<RelayApplyResult> {
-    let auth = (!profile.auth_contents.trim().is_empty()).then_some(profile.auth_contents.as_str());
-    with_model_catalog_rollback(home, profile, || {
-        write_official_live_config(home, auth, |cleaned| {
-            let config = apply_context_limits_to_config(
-                &cleaned,
-                &profile.context_window,
-                &profile.auto_compact_limit,
-            )?;
-            if uses_native_official_catalog(profile)
-                && let Some(path) = live_external_model_catalog(home)
-                && !model_catalog_pointer_has_unexpanded_variable(&path)
-            {
-                let live = parse_toml_document(&read_optional_text(&home.join("config.toml"))?)?;
-                if active_provider_id(&live).is_none()
-                    && live.get(OPENAI_BASE_URL_KEY).is_none()
-                    && live.get("chatgpt_base_url").is_none()
-                {
-                    let mut doc = parse_toml_document(&config)?;
-                    doc["model_catalog_json"] = toml_edit::value(path);
-                    return Ok(normalize_optional_toml(doc));
-                }
-            }
-            apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)
-        })
-    })
-}
-
-fn write_official_live_config(
-    home: &Path,
-    auth_contents: Option<&str>,
-    configure_models: impl FnOnce(String) -> anyhow::Result<String>,
 ) -> anyhow::Result<RelayApplyResult> {
     std::fs::create_dir_all(home)?;
     let auth_bytes = match auth_contents {
@@ -1860,6 +1878,7 @@ fn write_official_live_config(
     if !preserve_official_http || active_provider.as_deref() != Some(RELAY_PROVIDER) {
         remove_provider_table(&mut doc, RELAY_PROVIDER);
     }
+    strip_managed_aggregate_memory_models(&mut doc);
     let mut updated = normalize_optional_toml(doc);
     for key in [
         "OPENAI_API_KEY",
@@ -1887,7 +1906,6 @@ fn write_official_live_config(
         updated = remove_root_key(&updated, "model");
     }
     updated = remove_managed_remote_control_openai_base_url(&updated)?;
-    let updated = configure_models(updated)?;
     let backup_path = write_codex_live_atomic(home, Some(&updated), auth_bytes.as_deref())?;
     let status = relay_config_status_from_home(home);
     Ok(RelayApplyResult {
@@ -2003,6 +2021,7 @@ pub fn backfill_relay_profile_from_home_with_common_and_policy(
         if recognized_managed_proxy_endpoint(profile, &live_config)
             || live_endpoint.as_deref().is_some_and(|endpoint| {
                 crate::protocol_proxy::is_managed_protocol_proxy_base_url(endpoint)
+                    || is_managed_codex_gateway_url(endpoint)
             })
         {
             anyhow::bail!(
@@ -2109,6 +2128,15 @@ fn backfill_profile_from_text(
         )?;
     }
     sync_profile_mode_from_backfilled_live(profile);
+    if profile.relay_mode == RelayMode::Official
+        && !profile.official_mix_api_key
+        && parse_toml_document(&profile.config_contents)
+            .ok()
+            .and_then(|doc| active_provider_id(&doc))
+            .is_none_or(|provider| provider == "openai")
+    {
+        profile.config_contents = sanitize_official_profile_config(&profile.config_contents)?;
+    }
     sync_context_limits_from_config(profile, &live_config);
     // 回填源用剥离工具写入 model 后的 config_contents：live_config 里的
     // `model =` 可能是 apply 写入的隐式默认/目标任务对齐值，固化进
@@ -2155,11 +2183,6 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
     let Some(live) = provider_string_from_config(config, "base_url") else {
         return false;
     };
-    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-        && is_managed_codex_gateway_url(&live)
-    {
-        return true;
-    }
     if !is_loopback_responses_endpoint(&live) {
         return false;
     }
@@ -2168,7 +2191,18 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         return true;
     }
     let proxy_mode = profile.requires_protocol_proxy_conversion()
-        || profile.requires_local_request_processing()
+        || profile.has_model_routes()
+        || profile.uses_no_auth()
+        || profile.uses_independent_proxy()
+        || profile.web_search_history_compat_enabled()
+        || profile.local_compaction_prompt_at_end_enabled()
+        || profile.request_compatibility_enabled()
+        || profile.rewrites_auto_review_model()
+        || profile.strips_image_generation_tool()
+        || profile.enables_pure_api_image_generation()
+        || profile.strips_responses_image_detail()
+        || profile.strips_responses_output_encrypted_content()
+        || profile.compression_requires_proxy()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -2180,10 +2214,15 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
             normalize_relay_endpoint(&upstream)
                 == normalize_relay_endpoint(&relay_profile_base_url(profile))
         });
-    let saved_real_upstream = !profile.upstream_base_url.trim().is_empty()
-        && !is_loopback_responses_endpoint(&profile.upstream_base_url);
     (proxy_mode && (saved_endpoint_matches || legacy_upstream_matches))
-        || (saved_endpoint_matches && saved_real_upstream)
+        || (saved_endpoint_matches && saved_proxy_endpoint_has_real_upstream(profile, &live))
+}
+
+pub(crate) fn is_managed_relay_transport(profile: &RelayProfile, url: &str) -> bool {
+    (is_loopback_responses_endpoint(url.trim())
+        && crate::protocol_proxy::is_managed_protocol_proxy_base_url(url))
+        || (profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+            && is_managed_codex_gateway_url(url))
 }
 
 fn managed_proxy_base_urls_for_profile(profile: &RelayProfile) -> Vec<String> {
@@ -2199,9 +2238,15 @@ fn managed_proxy_base_urls_for_profile(profile: &RelayProfile) -> Vec<String> {
 }
 
 fn saved_proxy_endpoint_has_real_upstream(profile: &RelayProfile, endpoint: &str) -> bool {
+    // base_url 不随设置序列化。它有值时必须与存档上游一致，不能仅凭旧的
+    // upstream_base_url 把用户新填的自建回环地址和 Key 改回旧站。
     is_loopback_responses_endpoint(endpoint)
         && valid_relay_endpoint(&profile.upstream_base_url)
         && !is_loopback_responses_endpoint(&profile.upstream_base_url)
+        && !is_managed_codex_gateway_url(&profile.upstream_base_url)
+        && (profile.base_url.trim().is_empty()
+            || normalize_relay_endpoint(&profile.base_url)
+                == normalize_relay_endpoint(&profile.upstream_base_url))
 }
 
 pub(crate) fn live_endpoint_matches_profile(profile: &RelayProfile, config: &str) -> bool {
@@ -2273,6 +2318,31 @@ impl std::fmt::Display for LiveEndpointChanged {
 
 impl std::error::Error for LiveEndpointChanged {}
 
+/// 回填时实时配置里找不到有效的供应商 endpoint（`model_provider` 段缺 `base_url`、
+/// 指向不存在的段等）。和 [`LiveEndpointChanged`] 一样分不清实时文件归谁，自动回填只能停下；
+/// 但这份实时配置不该卡死后续切换（#2819、#3222：接入网关时报错里的是接入前的供应商，
+/// 删改目标供应商都绕不过去）。切换流程按同一类冲突处理，由用户/调用方显式放弃或导入。
+#[derive(Debug)]
+pub struct LiveEndpointMissing;
+
+impl std::fmt::Display for LiveEndpointMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "实时配置缺少有效的供应商 endpoint，已停止回填并保留原快照。请先显式导入完整上游 URL 与凭据，或确认当前登录模式后重试。",
+        )
+    }
+}
+
+impl std::error::Error for LiveEndpointMissing {}
+
+/// 回填因实时 endpoint 与供应商快照对不上而停下（改成了别的地址，或干脆缺失）。
+/// 这类错误不改动任何文件，切换流程可以让用户选择「导入为新供应商」或「放弃实时改动」。
+pub fn is_live_endpoint_conflict(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<LiveEndpointChanged>() || cause.is::<LiveEndpointMissing>())
+}
+
 fn validate_backfill_endpoint_identity(profile: &RelayProfile, config: &str) -> anyhow::Result<()> {
     if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key {
         return Ok(());
@@ -2292,9 +2362,11 @@ fn validate_backfill_endpoint_identity(profile: &RelayProfile, config: &str) -> 
         .as_deref()
         .is_some_and(valid_relay_endpoint)
     {
-        anyhow::bail!(
-            "实时配置缺少有效的供应商 endpoint，已停止回填并保留原快照。请先显式导入完整上游 URL 与凭据，或确认当前登录模式后重试。"
-        );
+        // TOML 本身坏了是语法问题，要用户先修，不能当成可放弃的归属冲突。
+        if parse_toml_document(config).is_err() {
+            anyhow::bail!("实时 config.toml 无法解析，已停止回填并保留原快照；请检查 TOML 语法后重试。");
+        }
+        return Err(LiveEndpointMissing.into());
     }
     if recognized_managed_proxy_endpoint(profile, config)
         || live_endpoint_matches_profile(profile, config)
@@ -2310,12 +2382,11 @@ pub fn sanitize_official_profile_config(contents: &str) -> anyhow::Result<String
     let mut doc = parse_toml_document(&normalized)
         .map_err(|_| anyhow::anyhow!("纯官方配置快照 TOML 无法解析，已拒绝覆盖原配置。"))?;
     sanitize_official_profile_table(doc.as_table_mut());
-    update_remote_control_openai_base_url(&mut doc, false);
+    strip_managed_aggregate_memory_models(&mut doc);
     Ok(normalize_optional_toml(doc))
 }
 
 fn sanitize_official_profile_table(table: &mut dyn TableLike) {
-    remove_managed_gateway_overrides(table);
     let third_party_model = table
         .get("model_provider")
         .and_then(Item::as_str)
@@ -2336,6 +2407,8 @@ fn sanitize_official_profile_table(table: &mut dyn TableLike) {
         "model_providers",
         "model_catalog_json",
         "base_url",
+        "openai_base_url",
+        "chatgpt_base_url",
         "env_key",
         "requires_openai_auth",
         "OPENAI_API_KEY",
@@ -2382,7 +2455,7 @@ pub(crate) fn apply_official_profile_to_home(
     } else {
         profile.config_contents.clone()
     };
-    let mut config = provider_config_without_mcp(&sanitize_official_profile_config(&snapshot)?)?;
+    let mut config = sanitize_official_profile_config(&snapshot)?;
     if root_key_string(&config, "model").is_none()
         && let Some(model) = sanitize_relay_model_name(&profile.model)
     {
@@ -2405,7 +2478,11 @@ pub(crate) fn apply_official_profile_to_home(
     )?;
     with_model_catalog_rollback(home, profile, || {
         // 旧API目录指针已移除；仍按本官方profile明确声明的窗口/元数据重新生成。
-        let config = apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)?;
+        let config = if uses_native_official_catalog(profile) {
+            config
+        } else {
+            apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)?
+        };
         let auth = official_profile_auth_for_switch(home, &profile.auth_contents)?;
         // 空配置是官方默认模式的合法状态，不能经过API入口的非空断言。
         let backup_path = write_codex_live_atomic(home, Some(&config), Some(auth.as_bytes()))?;
@@ -2734,8 +2811,9 @@ pub fn sync_live_config_context_entries(
     live_config: &str,
     context_config: &str,
 ) -> anyhow::Result<String> {
+    let normalized_live = normalize_duplicate_toml_text(live_config);
     let normalized_context = normalize_duplicate_toml_text(context_config);
-    let mut live_doc = parse_toml_document(live_config)?;
+    let mut live_doc = parse_toml_document(&normalized_live)?;
     if normalized_context.trim().is_empty() {
         return Ok(normalize_optional_toml(live_doc));
     }
@@ -2797,6 +2875,9 @@ fn preserve_unmanaged_live_context_entries(
     managed_context_config: &str,
 ) -> anyhow::Result<String> {
     let live_config = read_optional_text(&home.join("config.toml"))?;
+    if live_config.trim().is_empty() {
+        return Ok(ensure_trailing_newline(config_text.to_string()));
+    }
     let mut target_doc = parse_toml_document(config_text)?;
     // live config.toml 已被上游/人工改坏时，切换供应商不应整次失败（#2478/#2500）：
     // 无法从坏文件里捞用户托管条目，就直接按新配置写出；原文件已在 write_codex_live_atomic
@@ -2810,52 +2891,12 @@ fn preserve_unmanaged_live_context_entries(
     };
     let managed_doc =
         parse_toml_document(&sanitize_common_config_contents(managed_context_config))?;
-    // Provider selection cannot change which project configuration is trusted.
-    for key in ["projects", "project_root_markers"] {
-        match live_doc.get(key) {
-            Some(item) => target_doc[key] = item.clone(),
-            None => { target_doc.as_table_mut().remove(key); }
-        }
-    }
     preserve_unmanaged_context_tables(
         target_doc.as_table_mut(),
         live_doc.as_table(),
         managed_doc.as_table(),
     );
     Ok(normalize_optional_toml(target_doc))
-}
-
-fn provider_config_without_mcp(config: &str) -> anyhow::Result<String> {
-    let mut document = parse_toml_document(config)?;
-    // A provider-only definition written into global config would be merged
-    // into every trusted project, including projects using another transport.
-    if let Some(servers) = document.get_mut("mcp_servers").and_then(Item::as_table_like_mut) {
-        let ids: Vec<_> = servers.iter()
-            .filter(|(id, entry)| !owned_generated_mcp(id, entry))
-            .map(|(id, _)| id.to_owned())
-            .collect();
-        for id in ids {
-            servers.remove(&id);
-        }
-        if servers.is_empty() {
-            document.as_table_mut().remove("mcp_servers");
-        }
-    } else {
-        document.as_table_mut().remove("mcp_servers");
-    }
-    Ok(normalize_optional_toml(document))
-}
-
-fn owned_generated_mcp(id: &str, entry: &Item) -> bool {
-    let Some(args) = entry.get("args").and_then(Item::as_array) else { return false };
-    let flag = args.get(0).and_then(toml_edit::Value::as_str);
-    [
-        crate::agent_collaboration::integration::SPEC,
-        crate::dsh_plugins::SPEC,
-        crate::extension_creator::SPEC,
-    ]
-    .iter()
-    .any(|spec| spec.server_id == id && flag == Some(spec.flag))
 }
 
 fn merge_managed_context_tables(target: &mut toml_edit::Table, managed: &toml_edit::Table) {
@@ -2982,13 +3023,7 @@ fn preserve_unmanaged_context_table(
         if table_name == "skills" && id == SKILLS_CONFIG_KEY {
             continue;
         }
-        let managed_replacement = target_table.get(id).is_some_and(|target| {
-            owned_generated_mcp(id, target) && owned_generated_mcp(id, item)
-        });
-        let user_mcp = table_name == "mcp_servers"
-            && !managed_replacement
-            && item.as_table_like().is_some_and(mcp_server_entry_has_transport);
-        if !managed_ids.contains(id) && (user_mcp || target_table.get(id).is_none()) {
+        if !managed_ids.contains(id) && target_table.get(id).is_none() {
             target_table.insert(id, item.clone());
         }
     }
@@ -3039,46 +3074,36 @@ fn write_codex_live_atomic(
     config_text: Option<&str>,
     auth_bytes: Option<&[u8]>,
 ) -> anyhow::Result<Option<String>> {
-    write_codex_live_atomic_with(home, config_text, auth_bytes, crate::settings::atomic_write)
+    let result =
+        write_codex_live_atomic_with(home, config_text, auth_bytes, crate::settings::atomic_write)?;
+    if config_text.is_some() {
+        // 「工作位置：WSL」同步开着时把新配置带到 WSL 侧（#3235）；后台线程做，非 Windows 不动。
+        crate::wsl_sync::sync_after_codex_write(home);
+    }
+    Ok(result)
 }
 
 fn write_codex_live_atomic_with(
     home: &Path,
     config_text: Option<&str>,
     auth_bytes: Option<&[u8]>,
-    write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
-) -> anyhow::Result<Option<String>> {
-    write_codex_live_atomic_with_options(home, config_text, auth_bytes, false, write)
-}
-
-fn write_codex_live_atomic_with_options(
-    home: &Path,
-    config_text: Option<&str>,
-    auth_bytes: Option<&[u8]>,
-    direct_api: bool,
     mut write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let _guard = crate::official_login::native_auth_write_guard(home)?;
     std::fs::create_dir_all(home)?;
     let config_path = home.join("config.toml");
-    let old_config = read_optional_bytes(&config_path)?;
     let auth_path = home.join("auth.json");
     let old_auth = read_optional_bytes(&auth_path)?;
-    let native_selection = if crate::native_auth::is_default_home(home) {
-        SettingsStore::default().load()?.native_auth_selection
+    let is_default_home = crate::native_auth::is_default_home(home);
+    let default_settings = if is_default_home {
+        Some(SettingsStore::default().load()?)
     } else {
         None
     };
-    let auth_bytes = auth_bytes.or_else(|| {
-        native_selection.as_ref().map(|_| old_auth.as_deref().unwrap_or(b"{}"))
-    });
-    let projected_auth = auth_bytes
-        .map(|bytes| {
-            let proposed = std::str::from_utf8(bytes).context("auth.json 不是有效 UTF-8")?;
-            crate::native_auth::project_native_auth(home, proposed).map(String::into_bytes)
-        })
-        .transpose()?;
-    let auth_bytes = projected_auth.as_deref();
+    let chatgpt_compat_active = default_settings
+        .as_ref()
+        .is_some_and(|settings| settings.chatgpt_compat_enabled)
+        && crate::chatgpt_compat_apply::enabled();
     #[cfg(windows)]
     let normalized_config_text = config_text.map(normalize_config_text_for_write);
     #[cfg(windows)]
@@ -3089,21 +3114,45 @@ fn write_codex_live_atomic_with_options(
             let config_text = preserve_live_app_settings(home, config_text)?;
             let config_text = preserve_live_marketplace_configs(home, &config_text)?;
             let mut doc = parse_toml_document(&config_text)?;
-            if direct_api && let Some(selection) = &native_selection {
-                set_direct_native_login(
-                    &mut doc,
-                    matches!(selection, crate::settings::NativeAuthSelection::Account { .. }),
-                );
-            }
             let live = read_optional_text(&config_path)?;
             let had_managed = parse_toml_document(&live)
                 .is_ok_and(|live| live.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some());
             sync_managed_session_provider(&mut doc, had_managed);
-            Some(ensure_trailing_newline(doc.to_string()))
+            let rendered = ensure_trailing_newline(doc.to_string());
+            let projected = crate::native_auth::project_native_auth_config(home, &rendered)?;
+            let projected = if chatgpt_compat_active {
+                crate::chatgpt_compat_apply::project_config_contents(&projected)?
+            } else {
+                projected
+            };
+            Some(ensure_trailing_newline(projected))
         }
         None => None,
     };
     let config_text = config_text.as_deref();
+
+    let allow_local_login = config_text.map_or_else(
+        || crate::chatgpt_compat_apply::uses_custom_provider(home).unwrap_or(false),
+        crate::chatgpt_compat_apply::config_supports_local_login,
+    );
+    let apply_native_selection = default_settings
+        .as_ref()
+        .is_some_and(|settings| settings.native_auth_selection.is_some());
+    let auth_bytes = auth_bytes.or_else(|| {
+        apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
+    });
+    let projected_auth = auth_bytes
+        .map(|bytes| {
+            let proposed = std::str::from_utf8(bytes).context("auth.json 不是有效 UTF-8")?;
+            crate::native_auth::project_native_auth_with_local_login(
+                home,
+                proposed,
+                allow_local_login,
+            )
+            .map(String::into_bytes)
+        })
+        .transpose()?;
+    let auth_bytes = projected_auth.as_deref();
 
     if let Some(config_text) = config_text {
         validate_toml_config(config_text, &config_path)?;
@@ -3112,10 +3161,17 @@ fn write_codex_live_atomic_with_options(
         validate_auth_json(auth_bytes, &auth_path)?;
     }
 
+    let old_config = read_optional_bytes(&config_path)?;
+    let auth_changed = auth_bytes.is_some_and(|bytes| old_auth.as_deref() != Some(bytes));
+    let config_changed =
+        config_text.is_some_and(|text| old_config.as_deref() != Some(text.as_bytes()));
+    if !auth_changed && !config_changed {
+        return Ok(None);
+    }
     let backup_path = create_live_backup(home, old_config.as_deref(), old_auth.as_deref())?;
     let mut auth_written = false;
 
-    if let Some(auth_bytes) = auth_bytes {
+    if auth_changed && let Some(auth_bytes) = auth_bytes {
         if read_optional_bytes(&auth_path)? != old_auth {
             anyhow::bail!("原生登录已被其他进程更新，已停止覆盖，请重试");
         }
@@ -3125,7 +3181,7 @@ fn write_codex_live_atomic_with_options(
         auth_written = true;
     }
 
-    if let Some(config_text) = config_text {
+    if config_changed && let Some(config_text) = config_text {
         let result = (|| {
             if read_optional_bytes(&config_path)? != old_config {
                 anyhow::bail!("config.toml 已被其他进程更新，已停止覆盖，请重试");
@@ -3277,157 +3333,6 @@ fn active_provider_id(doc: &DocumentMut) -> Option<String> {
         .map(str::trim)
         .filter(|provider| !provider.is_empty())
         .map(ToString::to_string)
-}
-
-fn is_external_api_endpoint(base_url: &str) -> bool {
-    reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.domain().is_some_and(|domain| {
-                let domain = domain.trim_end_matches('.');
-                !["openai.com", "chatgpt.com", "localhost"]
-                    .iter()
-                    .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")))
-            })
-    })
-}
-
-fn direct_api_provider_id(doc: &DocumentMut) -> Option<String> {
-    let profile_provider = match doc.get("profile") {
-        Some(item) => doc
-            .get("profiles")?
-            .as_table_like()?
-            .get(item.as_str()?)?
-            .as_table_like()?
-            .get("model_provider"),
-        None => None,
-    };
-    let id = profile_provider
-        .or_else(|| doc.get("model_provider"))?
-        .as_str()?;
-    if !is_custom_provider_id(id) {
-        return None;
-    }
-    let provider = doc.get("model_providers")?.as_table_like()?.get(id)?.as_table_like()?;
-    let base_url = provider.get("base_url")?.as_str()?;
-    // 显式的供应商 bearer 优先于 Codex 登录凭据。未知的认证配置保持原来的行为。
-    if provider.get("wire_api").and_then(Item::as_str) != Some("responses")
-        || provider.get("experimental_bearer_token").and_then(Item::as_str)
-            .is_none_or(|token| token.trim().is_empty())
-        || provider.contains_key("auth")
-        || provider.contains_key("env_key")
-        || !(is_external_api_endpoint(base_url)
-            || crate::protocol_proxy::is_managed_protocol_proxy_base_url(base_url))
-    {
-        return None;
-    }
-    Some(id.to_string())
-}
-
-fn set_direct_native_login(doc: &mut DocumentMut, signed_in: bool) {
-    if let Some(id) = direct_api_provider_id(doc)
-        && let Some(provider) = doc.get_mut("model_providers")
-            .and_then(Item::as_table_like_mut)
-            .and_then(|providers| providers.get_mut(&id))
-            .and_then(Item::as_table_like_mut)
-    {
-        provider.insert("requires_openai_auth", toml_edit::value(signed_in));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn direct_native_login_keeps_provider_and_bearer_and_refuses_unrelated_configs() {
-    let config = r#"model_provider = "custom"
-[model_providers.custom]
-base_url = "https://provider.example/v1"
-wire_api = "responses"
-experimental_bearer_token = "provider-key"
-requires_openai_auth = false
-"#;
-    let mut settings = BackendSettings::default();
-    settings.relay_profiles_enabled = true;
-    settings.active_relay_id = "direct".to_string();
-    settings.relay_profiles = vec![RelayProfile {
-        id: "direct".to_string(),
-        relay_mode: RelayMode::PureApi,
-        config_contents: config.to_string(),
-        ..RelayProfile::default()
-    }];
-    let signed_in = direct_api_native_login_update(config, &settings, true).unwrap();
-    assert!(signed_in.contains("requires_openai_auth = true"));
-    assert!(signed_in.contains("model_provider = \"custom\""));
-    assert!(signed_in.contains("experimental_bearer_token = \"provider-key\""));
-    assert!(direct_api_native_login_update(&signed_in, &settings, true).is_none());
-    let signed_out = direct_api_native_login_update(&signed_in, &settings, false).unwrap();
-    assert!(signed_out.contains("requires_openai_auth = false"));
-    for changed in [
-        config.replace("provider.example", "api.openai.com"),
-        config.replace("provider.example", "another-provider.example"),
-        config.replace("experimental_bearer_token", "env_key"),
-        format!("profile = \"official\"\n{config}\n[profiles.official]\nmodel_provider = \"openai\""),
-    ] {
-        assert!(direct_api_native_login_update(&changed, &settings, true).is_none());
-    }
-}
-
-/// 只核对正在生效且与当前直连档案匹配的传输配置。返回值是 Codex 是否读取原生登录。
-fn matching_direct_api_provider<'a>(
-    doc: &'a DocumentMut,
-    settings: &BackendSettings,
-) -> Option<&'a dyn TableLike> {
-    if !settings.relay_profiles_enabled {
-        return None;
-    }
-    let profile = settings.active_relay_profile();
-    if profile.relay_mode != RelayMode::PureApi
-        || profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-    {
-        return None;
-    }
-    let upstream = relay_profile_base_url(&profile);
-    if !is_external_api_endpoint(&upstream) {
-        return None;
-    }
-    let id = direct_api_provider_id(doc)?;
-    let expected_id = active_provider_id(&parse_toml_document(&profile.config_contents).ok()?)
-        .unwrap_or_else(|| RELAY_PROVIDER.to_string());
-    if id != expected_id {
-        return None;
-    }
-    let provider = doc.get("model_providers")?.as_table_like()?.get(&id)?.as_table_like()?;
-    let endpoint = provider.get("base_url")?.as_str()?;
-    let port = crate::protocol_proxy::protocol_proxy_port();
-    let expected_endpoint = if profile.requires_local_request_processing() || profile.has_model_routes() {
-        crate::protocol_proxy::local_responses_proxy_base_url(port)
-    } else {
-        codex_base_url_for_protocol(&upstream, profile.protocol, port)
-    };
-    (normalize_relay_endpoint(endpoint) == normalize_relay_endpoint(&expected_endpoint))
-        .then_some(provider)
-}
-
-pub fn active_direct_api_native_login(home: &Path, settings: &BackendSettings) -> Option<bool> {
-    let live = std::fs::read_to_string(home.join("config.toml")).ok()?;
-    let doc = parse_toml_document(&live).ok()?;
-    let provider = matching_direct_api_provider(&doc, settings)?;
-    Some(provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true))
-}
-
-pub(crate) fn direct_api_native_login_update(
-    contents: &str,
-    settings: &BackendSettings,
-    signed_in: bool,
-) -> Option<String> {
-    let mut doc = parse_toml_document(contents).ok()?;
-    let provider = matching_direct_api_provider(&doc, settings)?;
-    let current = provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true);
-    if current == signed_in {
-        return None;
-    }
-    set_direct_native_login(&mut doc, signed_in);
-    let had_managed = doc.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some();
-    sync_managed_session_provider(&mut doc, had_managed);
-    Some(ensure_trailing_newline(doc.to_string()))
 }
 
 fn active_or_default_provider_id(doc: &DocumentMut) -> String {
@@ -3863,6 +3768,25 @@ fn fill_missing_toml_item(target: &mut Item, source: &Item) {
     }
 }
 
+/// 递归合并 TOML 节点，以 `source`（当前 live 配置）的值覆盖 `target`（模板旧副本）里的同名键，
+/// 同时保留 `target` 中存在而 `source` 未出现的额外表键。
+fn merge_live_over_target_toml_item(target: &mut Item, source: &Item) {
+    if let (Some(source_table), Some(target_table)) =
+        (source.as_table_like(), target.as_table_like_mut())
+    {
+        for (key, source_item) in source_table.iter() {
+            match target_table.get_mut(key) {
+                Some(target_item) => merge_live_over_target_toml_item(target_item, source_item),
+                None => {
+                    target_table.insert(key, source_item.clone());
+                }
+            }
+        }
+    } else {
+        *target = source.clone();
+    }
+}
+
 /// Codex 自身安装管理的 MCP 条目 id（#2583）。
 ///
 /// 这些条目由 Codex 桌面端 / 内置插件按当前安装写入 config.toml，command、args、
@@ -3904,6 +3828,13 @@ fn windows_is_absolute(path: &str) -> bool {
         || path.starts_with(r"\\")
 }
 
+// 仅处理没有禁用、工具白名单、审批等额外策略的 Windows 托管启动项。
+fn is_managed_windows_mcp_transport(entry: &dyn toml_edit::TableLike) -> bool {
+    entry.get("command").and_then(Item::as_str)
+        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path))
+        && entry.iter().all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"))
+}
+
 /// Windows 桌面管道随启动变化。即使程序还在，也不能把快照里的管道写回去盖住插件。
 /// 只处理托管的启动参数，带禁用、工具限制或审批设置等额外字段的条目保留（#3742）。
 fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
@@ -3913,23 +3844,13 @@ fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
     let Some(entry) = servers.get("cua_repl").and_then(Item::as_table_like) else {
         return;
     };
-    let managed = entry
-        .get("command")
-        .and_then(Item::as_str)
-        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path));
     let has_pipe = entry
         .get("env")
         .and_then(Item::as_table_like)
         .and_then(|env| env.get("SKY_CUA_NATIVE_PIPE_DIRECTORY"))
         .and_then(Item::as_str)
         .is_some_and(|pipe| !pipe.trim().is_empty());
-    let transport_only = entry
-        .iter()
-        .all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"));
-    let custom_env = entry.get("env").and_then(Item::as_table_like).is_some_and(|env| {
-        env.iter().any(|(key, _)| !key.starts_with("SKY_CUA_") && !key.starts_with("CODEX_CUA_"))
-    });
-    if managed && has_pipe && transport_only && !custom_env {
+    if has_pipe && is_managed_windows_mcp_transport(entry) {
         servers.remove("cua_repl");
     }
 }
@@ -4035,6 +3956,19 @@ fn codex_managed_mcp_entry_stale_reason(
         if !command.is_empty() && path_is_absolute(command) && !path_exists(command) {
             return Some("command_missing");
         }
+    }
+    // #3742：桌面升级后启动命令可能仍存在，但 env 中的 Node 或 worker 已换哈希目录。
+    // 仅判断确实不存在的本机托管可执行文件，不尝试打开、探测或复用桌面通信管道。
+    if is_managed_windows_mcp_transport(entry)
+        && let Some(env) = entry.get("env").and_then(Item::as_table_like)
+        && ["NODE_REPL_NODE_PATH", "CUA_REPL_NODE_REPL_PATH"].iter().any(|key| {
+            env.get(key).and_then(Item::as_str).is_some_and(|path| {
+                windows_is_absolute(path) && path_is_absolute(path)
+                    && is_codex_managed_install_path(path) && !path_exists(path)
+            })
+        })
+    {
+        return Some("runtime_env_path_missing");
     }
     let args = entry.get("args").and_then(Item::as_array)?;
     let missing_arg = args
@@ -4163,14 +4097,12 @@ pub fn preserve_live_app_settings_for_test(home: &Path, config_text: &str) -> an
     preserve_live_app_settings(home, config_text)
 }
 
-fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<String> {
-    let normalized = normalize_config_text_for_write(config_text);
+fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<String> {    let normalized = normalize_config_text_for_write(config_text);
     let mut target_doc = parse_toml_document(&normalized)?;
     remove_unsupported_approval_policies(&mut target_doc);
     let live_text = read_optional_text(&home.join("config.toml"))?;
-    // 先去掉快照里的旧管道，后面的合并仍会完整保留 live 的同名条目。
-    discard_snapshot_cua_pipe(&mut target_doc);
     if live_text.trim().is_empty() {
+        discard_snapshot_cua_pipe(&mut target_doc);
         repair_merged_mcp_servers(&mut target_doc, &HashMap::new());
         remove_stale_codex_managed_mcp_servers(&mut target_doc);
         return Ok(normalize_optional_toml(target_doc));
@@ -4185,8 +4117,15 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
             merge_toml_item(&mut target_doc["desktop"], &live_desktop);
         }
     }
-    // Windows 沙盒实现属于本机设置，切换模板时保留，避免重启后重新要求设置。
-    for key in ["sandbox_mode", "approval_policy", "sandbox_workspace_write", "windows"] {
+    // Windows 沙盒实现及终端偏好属于本机设置，切换模板时保留，避免重启后重新要求设置或丢失 WSL 偏好（#3457）。
+    for key in [
+        "sandbox_mode",
+        "approval_policy",
+        "sandbox_workspace_write",
+        "windows",
+        "integratedTerminalShell",
+        "open-in-target-preferences",
+    ] {
         if let Some(live_value) = live_doc.get(key).cloned() {
             merge_toml_item(&mut target_doc[key], &live_value);
         }
@@ -4198,6 +4137,9 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     // 还要用 live 补齐条目内缺失的键，并清掉混进父表的 env 键。
     // 例外：Codex 自身托管的条目（node_repl / cua_repl）与 notify 带版本化路径，
     // 以 live 为准，避免旧快照把已删除的目录写回（#2583）。
+    if live_doc.get("mcp_servers").and_then(|servers| servers.get("cua_repl")).is_none() {
+        discard_snapshot_cua_pipe(&mut target_doc);
+    }
     prefer_live_codex_managed_entries(&mut target_doc, &live_doc);
     repair_mcp_servers_from_live(&mut target_doc, &live_doc);
     // 写盘前兜底：用 live 补过仍缺 command / url 的条目（模板减出来的残表，或 live 里本来就坏的），
@@ -4222,11 +4164,11 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     // 模板缺 plugins 段时会把用户的插件表整段丢掉（#890 / #597 / #609）。
     preserve_missing_table_keys(&mut target_doc, &live_doc, "plugins");
     // `[memories]`（记忆的提取/整合模型等）同样是用户在 Codex 里的本机设置，
-    // 切换供应商或重启时不能被模板冲掉（#2021）。
-    preserve_missing_table_keys(&mut target_doc, &live_doc, "memories");
+    // 切换供应商或重启时不能被模板冲掉（#2021）；但聚合记忆成员写入的托管 slug
+    //（`cpx-memory/extract` / `cpx-memory/consolidation`）只由当前聚合管理，不从 live 回抄（#3539）。
+    preserve_live_memories(&mut target_doc, &live_doc);
     // `[permissions.<名字>]` 权限档由用户自己维护，模板和通用配置都不管理它（#3016）。
-    // 切入的供应商快照里没有这张表、或只有通用配置里的旧副本时，档会整条消失或丢键，
-    // 根上的 `default_permissions` 却还指着它。live 有而目标缺的档整条补回，同名档只补缺的键。
+    // 切入的供应商快照里没有这张表、或只有通用配置里的旧副本时，不能丢档、也不能用旧副本盖过用户在 live 里改过的值。
     preserve_missing_permission_profiles(&mut target_doc, &live_doc);
     // hooks 的定义部分（除 state 外的键）同样由用户/桌面端管理，模板里没有时
     // 从 live 补回，否则切换供应商会把定义整段丢掉，只剩 hooks.state。
@@ -4270,6 +4212,166 @@ fn preserve_missing_table_keys(
     }
 }
 
+/// 保留 live `[memories]` 里用户自己写的配置，但不回抄聚合记忆成员写入的托管 slug（#3539）。
+fn preserve_live_memories(target_doc: &mut DocumentMut, live_doc: &DocumentMut) {
+    let Some(live_table) = live_doc.get("memories").and_then(Item::as_table_like) else {
+        return;
+    };
+    let entries: Vec<(&str, &Item)> = live_table
+        .iter()
+        .filter(|(key, value)| {
+            !(matches!(*key, "extract_model" | "consolidation_model")
+                && value
+                    .as_str()
+                    .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    if target_doc.get("memories").and_then(Item::as_table_like).is_none() {
+        target_doc["memories"] = toml_edit::table();
+    }
+    let target_table = target_doc["memories"]
+        .as_table_like_mut()
+        .expect("memories table was initialized above");
+    for (key, value) in entries {
+        if target_table.get(key).is_none() {
+            target_table.insert(key, value.clone());
+        }
+    }
+}
+
+/// 移除 `[memories]` 中由聚合记忆成员托管的 `cpx-memory/*` 键值；用户手写的其他键保留。
+fn strip_managed_aggregate_memory_models(doc: &mut DocumentMut) {
+    let should_remove_table = if let Some(memories) =
+        doc.get_mut("memories").and_then(Item::as_table_like_mut)
+    {
+        for key in ["extract_model", "consolidation_model"] {
+            if memories
+                .get(key)
+                .and_then(Item::as_str)
+                .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model)
+            {
+                memories.remove(key);
+            }
+        }
+        memories.is_empty()
+    } else {
+        false
+    };
+    if should_remove_table {
+        doc.as_table_mut().remove("memories");
+    }
+}
+
+/// 从配置文本里读出由全局聚合托管的记忆阶段开关（#3718）。
+fn gateway_managed_memory_stages(config_text: &str) -> (bool, bool) {
+    let Ok(doc) = parse_toml_document(config_text) else {
+        return (false, false);
+    };
+    let Some(memories) = doc.get("memories").and_then(Item::as_table_like) else {
+        return (false, false);
+    };
+    let has_extract = memories
+        .get("extract_model")
+        .and_then(Item::as_str)
+        .is_some_and(|value| value.trim() == crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL);
+    let has_consolidation = memories
+        .get("consolidation_model")
+        .and_then(Item::as_str)
+        .is_some_and(|value| {
+            value.trim() == crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL
+        });
+    (has_extract, has_consolidation)
+}
+
+/// 应用聚合供应商或全局聚合托管配置时同步 `[memories]`（#3539 / #3718）：
+/// - 全局聚合（`codex-plus-gateway`）按 profile 快照中声明的托管阶段分别写入
+///   `cpx-memory/extract` / `cpx-memory/consolidation`，未托管阶段仅清理残留 `cpx-memory/*`，
+///   不覆盖用户手写配置；
+/// - 直连聚合供应商配置了「记忆成员」时写入两项托管 slug；
+/// - 其余情况只清理托管 slug，不动用户手写的 `[memories]` 配置。
+fn apply_aggregate_memory_models_to_config_text(
+    profile: &RelayProfile,
+    config_text: &str,
+) -> anyhow::Result<String> {
+    let mut doc = parse_toml_document(config_text)?;
+    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        let (manage_extract, manage_consolidation) =
+            gateway_managed_memory_stages(&profile.config_contents);
+        if manage_extract || manage_consolidation {
+            if doc.get("memories").and_then(Item::as_table_like).is_none() {
+                doc["memories"] = toml_edit::table();
+            }
+            let should_remove_table = if let Some(memories) =
+                doc.get_mut("memories").and_then(Item::as_table_like_mut)
+            {
+                for (key, managed, slug) in [
+                    (
+                        "extract_model",
+                        manage_extract,
+                        crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+                    ),
+                    (
+                        "consolidation_model",
+                        manage_consolidation,
+                        crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+                    ),
+                ] {
+                    if managed {
+                        memories.insert(key, toml_edit::value(slug));
+                    } else if memories
+                        .get(key)
+                        .and_then(Item::as_str)
+                        .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model)
+                    {
+                        memories.remove(key);
+                    }
+                }
+                memories.is_empty()
+            } else {
+                false
+            };
+            if should_remove_table {
+                doc.as_table_mut().remove("memories");
+            }
+        } else {
+            strip_managed_aggregate_memory_models(&mut doc);
+        }
+        return Ok(normalize_optional_toml(doc));
+    }
+    let has_memory_member = profile.relay_mode == RelayMode::Aggregate
+        && SettingsStore::default()
+            .load()
+            .ok()
+            .and_then(|settings| {
+                settings
+                    .aggregate_relay_profiles
+                    .into_iter()
+                    .find(|aggregate| aggregate.id == profile.id)
+            })
+            .is_some_and(|aggregate| !aggregate.memory_relay_id.trim().is_empty());
+    if has_memory_member {
+        if doc.get("memories").and_then(Item::as_table_like).is_none() {
+            doc["memories"] = toml_edit::table();
+        }
+        if let Some(memories) = doc.get_mut("memories").and_then(Item::as_table_like_mut) {
+            memories.insert(
+                "extract_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+            );
+            memories.insert(
+                "consolidation_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL),
+            );
+        }
+    } else {
+        strip_managed_aggregate_memory_models(&mut doc);
+    }
+    Ok(normalize_optional_toml(doc))
+}
+
 fn preserve_missing_permission_profiles(target_doc: &mut DocumentMut, live_doc: &DocumentMut) {
     let Some(live_profiles) = live_doc.get("permissions").filter(|item| item.is_table_like()) else {
         return;
@@ -4280,7 +4382,7 @@ fn preserve_missing_permission_profiles(target_doc: &mut DocumentMut, live_doc: 
         profiles.set_implicit(true);
         target_doc["permissions"] = Item::Table(profiles);
     }
-    fill_missing_toml_item(&mut target_doc["permissions"], live_profiles);
+    merge_live_over_target_toml_item(&mut target_doc["permissions"], live_profiles);
 }
 
 /// 多开实例（#3144）：`[windows]`（Windows 沙箱实现 elevated / unelevated 等）以主实例
@@ -4906,15 +5008,18 @@ fn apply_model_catalog_to_config(
 }
 
 fn wsl_catalog_paths_enabled(home: &Path, config: &str) -> bool {
-    let read = |text: &str| -> Option<bool> {
-        let doc = parse_toml_document(text).ok()?;
-        doc.get("desktop")?.get("runCodexInWindowsSubsystemForLinux")?.as_bool()
-    };
     // 与最终写盘的 preserve_live_app_settings 保持相同优先级：桌面运行环境
-    // 属于本机设置，不能让供应商快照里过期的 true/false 改变目录解析方式。
-    read_optional_text(&home.join("config.toml")).ok().and_then(|text| read(&text))
-        .or_else(|| read(config))
-        .unwrap_or(false)
+    // 属于本机设置，不能让供应商快照里过期的 true/false 改变目录解析方式（#2591 / #3457）。
+    let live_mode = read_optional_text(&home.join("config.toml"))
+        .ok()
+        .and_then(|text| crate::wsl_network::codex_config_wsl_mode(&text));
+    if let Some(enabled) = live_mode {
+        return enabled;
+    }
+    if crate::wsl_network::codex_global_state_uses_wsl(home) {
+        return true;
+    }
+    crate::wsl_network::codex_config_wsl_mode(config).unwrap_or(false)
 }
 
 pub(crate) fn managed_catalog_pointer(home: &Path, relative: &str, config: &str) -> anyhow::Result<String> {
@@ -4924,6 +5029,137 @@ pub(crate) fn managed_catalog_pointer(home: &Path, relative: &str, config: &str)
     }
     Ok(std::path::absolute(home.join(relative))
         .context("解析受管模型 catalog 绝对路径失败")?.to_string_lossy().to_string())
+}
+
+/// 只接受当前 Codex 主目录内的普通文件。校验路径不等于确认它属于当前供应商。
+fn local_catalog_relative(home: &Path, raw_path: &str) -> anyhow::Result<Option<PathBuf>> {
+    let path = Path::new(raw_path);
+    let absolute_home = std::path::absolute(home)?;
+    let relative = if path.is_absolute() {
+        let Ok(relative) = path.strip_prefix(&absolute_home) else { return Ok(None); };
+        relative
+    } else { path };
+    // 旧产物只有 model-catalogs/<id>.json 两层。拒绝 ..、嵌套目录与其它前缀，
+    // 不使用 apply 时用于识别旧管理器目录的宽松启发式。
+    let mut components = relative
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir);
+    let Some(std::path::Component::Normal(root)) = components.next() else {
+        return Ok(None);
+    };
+    let Some(std::path::Component::Normal(filename)) = components.next() else {
+        return Ok(None);
+    };
+    if root != "model-catalogs"
+        || Path::new(filename).extension() != Some(std::ffi::OsStr::new("json"))
+        || components.next().is_some()
+    {
+        return Ok(None);
+    }
+    let catalog_dir = home.join(root);
+    let catalog_path = catalog_dir.join(filename);
+    // 软链或目录联接可能把看似受管的路径指到用户外部目录；保守地保持原状。
+    for (candidate, expect_directory) in [(&catalog_dir, true), (&catalog_path, false)] {
+        let metadata = match std::fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("检查受管模型 catalog 路径失败"),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+                return Ok(None);
+            }
+        }
+        if metadata.file_type().is_symlink()
+            || (expect_directory && !metadata.is_dir())
+            || (!expect_directory && !metadata.is_file())
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Path::new(root).join(filename)))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogReleasePreview {
+    pub file: String,
+    pub revision: String,
+}
+
+/// 停止接管后可单独注释掉当前供应商的受管目录指针。未提供预览版本时绝不写入。
+/// 不接收前端给的路径、配置或供应商。保留原文件、用户指定的模型与所有其他字节。
+pub fn release_managed_catalog_in_home(
+    home: &Path,
+    settings: &BackendSettings,
+    expected_revision: Option<&str>,
+) -> anyhow::Result<Option<CatalogReleasePreview>> {
+    let id = settings.active_relay_id.as_str();
+    if settings.relay_profiles_enabled
+        || id.is_empty()
+        || id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        || !settings.relay_profiles.iter().any(|profile| profile.id == id)
+    {
+        return Ok(None);
+    }
+    let path = home.join("config.toml");
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => anyhow::bail!("无法检查 Codex 配置文件。"),
+    }
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|_| anyhow::anyhow!("无法读取 Codex 配置文件。"))?;
+    let doc = toml_edit::ImDocument::parse(contents.as_str())
+        .map_err(|_| anyhow::anyhow!("无法解析 Codex 配置，未修改模型目录。"))?;
+    let key = "model_catalog_json";
+    let Some(item) = doc.get(key) else { return Ok(None) };
+    let Some(raw_path) = item.as_str() else { return Ok(None) };
+    let Some(relative) = local_catalog_relative(home, raw_path)? else { return Ok(None) };
+    let Some(file) = relative.file_name().and_then(|file| file.to_str()) else { return Ok(None) };
+    let stem = sanitize_catalog_filename(id);
+    let migrated = file.strip_prefix(&format!("{stem}-context-"))
+        .and_then(|tail| tail.strip_suffix(".json"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    if file != format!("{stem}.json") && migrated.is_none() {
+        return Ok(None);
+    }
+    let catalog = std::fs::read(home.join(&relative))
+        .map_err(|_| anyhow::anyhow!("无法读取供应商模型目录。"))?;
+    let digest = format!("{:x}", sha2::Sha256::digest(&catalog));
+    if migrated.is_some_and(|saved| saved != digest)
+        || !serde_json::from_slice::<Value>(&catalog).is_ok_and(|doc| doc["models"].is_array())
+    {
+        return Ok(None);
+    }
+    let Some(start) = doc.as_table().key(key).and_then(|key| key.span()).map(|span| span.start)
+    else { return Ok(None) };
+    let Some(end) = item.span().map(|span| span.end) else { return Ok(None) };
+    // 只注释单行键，保留 CRLF、注释、顺序、用户的 model 和嵌套同名字段。
+    if contents[start..end].contains(['\r', '\n']) {
+        return Ok(None);
+    }
+    let revision = format!("{:x}", sha2::Sha256::new()
+        .chain_update(id).chain_update([0]).chain_update(&contents).chain_update(digest).finalize());
+    let preview = CatalogReleasePreview { file: file.to_string(), revision };
+    if let Some(expected) = expected_revision {
+        anyhow::ensure!(
+            expected == preview.revision
+                && std::fs::read(&path).is_ok_and(|live| live == contents.as_bytes()),
+            "配置或目录已变更，请重新预览。"
+        );
+        let mut next = contents.clone();
+        next.insert_str(start, "# ");
+        anyhow::ensure!(
+            toml_edit::ImDocument::parse(next.as_str()).is_ok_and(|updated| !updated.contains_key(key)),
+            "无法安全注释目录指针，未修改配置。"
+        );
+        crate::settings::atomic_write(&path, next.as_bytes())
+            .map_err(|_| anyhow::anyhow!("无法保存 Codex 配置文件。"))?;
+    }
+    Ok(Some(preview))
 }
 
 /// 只迁移当前 home 内的受管目录，不重放供应商配置或改写用户外部目录。
@@ -4953,51 +5189,15 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
     let Some(raw_path) = doc.get("model_catalog_json").and_then(Item::as_str) else {
         return Ok(false);
     };
-    let path = Path::new(raw_path);
-    let absolute_home = std::path::absolute(home)?;
-    let relative = if path.is_absolute() {
-        let Ok(relative) = path.strip_prefix(&absolute_home) else { return Ok(false); };
-        relative
-    } else { path };
-    // 旧产物只有 model-catalogs/<id>.json 两层。拒绝 ..、嵌套目录与其它前缀，
-    // 不使用 apply 时用于识别旧管理器目录的宽松启发式。
-    let mut components = relative
-        .components()
-        .filter(|component| *component != std::path::Component::CurDir);
-    let Some(std::path::Component::Normal(root)) = components.next() else {
+    let Some(relative) = local_catalog_relative(home, raw_path)? else {
         return Ok(false);
     };
-    let Some(std::path::Component::Normal(filename)) = components.next() else {
-        return Ok(false);
-    };
-    if root != "model-catalogs"
-        || Path::new(filename).extension() != Some(std::ffi::OsStr::new("json"))
-        || components.next().is_some()
-    {
-        return Ok(false);
-    }
-    let catalog_dir = home.join(root);
-    let catalog_path = catalog_dir.join(filename);
-    // 软链或目录联接可能把看似受管的路径指到用户外部目录；保守地保持原状。
-    for (candidate, expect_directory) in [(&catalog_dir, true), (&catalog_path, false)] {
-        let metadata = match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error).context("检查受管模型 catalog 路径失败"),
-        };
-        if metadata.file_type().is_symlink()
-            || (expect_directory && !metadata.is_dir())
-            || (!expect_directory && !metadata.is_file())
-        {
-            return Ok(false);
-        }
-    }
+    let catalog_path = home.join(&relative);
+    let filename = relative.file_name().expect("已验证两级相对路径");
     // 旧版可能只因导入的默认模型命中内置模板就生成了一份静态目录（#3734）。
     // 只解除当前纯官方账号自己的指针，保留文件、外部目录和显式覆写。
     let profile = settings.active_relay_profile();
     if uses_native_official_catalog(&profile)
-        && !profile.id.trim().is_empty()
-        && profile.id == settings.active_relay_id
         && active_provider_id(&doc).is_none()
         && filename == std::ffi::OsStr::new(&format!("{}.json", sanitize_catalog_filename(&profile.id)))
     {
@@ -5038,7 +5238,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
         }
         migrated
     } else {
-        relative.to_path_buf()
+        relative
     };
     let pointer = managed_catalog_pointer(home, &relative.to_string_lossy(), &contents)?;
     if raw_path == pointer { return Ok(false); }
@@ -5050,24 +5250,14 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
 
 /// 系统默认账号导入时会把当时选中的模型复制到 model_list。仅有模型名不代表
 /// 要锁定官方目录，否则 Codex 无法再从当前登录账号获取新模型（#3734）。
-fn uses_native_official_catalog(profile: &RelayProfile) -> bool {
-    // 仅忽略导入时复制的单个默认名。用户列出多个模型或另选一个模型时，
-    // 保留原有的目录构建和能力覆盖，不能把自定义列表当作旧快照。
-    let mut listed = profile.model_list.split(['\r', '\n', ',']).map(str::trim).filter(|s| !s.is_empty());
-    let default_only = listed.next().is_none_or(|first| {
-        listed.next().is_none()
-            && (profile.model.trim().is_empty() || first.eq_ignore_ascii_case(profile.model.trim()))
-    });
+pub(crate) fn uses_native_official_catalog(profile: &RelayProfile) -> bool {
     crate::official_login::is_official_login_profile(profile)
-        && default_only
         && profile.model_insert_mode == crate::settings::RelayModelInsertMode::Patch
-        && !profile.has_model_routes()
         && !profile.disable_tool_search
         && !profile.model_list.contains('[')
         && !profile.model.contains('[')
         && (profile.model_list.trim().is_empty()
             || (profile.context_window.trim().is_empty()
-                && profile.auto_compact_limit.trim().is_empty()
                 && !matches!(profile.multi_agent.trim(), "v1" | "v2")))
         && [&profile.model_windows, &profile.model_auto_compact, &profile.model_metadata]
             .iter()
@@ -5080,11 +5270,6 @@ fn apply_model_catalog_to_config_with_live_policy(
     config_text: &str,
     allow_live_external_catalog: bool,
 ) -> anyhow::Result<String> {
-    // 切入和重启都不因命中内置模板而冻结纯官方账号的模型列表。
-    if !allow_live_external_catalog && uses_native_official_catalog(profile) {
-        return Ok(config_text.to_owned());
-    }
-    let force_fast = force_fast_in_managed_catalog();
     let catalog_relative = format!(
         "model-catalogs/{}.json",
         sanitize_catalog_filename(&profile.id)
@@ -5098,9 +5283,8 @@ fn apply_model_catalog_to_config_with_live_policy(
         if let Some(parent) = catalog_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let catalog_json = prepare_managed_catalog_for_codex(&catalog_json, force_fast)?;
         validate_managed_model_catalog(&catalog_json)?;
-        crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
+    crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
         let mut doc = parse_toml_document(&config_text)?;
         // config.toml 没有 model 时补一个：优先取默认成员的模型（#2958）。
         // 目录按成员顺序输出，默认成员不一定排第一，直接取 first() 会落到别家的 cpx- 模型上。
@@ -5134,7 +5318,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     let model_auto_compact =
         parse_model_string_map(&profile.model_auto_compact, "model_auto_compact")?;
     validate_model_auto_compact(&model_auto_compact)?;
-    let mut model_metadata = parse_model_metadata_map(&profile.model_metadata)?;
+    let model_metadata = parse_model_metadata_map(&profile.model_metadata)?;
     // 供应商级 Multi-Agent 显式选择（#2683）：只认 v1/v2，其余值一律按 Auto 落回现有行为。
     // 在所有 catalog 分支（含外部目录早退）之前计算：显式 v1 的闸门压下动作对
     // 外部目录路径同样生效，否则用户手写目录里的 v1 声明也会被 [features] 闸门
@@ -5143,15 +5327,12 @@ fn apply_model_catalog_to_config_with_live_policy(
         "v1" | "v2" if !model_list.trim().is_empty() => Some(profile.multi_agent.trim()),
         _ => None,
     };
-    let mut entries = crate::model_suffix::collect_catalog_entries(
+    let entries = crate::model_suffix::collect_catalog_entries(
         &model_list,
         &model_windows,
         &model_auto_compact,
         &profile.model,
     );
-    if profile.protocol == RelayProtocol::GeminiNative {
-        crate::gemini_native::apply_catalog_tiers(&mut entries, &mut model_metadata);
-    }
     let entry_slugs: HashSet<String> = entries.iter().map(|entry| entry.slug.clone()).collect();
     let has_metadata_overrides = model_metadata_has_entries(&model_metadata, &entry_slugs);
     let has_per_model_overrides = has_metadata_overrides
@@ -5229,7 +5410,6 @@ fn apply_model_catalog_to_config_with_live_policy(
                         &entries,
                         fallback,
                         lite_supported || profile.trust_upstream_catalog_lite,
-                        force_fast,
                     )?
                 {
                     let mut doc = parse_toml_document(&config_text)?;
@@ -5270,7 +5450,6 @@ fn apply_model_catalog_to_config_with_live_policy(
                 &entries,
                 fallback,
                 lite_supported || profile.trust_upstream_catalog_lite,
-                force_fast,
             )?
         {
             doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
@@ -5325,8 +5504,8 @@ fn apply_model_catalog_to_config_with_live_policy(
         fallback.is_some() && !model_list.trim().is_empty(),
     ) && provider_multi_agent.is_none()
         && !upstream_rejects_tool_search(profile)
+        && !profile.strips_responses_image_detail()
         && !existing_managed_catalog
-        && !(force_fast && !model_list.trim().is_empty())
     {
         let mut doc = parse_toml_document(&config_text)?;
         if root_key_string(&config_text, "model_catalog_json")
@@ -5345,19 +5524,32 @@ fn apply_model_catalog_to_config_with_live_policy(
     let catalog_json = crate::model_suffix::build_model_catalog_json_with_capabilities(
         &entries,
         fallback.or(top_level.fallback_window()),
-        None,
+        |slug| {
+            model_metadata_override_for_slug(&model_metadata, slug)?
+                .get("codex_plus_template_slug")?
+                .as_str()
+                .map(crate::model_suffix::model_template_entry)
+        },
         (!lite_supported).then_some(false),
         official_deepseek_responses,
         provider_multi_agent,
+        profile.protocol == crate::settings::RelayProtocol::ChatCompletions,
     );
     let catalog_json = top_level.fold_compact_limit_into_catalog(&catalog_json, &entries)?;
     let catalog_json = apply_model_metadata_overrides(&catalog_json, &model_metadata)?;
+    let catalog_json =
+        crate::gateway::opencode::apply_hy4_catalog_json_metadata(profile, &catalog_json)?;
     let catalog_json = if upstream_rejects_tool_search(profile) {
         disable_search_tool_in_catalog(&catalog_json)?
     } else {
         catalog_json
     };
-    let catalog_json = prepare_managed_catalog_for_codex(&catalog_json, force_fast)?;
+    let catalog_json = if profile.strips_responses_image_detail() {
+        disable_image_detail_original_in_catalog(&catalog_json)?
+    } else {
+        catalog_json
+    };
+    let catalog_json = fill_required_catalog_fields_json(&catalog_json)?;
     validate_managed_model_catalog(&catalog_json)?;
     crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
     let mut doc = parse_toml_document(&config_text)?;
@@ -5499,11 +5691,28 @@ pub(crate) fn parse_model_metadata_map(metadata_json: &str) -> anyhow::Result<se
             anyhow::bail!("model_metadata 的模型 {slug} 值必须是对象");
         }
         validate_catalog_model_fields(slug, metadata, false)?;
+        if let Some(mode) = metadata.get("tool_mode").filter(|mode| !mode.is_null())
+            && !matches!(mode.as_str(), Some("direct" | "code_mode_only"))
+        {
+            anyhow::bail!("model_metadata 的模型 {slug} 的 tool_mode 只支持 direct 或 code_mode_only");
+        }
         let normalized = crate::model_suffix::parse_model_suffix(slug).0;
         if normalized.is_empty() {
             continue;
         }
-        canonical.insert(normalized.to_ascii_lowercase(), metadata.clone());
+        // 注入层接受两种拼写，但原生 app-server 和网关能力交集只读 snake_case。
+        // 先在用户覆写内归一，再覆盖内置模板，避免能贴图却无法发送（#3723）。
+        let mut metadata = metadata.clone();
+        let fields = metadata.as_object_mut().expect("已验证模型元数据为对象");
+        for (camel, snake) in [
+            ("inputModalities", "input_modalities"),
+            ("supportsImageDetailOriginal", "supports_image_detail_original"),
+        ] {
+            if let Some(value) = fields.remove(camel) {
+                fields.entry(snake).or_insert(value);
+            }
+        }
+        canonical.insert(normalized.to_ascii_lowercase(), metadata);
     }
     Ok(canonical)
 }
@@ -5575,6 +5784,81 @@ mod managed_catalog_predicate_tests {
     use crate::model_suffix::ModelCatalogEntry;
     use serde_json::{Value, json};
     use std::collections::HashSet;
+
+    #[test]
+    fn tool_mode_overrides_separate_incompatible_history_and_keep_native_hash() {
+        let catalog = json!({"models": [
+            {"slug":"native","tool_mode":"code_mode_only","comp_hash":"native"},
+            {"slug":"third","comp_hash":"plain"}
+        ]});
+        let mut profile = crate::settings::RelayProfile {
+            model_metadata: json!({"native":{"tool_mode":"code_mode_only"},
+                                   "third":{"tool_mode":"code_mode_only"}}).to_string(),
+            ..Default::default()
+        };
+        let apply = |profile: &crate::settings::RelayProfile| {
+            let map = parse_model_metadata_map(&profile.model_metadata).unwrap();
+            let result = apply_model_metadata_overrides(&catalog.to_string(), &map).unwrap();
+            serde_json::from_str::<Value>(&result).unwrap()
+        };
+        let response = apply(&profile);
+        assert_eq!(response["models"][0]["comp_hash"], "native");
+        assert_eq!(response["models"][1]["comp_hash"], "plain-code-mode");
+        profile.model_metadata = json!({"native":{"tool_mode":"direct"}}).to_string();
+        let direct = apply(&profile);
+        assert_eq!(direct["models"][0]["comp_hash"], "native-direct");
+        assert_eq!(direct["models"][1]["comp_hash"], "plain");
+        assert!(parse_model_metadata_map(r#"{"a":{"tool_mode":"auto"}}"#).is_err());
+    }
+
+    #[test]
+    fn prefixed_official_model_inherits_native_template_before_route_overrides() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::settings::RelayProfile {
+            id: "prefix-test".into(),
+            model: "gpt-6.3-astra".into(),
+            model_list: "gpt-6.3-astra\nteam/gpt-6.3-astra".into(),
+            model_metadata: json!({
+                "gpt-6.3-astra": {"multi_agent_version": "v1"},
+                "team/gpt-6.3-astra": {
+                    "codex_plus_template_slug": "gpt-6.3-astra",
+                    "multi_agent_version": "v2",
+                    "display_name": "Team Astra"
+                }
+            }).to_string(),
+            ..Default::default()
+        };
+        super::apply_model_catalog_to_config(home.path(), &profile, "").unwrap();
+        let path = home.path().join("model-catalogs/prefix-test.json");
+        let catalog: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let find = |slug: &str| catalog["models"].as_array().unwrap().iter()
+            .find(|model| model["slug"] == slug).unwrap();
+        let bare = find("gpt-6.3-astra");
+        let pinned = find("team/gpt-6.3-astra");
+        for key in ["base_instructions", "model_messages", "supports_parallel_tool_calls",
+                    "supports_reasoning_effort_updates", "experimental_supported_tools",
+                    "node_repl_auto_review_required", "tool_mode", "comp_hash"] {
+            assert_eq!(pinned.get(key), bare.get(key), "{key}");
+        }
+        assert_eq!(bare["multi_agent_version"], "v1");
+        assert_eq!(pinned["multi_agent_version"], "v2");
+        assert_eq!(pinned["display_name"], "Team Astra");
+        assert!(pinned.get("codex_plus_template_slug").is_none());
+    }
+
+    #[test]
+    fn sparse_catalog_defaults_to_no_experimental_tools_and_preserves_declared_tools() {
+        let mut catalog = json!({"models": [
+            {"slug": "partial"},
+            {"slug": "null", "experimental_supported_tools": null},
+            {"slug": "declared", "experimental_supported_tools": ["fixture-tool"]}
+        ]});
+        super::fill_required_catalog_fields(&mut catalog);
+        let models = &catalog["models"];
+        assert_eq!(models[0]["experimental_supported_tools"], json!([]));
+        assert_eq!(models[1]["experimental_supported_tools"], json!([]));
+        assert_eq!(models[2]["experimental_supported_tools"], json!(["fixture-tool"]));
+    }
 
     #[test]
     fn fast_metadata_modes_preserve_other_tiers_and_never_leak_the_private_marker() {
@@ -5765,23 +6049,34 @@ pub(crate) fn apply_model_metadata_overrides(
         let Some(model_object) = model.as_object_mut() else {
             continue;
         };
+        let was_code_mode = model_object.get("tool_mode").and_then(Value::as_str) == Some("code_mode_only");
         for (key, value) in user_override {
             // 窗口与压缩阈值由 model_windows / model_auto_compact 生成（issue #2191）；
             // max_context_window 是 codex 运行时的 clamp 权威，绝不能被历史 metadata 残留值覆盖。
             if matches!(
                 key.as_str(),
-                "slug" | "context_window" | "max_context_window" | "auto_compact_token_limit" | "codex_plus_fast_support"
+                "slug" | "context_window" | "max_context_window" | "auto_compact_token_limit"
+                | "codex_plus_fast_support" | "codex_plus_template_slug"
             ) {
                 continue;
             }
             model_object.insert(key.clone(), value.clone());
+        }
+        // Code Mode 和普通工具历史不兼容，显式启用时保留原分组并隔开两种历史。
+        let code_mode = model["tool_mode"].as_str() == Some("code_mode_only");
+        if was_code_mode != code_mode && !user_override.contains_key("comp_hash") {
+            let base = model["comp_hash"].as_str().unwrap_or("codex-plus");
+            let mode = if code_mode { "code-mode" } else { "direct" };
+            model["comp_hash"] = json!(format!("{base}-{mode}"));
         }
         if user_override.get("codex_plus_reasoning_parameters").and_then(Value::as_str) == Some("omit") {
             model["supported_reasoning_levels"] = json!([]);
             model["default_reasoning_level"] = Value::Null;
             model["supports_reasoning_summaries"] = json!(false);
         }
-        crate::model_suffix::apply_model_fast_support(model, user_override.get("codex_plus_fast_support"));
+        if let Some(supported) = crate::model_suffix::model_fast_override(user_override) {
+            crate::model_suffix::apply_model_fast_support(model, supported);
+        }
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
 }
@@ -5791,113 +6086,30 @@ pub(crate) fn apply_model_metadata_overrides(
 /// `supports_reasoning_summaries` 在部分 Codex 版本里是必填布尔：缺了整份目录解析失败、
 /// 回退默认配置，对话开不起来（#3342）。新版 Codex 的模型缓存里已经没有这个字段，
 /// 从缓存借模板时就会缺；缺省按 Codex 新版自己的默认值 `false` 补上，已有的值不动。
-pub(crate) fn fill_required_catalog_fields(catalog: &mut Value) -> bool {
+pub(crate) fn fill_required_catalog_fields(catalog: &mut Value) {
     let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
-        return false;
+        return;
     };
-    let mut changed = false;
     for model in models {
         let Some(model) = model.as_object_mut() else {
             continue;
         };
         if !model.get("supports_reasoning_summaries").is_some_and(Value::is_boolean) {
             model.insert("supports_reasoning_summaries".to_string(), json!(false));
-            changed = true;
+        }
+        // 0.178 读取精简缓存与兼容层合成的目录时要求此数组；没有声明时不借用别的模型的工具。
+        if !model.get("experimental_supported_tools").is_some_and(Value::is_array) {
+            model.insert("experimental_supported_tools".to_string(), json!([]));
         }
     }
-    changed
 }
 
-fn force_fast_in_managed_catalog() -> bool {
-    // 这里只读取生成 Codex 目录需要的开关，避免归一化设置时再进入目录生成。
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct FastOptions {
-        enhancements_enabled: Option<bool>,
-        codex_app_native_fast_unlock: Option<bool>,
-    }
-    std::fs::read(crate::paths::default_settings_path())
-        .ok()
-        .and_then(|contents| serde_json::from_slice::<FastOptions>(&contents).ok())
-        .is_some_and(|options| {
-            options.enhancements_enabled != Some(false)
-                && options.codex_app_native_fast_unlock == Some(true)
-        })
-}
-
-fn set_managed_catalog_fast(catalog: &mut Value, enabled: bool) -> bool {
-    const SAVED_TIERS: &str = "codex_plus_original_fast_tiers";
-    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    let mut changed = false;
-    for model in models {
-        let Some(entry) = model.as_object_mut() else { continue };
-        let tier_fields = ["service_tiers", "additional_speed_tiers"];
-        if !enabled {
-            if let Some(Value::Object(mut original)) = entry.remove(SAVED_TIERS) {
-                for field in tier_fields {
-                    if let Some(value) = original.remove(field) {
-                        entry.insert(field.into(), value);
-                    } else {
-                        entry.remove(field);
-                    }
-                }
-                changed = true;
-            }
-        } else if !entry.contains_key(SAVED_TIERS) {
-            let original: serde_json::Map<String, Value> = tier_fields
-                .iter()
-                .filter_map(|&field| entry.get(field).map(|value| (field.into(), value.clone())))
-                .collect();
-            crate::model_suffix::apply_model_fast_support(model, Some(&json!("supported")));
-            if tier_fields.iter().any(|&field| model.get(field) != original.get(field)) {
-                model[SAVED_TIERS] = Value::Object(original);
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-pub(crate) fn refresh_active_fast_catalog(home: &Path, settings: &BackendSettings) -> anyhow::Result<bool> {
-    let Some(doc) = std::fs::read_to_string(home.join("config.toml"))
-        .ok()
-        .and_then(|text| parse_toml_document(&text).ok())
-    else {
-        return Ok(false);
-    };
-    let Some(pointer) = doc.get("model_catalog_json").and_then(Item::as_str) else {
-        return Ok(false);
-    };
-    let Ok(root) = home.join("model-catalogs").canonicalize() else {
-        return Ok(false);
-    };
-    let Ok(path) = home.join(pointer).canonicalize() else {
-        return Ok(false);
-    };
-    if !path.starts_with(&root) || path.extension().is_none_or(|ext| ext != "json") {
-        return Ok(false);
-    }
-    let Ok(bytes) = std::fs::read(&path) else { return Ok(false) };
-    let Ok(mut catalog) = serde_json::from_slice::<Value>(&bytes) else { return Ok(false) };
-    let enabled = settings.enhancements_enabled && settings.codex_app_native_fast_unlock;
-    if !set_managed_catalog_fast(&mut catalog, enabled) {
-        return Ok(false);
-    }
-    crate::settings::atomic_write(&path, &serde_json::to_vec_pretty(&catalog)?)?;
-    Ok(true)
-}
-
-fn prepare_managed_catalog_for_codex(catalog_json: &str, force_fast: bool) -> anyhow::Result<String> {
+fn fill_required_catalog_fields_json(catalog_json: &str) -> anyhow::Result<String> {
     let mut catalog: Value = serde_json::from_str(catalog_json)
         .map_err(|error| anyhow::anyhow!("catalog JSON 解析失败：{error}"))?;
-    let mut changed = fill_required_catalog_fields(&mut catalog);
-    if force_fast {
-        // 在 Codex 客户端的目录副本中补选项，路由继续使用供应商和模型组的原始能力。
-        changed |= set_managed_catalog_fast(&mut catalog, true);
-    }
-    if !changed {
+    let before = catalog.clone();
+    fill_required_catalog_fields(&mut catalog);
+    if catalog == before {
         return Ok(catalog_json.to_string());
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
@@ -6015,6 +6227,24 @@ pub(crate) fn disable_search_tool_in_catalog(catalog_json: &str) -> anyhow::Resu
     };
     for model in models.iter_mut().filter(|model| model.is_object()) {
         model["supports_search_tool"] = json!(false);
+    }
+    Ok(serde_json::to_string_pretty(&catalog)?)
+}
+
+/// 把 catalog 里所有模型的 `supports_image_detail_original` 置为 false（#3878）。
+/// 须在 `apply_model_metadata_overrides` 之后调用：供应商开启「移除 Responses 图片 detail 字段」
+/// 表示该上游不接受 `detail: "original"`，目录侧同步关闭后 Codex 不会再按原图细节发送，
+/// 已保存的整份元数据覆写也不能把它重新打开。
+pub(crate) fn disable_image_detail_original_in_catalog(
+    catalog_json: &str,
+) -> anyhow::Result<String> {
+    let mut catalog: Value = serde_json::from_str(catalog_json)
+        .map_err(|error| anyhow::anyhow!("catalog JSON 解析失败：{error}"))?;
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return Ok(catalog_json.to_string());
+    };
+    for model in models.iter_mut().filter(|model| model.is_object()) {
+        model["supports_image_detail_original"] = json!(false);
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
 }
@@ -6161,7 +6391,6 @@ fn copy_standard_responses_catalog(
     entries: &[crate::model_suffix::ModelCatalogEntry],
     fallback_window: Option<u64>,
     lite_supported: bool,
-    force_fast: bool,
 ) -> anyhow::Result<bool> {
     let source_path = {
         let path = Path::new(source);
@@ -6213,10 +6442,9 @@ fn copy_standard_responses_catalog(
             changed = true;
         }
     }
-    changed |= fill_required_catalog_fields(&mut catalog);
-    if force_fast {
-        changed |= set_managed_catalog_fast(&mut catalog, true);
-    }
+    let before_fill = catalog.clone();
+    fill_required_catalog_fields(&mut catalog);
+    changed |= catalog != before_fill;
     if !changed {
         return Ok(false);
     }
@@ -6470,6 +6698,26 @@ fn remove_toml_item(target: &mut Item, source: &Item) {
             }
             return;
         }
+    }
+
+    // 合并时数组表按条目追加（#3125），剥离也要按条目删掉同样的条目；
+    // 否则回填后通用配置的 [[skills.config]] 留在供应商快照里，每切换一次就多一份。
+    // 相同条目全部删掉：合并时会再补回一份，已经累积的重复也顺带清掉。
+    if let (Some(target_array), Some(source_array)) =
+        (target.as_array_of_tables_mut(), source.as_array_of_tables())
+    {
+        let source_entries: Vec<Value> = source_array
+            .iter()
+            .filter_map(|entry| toml_item_to_json(&Item::Table(entry.clone())))
+            .collect();
+        target_array.retain(|entry| {
+            toml_item_to_json(&Item::Table(entry.clone()))
+                .is_none_or(|entry| !source_entries.contains(&entry))
+        });
+        if target_array.is_empty() {
+            *target = Item::None;
+        }
+        return;
     }
 
     if let Some(source_value) = source.as_value() {
@@ -6784,13 +7032,45 @@ fn sync_profile_mode_from_backfilled_live(profile: &mut RelayProfile) {
     }
 }
 
+/// 切到官方登录（含「官方 + API 混合」）供应商时要写进 live 的 auth.json。
+///
+/// 供应商里存的登录是上次回填时的快照。Codex 运行中会刷新登录并轮换 refresh token，所以同一个
+/// 账号在 live 里的那份比快照新，旧快照里的 refresh token 已经作废。几个供应商各存着同一账号的
+/// 旧快照时，照快照写回去，Codex 重开就要求重新登录（#3129）。
+/// 因此：live 里是同一个账号就沿用 live（快照的 `last_refresh` 更晚时除外，那是用户刚换上的）；
+/// live 是别的账号、没有登录或读不出来，照旧以快照为准。
 fn official_profile_auth_for_switch(home: &Path, auth_contents: &str) -> anyhow::Result<String> {
+    let live = read_optional_text(&home.join("auth.json"));
     let source = if auth_contents.trim().is_empty() {
-        read_optional_text(&home.join("auth.json"))?
+        live?
     } else {
-        auth_contents.to_string()
+        match live {
+            Ok(live)
+                if crate::native_auth::same_account(&live, auth_contents)
+                    && !login_was_refreshed_later(auth_contents, &live) =>
+            {
+                live
+            }
+            _ => auth_contents.to_string(),
+        }
     };
     remove_openai_api_key_from_auth_contents(&source)
+}
+
+/// 两份 auth.json 都带 `last_refresh` 且 `login` 的更晚（RFC 3339 的 UTC 时间戳按字面比较即可）。
+fn login_was_refreshed_later(login: &str, than: &str) -> bool {
+    let last_refresh = |contents: &str| {
+        serde_json::from_str::<Value>(contents)
+            .ok()?
+            .get("last_refresh")?
+            .as_str()
+            .map(|stamp| stamp.trim().to_string())
+            .filter(|stamp| !stamp.is_empty())
+    };
+    match (last_refresh(login), last_refresh(than)) {
+        (Some(login), Some(than)) => login > than,
+        _ => false,
+    }
 }
 
 /// 生成写入 live 的 auth.json 内容：把本地代理的 bearer token 放进 `OPENAI_API_KEY`，
@@ -6898,6 +7178,12 @@ fn pure_api_auth_contents_with_live_login(
             continue;
         }
         snapshot.insert(key.clone(), value.clone());
+    }
+
+    // 保留真实 ChatGPT 登录态的同时并入 OPENAI_API_KEY 时，归一化 auth_mode="chatgpt" 与 last_refresh，
+    // 防止旧快照缺字段或残留 auth_mode="apikey" 被 Codex 判为 API Key 模式（#3852）。
+    if crate::official_login::official_login_from_auth_contents(&live).is_some() {
+        crate::official_login::ensure_chatgpt_auth_metadata(&mut snapshot);
     }
 
     Ok(format!(
@@ -7038,32 +7324,72 @@ pub fn relay_profile_test_model(profile: &RelayProfile) -> String {
         .unwrap_or_else(crate::settings::default_relay_test_model)
 }
 
+// 旧网关快照只有在直连地址和凭据都能确认时才可恢复。代理开关和自动补出的
+// api_keys 都不能作为凭据归属的证据，网关签发的本地令牌也不能发给上游。
+fn unverified_gateway_snapshot(profile: &RelayProfile, endpoint: &str) -> bool {
+    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        || profile.relay_mode == RelayMode::Aggregate
+        || (profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key)
+        || !is_managed_codex_gateway_url(endpoint)
+    {
+        return false;
+    }
+    let key = relay_profile_api_key(profile);
+    let trusted_key = profile.uses_no_auth()
+        || (!key.is_empty()
+            && !key.starts_with(crate::gateway::store::CLIENT_TOKEN_PREFIX)
+            && (profile.selected_api_key().is_some() || key == profile.api_key.trim()));
+    // 保存再加载后 base_url 和 api_key 会留空，只剩 upstreamBaseUrl 和 apiKeys。
+    let upstream = if profile.upstream_base_url.trim().is_empty() {
+        &profile.base_url
+    } else {
+        &profile.upstream_base_url
+    };
+    !trusted_key
+        || !valid_relay_endpoint(upstream)
+        || is_managed_relay_transport(profile, upstream)
+        || (!profile.base_url.trim().is_empty()
+            && normalize_relay_endpoint(upstream) != normalize_relay_endpoint(&profile.base_url))
+}
+
+pub(crate) fn validate_gateway_snapshot(profile: &RelayProfile) -> anyhow::Result<()> {
+    // 请求热路径不重复解析普通供应商快照；有 TOML 转义时仍按解析后的地址检查。
+    if !profile.config_contents.contains("/gw/codex/v1") && !profile.config_contents.contains('\\') {
+        return Ok(());
+    }
+    if provider_string_from_config(&profile.config_contents, "base_url")
+        .is_some_and(|endpoint| unverified_gateway_snapshot(profile, &endpoint))
+    {
+        anyhow::bail!("旧网关快照的上游地址或凭据归属不明，请重新保存直连供应商的 URL 与 API Key。");
+    }
+    Ok(())
+}
+
 pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
     if profile.relay_mode == crate::settings::RelayMode::Aggregate {
         return crate::protocol_proxy::local_responses_proxy_base_url(
             crate::protocol_proxy::protocol_proxy_port(),
         );
     }
-    let saved = provider_string_from_config(&profile.config_contents, "base_url");
-    if let Some(gateway) = saved.as_deref().filter(|url| is_managed_codex_gateway_url(url)) {
-        // 旧网关快照不能把网关令牌带到外站。校验应早于本地处理、协议转换等通用回退。
-        let can_restore_direct = profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-            && valid_relay_endpoint(&profile.base_url)
-            && !is_managed_codex_gateway_url(&profile.base_url)
-            && !crate::protocol_proxy::is_managed_protocol_proxy_base_url(&profile.base_url)
-            && (profile.upstream_base_url.trim().is_empty()
-                || normalize_relay_endpoint(&profile.upstream_base_url)
-                    == normalize_relay_endpoint(&profile.base_url))
-            && (profile.selected_api_key().is_some_and(|key| !key.api_key.trim().is_empty())
-                || (!profile.api_key.trim().is_empty()
-                    && relay_profile_api_key(profile) == profile.api_key.trim()));
-        return if can_restore_direct { profile.base_url.trim() } else { gateway }.to_string();
+    let provider_base_url = provider_string_from_config(&profile.config_contents, "base_url")
+        .unwrap_or_default();
+    if unverified_gateway_snapshot(profile, &provider_base_url) {
+        return provider_base_url;
     }
-    let has_managed_proxy_config = saved.as_deref().is_some_and(|url| {
-        crate::protocol_proxy::is_managed_protocol_proxy_base_url(url)
-            || saved_proxy_endpoint_has_real_upstream(profile, url)
-    });
-    if profile.requires_local_request_processing()
+    let has_managed_proxy_config = is_managed_relay_transport(profile, &provider_base_url)
+        || saved_proxy_endpoint_has_real_upstream(profile, &provider_base_url);
+    if profile.has_model_routes()
+        || profile.uses_no_auth()
+        || profile.uses_independent_proxy()
+        || profile.web_search_history_compat_enabled()
+        || profile.local_compaction_prompt_at_end_enabled()
+        || profile.request_compatibility_enabled()
+        || profile.rewrites_auto_review_model()
+        || profile.strips_image_generation_tool()
+        || profile.enables_pure_api_image_generation()
+        || profile.strips_responses_image_detail()
+        || profile.strips_responses_output_encrypted_content()
+        || profile.compression_requires_proxy()
         || has_managed_proxy_config
     {
         if !profile.upstream_base_url.trim().is_empty() {
@@ -7088,7 +7414,6 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
             return profile.base_url.trim().to_string();
         }
     }
-    let provider_base_url = saved.unwrap_or_default();
     if profile.requires_protocol_proxy_conversion()
         && provider_base_url
             == crate::protocol_proxy::local_responses_proxy_base_url(
@@ -7135,7 +7460,7 @@ pub fn relay_profile_api_key(profile: &RelayProfile) -> String {
 ///
 /// 只露名称和末 4 位（与上游报错里的 `****xxxx` 对得上），不泄露整串 Key；
 /// 不用 Key 的供应商（免 Key、聚合、官方登录）和太短的 Key（露末 4 位等于露了大半）返回 None。
-/// 直连模式的「测试」与网关供应商池的「测试」共用。
+/// 直连模式的「测试」与网关共享供应商的「测试」共用。
 pub fn relay_test_key_identity(profile: &RelayProfile) -> Option<(Option<String>, String)> {
     if profile.uses_no_auth()
         || profile.relay_mode == RelayMode::Aggregate
@@ -7308,33 +7633,11 @@ fn complete_relay_profile_config(profile: &RelayProfile) -> anyhow::Result<Strin
     )
 }
 
-pub fn profile_requires_local_service(profile: &RelayProfile) -> bool {
-    if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key {
-        return false;
-    }
-    if profile.relay_mode == RelayMode::Aggregate
-        || profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-        || profile.requires_protocol_proxy_conversion()
-        || profile.requires_local_request_processing()
-    {
-        return true;
-    }
-    // OpenAI 会话身份可单独指定服务地址。显式外部地址不依赖本地网关。
-    let Ok(doc) = parse_toml_document(&profile.config_contents) else { return false };
-    if active_session_provider_id(&doc) != "openai" {
-        return false;
-    }
-    doc.get(OPENAI_BASE_URL_KEY).and_then(Item::as_str).is_none_or(|url| {
-        let url = normalize_relay_endpoint(url);
-        managed_proxy_base_urls_for_profile(profile).iter().any(|known| normalize_relay_endpoint(known) == url)
-            || url == normalize_relay_endpoint(&managed_openai_base_url())
-    })
-}
-
 fn complete_relay_profile_config_with_proxy_port(
     profile: &RelayProfile,
     proxy_port: u16,
 ) -> anyhow::Result<String> {
+    validate_gateway_snapshot(profile)?;
     let mut doc = parse_toml_document(&profile.config_contents)?;
     let session_provider_id = if profile.relay_mode == RelayMode::Aggregate {
         SettingsStore::default()
@@ -7354,8 +7657,14 @@ fn complete_relay_profile_config_with_proxy_port(
     if uses_openai_provider && profile.protocol != RelayProtocol::Responses {
         anyhow::bail!("OpenAI 会话身份仅支持 Responses API");
     }
+    // 切回直连时，旧快照的网关地址不能继续覆盖真实供应商（#3220）。
+    // 保留用户同路径的其它端口以及网关自身的配置。
     if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
-        remove_managed_gateway_overrides(doc.as_table_mut());
+        for key in [OPENAI_BASE_URL_KEY, "chatgpt_base_url"] {
+            if doc.get(key).and_then(Item::as_str).is_some_and(is_managed_codex_gateway_url) {
+                doc.remove(key);
+            }
+        }
     }
     update_remote_control_openai_base_url_with_known(
         &mut doc,
@@ -7461,7 +7770,18 @@ fn complete_relay_profile_config_with_proxy_port(
         provider["requires_openai_auth"] =
             toml_edit::value(aggregate_syncs_member_login(profile));
     }
-    let provider_base_url = if profile.requires_local_request_processing()
+    let provider_base_url = if profile.has_model_routes()
+        || profile.uses_no_auth()
+        || profile.uses_independent_proxy()
+        || profile.web_search_history_compat_enabled()
+        || profile.local_compaction_prompt_at_end_enabled()
+        || profile.request_compatibility_enabled()
+        || profile.rewrites_auto_review_model()
+        || profile.strips_image_generation_tool()
+        || profile.enables_pure_api_image_generation()
+        || profile.strips_responses_image_detail()
+        || profile.strips_responses_output_encrypted_content()
+        || profile.compression_requires_proxy()
     {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
@@ -7488,6 +7808,8 @@ fn complete_relay_profile_config_with_proxy_port(
 }
 
 pub fn normalize_relay_profile_for_storage(profile: &mut RelayProfile) -> anyhow::Result<()> {
+    // 必须在把旧 auth / TOML 中的 Key 迁入 api_keys 之前校验。
+    validate_gateway_snapshot(profile)?;
     if profile.relay_mode == crate::settings::RelayMode::Official
         && !profile.official_mix_api_key
         && !profile.auth_contents.trim().is_empty()
@@ -7683,7 +8005,12 @@ fn merge_model_into_model_list(model: &str, model_list: &str) -> String {
         models.push(model.to_string());
     }
     for item in model_list.split(['\r', '\n', ',']).map(str::trim) {
-        if !item.is_empty() && !models.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
+        if !item.is_empty()
+            // 模型名不区分大小写（#3431）：聚合合成供应商的 model 字段继承自用户 Codex
+            // 配置快照的 `model =`，可能是旧的大小写写法，与池内规范名只差大小写时也要合并，
+            // 否则同名模型在 Codex 选择器里出现重复。
+            && !models.iter().any(|existing| existing.eq_ignore_ascii_case(item))
+        {
             models.push(item.to_string());
         }
     }
@@ -7722,22 +8049,27 @@ fn auth_contents_looks_like_chatgpt_auth(contents: &str) -> bool {
             .unwrap_or(false)
 }
 
+fn active_transport_string(doc: &DocumentMut, provider_id: &str, key: &str) -> Option<String> {
+    // OpenAI 是会话身份，地址与凭据同取 custom。选定的表缺字段时不能借用
+    // 其它表（例如排在 custom 前面的旧网关或第三方供应商）的地址。
+    let transport = if provider_id == "openai" && provider_table_exists(doc, RELAY_PROVIDER) {
+        RELAY_PROVIDER
+    } else {
+        provider_id
+    };
+    doc.get("model_providers")?
+        .get(transport)?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
 fn provider_string_from_config(config_contents: &str, key: &str) -> Option<String> {
     let doc = parse_toml_document(config_contents).ok()?;
-    let active = active_provider_id(&doc);
-    if let Some(provider_id) = active.as_deref() {
-        if let Some(value) = doc
-            .get("model_providers")
-            .and_then(Item::as_table)
-            .and_then(|providers| providers.get(provider_id))
-            .and_then(Item::as_table)
-            .and_then(|provider| provider.get(key))
-            .and_then(Item::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(value.to_string());
-        }
+    if let Some(provider_id) = active_provider_id(&doc) {
+        return active_transport_string(&doc, &provider_id, key);
     }
 
     for provider in provider_tables(&doc) {
@@ -7755,31 +8087,9 @@ fn provider_string_from_config(config_contents: &str, key: &str) -> Option<Strin
 
 fn experimental_bearer_token_from_config(config_contents: &str) -> anyhow::Result<Option<String>> {
     let doc = parse_toml_document(config_contents)?;
-    if let Some(provider_id) = active_provider_id(&doc) {
-        if let Some(token) = provider_token_from_table(&doc, &provider_id) {
-            return Ok(Some(token));
-        }
-        // OpenAI is the session identity, while Codex++ keeps relay
-        // credentials in the custom transport table.
-        if provider_id == "openai" {
-            if let Some(token) = provider_token_from_table(&doc, RELAY_PROVIDER) {
-                return Ok(Some(token));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn provider_token_from_table(doc: &DocumentMut, provider_id: &str) -> Option<String> {
-    doc.get("model_providers")
-        .and_then(Item::as_table)
-        .and_then(|providers| providers.get(provider_id))
-        .and_then(Item::as_table)
-        .and_then(|provider| provider.get("experimental_bearer_token"))
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(ToString::to_string)
+    Ok(active_provider_id(&doc).and_then(|provider_id| {
+        active_transport_string(&doc, &provider_id, "experimental_bearer_token")
+    }))
 }
 
 fn remove_experimental_bearer_token_from_config(config_contents: &str) -> anyhow::Result<String> {
@@ -8104,41 +8414,6 @@ fn account_label_from_jwt(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn startup_adds_and_removes_fast_in_the_active_managed_catalog() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("model-catalogs");
-        std::fs::create_dir(&dir).unwrap();
-        let config = home.path().join("config.toml");
-        std::fs::write(&config, "model_catalog_json = 'model-catalogs/relay.json'\n").unwrap();
-        let path = dir.join("relay.json");
-        let original = json!({ "models": [
-            {"slug":"gpt-6.2-sol", "service_tiers": [], "context_window": 272000},
-            {"slug":"third-party", "service_tiers":[{"id":"flex","name":"Flex"}]},
-            {"slug":"gpt-6.1-sol","service_tiers":[{"id":"priority","name":"Fast","description":"Native"}],
-             "additional_speed_tiers":["fast"]}
-        ] });
-        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
-        let mut settings = BackendSettings {
-            enhancements_enabled: true,
-            codex_app_native_fast_unlock: true,
-            ..Default::default()
-        };
-        assert!(refresh_active_fast_catalog(home.path(), &settings).unwrap());
-        assert!(!refresh_active_fast_catalog(home.path(), &settings).unwrap());
-        let active: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(active["models"][0]["service_tiers"][0]["id"], "priority");
-        assert_eq!(active["models"][0]["additional_speed_tiers"], json!(["fast"]));
-        assert_eq!(active["models"][0]["context_window"], 272000);
-        assert_eq!(active["models"][1]["service_tiers"][0]["id"], "flex");
-        assert_eq!(active["models"][1]["service_tiers"][1]["id"], "priority");
-        assert_eq!(active["models"][2], original["models"][2]);
-        settings.codex_app_native_fast_unlock = false;
-        assert!(refresh_active_fast_catalog(home.path(), &settings).unwrap());
-        let restored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(restored, original);
-    }
 
     #[test]
     fn failed_config_write_recovers_only_the_auth_generation_written_by_this_transaction() {
@@ -8593,33 +8868,6 @@ requires_openai_auth = false
     }
 
     #[test]
-    fn provider_badge_matches_written_endpoint_after_compatibility_is_disabled() {
-        let state = tempfile::tempdir().unwrap();
-        let _scope = crate::relay_proxy::ProxyPathTestScope::new(state.path());
-        let upstream = "http://127.0.0.1:8000/v1";
-        let mut profile = RelayProfile {
-            id: "local-model".into(),
-            relay_mode: RelayMode::PureApi,
-            protocol: RelayProtocol::Responses,
-            base_url: upstream.into(),
-            api_key: "fixture".into(),
-            ..RelayProfile::default()
-        };
-        for enabled in [false, true, false] {
-            profile.web_search_history_compat = enabled;
-            normalize_relay_profile_for_storage(&mut profile).unwrap();
-            let expected = if enabled { managed_openai_base_url() } else { upstream.into() };
-            assert_eq!(provider_string_from_config(&profile.config_contents, "base_url"), Some(expected));
-            assert_eq!(profile_requires_local_service(&profile), enabled);
-            assert_eq!(relay_profile_base_url(&profile), upstream);
-        }
-        profile.relay_mode = RelayMode::Official;
-        profile.official_mix_api_key = false;
-        profile.web_search_history_compat = true;
-        assert!(!profile_requires_local_service(&profile));
-    }
-
-    #[test]
     fn independent_proxy_routes_responses_and_preserves_the_real_upstream() {
         let state = tempfile::tempdir().unwrap();
         let _scope = crate::relay_proxy::ProxyPathTestScope::new(state.path());
@@ -8644,7 +8892,6 @@ requires_openai_auth = false
             ..BackendSettings::default()
         };
         assert!(settings.active_relay_transport_uses_protocol_proxy());
-        assert_eq!(crate::provider_page::local_proxy_by_profile(&settings).get(profile.id.as_str()), Some(&true));
         assert!(settings.active_relay_uses_protocol_proxy());
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -8660,7 +8907,6 @@ requires_openai_auth = false
         assert_eq!(relay_profile_base_url(&profile), "https://upstream.example/v1");
         assert!(profile.config_contents.contains("base_url = \"https://upstream.example/v1\""));
         assert!(!settings.active_relay_transport_uses_protocol_proxy());
-        assert!(!profile_requires_local_service(&profile));
 
         // 同一个 sidecar 配置不能接管纯官方 OAuth。
         crate::relay_proxy::set_proxy_for_profile(&profile.id, "http://127.0.0.1:17890").unwrap();
@@ -9028,21 +9274,120 @@ command = \"pwsh -File end.ps1\"
         assert!(relay_profile_model(&empty).trim().is_empty());
     }
 
+    /// 聚合合成供应商（#3431）的 `model` 字段继承自用户 Codex 配置快照的 `model =`，
+    /// 可能与池内规范名只差大小写；并入模型列表时按不区分大小写去重，避免 Codex
+    /// 选择器里出现同名重复。
     #[test]
     fn merge_model_into_model_list_dedups_case_insensitively() {
+        let merged = merge_model_into_model_list(
+            "GPT-5.1-Codex",
+            "gpt-5.1-codex\ndeepseek-v4-flash\nDeepSeek-V4-Flash",
+        );
+        assert_eq!(merged, "GPT-5.1-Codex\ndeepseek-v4-flash");
+
+        // 无大小写冲突时原样保留全部条目。
+        let distinct =
+            merge_model_into_model_list("gpt-5.6-sol", "deepseek-v4-flash\nopenai/gpt-4o");
+        assert_eq!(distinct, "gpt-5.6-sol\ndeepseek-v4-flash\nopenai/gpt-4o");
+    }
+
+    /// 目标模式任务 fixture：home 里放带未归档 automation_runs 的 session 库。
+    fn seed_goal_thread(home: &Path, model: &str) {
+        let db_path = home.join("state_5.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, model TEXT);
+             CREATE TABLE automation_runs(id TEXT PRIMARY KEY, thread_id TEXT, archived_reason TEXT, updated_at TEXT);
+             INSERT INTO threads VALUES('t1', '{model}');
+             INSERT INTO automation_runs VALUES('r1', 't1', NULL, '2026-01-01');",
+        ))
+        .unwrap();
+    }
+
+    /// issue #3441：用户明确把默认模型切到 model_list 第一条（declared == head）
+    /// 且 live 还是旧模型时，apply 不得用目标任务对齐把新模型拉回旧模型。
+    #[test]
+    fn explicit_switch_to_list_head_survives_goal_thread_alignment() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-a\"\n").unwrap();
+        seed_goal_thread(temp.path(), "model-a");
+
+        let profile = RelayProfile {
+            model: "model-b".to_string(),
+            model_list: "model-b\nother-model".to_string(),
+            ..RelayProfile::default()
+        };
+        let aligned = align_profile_model_with_active_goal_thread(temp.path(), &profile);
         assert_eq!(
-            merge_model_into_model_list(
-                "GPT-5.1-Codex",
-                "gpt-5.1-codex\ndeepseek-v4-flash\nDeepSeek-V4-Flash",
-            ),
-            "GPT-5.1-Codex\ndeepseek-v4-flash",
+            aligned.model, "model-b",
+            "明确切换到列表第一条不得被拉回旧模型"
+        );
+    }
+
+    /// 对照（issue #2264）：declared == head == live 时仍是旧版工具写入的隐式
+    /// 默认，目标任务对齐照旧生效。
+    #[test]
+    fn tool_written_head_still_aligns_to_goal_thread_model() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-b\"\n").unwrap();
+        seed_goal_thread(temp.path(), "model-a");
+
+        let profile = RelayProfile {
+            model: "model-b".to_string(),
+            model_list: "model-b\nother-model".to_string(),
+            ..RelayProfile::default()
+        };
+        let aligned = align_profile_model_with_active_goal_thread(temp.path(), &profile);
+        assert_eq!(aligned.model, "model-a");
+    }
+
+    /// issue #3441：启动对齐时，待迁移记录说明 live 默认模型是用户刚明确切换
+    /// 过去的（live == pending.to），不得再用目标任务模型把它拉回旧模型。
+    #[test]
+    fn startup_alignment_keeps_explicitly_switched_default_with_pending_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-b\"\n").unwrap();
+        seed_goal_thread(temp.path(), "model-a");
+        let profile = RelayProfile {
+            model: "model-b".to_string(),
+            model_list: "model-b\nother-model".to_string(),
+            ..RelayProfile::default()
+        };
+
+        // 无待迁移记录：维持 #2264 的启动对齐（拉回目标任务模型）。
+        let changed = align_live_config_model_with_goal_thread(temp.path(), &profile).unwrap();
+        assert!(changed);
+        assert_eq!(
+            root_key_string(
+                &std::fs::read_to_string(temp.path().join("config.toml")).unwrap(),
+                "model",
+            )
+            .as_deref(),
+            Some("model-a"),
+        );
+
+        // 恢复 live 并写入待迁移记录：明确切换（to == live）时不回拉。
+        std::fs::write(temp.path().join("config.toml"), "model = \"model-b\"\n").unwrap();
+        std::fs::write(
+            temp.path()
+                .join("codex-plus-pending-thread-model-migration.json"),
+            "{\"from\":[\"model-a\"],\"to\":\"model-b\"}",
+        )
+        .unwrap();
+        let changed = align_live_config_model_with_goal_thread(temp.path(), &profile).unwrap();
+        assert!(!changed, "pending 迁移记录说明 live 是用户明确切过去的");
+        assert_eq!(
+            root_key_string(
+                &std::fs::read_to_string(temp.path().join("config.toml")).unwrap(),
+                "model",
+            )
+            .as_deref(),
+            Some("model-b"),
         );
         assert_eq!(
-            merge_model_into_model_list(
-                "gpt-5.6-sol",
-                "deepseek-v4-flash\nopenai/gpt-4o\nother/gpt-4o",
-            ),
-            "gpt-5.6-sol\ndeepseek-v4-flash\nopenai/gpt-4o\nother/gpt-4o",
+            crate::codex_sqlite::peek_pending_thread_model_migration_to(temp.path()),
+            Some("model-b".to_string()),
+            "对齐只读记录，不消费它",
         );
     }
 
@@ -9476,6 +9821,39 @@ command = \"pwsh -File end.ps1\"
         assert!(!upstream_supports_responses_lite(None, official));
         assert!(!upstream_supports_responses_lite(Some(""), official));
     }
+
+    #[test]
+    fn pure_api_openai_identity_normalizes_chatgpt_auth_mode_and_last_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let live_auth = json!({
+            "auth_mode": "apikey",
+            "tokens": {
+                "account_id": "acct-live",
+                "access_token": "eyJhbGciOiJub25lIn0.eyJpYXQiOjE3OTM3NTA0MDB9.sig",
+                "refresh_token": "rt-live",
+                "id_token": "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MSJ9.sig"
+            }
+        });
+        std::fs::write(
+            temp.path().join("auth.json"),
+            serde_json::to_string_pretty(&live_auth).unwrap(),
+        )
+        .unwrap();
+
+        let profile = RelayProfile {
+            id: "codex-gateway".into(),
+            relay_mode: RelayMode::PureApi,
+            config_contents: "model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:57321/v1\"\n".into(),
+            auth_contents: r#"{"OPENAI_API_KEY":"cpx-gw-token"}"#.into(),
+            ..RelayProfile::default()
+        };
+        let merged = pure_api_auth_contents_with_live_login(temp.path(), &profile).unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["OPENAI_API_KEY"], "cpx-gw-token");
+        assert_eq!(parsed["auth_mode"], "chatgpt");
+        assert_eq!(parsed["last_refresh"], "2026-11-04T00:00:00.000Z");
+        assert_eq!(parsed["tokens"]["account_id"], "acct-live");
+    }
 }
 
 pub fn root_key_string(contents: &str, key: &str) -> Option<String> {
@@ -9736,19 +10114,6 @@ command = 'node'
     }
 
     #[test]
-    fn snapshot_pipe_does_not_drop_extra_environment_or_approval_rules() {
-        for custom in [
-            "env = { SKY_CUA_NATIVE_PIPE_DIRECTORY = 'old', CUSTOM_TOOL_MODE = 'private' }",
-            "default_tools_approval_mode = 'prompt'\nenv = { SKY_CUA_NATIVE_PIPE_DIRECTORY = 'old' }",
-        ] {
-            let text = format!("[mcp_servers.cua_repl]\ncommand = '{NEW_NODE}'\n{custom}\n");
-            let mut doc: DocumentMut = text.parse().unwrap();
-            super::discard_snapshot_cua_pipe(&mut doc);
-            assert_eq!(doc.to_string(), text);
-        }
-    }
-
-    #[test]
     fn windows_command_case_and_separator_insensitive() {
         // 大小写、正反斜杠不同但指向同一个存在的文件：保留。
         let text = r#"[mcp_servers.cua_repl]
@@ -9785,6 +10150,25 @@ args = ["--import", "file:///C:/Users/Aqiw/.codex/plugins/cache/openai-bundled/u
 "#;
         let out = run(text, &[NEW_NODE, NEW_CUA_REPL]);
         assert!(!out.contains("cua_repl"), "{out}");
+    }
+
+    #[test]
+    fn windows_managed_cua_rejects_a_missing_worker_without_losing_custom_policy() {
+        let old_worker = r"C:\Users\test\AppData\Local\OpenAI\Codex\runtimes\cua_node\aaaaaaaaaaaaaaaa\bin\node_repl.exe";
+        let config = |command: &str, extra: &str, worker: &str| format!(
+            "[mcp_servers.cua_repl]\ncommand = '{command}'\n{extra}[mcp_servers.cua_repl.env]\nCUA_REPL_NODE_REPL_PATH = '{worker}'\n"
+        );
+        let stale = config(NEW_NODE, "", old_worker);
+        assert!(!run(&stale, &[NEW_NODE]).contains("cua_repl"));
+        for safe in [
+            config("node", "", old_worker),
+            config(NEW_NODE, "enabled = false\n", old_worker),
+            config(NEW_NODE, "enabled_tools = ['js_reset']\n", old_worker),
+            config(NEW_NODE, "", r"C:\custom\node_repl.exe"),
+            config(NEW_NODE, "", NEW_NODE),
+        ] {
+            assert!(run(&safe, &[NEW_NODE]).contains("cua_repl"));
+        }
     }
 
     #[test]

@@ -43,11 +43,7 @@ impl ConnectionStatus {
 }
 
 #[cfg(any(windows, test))]
-fn summarize(
-    mut browsers: Vec<ConnectedBrowser>,
-    failed_checks: usize,
-    session_required: bool,
-) -> ConnectionStatus {
+fn summarize(mut browsers: Vec<ConnectedBrowser>, failed_checks: usize) -> ConnectionStatus {
     browsers.sort_by(|a, b| {
         a.family
             .cmp(&b.family)
@@ -57,8 +53,6 @@ fn summarize(
     ConnectionStatus {
         state: if !browsers.is_empty() {
             "available"
-        } else if session_required {
-            "session_required"
         } else if failed_checks > 0 {
             "check_failed"
         } else {
@@ -120,17 +114,9 @@ fn candidate_pipe(path: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-#[derive(Debug, PartialEq, Eq)]
-enum BrowserProbe {
-    Connected(ConnectedBrowser),
-    SessionRequired,
-    OtherBackend,
-}
-
-#[cfg(any(windows, test))]
 async fn query_info<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-) -> Result<BrowserProbe> {
+) -> Result<Option<ConnectedBrowser>> {
     let request =
         serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"getInfo","params":{}}))?;
     stream.write_u32_le(request.len() as u32).await?;
@@ -150,26 +136,11 @@ async fn query_info<S: AsyncRead + AsyncWrite + Unpin>(
         if response.get("method").is_some() || response["id"] != 1 {
             continue;
         }
-        if let Some(error) = response.get("error") {
-            // 新版端点把浏览器信息绑定到原生会话，设置页没有该会话。
-            // MCP App 端点与 Edge / Chrome 扩展可用性无关。
-            if error["code"] == 1 {
-                match error["message"].as_str() {
-                    Some("Missing required browser session_id") => {
-                        return Ok(BrowserProbe::SessionRequired);
-                    }
-                    Some("MCP App browser session is unavailable.") => {
-                        return Ok(BrowserProbe::OtherBackend);
-                    }
-                    _ => {}
-                }
-            }
-            bail!("Browser info request failed");
-        }
-        return Ok(match browser_info(&response["result"])? {
-            Some(browser) => BrowserProbe::Connected(browser),
-            None => BrowserProbe::OtherBackend,
-        });
+        ensure!(
+            response.get("error").is_none(),
+            "Browser info request failed"
+        );
+        return browser_info(&response["result"]);
     }
     bail!("Missing browser info response")
 }
@@ -223,13 +194,11 @@ async fn probe_connections() -> ConnectionStatus {
     tokio::pin!(checks);
     let mut browsers = Vec::new();
     let mut failed = 0;
-    let mut session_required = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         match tokio::time::timeout_at(deadline, checks.next()).await {
-            Ok(Some(Ok(BrowserProbe::Connected(browser)))) => browsers.push(browser),
-            Ok(Some(Ok(BrowserProbe::SessionRequired))) => session_required = true,
-            Ok(Some(Ok(BrowserProbe::OtherBackend))) => {}
+            Ok(Some(Ok(Some(browser)))) => browsers.push(browser),
+            Ok(Some(Ok(None))) => {}
             Ok(Some(Err(_))) => failed += 1,
             Ok(None) => break,
             Err(_) => {
@@ -238,7 +207,7 @@ async fn probe_connections() -> ConnectionStatus {
             }
         }
     }
-    summarize(browsers, failed, session_required)
+    summarize(browsers, failed)
 }
 
 #[cfg(not(windows))]
@@ -263,7 +232,7 @@ mod tests {
         for enabled in [true, false] {
             let browser = browser_info(&edge(json!(enabled))).unwrap().unwrap();
             assert_eq!(browser.header_enabled, Some(enabled));
-            assert_eq!(summarize(vec![browser], 2, false).state, "available");
+            assert_eq!(summarize(vec![browser], 2).state, "available");
         }
         let mut info = edge(json!(true));
         info.as_object_mut()
@@ -306,7 +275,7 @@ mod tests {
         let mut info = edge(json!(false));
         info["metadata"]["extensionId"] = json!("unregistered");
         let browser = browser_info(&info).unwrap().unwrap();
-        assert_eq!(summarize(vec![browser], 0, false).state, "available");
+        assert_eq!(summarize(vec![browser], 0).state, "available");
         // 畸形 ID 仍拒绝。
         let mut info = edge(json!(true));
         info["metadata"]["extensionId"] = json!("x".repeat(129));
@@ -315,13 +284,10 @@ mod tests {
 
     #[test]
     fn distinguishes_disconnect_failure_and_partial_success() {
-        assert_eq!(summarize(vec![], 0, false).state, "disconnected");
-        assert_eq!(summarize(vec![], 1, false).state, "check_failed");
-        let gated = summarize(vec![], 1, true);
-        assert_eq!(gated.state, "session_required");
-        assert_eq!(gated.failed_checks, 1);
+        assert_eq!(summarize(vec![], 0).state, "disconnected");
+        assert_eq!(summarize(vec![], 1).state, "check_failed");
         let browser = browser_info(&edge(json!(true))).unwrap().unwrap();
-        let status = summarize(vec![browser.clone(), browser], 1, true);
+        let status = summarize(vec![browser.clone(), browser], 1);
         assert_eq!(status.state, "available");
         assert_eq!(status.browsers.len(), 1);
         assert_eq!(status.failed_checks, 1);
@@ -345,7 +311,7 @@ mod tests {
         ));
     }
 
-    async fn exchange(response: Value) -> Result<BrowserProbe> {
+    async fn exchange(response: Value) -> Result<Option<ConnectedBrowser>> {
         let (mut client, mut server) = tokio::io::duplex(8192);
         let task = tokio::spawn(async move {
             let len = server.read_u32_le().await.unwrap();
@@ -371,31 +337,12 @@ mod tests {
 
     #[tokio::test]
     async fn sends_only_read_only_get_info_and_handles_fragmented_frames() {
-        let result = exchange(json!({"jsonrpc":"2.0","id":1,"result":edge(json!(true))}))
+        let browser = exchange(json!({"jsonrpc":"2.0","id":1,"result":edge(json!(true))}))
             .await
+            .unwrap()
             .unwrap();
-        let BrowserProbe::Connected(browser) = result else {
-            panic!("Expected a connected Edge extension");
-        };
         assert_eq!(browser.family, "edge");
         assert_eq!(browser.header_enabled, Some(true));
-    }
-
-    #[tokio::test]
-    async fn recognizes_native_session_requirements_and_ignores_mcp_app_endpoints() {
-        for (message, expected) in [
-            (
-                "Missing required browser session_id",
-                BrowserProbe::SessionRequired,
-            ),
-            (
-                "MCP App browser session is unavailable.",
-                BrowserProbe::OtherBackend,
-            ),
-        ] {
-            let response = json!({"jsonrpc":"2.0","id":1,"error":{"code":1,"message":message}});
-            assert_eq!(exchange(response).await.unwrap(), expected);
-        }
     }
 
     #[tokio::test]

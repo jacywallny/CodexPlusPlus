@@ -16,9 +16,6 @@ fn version_comparison_uses_numeric_segments() {
     assert!(is_newer_version("v1.0.10", "1.0.4").unwrap());
     assert!(!is_newer_version("v1.0.4", "1.0.4").unwrap());
     assert!(!is_newer_version("v1.0.3", "1.0.4").unwrap());
-    assert!(is_newer_version("v2.9.3.1", "2.9.3").unwrap());
-    assert!(!is_newer_version("v2.9.3.1", "2.9.3.1").unwrap());
-    assert!(is_newer_version("v2.9.4", "2.9.3.1").unwrap());
 }
 
 #[test]
@@ -213,6 +210,9 @@ fn download_asset_to_writes_bytes() {
         body: "fixes".to_string(),
         asset_name: Some("pkg.zip".to_string()),
         asset_url: Some("https://example.test/pkg.zip".to_string()),
+        asset_sha256: None,
+        checksums_url: None,
+        prerelease: false,
     };
 
     let path = download_asset_to(&release, b"abcdef", dir.path()).unwrap();
@@ -230,6 +230,9 @@ fn downloaded_installer_requires_complete_marker_with_matching_size() {
         body: "fixes".to_string(),
         asset_name: Some("pkg.dmg".to_string()),
         asset_url: Some("https://example.test/pkg.dmg".to_string()),
+        asset_sha256: None,
+        checksums_url: None,
+        prerelease: false,
     };
     // 还没下：不算下好。
     assert!(codex_plus_core::update::downloaded_installer(&release, dir.path()).is_none());
@@ -293,15 +296,4 @@ fn prune_installed_installers_removes_versions_not_newer_than_current() {
     // 目录不存在或版本号非法时什么都不做。
     assert!(codex_plus_core::update::prune_installed_installers(&dir.path().join("missing"), "2.6.7").is_empty());
     assert!(codex_plus_core::update::prune_installed_installers(dir.path(), "dev").is_empty());
-}
-
-#[test]
-fn update_feed_points_to_personal_release_repository() {
-    use codex_plus_core::update::{DEFAULT_LATEST_JSON_URL, DEFAULT_REPOSITORY};
-
-    assert_eq!(DEFAULT_REPOSITORY, "jacywallny/CodexPlusPlus");
-    assert_eq!(
-        DEFAULT_LATEST_JSON_URL,
-        format!("https://github.com/{DEFAULT_REPOSITORY}/releases/latest/download/latest.json")
-    );
 }

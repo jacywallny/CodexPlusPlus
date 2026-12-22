@@ -56,26 +56,10 @@ pub fn default_versions() -> IpcVersions {
 /// 已安装 Codex 的 `app.asar` 路径。
 pub fn app_asar_path(app_dir: &Path) -> PathBuf {
     if app_dir.extension().is_some_and(|extension| extension == "app") {
-        return app_dir.join("Contents").join("Resources").join("app.asar");
+        app_dir.join("Contents").join("Resources").join("app.asar")
+    } else {
+        app_dir.join("resources").join("app.asar")
     }
-
-    // MSIX 自动探测可以返回包根。Electron 资源位于清单指定的桌面程序旁边。
-    let resources = Path::new("resources").join("app.asar");
-    if let Some((_, executable)) = crate::app_paths::packaged_manifest_application(app_dir)
-        && let Some(executable_dir) = executable.parent()
-    {
-        return executable_dir.join(resources);
-    }
-
-    let direct = app_dir.join(&resources);
-    if crate::app_paths::is_codex_store_package_dir(app_dir) && !direct.is_file() {
-        // 清单不可读时，兼容能够直接访问资源的标准 MSIX 布局。
-        let nested = app_dir.join("app").join(resources);
-        if nested.is_file() {
-            return nested;
-        }
-    }
-    direct
 }
 
 /// 从 `app.asar` 读版本表；失败时返回错误，由调用方决定是否退回默认表。
@@ -107,14 +91,6 @@ pub fn extract_versions(source: &str) -> anyhow::Result<IpcVersions> {
 /// 头部：u32 魔数、u32 headerSize、u32、u32 jsonSize，JSON 目录从偏移 16 开始，
 /// 文件数据从 `8 + headerSize` 开始（不是 16 + headerSize）。
 pub fn read_asar_file(asar: &Path, inner_path: &str) -> anyhow::Result<Vec<u8>> {
-    let (mut file, data_start, node) = open_asar_node(asar, inner_path)?;
-    read_asar_entry(&mut file, data_start, &node, 256 * 1024 * 1024)
-}
-
-pub(crate) fn open_asar_node(
-    asar: &Path,
-    inner_path: &str,
-) -> anyhow::Result<(File, u64, Value)> {
     let mut file = File::open(asar).with_context(|| format!("打不开 {}", asar.display()))?;
     let mut head = [0u8; 16];
     file.read_exact(&mut head)?;
@@ -133,17 +109,8 @@ pub(crate) fn open_asar_node(
             .map(Value::take)
             .with_context(|| format!("asar 里没有 {inner_path}"))?;
     }
-    Ok((file, 8 + header_size, node))
-}
-
-pub(crate) fn read_asar_entry(
-    file: &mut File,
-    data_start: u64,
-    node: &Value,
-    size_limit: u64,
-) -> anyhow::Result<Vec<u8>> {
     if node.get("unpacked").and_then(Value::as_bool) == Some(true) {
-        bail!("asar 条目未打包");
+        bail!("{inner_path} 在 app.asar.unpacked 里");
     }
     let size = node.get("size").and_then(Value::as_u64).context("asar 条目缺少 size")?;
     let offset = match node.get("offset") {
@@ -151,10 +118,10 @@ pub(crate) fn read_asar_entry(
         Some(Value::Number(number)) => number.as_u64().context("asar offset 无效")?,
         _ => bail!("asar 条目缺少 offset"),
     };
-    if size > size_limit {
-        bail!("asar 条目过大：{size}");
+    if size > 256 * 1024 * 1024 {
+        bail!("{inner_path} 过大：{size}");
     }
-    file.seek(SeekFrom::Start(data_start.checked_add(offset).context("asar offset 越界")?))?;
+    file.seek(SeekFrom::Start(8 + header_size + offset))?;
     let mut data = vec![0u8; size as usize];
     file.read_exact(&mut data)?;
     Ok(data)

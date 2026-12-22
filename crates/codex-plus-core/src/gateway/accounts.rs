@@ -239,6 +239,45 @@ pub fn account_from_tokens(tokens: &Value) -> anyhow::Result<ChatGptAccount> {
     })
 }
 
+/// 从粘贴的 `auth.json`（或直接包含 `access_token`/`refresh_token`/`id_token` 的 JSON）解析
+/// ChatGPT 订阅账号（#2757、#1478）。拒绝虚拟本地账号假 token。
+pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("请粘贴 auth.json 的完整 JSON 内容");
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|error| anyhow::anyhow!("auth.json 不是合法的 JSON：{error}"))?;
+    let tokens = parsed
+        .get("tokens")
+        .filter(|value| value.is_object())
+        .unwrap_or(&parsed);
+    if crate::chatgpt_compat::is_local_login_tokens(tokens)
+        || tokens.get("refresh_token").and_then(Value::as_str) == Some("local-refresh")
+    {
+        bail!("这是 Codex++ 本地虚拟账号的占位凭据，不能导入为 ChatGPT 订阅账号");
+    }
+    let mut account = account_from_tokens(tokens)?;
+    if account.account_id.is_empty()
+        && let Some(id) = tokens
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        account.account_id = id.to_string();
+        if let Ok(mut doc) = serde_json::from_str::<Value>(&account.auth_contents) {
+            if let Some(obj) = doc.get_mut("tokens").and_then(Value::as_object_mut) {
+                obj.insert("account_id".to_string(), json!(id));
+            }
+            if let Ok(updated) = serde_json::to_string_pretty(&doc) {
+                account.auth_contents = updated;
+            }
+        }
+    }
+    Ok(account)
+}
+
 /// 登录得到的账号做成网关供应商（官方通道，Responses 协议，没有地址和 Key）。
 pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfile {
     let plan = match account.plan.as_str() {
@@ -269,6 +308,18 @@ pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfil
 /// 身份不完整时只接受同一代完整 token；只有一边读得出身份时当作不同的人。
 pub fn same_chatgpt_login(left: &str, right: &str) -> bool {
     crate::native_auth::same_account(left, right)
+}
+
+/// 登录 ChatGPT 订阅时，这个共享供应商算不算「同一个账号已经登录过」（是就只换 token、不新建）。
+///
+/// 只认本地服务里自己登录的账号：引用 Codex 直连供应商的那条（2.9.0 起直连供应商自动出现在共享列表里）
+/// 每次读取都会从直连供应商重新拷一份凭据，「官方登录 + API」的直连供应商里正好带着同一个 ChatGPT 登录。
+/// 把它当成已登录，新账号就不会加进来、换的 token 也会被拷回去（#3323）。
+pub fn refreshes_chatgpt_login(provider: &crate::gateway::store::GatewayProvider, auth_contents: &str) -> bool {
+    provider.source != "native:external"
+        && provider.linked_codex_relay.is_none()
+        && !crate::official_login::is_native_owned_login(&provider.relay)
+        && same_chatgpt_login(&provider.relay.auth_contents, auth_contents)
 }
 
 /// 跑一次 ChatGPT 浏览器登录：在 1455 端口等回调，换 token。`open_browser` 负责打开登录页。
@@ -559,6 +610,37 @@ pub struct CopilotToken {
     pub sku: String,
 }
 
+// Copilot 的短期 token 可能只报告普通个人套餐。用户额度接口的教育档位更具体，
+// 复用已有响应，不增加请求，也不从可用模型数或剩余额度推测套餐（#3698）。
+fn student_sku(value: &Value) -> Option<&str> {
+    ["access_type_sku", "sku", "copilot_plan"].iter()
+        .filter_map(|key| value.get(*key)?.as_str().map(str::trim))
+        .find(|sku| copilot_plan_label(sku, "") == "Copilot Student")
+}
+
+fn copilot_login_hash(auth: &Value) -> Option<[u8; 32]> {
+    let token = auth["github_token"].as_str().filter(|s| !s.is_empty())?;
+    Some(Sha256::digest(token.as_bytes()).into())
+}
+
+fn remember_copilot_plan(relay: &RelayProfile, auth: &Value, response: &Value) {
+    let Some(login) = copilot_login_hash(auth) else { return };
+    let student = student_sku(response).is_some();
+    if student || response["access_type_sku"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        super::quota::set_student_status(relay.credential_ref(), login, student);
+    }
+}
+
+fn effective_copilot_sku<'a>(relay: &RelayProfile, auth: &'a Value) -> &'a str {
+    let sku = auth["sku"].as_str().unwrap_or_default();
+    if !matches!(copilot_plan_label(sku, "").as_str(), "Copilot Business" | "Copilot Enterprise")
+        && copilot_login_hash(auth).is_some_and(|id| super::quota::confirmed_student(&relay.credential_ref(), id))
+    {
+        return "student";
+    }
+    sku
+}
+
 pub fn parse_copilot_token(value: &Value) -> anyhow::Result<CopilotToken> {
     let token = value
         .get("token")
@@ -572,30 +654,21 @@ pub fn parse_copilot_token(value: &Value) -> anyhow::Result<CopilotToken> {
         .pointer("/endpoints/api")
         .and_then(Value::as_str)
         .map(|base| base.trim().trim_end_matches('/').to_string())
-        .filter(|base| base.starts_with("https://") && base.contains("githubcopilot.com"))
+        .filter(|base| super::copilot_auto::eligible_base(base))
         .unwrap_or_else(|| COPILOT_DEFAULT_API.to_string());
     Ok(CopilotToken {
         token,
         expires_at_ms: value.get("expires_at").and_then(Value::as_u64).unwrap_or(0) * 1000,
         api_base,
-        sku: value
-            .get("sku")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        sku: student_sku(value).or_else(|| value["sku"].as_str()).unwrap_or_default().trim().to_string(),
     })
 }
 
 /// Copilot 账号信息（含本月高级请求额度）：`api.github.com/copilot_internal/user`。
 pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
-    let github_token = account_kind(relay)
-        .and_then(|(_, value)| {
-            value
-                .get("github_token")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .filter(|token| !token.is_empty())
+    let (_, auth) = account_kind(relay).filter(|(kind, _)| kind == "copilot")
+        .context("Copilot 登录信息不完整，请重新登录")?;
+    let github_token = auth["github_token"].as_str().filter(|value| !value.is_empty())
         .context("Copilot 登录信息不完整，请重新登录")?;
     let mut request = http_client(relay_proxy(relay).as_deref())?
         .get(COPILOT_USER_URL)
@@ -611,7 +684,9 @@ pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
     if !response.status().is_success() {
         bail!("查询 Copilot 额度失败：HTTP {}", response.status().as_u16());
     }
-    Ok(response.json().await?)
+    let value = response.json::<Value>().await?;
+    remember_copilot_plan(relay, &auth, &value);
+    Ok(value)
 }
 
 /// `proxy`：所属供应商的代理设置，登录时传 None。
@@ -673,28 +748,124 @@ async fn github_login_name(github_token: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Copilot 账号可用的对话模型。`proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn copilot_models(token: &CopilotToken, proxy: Option<&str>) -> Vec<String> {
-    let Ok(client) = http_client(proxy) else {
-        return Vec::new();
-    };
+/// `/models` 解析结果：可手动选择的对话模型、因 `model_picker_enabled: false` 被筛掉的对话模型数，
+/// 以及由上游 `supported_endpoints` 推导出的每模型协议覆盖（#3712）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopilotModelsParse {
+    pub models: Vec<String>,
+    pub picker_disabled_chat_count: usize,
+    pub model_protocols: BTreeMap<String, RelayProtocol>,
+}
+
+/// Copilot 账号可用的对话模型与上游声明端点（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
+/// `proxy`：所属供应商的代理设置，登录时传 None。
+pub async fn fetch_copilot_models_outcome(
+    token: &CopilotToken,
+    proxy: Option<&str>,
+) -> anyhow::Result<CopilotModelsParse> {
+    let client = http_client(proxy)?;
     let mut request = client
         .get(format!("{}/models", token.api_base))
         .bearer_auth(&token.token);
     for (key, value) in copilot_headers() {
         request = request.header(key, value);
     }
-    let Ok(response) = request.send().await else {
-        return Vec::new();
-    };
-    let Ok(value) = response.json::<Value>().await else {
-        return Vec::new();
-    };
-    parse_copilot_models(&value)
+    let response = request.send().await.context("连不上 GitHub Copilot")?;
+    if !response.status().is_success() {
+        bail!(
+            "查询 Copilot 模型列表失败：HTTP {}",
+            response.status().as_u16()
+        );
+    }
+    let value = response
+        .json::<Value>()
+        .await
+        .context("GitHub Copilot 返回的模型列表不是有效 JSON")?;
+    let mut parsed = parse_copilot_models_outcome(&value);
+    // 无手选模型的 Student 账号只公布服务端确认开放的自动档，不将受限模型加回列表。
+    if parsed.models.is_empty() && copilot_plan_label(&token.sku, &token.api_base) == "Copilot Student"
+        && let Some(alias) = super::copilot_auto::discover(token, proxy).await
+            .context("Copilot Student 没有可选的独立模型，无法确认 Copilot Fusion 标准档权限")?
+    {
+        parsed.models.push(alias.into());
+    }
+    if parsed.models.is_empty() {
+        return Err(copilot_empty_models_error(
+            &token.sku,
+            &token.api_base,
+            parsed.picker_disabled_chat_count,
+        ));
+    }
+    Ok(parsed)
 }
 
-pub fn parse_copilot_models(value: &Value) -> Vec<String> {
-    let mut models = Vec::new();
+/// Copilot 账号可用的对话模型（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
+/// `proxy`：所属供应商的代理设置，登录时传 None。
+pub async fn fetch_copilot_models(
+    token: &CopilotToken,
+    proxy: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    fetch_copilot_models_outcome(token, proxy)
+        .await
+        .map(|parsed| parsed.models)
+}
+
+/// Copilot 账号可用的对话模型（登录流程宽松调用：拉不到时返回空列表，不阻断添加账号）。
+pub async fn copilot_models(token: &CopilotToken, proxy: Option<&str>) -> Vec<String> {
+    fetch_copilot_models(token, proxy).await.unwrap_or_default()
+}
+
+/// 从 Copilot `/models` 条目的 `supported_endpoints` 推导偏离默认路由规则的每模型协议（#3712）。
+///
+/// 规则：
+/// - 仅在 `supported_endpoints` 非空时判断；
+/// - 不含 `/chat/completions` 时：含 `/responses` 记为 `Responses`，否则含 `/messages` 记为 `AnthropicMessages`；
+/// - 含 `/chat/completions` 且不含 `/responses` 时：仅当模型会命中内置 GPT-6+ / grok-4.7 兜底规则时显式记为 `ChatCompletions`，
+///   防止系列兜底误判，其余普通模型不写入冗余条目。
+fn parse_copilot_model_protocol(id: &str, model: &Value) -> Option<RelayProtocol> {
+    let list = model.get("supported_endpoints")?.as_array()?;
+    let endpoints: Vec<String> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|item| {
+            let lowered = item.trim().to_ascii_lowercase();
+            let trimmed = lowered.trim_end_matches('/');
+            trimmed.strip_prefix("/v1").unwrap_or(trimmed).to_string()
+        })
+        .filter(|item| !item.is_empty())
+        .collect();
+    if endpoints.is_empty() {
+        return None;
+    }
+    let has_chat = endpoints.iter().any(|ep| ep == "/chat/completions");
+    let has_responses = endpoints.iter().any(|ep| ep == "/responses");
+    let has_messages = endpoints.iter().any(|ep| ep == "/messages");
+    if !has_chat {
+        if has_responses {
+            return Some(RelayProtocol::Responses);
+        }
+        if has_messages {
+            return Some(RelayProtocol::AnthropicMessages);
+        }
+        return None;
+    }
+    if !has_responses {
+        let normalized = id
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if crate::settings::is_copilot_responses_only_model(&normalized) {
+            return Some(RelayProtocol::ChatCompletions);
+        }
+    }
+    None
+}
+
+pub fn parse_copilot_models_outcome(value: &Value) -> CopilotModelsParse {
+    let mut parsed = CopilotModelsParse::default();
     for model in value
         .get("data")
         .and_then(Value::as_array)
@@ -712,11 +883,53 @@ pub fn parse_copilot_models(value: &Value) -> Vec<String> {
             .get("model_picker_enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if chat && picker && !models.iter().any(|known: &String| known == id) {
-            models.push(id.to_string());
+        if chat && picker {
+            if !parsed.models.iter().any(|known: &String| known == id) {
+                parsed.models.push(id.to_string());
+            }
+            if let Some(proto) = parse_copilot_model_protocol(id, model) {
+                parsed
+                    .model_protocols
+                    .entry(id.to_string())
+                    .or_insert(proto);
+            }
+        } else if chat && !picker {
+            parsed.picker_disabled_chat_count += 1;
         }
     }
-    models
+    parsed
+}
+
+pub fn parse_copilot_models(value: &Value) -> Vec<String> {
+    parse_copilot_models_outcome(value).models
+}
+
+/// Copilot 上游未返回可手动选择的独立模型时，按套餐与响应特征给出明确说明。
+pub fn copilot_empty_models_error(
+    sku: &str,
+    api_base: &str,
+    picker_disabled_chat_count: usize,
+) -> anyhow::Error {
+    let plan = copilot_plan_label(sku, api_base);
+    if plan == "Copilot Student" {
+        return anyhow::anyhow!(
+            "当前账号为 Copilot Student 套餐，GitHub 限制了独立模型选择，上游没有返回可用的 Copilot Fusion 或 Auto 标准档。请检查账号授权并重新同步"
+        );
+    }
+    if picker_disabled_chat_count > 0 {
+        return anyhow::anyhow!(
+            "当前 {plan} 套餐或组织策略未开放可手动选择的独立模型（上游返回了 {picker_disabled_chat_count} 个对话模型，但均禁用手动选择，可能仅支持自动路由 / Copilot Fusion）"
+        );
+    }
+    anyhow::anyhow!("上游没有返回模型")
+}
+
+/// 读取 Copilot 凭据里记录的 `sku`（没有或非 Copilot 账号时为空）。
+pub fn copilot_token_sku(relay: &RelayProfile) -> String {
+    account_kind(relay)
+        .filter(|(kind, _)| kind == "copilot")
+        .map(|(_, value)| effective_copilot_sku(relay, &value).to_string())
+        .unwrap_or_default()
 }
 
 /// Copilot 供应商：Chat Completions 协议，地址是 Copilot 的 API（`#` 表示不再补 `/v1`），Key 是短期 token。
@@ -725,6 +938,17 @@ pub fn copilot_relay(
     github_token: &str,
     token: &CopilotToken,
     models: &[String],
+) -> RelayProfile {
+    copilot_relay_with_protocols(login, github_token, token, models, BTreeMap::new())
+}
+
+/// 同 [`copilot_relay`]，同时写入由上游 `supported_endpoints` 推导出的每模型协议覆盖（#3712）。
+pub fn copilot_relay_with_protocols(
+    login: &str,
+    github_token: &str,
+    token: &CopilotToken,
+    models: &[String],
+    model_protocols: BTreeMap<String, RelayProtocol>,
 ) -> RelayProfile {
     let auth = json!({
         ACCOUNT_KIND_FIELD: "copilot",
@@ -748,6 +972,7 @@ pub fn copilot_relay(
         auth_contents: auth.to_string(),
         model: models.first().cloned().unwrap_or_default(),
         model_list: models.join("\n"),
+        model_protocols,
         custom_headers: copilot_headers()
             .into_iter()
             .map(|(key, value)| crate::settings::RelayHeaderKeyValue {
@@ -759,13 +984,21 @@ pub fn copilot_relay(
     }
 }
 
-/// 完成 Copilot 登录：拿 GitHub token → 换 Copilot token → 读模型。
+/// 完成 Copilot 登录：拿 GitHub token → 换 Copilot token → 读模型与上游支持的端点协议。
 pub async fn copilot_finish(code: &DeviceCode) -> anyhow::Result<RelayProfile> {
     let github_token = copilot_wait_for_github_token(code).await?;
     let token = copilot_exchange(&github_token, None).await?;
     let login = github_login_name(&github_token).await;
-    let models = copilot_models(&token, None).await;
-    Ok(copilot_relay(&login, &github_token, &token, &models))
+    let parsed = fetch_copilot_models_outcome(&token, None)
+        .await
+        .unwrap_or_default();
+    Ok(copilot_relay_with_protocols(
+        &login,
+        &github_token,
+        &token,
+        &parsed.models,
+        parsed.model_protocols,
+    ))
 }
 
 /* —————————————— xAI Grok（SuperGrok 订阅） —————————————— */
@@ -1194,8 +1427,8 @@ async fn prepare_grok(relay: &RelayProfile, value: &Value) -> anyhow::Result<Rel
         .ok()
         .and_then(|gateway| {
             gateway
-                .provider(&relay.id)
-                .and_then(|provider| account_kind(&provider.relay))
+                .credential(&relay.credential_ref())
+                .and_then(|latest| account_kind(&latest))
                 .map(|(_, value)| value)
         })
         .unwrap_or_else(|| value.clone());
@@ -1274,12 +1507,21 @@ fn persist_account_auth(
     apply: impl FnOnce(&mut RelayProfile),
 ) {
     let result = store.update(|gateway| {
-        if let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == relay.id)
-        {
-            apply(&mut provider.relay);
+        if relay.account_id.is_empty() {
+            if let Some(provider) = gateway
+                .providers
+                .iter_mut()
+                .find(|provider| provider.relay.id == relay.id)
+            {
+                apply(&mut provider.relay);
+            }
+        } else {
+            // 一家里的其余账号：在它的视图上改，只把凭据写回那个账号（地址、Key 由凭据现推，不单独存）。
+            let reference = relay.credential_ref();
+            if let Some(mut view) = gateway.credential(&reference) {
+                apply(&mut view);
+                gateway.set_credential_auth(&reference, view.auth_contents);
+            }
         }
         Ok(())
     });
@@ -1774,8 +2016,8 @@ async fn prepare_chatgpt_api(relay: &RelayProfile, value: &Value) -> anyhow::Res
         .ok()
         .and_then(|gateway| {
             gateway
-                .provider(&relay.id)
-                .and_then(|provider| account_kind(&provider.relay))
+                .credential(&relay.credential_ref())
+                .and_then(|latest| account_kind(&latest))
                 .map(|(_, value)| value)
         })
         .unwrap_or_else(|| value.clone());
@@ -1938,11 +2180,25 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// 账号类供应商的类型（`copilot` / `grok` / `chatgpt-api`）；普通供应商为 None。
+/// 订阅截止时间与登录令牌的有效期无关。
+pub fn subscription_until_ms(relay: &RelayProfile) -> Option<u64> {
+    if !crate::official_login::member_uses_official_login_transport(relay) {
+        return None;
+    }
+    let auth: Value = serde_json::from_str(&relay.auth_contents).ok()?;
+    let claims = jwt_claims(auth.pointer("/tokens/id_token")?.as_str()?);
+    super::quota::parse_rfc3339_ms(
+        claims.pointer("/https:~1~1api.openai.com~1auth/chatgpt_subscription_active_until")?.as_str()?,
+    )
+}
+
 /// 订阅账号的套餐，如「ChatGPT Pro」「Copilot Pro+」「SuperGrok」；不是订阅账号或读不出来时为空。
-/// 只读登录时存下的凭据，不发请求。
+/// 优先使用同账号的 usage 读数，登录时的套餐可能已过期。
 pub fn account_plan(relay: &RelayProfile) -> String {
     if crate::official_login::member_uses_official_login_transport(relay) {
+        if let Some(plan) = super::quota::quota_for_relay(relay).and_then(|quota| quota.plan_type) {
+            return with_plan("ChatGPT", &plan);
+        }
         let value: Value = serde_json::from_str(&relay.auth_contents).unwrap_or(Value::Null);
         let id_token = value
             .pointer("/tokens/id_token")
@@ -1967,9 +2223,7 @@ pub fn account_plan(relay: &RelayProfile) -> String {
     };
     match kind.as_str() {
         "chatgpt-api" => with_plan("ChatGPT", &text("plan")),
-        "sub:antigravity" => value.pointer("/credentials/plan")
-            .and_then(Value::as_str).unwrap_or_default().trim().to_owned(),
-        "copilot" => copilot_plan_label(&text("sku"), &text("api_base")),
+        "copilot" => copilot_plan_label(effective_copilot_sku(relay, &value), &text("api_base")),
         "grok" => "SuperGrok".to_string(),
         _ => String::new(),
     }
@@ -1991,18 +2245,18 @@ fn with_plan(product: &str, plan: &str) -> String {
 
 /// Copilot 的 `sku` → 套餐名。旧账号没存 `sku` 时按 API 地址（individual / business / enterprise）推断。
 pub fn copilot_plan_label(sku: &str, api_base: &str) -> String {
-    let sku = sku.to_ascii_lowercase();
+    let sku = sku.trim().to_ascii_lowercase();
     let label = if sku.contains("enterprise") {
         "Copilot Enterprise"
     } else if sku.contains("business") {
         "Copilot Business"
+    } else if sku.contains("student") || sku.contains("educational") {
+        "Copilot Student"
     } else if sku.contains("plus") {
         "Copilot Pro+"
-    } else if sku.contains("educational") {
-        "Copilot Pro"
     } else if sku.contains("free") {
         "Copilot Free"
-    } else if !sku.is_empty() {
+    } else if sku.ends_with("subscriber_quota") || sku.split(['_', '-']).any(|part| part == "pro") {
         "Copilot Pro"
     } else if api_base.contains(".enterprise.") {
         "Copilot Enterprise"
@@ -2104,6 +2358,8 @@ fn copilot_from_auth(relay: &RelayProfile, value: &Value) -> Option<RelayProfile
         .filter(|base| !base.is_empty())
         .unwrap_or(COPILOT_DEFAULT_API);
     let mut updated = relay.clone();
+    // 另一个并发请求可能已刷新套餐，读取的新凭据和套餐必须来自同一个快照。
+    updated.auth_contents = value.to_string();
     updated.api_key = token.to_string();
     updated.base_url = format!("{api_base}#");
     Some(updated)
@@ -2119,10 +2375,10 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     // 等锁期间别的请求可能已经换过了。
     let store = crate::gateway::store::GatewayStore::default();
     if let Some(latest) = store.load().ok().and_then(|gateway| {
-        gateway
-            .provider(&relay.id)
-            .map(|provider| provider.relay.clone())
-    }) && let Some((_, latest_value)) = account_kind(&latest)
+        gateway.credential(&relay.credential_ref())
+    }) && let Some((kind, latest_value)) = account_kind(&latest)
+        && kind == "copilot"
+        && copilot_login_hash(value).is_some_and(|login| copilot_login_hash(&latest_value) == Some(login))
         && let Some(ready) = copilot_from_auth(relay, &latest_value)
     {
         return Ok(ready);
@@ -2147,6 +2403,8 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     updated.api_key = token.token.clone();
     updated.base_url = format!("{}#", token.api_base);
     persist_account_auth(&store, relay, "copilot", |stored| {
+        // 换票期间用户可能已切换此槽位的登录，不能用旧账号的结果覆盖它。
+        if stored.auth_contents != relay.auth_contents { return; }
         stored.auth_contents = updated.auth_contents.clone();
         stored.api_key = updated.api_key.clone();
         stored.base_url = updated.base_url.clone();
@@ -2161,8 +2419,8 @@ mod tests {
     #[test]
     fn masks_account_names_like_the_manager() {
         assert_eq!(
-            mask_account_name("ChatGPT Pro · 2649340134@qq.com"),
-            "ChatGPT Pro · 26****34@qq.com"
+            mask_account_name("ChatGPT Pro · 1000000001@example.com"),
+            "ChatGPT Pro · 10****01@example.com"
         );
         assert_eq!(
             mask_account_name("ChatGPT Plus · ab@x.io"),
@@ -2267,6 +2525,8 @@ mod tests {
         gateway
             .providers
             .push(crate::gateway::store::GatewayProvider {
+                linked_codex_relay: None,
+                owner: String::new(),
                 enabled: true,
                 source: "login:chatgpt".to_string(),
                 price: None,
@@ -2282,9 +2542,11 @@ mod tests {
                 newapi_access: None,
             subscription_policy: None,
                 upstream_meta: Default::default(),
+                upstream_reasoning: None,
                 auto_compact: Default::default(),
                 relay,
                 extra: Default::default(),
+                credentials: Default::default(),
             });
         store.save(&gateway).unwrap();
         let saved = store.load().unwrap();
@@ -2308,6 +2570,32 @@ mod tests {
         assert_eq!(auth["tokens"]["refresh_token"], "new-rt");
         assert_eq!(auth["tokens"]["account_id"], "acc-1");
         assert_eq!(auth[GATEWAY_OWNED_MARKER], true, "标记保留");
+    }
+
+    #[test]
+    fn copilot_student_evidence_is_scoped_to_the_signed_in_account() {
+        let mut token = parse_copilot_token(&json!({
+            "token": "fixture", "sku": "subscriber", "access_type_sku": "free_educational_quota"
+        })).unwrap();
+        assert_eq!(copilot_plan_label(&token.sku, ""), "Copilot Student");
+        assert_eq!(copilot_plan_label("student_plus_quota", ""), "Copilot Student");
+        assert_eq!(copilot_plan_label("unknown_new_sku", ""), "Copilot");
+        token.sku = "monthly_subscriber_quota".into();
+        let mut relay = copilot_relay("fixture", "test-login-a", &token, &[]);
+        relay.id = "copilot-student-quota-fixture".into();
+        let old = relay.auth_contents.clone();
+        let auth: Value = serde_json::from_str(&old).unwrap();
+        let quota = json!({"access_type_sku":"free_educational_quota", "copilot_plan":"individual"});
+        remember_copilot_plan(&relay, &auth, &quota);
+        assert_eq!(account_plan(&relay), "Copilot Student");
+        assert_eq!(copilot_token_sku(&relay), "student");
+        assert_eq!(relay.auth_contents, old);
+        let mut switched = copilot_relay("other", "test-login-b", &token, &[]);
+        switched.id = relay.id.clone();
+        assert_eq!(account_plan(&switched), "Copilot Pro");
+        remember_copilot_plan(&relay, &auth, &json!({"access_type_sku":"monthly_subscriber_quota"}));
+        assert_eq!(account_plan(&relay), "Copilot Pro");
+        crate::gateway::quota::forget(&relay.id);
     }
 
     #[test]
@@ -2606,7 +2894,8 @@ mod tests {
         assert_eq!(copilot("free_limited_copilot", ""), "Copilot Free");
         assert_eq!(copilot("plus_monthly_subscriber_quota", ""), "Copilot Pro+");
         assert_eq!(copilot("monthly_subscriber_quota", ""), "Copilot Pro");
-        assert_eq!(copilot("free_educational_quota", ""), "Copilot Pro");
+        assert_eq!(copilot("free_educational_quota", ""), "Copilot Student");
+        assert_eq!(copilot("copilot_student_quota", ""), "Copilot Student");
         assert_eq!(
             copilot("copilot_for_business_seat_quota", ""),
             "Copilot Business"
@@ -2630,14 +2919,6 @@ mod tests {
             &[],
         );
         assert_eq!(account_plan(&grok), "SuperGrok");
-        let agy = RelayProfile {
-            auth_contents: json!({
-                "codex_plus_account": "sub:antigravity",
-                "credentials": { "plan": "Google AI Pro" }
-            }).to_string(),
-            ..RelayProfile::default()
-        };
-        assert_eq!(account_plan(&agy), "Google AI Pro");
 
         let account = account_from_tokens(&json!({
             "access_token": "a",
@@ -2660,6 +2941,8 @@ mod tests {
         gateway
             .providers
             .push(crate::gateway::store::GatewayProvider {
+                linked_codex_relay: None,
+                owner: String::new(),
                 enabled: true,
                 source: "login:test".to_string(),
                 price: None,
@@ -2675,9 +2958,11 @@ mod tests {
                 newapi_access: None,
             subscription_policy: None,
                 upstream_meta: Default::default(),
+                upstream_reasoning: None,
                 auto_compact: Default::default(),
                 relay,
                 extra: Default::default(),
+                credentials: Default::default(),
             });
         store.save(&gateway).unwrap();
         (temp, store)
@@ -2858,6 +3143,27 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn chatgpt_login_does_not_refresh_a_linked_direct_provider() {
+        let auth = account_from_tokens(&json!({
+            "access_token": "at",
+            "refresh_token": "rt",
+            "id_token": jwt(json!({ "sub": "user-a", "email": "a@x.com", "https://api.openai.com/auth": { "chatgpt_account_id": "acct-1" } })),
+        }))
+        .unwrap()
+        .auth_contents;
+        let own = crate::gateway::store::GatewayProvider::new(
+            RelayProfile { id: "chatgpt".into(), auth_contents: auth.clone(), ..RelayProfile::default() },
+            "login:chatgpt",
+        );
+        assert!(refreshes_chatgpt_login(&own, &auth), "本地服务里登录过的同一账号：只换 token");
+
+        // 引用「官方登录 + API」直连供应商的那条带着同一份登录，但不是订阅账号（#3323）。
+        let mut linked = crate::gateway::store::GatewayProvider::linked("mixed", "direct-mixed");
+        linked.relay.auth_contents = auth.clone();
+        assert!(!refreshes_chatgpt_login(&linked, &auth));
+    }
+
     #[tokio::test]
     async fn callback_listener_skips_idle_sockets_and_stale_login_tabs() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -2889,5 +3195,46 @@ mod tests {
         assert!(fresh.contains("登录成功"), "{fresh}");
         let params = waiting.await.unwrap().unwrap();
         assert_eq!(params["code"], "c1");
+    }
+
+    #[test]
+    fn account_from_auth_json_parses_standard_and_rejects_local_fake_tokens() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            json!({
+                "email": "paste@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "acct-paste-1",
+                    "chatgpt_plan_type": "plus"
+                }
+            })
+            .to_string(),
+        );
+        let id_token = format!("{header}.{payload}.sig");
+        let raw = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "at-real",
+                "refresh_token": "rt-real",
+                "id_token": id_token,
+                "account_id": "acct-paste-1"
+            }
+        })
+        .to_string();
+        let account = account_from_auth_json(&raw).unwrap();
+        assert_eq!(account.email, "paste@example.com");
+        assert_eq!(account.plan, "plus");
+        assert_eq!(account.account_id, "acct-paste-1");
+        assert!(account.auth_contents.contains(GATEWAY_OWNED_MARKER));
+
+        let fake = json!({
+            "tokens": {
+                "access_token": "at-fake",
+                "refresh_token": "local-refresh",
+                "id_token": id_token
+            }
+        })
+        .to_string();
+        assert!(account_from_auth_json(&fake).is_err());
     }
 }

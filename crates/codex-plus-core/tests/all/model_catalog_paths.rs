@@ -72,6 +72,45 @@ fn wsl_catalog_paths_survive_apply_and_startup_migration() {
 }
 
 #[test]
+fn wsl_terminal_and_open_in_target_preferences_use_relative_catalog_pointer() {
+    // #3457：新版 Codex Desktop 通过 integratedTerminalShell / open-in-target-preferences 或
+    // .codex-global-state.json 启用 WSL，即使未写旧键 runCodexInWindowsSubsystemForLinux，
+    // model_catalog_json 也必须写成相对路径，避免 WSL 侧加载 config.toml 报 ENOENT。
+    for live_config in [
+        "integratedTerminalShell = \"wsl\"\n",
+        "[desktop.open-in-target-preferences]\nglobal = \"wsl\"\n",
+        "integratedTerminalShell = \"wsl\"\n[desktop.open-in-target-preferences]\nglobal = \"wsl\"\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), live_config).unwrap();
+        apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile(), "").unwrap();
+        assert_eq!(
+            pointer(temp.path()),
+            PathBuf::from("model-catalogs/catalog-path.json"),
+            "配置应使用相对路径：{live_config}"
+        );
+        // 切换供应商后 live 里的 integratedTerminalShell 不被冲掉。
+        if live_config.contains("integratedTerminalShell") {
+            let written = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+            assert!(written.contains("integratedTerminalShell"), "{written}");
+        }
+    }
+
+    // .codex-global-state.json 中配置了 open-in-target-preferences.global = "wsl"
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join(".codex-global-state.json"),
+        r#"{"open-in-target-preferences":{"global":"wsl"}}"#,
+    )
+    .unwrap();
+    apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile(), "").unwrap();
+    assert_eq!(
+        pointer(temp.path()),
+        PathBuf::from("model-catalogs/catalog-path.json")
+    );
+}
+
+#[test]
 fn live_desktop_mode_outranks_stale_provider_snapshot_in_both_directions() {
     for live_wsl in [true, false] {
         let temp = tempfile::tempdir().unwrap();
@@ -146,6 +185,11 @@ fn aggregate_model_catalog_pointer_is_absolute() {
             routes: Vec::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -460,6 +504,11 @@ fn wsl_aggregate_catalog_pointer_stays_relative() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         active_aggregate_relay_id: "agg".to_string(),
         ..BackendSettings::default()

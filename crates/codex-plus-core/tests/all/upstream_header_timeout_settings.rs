@@ -4,7 +4,7 @@
 // 背景（#3130 / #3260）：默认 120 秒会让首字时间经常超过 120s 的上游（长推理模型、
 // 慢中转）在晚高峰大量 502，且单供应商时无从 failover。该键早已存在于 settings.json，
 // #3260 把它暴露进管理器设置界面，这里守住：整份保存、`/settings/set` 部分更新、
-// 手改配置三条路径的值都会被夹到 120~86400，0 表示关闭，null 表示用默认。
+// 手改配置三条路径的值都会被夹到 120~3600，null 表示用默认。
 use codex_plus_core::settings::{BackendSettings, SettingsStore};
 use serde_json::json;
 

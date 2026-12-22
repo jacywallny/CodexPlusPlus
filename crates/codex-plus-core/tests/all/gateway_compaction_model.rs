@@ -16,6 +16,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn provider(id: &str, base_url: &str, model: &str, protocol: RelayProtocol) -> GatewayProvider {
     GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
         enabled: true,
         source: String::new(),
         price: None,
@@ -31,6 +33,7 @@ fn provider(id: &str, base_url: &str, model: &str, protocol: RelayProtocol) -> G
         newapi_access: None,
         subscription_policy: None,
         upstream_meta: Default::default(),
+        upstream_reasoning: None,
         auto_compact: Default::default(),
         relay: RelayProfile {
             id: id.to_string(),
@@ -43,6 +46,7 @@ fn provider(id: &str, base_url: &str, model: &str, protocol: RelayProtocol) -> G
             ..RelayProfile::default()
         },
         extra: Default::default(),
+        credentials: Default::default(),
     }
 }
 
@@ -148,7 +152,6 @@ async fn send(gateway: &GatewaySettings, body: Value) -> Vec<String> {
         &ToolId::Codex,
         &plan,
         GatewayRequest {
-            allow_header_backup: false,
             responses_body: body,
             anthropic: None,
             user_agent: None,
@@ -176,6 +179,76 @@ async fn received(server: &MockServer) -> Vec<Value> {
         .iter()
         .map(|request| serde_json::from_slice(&request.body).unwrap())
         .collect()
+}
+
+fn with_session(mut body: Value, session: &str) -> Value {
+    body["conversation_id"] = json!(session);
+    body
+}
+
+fn with_tools(model: &str, session: &str) -> Value {
+    let mut body = with_session(ordinary(model), session);
+    body["tools"] = json!([{
+        "type":"function", "name":"read_example", "parameters":{"type":"object","properties":{}}
+    }]);
+    body["instructions"] = json!("only this session");
+    body
+}
+
+#[tokio::test]
+async fn gateway_local_compaction_restores_only_the_same_actual_provider_key_model_and_session() {
+    let server = upstream(200).await;
+    let mut main = provider("reuse-main", &base(&server), "reuse-big\nreuse-small", RelayProtocol::Responses);
+    let mut other = provider("reuse-other", &base(&server), "reuse-big", RelayProtocol::Responses);
+    main.relay.local_compaction_prompt_at_end = true;
+    other.relay.local_compaction_prompt_at_end = true;
+    other.relay.api_key = main.relay.api_key.clone();
+    let model = "reuse-main/reuse-big";
+    let mut gateway = gateway(main, other, model, "");
+    let compact = |name: &str, thread: &str| with_session(inline_compaction(name), thread);
+    send(&gateway, with_tools(model, "thread-A")).await;
+    send(&gateway, compact(model, "thread-A")).await;
+    send(&gateway, compact(model, "thread-B")).await;
+    send(&gateway, compact("reuse-other/reuse-big", "thread-A")).await;
+    send(&gateway, compact("reuse-main/reuse-small", "thread-A")).await;
+    let old_key = std::mem::replace(&mut gateway.providers[0].relay.api_key, "rotated".into());
+    send(&gateway, compact(model, "thread-A")).await;
+    gateway.providers[0].relay.api_key = old_key;
+    send(&gateway, compact(model, "thread-A")).await;
+    gateway.providers[0].relay.local_compaction_prompt_at_end = false;
+    send(&gateway, compact(model, "thread-A")).await;
+    let calls = received(&server).await;
+    assert_eq!(calls.len(), 8);
+    for index in [1, 6] {
+        assert_eq!(calls[index]["tools"][0]["name"], "read_example");
+        assert_eq!(calls[index]["tool_choice"], "none");
+        assert_eq!(calls[index]["parallel_tool_calls"], false);
+        assert_eq!(calls[index]["instructions"], "only this session");
+        assert_eq!(calls[index]["model"], "reuse-big");
+    }
+    for index in [2, 3, 4, 5, 7] {
+        assert!(calls[index]["tools"].as_array().is_none_or(Vec::is_empty), "call {index}");
+        assert_ne!(calls[index]["instructions"], "only this session", "call {index}");
+    }
+}
+
+#[tokio::test]
+async fn dedicated_compaction_cannot_reuse_an_unrelated_main_model_context() {
+    let server = upstream(200).await;
+    let mut cheap = provider("dedicated", &base(&server), "reuse-flash", RelayProtocol::Responses);
+    cheap.relay.local_compaction_prompt_at_end = true;
+    let gateway = gateway(
+        provider("standard", &base(&server), "reuse-full", RelayProtocol::Responses),
+        cheap, "reuse-full", "reuse-flash",
+    );
+    send(&gateway, with_tools("reuse-flash", "same-thread")).await;
+    let notes = send(&gateway, with_session(inline_compaction("reuse-full"), "same-thread")).await;
+    assert_eq!(notes, ["compaction_model:reuse-flash"]);
+    let calls = received(&server).await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["model"], "reuse-flash");
+    assert_ne!(calls[1]["instructions"], "only this session");
+    assert!(calls[1]["tools"].as_array().is_none_or(Vec::is_empty));
 }
 
 #[tokio::test]

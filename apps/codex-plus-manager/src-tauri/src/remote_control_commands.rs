@@ -9,11 +9,29 @@ use serde_json::Value;
 
 #[tauri::command]
 pub async fn remote_control_request(action: String, args: Option<Value>) -> Result<Value, String> {
+    // 只向管理器报告通道名，不返回调试端口、目录或设备身份。
+    if action == "sessionBackend" {
+        let Some((service, runtime)) = rc::hosted_service() else { return Ok(Value::Null) };
+        return runtime.spawn(async move { service.preferred_backend().await })
+            .await.map(|backend| Value::String(backend.to_owned())).map_err(|error| error.to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         rc::dispatch(&action, &args.unwrap_or(Value::Null)).map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn chat_robot_request(
+    window: tauri::WebviewWindow,
+    action: String,
+    provider: Option<rc::chat_notifications::Provider>,
+    update: Option<rc::chat_notifications::Update>,
+) -> Result<Value, String> {
+    if window.label() != "main" { return Err("请从管理器主窗口操作".into()); }
+    // 与 Codex 远程控制页（bridge `/remote-control/robots`）共用 core 的分发。
+    rc::chat_notifications::dispatch(&action, provider, update).await.map_err(|error| error.to_string())
 }
 
 /// 管理器启动时：标记服务由本进程托管（Codex 页面经 bridge 操作时据此放行），

@@ -17,7 +17,8 @@
    * 两种拓展间耦合方式：
    *   - 事件：ctx.on / ctx.emit，一对多通知，处理器抛错互不影响
    *   - waterfall：ctx.intercept / ctx.waterfall，中间件链，handler(value, next)
-   *     调 next(v) 交给下一个，不调即短路；没有中间件时原样返回
+   *     调 next(v) 交给下一个，不调即短路；调了 next 却没 return 时沿用 next 的结果；
+   *     没有中间件时原样返回
    *
    * 宿主后续会在协议层、界面层的关键点调用 codexPlusRunWaterfall /
    * codexPlusEmitExtensionEvent，拓展用同一套 ctx 接口挂上去。设计见
@@ -31,6 +32,20 @@
   /** 中间件链名 → 中间件数组，按 order、再按注册先后排序。 */
   const codexPlusExtensionInterceptors = new Map();
   let codexPlusExtensionInterceptorSeq = 0;
+
+  /**
+   * `codex/exchange` 挂在页面里 app-server 请求客户端的 sendRequest 补丁上。Codex 26.1201 起（rspack 分块）
+   * 请求在宿主进程里发出、不经过页面，这条链不会再被调用；只有 RPC 层的 `codex/request` 还拦得到。
+   * 在新版上注册时给第三方拓展记一条错误，免得作者以为挂上了。内置的侧聊保存在新版另有补采路径，不提示。
+   */
+  function codexPlusWarnRetiredExchange(scriptKey) {
+    if (!scriptKey || String(scriptKey).startsWith("builtin:") || typeof codexRspackRuntime !== "function") return;
+    void Promise.resolve().then(() => codexRspackRuntime()).then((runtime) => {
+      if (!runtime) return;
+      codexPlusMarkExtensionFailure(scriptKey,
+        "codex/exchange 在 Codex 26.1201 及更新版本上不再生效（请求不经过页面），请改用 codex/request");
+    }).catch(() => {});
+  }
   /** 存活的拓展实例，供诊断查看。 */
   const codexPlusExtensionInstances = new Set();
 
@@ -70,6 +85,7 @@
     }
     const script = window.__codexPlusUserScripts?.scripts?.[scriptKey];
     if (script?.manifest) script.manifest = { ...script.manifest, config: nextConfig };
+    window.__codexPlusUserScripts.inventoryChanged?.(scriptKey, nextConfig);
     return "applied";
   }
   if (typeof window !== "undefined") {
@@ -99,15 +115,84 @@
     };
   }
 
+  /**
+   * `/extensions/history` 只读查询的短窗口合并缓存（不进外部路由白名单，仅服务内置 sessionQuery）。
+   * 列表与标题类变化较慢用 1500ms 窗口，事件增量类用 400ms 窗口（低于 observeSession 最小 500ms 节拍），
+   * 失败立即移出缓存，返回结果拷贝隔离调用方修改。
+   */
+  const codexPlusHistoryCoalesceWindowMs = new Map([
+    ["listSessions", 1500],
+    ["filterSessions", 1500],
+    ["searchSessions", 1500],
+    ["readTitle", 1500],
+    ["readEventsSince", 400],
+    ["listEvents", 400],
+    ["filterEvents", 400],
+    ["readEvent", 400],
+    ["readSession", 400],
+    ["searchEvents", 400],
+  ]);
+  const codexPlusHistoryCallCache = new Map();
+  const codexPlusHistoryCallCacheLimit = 64;
+
+  function codexPlusHistoryCacheKey(method, params) {
+    try {
+      return `${method}\u0000${JSON.stringify(params ?? null)}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function codexPlusHistoryCacheDrop(cacheKey, entry) {
+    if (codexPlusHistoryCallCache.get(cacheKey) === entry) codexPlusHistoryCallCache.delete(cacheKey);
+  }
+
+  function codexPlusHistoryCacheStore(cacheKey, entry) {
+    for (const [key, cached] of codexPlusHistoryCallCache) {
+      if (entry.at - cached.at >= cached.windowMs) codexPlusHistoryCallCache.delete(key);
+    }
+    codexPlusHistoryCallCache.delete(cacheKey);
+    codexPlusHistoryCallCache.set(cacheKey, entry);
+    while (codexPlusHistoryCallCache.size > codexPlusHistoryCallCacheLimit) {
+      codexPlusHistoryCallCache.delete(codexPlusHistoryCallCache.keys().next().value);
+    }
+    const timer = setTimeout(() => codexPlusHistoryCacheDrop(cacheKey, entry), entry.windowMs);
+    if (typeof timer?.unref === "function") timer.unref();
+  }
+
+  function codexPlusHistoryCopyResult(value) {
+    if (!value || typeof value !== "object") return value;
+    if (typeof codexPlusExtensionCopyResult === "function") return codexPlusExtensionCopyResult(value);
+    try {
+      return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+    } catch {
+      return value;
+    }
+  }
+
   /** 内置的只读会话查询服务：方法名与参数对齐会话查询接口，经桥接转到 Codex++。 */
   function codexPlusSessionQueryService() {
     const invoke = (method, params) => {
       const bridge = window.__codexSessionDeleteBridge;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-      return Promise.resolve(bridge("/extensions/history", { method, params: params ?? null })).then((result) => {
-        if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${method} 调用失败`);
-        return result?.result;
-      });
+      const normalized = params ?? null;
+      const send = () =>
+        Promise.resolve(bridge("/extensions/history", { method, params: normalized })).then((result) => {
+          if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${method} 调用失败`);
+          return result?.result;
+        });
+      const windowMs = codexPlusHistoryCoalesceWindowMs.get(method);
+      const cacheKey = windowMs ? codexPlusHistoryCacheKey(method, normalized) : "";
+      if (!windowMs || !cacheKey) return send();
+      const now = Date.now();
+      let entry = codexPlusHistoryCallCache.get(cacheKey);
+      if (!entry || now - entry.at >= windowMs) {
+        const fresh = { at: now, windowMs, request: send() };
+        entry = fresh;
+        codexPlusHistoryCacheStore(cacheKey, fresh);
+        fresh.request.catch(() => codexPlusHistoryCacheDrop(cacheKey, fresh));
+      }
+      return entry.request.then((value) => codexPlusHistoryCopyResult(value));
     };
     const withId = (method) => (id, options) => invoke(method, { id, options: options ?? {} });
     const readSession = (id) => invoke("readSession", { id });
@@ -149,6 +234,7 @@
           const listeners = codexPlusExtensionListeners.get("session/event");
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete("session/event");
+          codexPlusStopUnusedSessionWatcher();
         };
       },
       observeSession(id, handler, options = {}) {
@@ -208,57 +294,95 @@
     compact: "thread/compact/start",
   };
   let codexPlusManagerAtom = null;
+  // issue #3480：切换会话时 React 会重建界面 fiber，现取 scope 可能瞬间失败；
+  // 记住上一次成功的 scope 作回退（app 本身没重建时它仍然有效）。
+  let codexPlusLastAppScope = null;
 
-  function codexPlusCollectAppScopes(fiber, scopes) {
-    for (let hook = fiber.memoizedState, index = 0; hook && index < 96; hook = hook.next, index += 1) {
-      const state = hook.memoizedState;
-      // Codex 26.1201 把 Maitai scope 从 useRef 改成 useMemo 的 [value, deps]。
-      const scope = Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current;
-      if (scope?.node && typeof scope.get === "function") scopes.add(scope);
-    }
-  }
-
-  function codexPlusFindAppScopes(scopes, seen, roots) {
+  function codexPlusFindAppScope() {
+    const isAppScope = (value) => value && typeof value === "object" && typeof value.get === "function"
+      && (value.scope?.__scopeBrand === "AppScope" || (!value.scope?.__scopeBrand && value.node));
+    const scopeFromFiber = (fiber) => {
+      // 首屏和侧栏重建时，Provider 及 useContext 依赖可能已就绪，消费它们的 useMemo 还没挂上。
+      const provided = fiber.memoizedProps?.value;
+      if (provided?.scope?.__scopeBrand === "AppScope" && isAppScope(provided)) return provided;
+      let context = fiber.dependencies?.firstContext;
+      for (let index = 0; context && index < 64; index += 1, context = context.next) {
+        const value = context.memoizedValue;
+        if (value?.scope?.__scopeBrand === "AppScope" && isAppScope(value)) return value;
+      }
+      let hook = fiber?.memoizedState;
+      for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+        const state = hook.memoizedState;
+        const scope = Array.isArray(state) ? state[0] : (state?.current ?? state);
+        if (isAppScope(scope)) return scope;
+      }
+      return null;
+    };
+    const seen = new Set();
+    const roots = [];
     const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
       let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 128 && !seen.has(fiber); depth += 1, fiber = fiber.return) {
+      let top = null;
+      for (let depth = 0; fiber && depth < 128; depth += 1, fiber = fiber.return) {
+        top = fiber;
+        if (seen.has(fiber)) continue;
         seen.add(fiber);
-        codexPlusCollectAppScopes(fiber, scopes);
-        if (!fiber.return) roots.add(fiber.stateNode?.current || fiber);
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
+      }
+      if (top) {
+        while (top.return) top = top.return;
+        roots.push(top);
       }
     }
-  }
-
-  function codexPlusFindRootAppScopes(scopes, seen, roots) {
-    const activeRoot = window.__codexRoot?._internalRoot?.current;
-    if (activeRoot) roots.add(activeRoot);
-    for (const node of [document.getElementById("root"), document.body, document.documentElement]) {
+    if (typeof window !== "undefined" && window.__codexRoot?._internalRoot?.current) {
+      roots.push(window.__codexRoot._internalRoot.current);
+    }
+    for (const node of [document.getElementById?.("root"), document.body, document.documentElement]) {
       if (!node) continue;
-      const key = Object.getOwnPropertyNames(node).find((name) => /^__react(Container|Fiber)\$/.test(name));
-      const fiber = key && node[key];
-      if (fiber) roots.add(fiber.stateNode?.current || fiber);
+      const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactContainer$") || name.startsWith("__reactFiber$"));
+      const fiber = key ? node[key] : null;
+      if (fiber) roots.push(fiber.stateNode?.current || fiber);
     }
-    const stack = Array.from(roots);
     const visited = new Set();
-    while (stack.length && visited.size < 4096) {
+    const stack = roots.filter(Boolean);
+    for (let count = 0; stack.length && count < 4096; count += 1) {
       const fiber = stack.pop();
-      if (visited.has(fiber)) continue;
+      if (!fiber || typeof fiber !== "object" || visited.has(fiber)) continue;
       visited.add(fiber);
+      if (!seen.has(fiber)) {
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
+      }
       if (fiber.sibling) stack.push(fiber.sibling);
-      if (fiber.tag === 22 && fiber.memoizedState !== null) continue;
       if (fiber.child) stack.push(fiber.child);
-      if (!seen.has(fiber)) codexPlusCollectAppScopes(fiber, scopes);
     }
+    return null;
   }
 
   // issue #3044：新版 Codex（rolldown + ESM 分块）把管理器原子从 app-initial-* 搬到
   // app-shared-*，导出名每次构建都变。旧逻辑只按块名和数字分块找，全部落空后报
   // 「版本不兼容」。改为按能力识别：遍历候选 ESM 块的全部导出，认「scope.get 出来的
   // 值带 forHost」的那一个。块名只做排序提示，不影响正确性。
-  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "chatg"];
-  const codexPlusAppServerModuleScanLimit = 16;
+  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "index-", "main-", "chatg"];
+  const codexPlusAppServerModuleScanLimit = 32;
+
+  function codexPlusFallbackNativeHostClient(hostId) {
+    if (typeof window === "undefined") return null;
+    const registry = window.__codexPlusNativeHostClients;
+    if (!(registry instanceof Map)) return null;
+    const entry = registry.get(hostId);
+    if (!entry || entry.getterBound) return null;
+    const client = entry.ref?.deref?.();
+    if (!client || client.disposed === true || typeof client.sendRequest !== "function") {
+      registry.delete(hostId);
+      return null;
+    }
+    if (typeof client.hostId === "string" && client.hostId !== hostId) return null;
+    return client;
+  }
 
   function codexPlusAppServerModuleRank(url) {
     const name = (url.split("/").pop() || "").toLowerCase();
@@ -266,7 +390,7 @@
     return hint < 0 ? codexPlusAppServerModuleHints.length : hint;
   }
 
-  async function codexPlusFindManagerByCapability(managerFrom) {
+  async function codexPlusFindManagerByCapability(scope, managerFrom) {
     const urls = codexAppAssetCandidateUrls()
       .filter((url) => !url.includes("__codexPlusNativeFastCompiled"))
       .sort((left, right) => codexPlusAppServerModuleRank(left) - codexPlusAppServerModuleRank(right));
@@ -290,79 +414,73 @@
   }
 
   async function codexPlusAppServerClient(hostId = "local") {
-    const scopes = new Set();
-    const seen = new Set();
-    const roots = new Set();
-    codexPlusFindAppScopes(scopes, seen, roots);
-    let foundAncestorScope = scopes.size > 0;
-    if (!foundAncestorScope) codexPlusFindRootAppScopes(scopes, seen, roots);
-    // 切换会话时 React 可能暂时没有可用的 scope。重取当前 DOM，避免沿用已失效的 scope。
-    for (let attempt = 0; !scopes.size && attempt < 8 && codexPlusInjectionStillCurrent(); attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      if (!codexPlusInjectionStillCurrent()) break;
-      seen.clear();
-      roots.clear();
-      codexPlusFindAppScopes(scopes, seen, roots);
-      foundAncestorScope = scopes.size > 0;
-      if (!foundAncestorScope) codexPlusFindRootAppScopes(scopes, seen, roots);
-    }
-    if (!scopes.size) throw new Error("Codex 界面还没准备好，稍后再试");
-    const managerFrom = (atom) => {
-      for (const scope of scopes) {
-        if (atom.scope != null && scope.scope != null && atom.scope !== scope.scope) continue;
-        try {
-          const manager = scope.get(atom);
-          if (typeof manager?.forHost === "function") return manager;
-        } catch {
-          // 页面可能同时包含多个 Maitai scope，继续尝试能解析管理器的候选。
-        }
+    let scope = codexPlusFindAppScope();
+    if (!scope && codexPlusLastAppScope) {
+      // 界面重建后旧 scope 可能已失效：先用缓存的 manager atom 快速校验（不做全量 ESM 扫描），
+      // 校验失败立即清零缓存并走短退避重试现取新 scope，避免拿着坏缓存永久卡死（#3483 复审）。
+      try {
+        const manager = codexPlusManagerAtom ? codexPlusLastAppScope.get(codexPlusManagerAtom) : null;
+        if (manager && typeof manager.forHost === "function") scope = codexPlusLastAppScope;
+      } catch {
+        // 旧 scope 已失效，走重试。
       }
-      return null;
-    };
-    let manager = await codexPlusResolveAppServerManager(managerFrom);
-    if (!manager && foundAncestorScope) {
-      const previousCount = scopes.size;
-      codexPlusFindRootAppScopes(scopes, seen, roots);
-      if (scopes.size > previousCount) manager = await codexPlusResolveAppServerManager(managerFrom);
+      if (!scope) codexPlusLastAppScope = null;
     }
-    if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
-    return manager.forHost(hostId);
-  }
-
-  async function codexPlusResolveAppServerManager(managerFrom) {
+    if (!scope) {
+      // 冷启动常超过原先的 2 秒。保持扫描次数有界，后段拉开间隔；已捕获客户端时直接复用。
+      for (const delay of [250, 250, 500, 1000, 1000, 1500, 2000, 2000]) {
+        if (!codexPlusInjectionStillCurrent()) break;
+        const fallback = codexPlusFallbackNativeHostClient(hostId);
+        if (fallback) return fallback;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (!codexPlusInjectionStillCurrent()) break;
+        scope = codexPlusFindAppScope();
+        if (scope) break;
+      }
+    }
+    if (!scope) {
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("Codex 界面还没准备好，稍后再试");
+    }
+    const managerFrom = (atom) => {
+      try {
+        const manager = scope.get(atom);
+        return manager && typeof manager.forHost === "function" ? manager : null;
+      } catch {
+        return null;
+      }
+    };
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
-      // 优先查询 webpack 数字分块（兼容 2.6.2 及更早）。
-      const entries = Array.from(document.scripts || []).map((script) => script.src)
-        .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
-      for (const url of entries) {
-        let runtime;
+      // rspack 版（26.1201+）和旧版 webpack 数字分块（2.6.2 及更早）：从运行时的已初始化模块缓存里，
+      // 只在工厂源码带 manager 报错文案的模块中找原子（不对任意导出盲调 scope.get）。
+      // 26.1201 的 manager 是跨进程 RPC stub，forHost 返回的客户端同样是 stub，下游按 stub 使用。
+      const runtime = await codexRspackRuntime();
+      const modules = runtime ? codexRspackModulesWithSource(runtime, (source) =>
+        source.includes("AppServerManager RPC is unavailable for hostId:") && source.includes(".forHost(")) : [];
+      for (const { exports } of modules) {
+        let values = [];
         try {
-          runtime = (await import(url)).__webpack_require__;
+          values = Object.values(exports);
         } catch {
           continue;
         }
-        if (!runtime?.c || !runtime?.m) continue;
-        for (const [key, factory] of Object.entries(runtime.m)) {
-          if (typeof factory !== "function" || !runtime.c[key]) continue;
-          const source = Function.prototype.toString.call(factory);
-          if (!source.includes("AppServerManager RPC is unavailable for hostId:") || !source.includes(".forHost(")) continue;
-          for (const value of Object.values(runtime.c[key].exports || {})) {
-            if (!value || typeof value !== "object") continue;
-            manager = managerFrom(value);
-            if (manager) {
-              codexPlusManagerAtom = value;
-              break;
-            }
+        for (const value of values) {
+          // 原子是对象；函数导出（如 V(scope, hostId)）交给 scope.get 可能被当成派生计算执行，跳过。
+          if (!value || typeof value !== "object") continue;
+          manager = managerFrom(value);
+          if (manager) {
+            codexPlusManagerAtom = value;
+            break;
           }
-          if (manager) break;
         }
         if (manager) break;
       }
     }
     if (!manager) {
-      // 旧版 ESM 块导出，认 scope.get 出来带 forHost 的值。
-      const found = await codexPlusFindManagerByCapability(managerFrom);
+      // 旧版 ESM 分块：按能力识别，遍历候选块的导出，认 scope.get 出来带 forHost 的值。
+      const found = await codexPlusFindManagerByCapability(scope, managerFrom);
       if (found.manager) {
         manager = found.manager;
         codexPlusManagerAtom = found.atom;
@@ -373,8 +491,8 @@
         });
       }
     }
-    if (!manager && !(typeof codexRspackRuntime === "function" && await codexRspackRuntime())) {
-      // 最后回退：只试 app-initial-（旧版 ESM 布局）。
+    if (!manager && !(await codexRspackRuntime())) {
+      // 最后回退：只试 app-initial-（旧版 ESM 布局）。rspack 版拿到的是整袋导出，不能逐个 scope.get。
       const module = await loadOptionalCodexAppModule("app-initial-");
       for (const value of Object.values(module || {})) {
         if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
@@ -385,7 +503,34 @@
         }
       }
     }
-    return manager;
+    if (!manager) {
+      // 原型补丁（70-model-catalog）已在首次请求时把存活的原生 AppServerClient 记入注册表：
+      // 旧版 Codex 若分块命名/数量变化导致扫不到 manager 原子，直接复用已捕获的原生客户端（issue #3577）。
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    }
+    // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
+    codexPlusLastAppScope = scope;
+    const client = manager.forHost(hostId);
+    // 顺手把解析到的本机有效客户端补录到原生 host client 注册表，避免断点捕获失败时
+    // 协作刷新等读注册表的脚本找不到本机运行时（#3520）。
+    if (
+      hostId === "local"
+      && client
+      && client.hostId === "local"
+      && client.disposed !== true
+      && typeof client.sendRequest === "function"
+    ) {
+      const registry = window.__codexPlusNativeHostClients instanceof Map
+        ? window.__codexPlusNativeHostClients
+        : (window.__codexPlusNativeHostClients = new Map());
+      if (!registry.has("local")) {
+        const ref = typeof WeakRef === "function" ? new WeakRef(client) : { deref: () => client };
+        registry.set("local", { hostId: "local", getterBound: false, ref });
+      }
+    }
+    return client;
   }
 
   function installCodexThreadContextObserver() {
@@ -395,7 +540,7 @@
     if (state.pending || state.handle || Date.now() < state.retryAt) return state.pending;
     state.pending = (async () => {
       const client = await codexPlusAppServerClient("local");
-      if (!codexPerModelContextEnabled()) return;
+      if (!codexPerModelContextEnabled() || typeof client?.subscribe !== "function") return;
       const subscription = client.subscribe({
         type: "notification",
         key: { hostId: "local" },
@@ -517,6 +662,17 @@
 
   function installCodexPlusBuiltinServices() {
     window.__codexPlusSessionsCall = codexPlusSessionsCall;
+    // 同进程的注入脚本（协作页 MCP 刷新）在断点捕获失败时回退解析本机运行时（issue #3520）：
+    // 严格锁死仅解析 "local"（不接收外部 hostId 参数），只校验并返回有效本机客户端。
+    window.__codexPlusResolveLocalHostClient = async () => {
+      const client = await codexPlusAppServerClient("local");
+      if (!client || client.disposed === true || typeof client.sendRequest !== "function") return null;
+      if (typeof client.hostId === "string") return client.hostId === "local" ? client : null;
+      // 新版跨进程代理的属性也是代理。只暴露已核实归属的请求入口，保留原方法的接收者。
+      if (typeof client.getHostId !== "function" ||
+          await client.getHostId() !== "local") return null;
+      return { hostId: "local", sendRequest: (method, params) => client.sendRequest(method, params) };
+    };
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
       if (name === "ask") return codexPlusAsk(params || {});
@@ -526,8 +682,8 @@
     if (!codexPlusServices.has("themes") && typeof codexPlusThemesService === "function") codexPlusProvideService("themes", codexPlusThemesService(), "builtin");
     if (!codexPlusServices.has("sessions")) codexPlusProvideService("sessions", codexPlusSessionsService(), "builtin");
     if (!codexPlusServices.has("sessionQuery")) codexPlusProvideService("sessionQuery", codexPlusSessionQueryService(), "builtin");
-    if (!codexPlusServices.has("codexpp.sessionContext")) {
-      codexPlusProvideService("codexpp.sessionContext", codexSessionContextService(), "builtin");
+    if (!codexPlusServices.has("sessionContext")) {
+      codexPlusProvideService("sessionContext", codexSessionContextService(), "builtin");
     }
     // 全局的多语言服务：写成 inject: ["locale"] 的拓展也能用（ctx.locale 是按实例自动撤销的同一套接口）。
     if (!codexPlusServices.has("locale")) {
@@ -547,6 +703,27 @@
     installCodexPlusLocaleWatcher();
     window.__codexPlusSyncBackendServices = syncCodexPlusBackendServices;
     syncCodexPlusBackendServices();
+  }
+
+  /**
+   * 交给某个拓展实例的内置服务：建立订阅的那几个方法（返回撤销函数的 observeAll / observeSession / register）
+   * 包一层，把撤销函数登记进该实例的副作用表（track），实例卸载、热重载时自动撤销；拓展没把订阅包进
+   * ctx.effect 也不会留下监听和会话轮询。返回的撤销函数照旧可以提前调，重复调无害。
+   * 只认 Codex++ 自己提供的 sessionQuery / locale；其它拓展 ctx.provide 的服务原样交出去。
+   */
+  function codexPlusScopeServiceToInstance(name, entry, track) {
+    let methods = null;
+    if (entry.owner === "builtin" && name === "sessionQuery") methods = ["observeAll", "observeSession"];
+    else if (entry.owner === "builtin" && name === "locale") methods = ["register"];
+    if (!methods || !entry.value || typeof entry.value !== "object") return entry.value;
+    // 服务对象是冻结的：按属性描述符抄一份（current 这类 getter 原样保留），只换掉订阅方法。
+    const descriptors = Object.getOwnPropertyDescriptors(entry.value);
+    for (const method of methods) {
+      const subscribe = entry.value[method];
+      if (typeof subscribe !== "function") continue;
+      descriptors[method] = { ...descriptors[method], value: (...args) => track(subscribe.apply(entry.value, args)) };
+    }
+    return Object.freeze(Object.defineProperties({}, descriptors));
   }
 
   /**
@@ -599,6 +776,12 @@
   const codexPlusFallbackLocale = "en";
 
   function codexPlusCurrentLocale() {
+    const pref = typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings
+      ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
+      : "";
+    if (pref === "en") return "en-US";
+    // 管理器显式选了繁中就固定 zh-TW，不再看宿主 lang / 系统语言（拓展词条按 zh-TW → zh → en 链回退）。
+    if (pref === "zh-tw" || pref === "zh-hant") return "zh-TW";
     const raw = (typeof document !== "undefined" && document.documentElement?.lang) || globalThis.navigator?.language || codexPlusFallbackLocale;
     return String(raw).trim() || codexPlusFallbackLocale;
   }
@@ -675,6 +858,16 @@
       const next = codexPlusCurrentLocale();
       if (next === last) return;
       last = next;
+      if (typeof refreshCodexPlusSettingsCatalogView === "function") {
+        refreshCodexPlusSettingsCatalogView();
+      }
+      if (typeof codexPlusRefreshInjectedLocale === "function") {
+        codexPlusRefreshInjectedLocale();
+      } else if (typeof codexPlusTranslateInjectedSubtree === "function") {
+        document.querySelectorAll(`.${codexPlusPageClass}, .codex-plus-modal-overlay`).forEach((node) => {
+          codexPlusTranslateInjectedSubtree(node);
+        });
+      }
       codexPlusEmitExtensionEvent("locale/change", [{ locale: next }]);
     }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
   }
@@ -708,6 +901,11 @@
    */
   const codexPlusSessionWatchEvents = ["session/event", "agent/status", "tools/result", "agent/created", "agent/error"];
   let codexPlusSessionWatcher = null;
+  let cancelCodexPlusSessionWatcher = null;
+
+  function codexPlusStopUnusedSessionWatcher() {
+    if (!codexPlusWantsSessionWatch()) cancelCodexPlusSessionWatcher?.();
+  }
 
   function codexPlusWantsSessionWatch() {
     return codexPlusSessionWatchEvents.some((event) => codexPlusExtensionListeners.get(event)?.size);
@@ -729,60 +927,148 @@
     const cursors = new Map();
     // callId → { name, arguments }：tools/result 要带上调用时的工具名与参数。
     const calls = new Map();
-    let primed = false;
+    // 只初始化启动时就存在的会话。尾部读取失败保留待初始化标识，不能从 0 回放旧事件。
+    let initial = null;
+    const subscribedAt = Date.now();
+    const cursorFromTail = async (id, updatedAt, previous) => {
+      let page = await query.listEvents(id, { fromEnd: true, limit: 1 });
+      if (!Array.isArray(page)) throw new Error("invalid event tail");
+      const end = page.length ? page[0].seq + 1 : 0;
+      if (previous && end >= previous.next) return previous;
+      const since = previous?.since ?? subscribedAt;
+      let next = end;
+      // 分批预热或重试期间可能已写入新事件。仅在尾部时间可确认时向前找订阅边界。
+      // 用正向绝对偏移分页，读取期间继续追加也不会推动已读页的位置。
+      while (next > 0 && !stopped && stillCurrent()) {
+        for (let i = page.length - 1; i >= 0; i--) {
+          const event = page[i];
+          if (event.seq !== next - 1) throw new Error("event sequence changed");
+          if (!(Date.parse(event.time) >= since)) break;
+          next--;
+        }
+        if (!next || next !== page[0].seq) break;
+        const limit = Math.min(next, 32);
+        page = await query.listEvents(id, { offset: next - limit, limit });
+        if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
+      }
+      return next === end ? { updatedAt, next, since, checkedAt: Date.now() } : { updatedAt: null, next, since };
+    };
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
-    // 实测把 /extensions/history 顶到 137 次/分钟。这里缓存列表，每 4 轮刷新一次。
+    // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
     let round = 0;
+    const scheduler = window.__codexPlusReadScheduler;
+    let job = null;
+    let idleRounds = 0;
+    let lastListAt = 0;
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (job) job.stop();
+      else clearTimeout(codexPlusSessionWatcher);
+      codexPlusSessionWatcher = null;
+      cancelCodexPlusSessionWatcher = null;
+    };
+    cancelCodexPlusSessionWatcher = stop;
     const tick = async () => {
-      if (!stillCurrent()) {
-        clearTimeout(codexPlusSessionWatcher);
-        codexPlusSessionWatcher = null;
-        return;
-      }
-      if (!codexPlusWantsSessionWatch()) {
-        codexPlusSessionWatcher = null;
-        return;
-      }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      let changed = false;
+      let failed = false;
+      let warmed = false;
+      let deferred = false;
       try {
-        if (!cachedSessions || round % 4 === 0) {
+        const refreshList = scheduler
+          ? Date.now() - lastListAt >= (idleRounds >= 4 && !scheduler.active() ? 15000 : 6000)
+          : round % 4 === 0;
+        if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
+          lastListAt = Date.now();
+          if (!initial) initial = new Map((cachedSessions || []).map((session) => [session.id, 0]));
         }
         round += 1;
         // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
         // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
         const activeId = codexPlusCurrentSessionId();
-        for (const session of cachedSessions || []) {
+        // 活跃会话优先。其余旧会话每拍只建立一个游标，避免首次加载连读二十份长日志。
+        const sessions = cachedSessions || [];
+        const ordered = scheduler && initial?.size && activeId
+          ? [...sessions].sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId))
+          : sessions;
+        for (const session of ordered) {
+          if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
-          if (!cursor) {
-            if (primed) codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
-            let next = 0;
-            if (!primed) {
-              const tail = await query.listEvents(session.id, { fromEnd: true, limit: 1 }).catch(() => []);
-              next = tail.length ? tail[0].seq + 1 : 0;
+          if (!cursor && initial?.has(session.id)) {
+            if (Date.now() < initial.get(session.id)) continue;
+            if (scheduler && warmed) {
+              deferred = true;
+              continue;
             }
-            cursor = { updatedAt: primed ? null : session.updatedAt, next };
+            warmed = true;
+            try {
+              cursor = await cursorFromTail(session.id, session.updatedAt);
+            } catch {
+              initial.set(session.id, Date.now() + 15000);
+              continue;
+            }
+            if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+            initial.delete(session.id);
             cursors.set(session.id, cursor);
-            if (!primed) continue;
+            if (cursor.checkedAt != null) continue;
+          }
+          if (!cursor) {
+            codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
+            cursor = { updatedAt: null, next: 0 };
+            cursors.set(session.id, cursor);
           }
           const isActive = Boolean(activeId) && session.id === activeId;
           if (!isActive && cursor.updatedAt === session.updatedAt) continue;
-          cursor.updatedAt = session.updatedAt;
-          const events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 }).catch(() => []);
+          if (scheduler && initial?.size && cursor.checkedAt != null
+              && Date.now() - cursor.checkedAt < 1500) continue;
+          let events;
+          try {
+            const read = () => query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+            events = await read();
+            // 仅当会话更新却读不到增量时检查轮转，避免截短后一直等待旧序号。
+            if (!events?.length && cursor.next > 0 && cursor.updatedAt != null && cursor.updatedAt !== session.updatedAt) {
+              const reset = await cursorFromTail(session.id, session.updatedAt, cursor);
+              if (reset !== cursor) {
+                cursor = reset;
+                cursors.set(session.id, cursor);
+                if (cursor.checkedAt == null) events = await read();
+              }
+            }
+          } catch {
+            failed = true;
+            continue;
+          }
+          if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+          // 读失败或还有下一页时不推进非活跃会话的时间戳，否则会漏掉剩余事件。
+          cursor.checkedAt = Date.now();
+          cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
+            if (isActive || !activeId) changed = true;
             cursor.next = event.seq + 1;
+            const time = Date.parse(event.time);
+            if (Number.isFinite(time)) cursor.since = Math.max(cursor.since ?? subscribedAt, time + 1);
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
             if (status) codexPlusEmitExtensionEvent("agent/status", [{ sessionId: session.id, ...status }]);
             codexPlusEmitSessionNotices(session.id, event, calls);
           }
         }
-        primed = true;
-      } catch {}
-      // 后台标签页里没人看，降到一个量级更低的节拍，别在用户切走之后继续占桥。
+      } catch { failed = true; }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      if (scheduler) {
+        if (changed) scheduler.noteTurn();
+        if (deferred && !failed) return 150;
+        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
+        return failed ? { retryMs: 15000 } : idleRounds >= 4 ? 10000 : 1500;
+      }
       codexPlusSessionWatcher = setTimeout(tick, document.hidden ? 30000 : 1500);
     };
-    codexPlusSessionWatcher = setTimeout(tick, 0);
+    if (scheduler) job = scheduler.watch(tick, { hiddenMs: 30000 });
+    codexPlusSessionWatcher = job || setTimeout(tick, 0);
   }
 
   /** 页面通知里的 agent 描述：只有会话 id，不能往会话里插话。 */
@@ -836,6 +1122,10 @@
    *
    * 中间件可以是异步的：返回 Promise 时整条链的结果也是 Promise。中间件抛错（或
    * reject）时跳过它——若它已经调过 next，沿用下游的结果，避免下游被执行两次。
+   *
+   * 调过 next 却没有 return（`(v, next) => { next(v); }`，同步、异步都算）时沿用 next 的结果：
+   * 否则这一层交出去的是 undefined，上游的改写和下游的结果一起丢。没调 next 的仍是短路，
+   * 返回什么就是什么（包括 undefined）。
    */
   function codexPlusRunWaterfall(name, value) {
     const chain = [...(codexPlusExtensionInterceptors.get(name) || [])];
@@ -850,15 +1140,17 @@
         return downstream;
       };
       const recover = () => (called ? downstream : step(index + 1, current));
+      // 到这一层给出结果的那一刻再看 called：异步中间件可能 await 之后才调 next。
+      const settle = (result) => (result === undefined && called ? downstream : result);
       const outcome = runCodexPlusExtensionCallback(item.scriptKey, `intercept:${name}`, () => item.handler(current, next));
       if (!outcome.ok) return recover();
       if (codexPlusIsThenable(outcome.value)) {
-        return Promise.resolve(outcome.value).catch((error) => {
+        return Promise.resolve(outcome.value).then(settle, (error) => {
           codexPlusMarkExtensionFailure(item.scriptKey, `intercept:${name}: ${String(error?.stack || error?.message || error)}`);
           return recover();
         });
       }
-      return outcome.value;
+      return settle(outcome.value);
     };
     return step(0, value);
   }
@@ -903,6 +1195,9 @@
           return dispatcher.subscribe(method, (params) => {
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
+              if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
+                window.__codexPlusReadScheduler?.noteTurn(method);
+              }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}
           });
@@ -1027,6 +1322,9 @@
     // apply 里提供服务会触发全体复查，又回到这个句柄：正在检查时只记下「需要再查一次」。
     let checking = false;
     let recheck = false;
+    // apply 抛错那一次的依赖 token 串。依赖没变就不重试：apply 里先 provide 再抛错时，provide 和回滚时的
+    // 撤销各触发一次复查，照旧重试会同步地一直 apply 到栈溢出。提供方重载或消失后回来（token 变了）再试。
+    let failedTokens = null;
     const fiber = {
       id: extensionId,
       scriptKey,
@@ -1060,12 +1358,15 @@
           ctx.dispose();
         }
         if (!fiber.ctx && ready && fiber.state !== "disposed") {
+          if (fiber.state === "failed" && current === failedTokens) return;
           tokens = current;
+          failedTokens = null;
           fiber.state = "active";
           try {
             fiber.ctx = codexPlusInstantiateExtension({ apply, scriptKey, manifest, extensionId, inject, fiber });
           } catch (error) {
             fiber.state = "failed";
+            failedTokens = tokens;
             codexPlusMarkExtensionFailure(scriptKey, `${extensionId}: ${String(error?.stack || error?.message || error)}`);
           }
         }
@@ -1110,11 +1411,27 @@
       };
     };
 
-    // 多实例时注册项的 id 带上实例 id，同一个拓展的几份不会互相顶掉。
+    // 本实例拿到的服务（ctx.<服务名>、ctx.get）：内置的 sessionQuery / locale 按实例包一层，经它建立的订阅
+    // 随本实例卸载撤销（见 codexPlusScopeServiceToInstance）。同一个提供者只包一次，反复读到的是同一个对象。
+    const scopedServices = new Map();
+    const serviceFor = (name) => {
+      const entry = codexPlusServices.get(name);
+      if (!entry) return undefined;
+      const cached = scopedServices.get(name);
+      if (cached?.token === entry.token) return cached.value;
+      const value = codexPlusScopeServiceToInstance(name, entry, track);
+      if (value !== entry.value) scopedServices.set(name, { token: entry.token, value });
+      return value;
+    };
+
+    // 多实例时注册项的 id 带上实例 id，同一个拓展的几份不会互相顶掉。拓展没给 id、由注册函数按名字起默认 id 的
+    // 几类（命令 cmd-<名字>、主题 theme-<id>、带 definition.id 的设置分区）靠 instanceId 在那边补同样的后缀；
+    // 「每个拓展一个」的设置面板靠它认出多实例。单实例时不带 instanceId，id 与以前完全一样。
     const instanceId = manifest?.instance?.id;
     const registerOptions = (itemOptions) => ({
       ...(itemOptions || {}),
       ...(instanceId && itemOptions?.id ? { id: `${itemOptions.id}@${instanceId}` } : {}),
+      ...(instanceId ? { instanceId } : {}),
       scriptKey,
     });
     // 按拓展隔离的本地存储：键名自动带拓展 id 前缀，值按 JSON 存取。
@@ -1309,7 +1626,7 @@
       },
       /** 取一个服务，不存在时返回 undefined（可选依赖用这个；必需依赖请在 inject 里声明）。 */
       get(name) {
-        return codexPlusServices.get(String(name))?.value;
+        return serviceFor(String(name));
       },
       /** 子作用域：deps 里的服务齐全时以子 ctx 调用 apply，服务消失时卸载、回来时重新应用。 */
       inject(deps, apply) {
@@ -1432,6 +1749,7 @@
           const listeners = codexPlusExtensionListeners.get(event);
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete(event);
+          if (codexPlusSessionWatchEvents.includes(event)) codexPlusStopUnusedSessionWatcher();
         });
       },
       emit(event, ...args) {
@@ -1450,6 +1768,7 @@
         const chain = [...(codexPlusExtensionInterceptors.get(name) || []), item];
         chain.sort((left, right) => left.order - right.order || left.seq - right.seq);
         codexPlusExtensionInterceptors.set(name, chain);
+        if (name === "codex/exchange") codexPlusWarnRetiredExchange(scriptKey);
         return track(() => {
           const rest = (codexPlusExtensionInterceptors.get(name) || []).filter((entry) => entry !== item);
           if (rest.length) codexPlusExtensionInterceptors.set(name, rest);
@@ -1537,7 +1856,7 @@
     // 声明过的服务挂到 ctx 上（读的是当前提供者的值；换了提供者时整个实例会被重建）。
     for (const name of inject) {
       if (Object.prototype.hasOwnProperty.call(ctx, name)) continue;
-      Object.defineProperty(ctx, name, { enumerable: true, get: () => codexPlusServices.get(name)?.value });
+      Object.defineProperty(ctx, name, { enumerable: true, get: () => serviceFor(name) });
     }
     if (fiber) Object.defineProperty(ctx, "fiber", { value: fiber });
     codexPlusExtensionInstances.add(ctx);
@@ -1567,4 +1886,62 @@
       settle();
     }
     return ctx;
+  }
+
+  /**
+   * 同一个文档里重复注入之后，把用户脚本搬到这一代内核上。99-startup 在 window.codexPlus 挂好后调一次。
+   *
+   * Codex++ 重启 / 升级而 Codex 没重启、或看门狗补注入时，注入脚本在同一个页面里再执行一遍：注册表、监听表、
+   * 中间件表都是新闭包，用户脚本（含随包发布的官方拓展）却不会重跑——页面已经初始化过，/user-scripts/load
+   * 对它什么都不执行。它们的实例还挂在上一代内核上：codex/request、agent/pre-step 这类拦截静默失效，
+   * 定时器、监听、扫描步骤却还在跑。这里请求一次显式重载：后端让页面先跑各脚本登记的清理函数
+   * （codexPlus.extension 创建的实例自动登记了，会从旧内核上卸掉），再把脚本在这一代内核上重跑一遍。
+   *
+   * 只在不会整页刷新时才请求：prepareReload（assets/inject/user-scripts-runtime.js）遇到没登记清理函数的脚本
+   * 会退回 window.location.reload()，那会打断用户正在进行的对话。所以按它的同一个条件先查一遍——每个脚本
+   * 都登记了清理函数、且没有等着执行的整页刷新——不满足就保持现状，只记一条诊断。
+   * （清理函数执行时才抛错、或普通函数返回了 Promise，prepareReload 仍会整页刷新，这两种事先看不出来。）
+   * 请求放在微任务里发，不占注入脚本的同步执行；失败只记诊断、不抛错。
+   * 不会循环：重载执行的是用户脚本包，不会重跑注入脚本，注入代际不再涨，本函数每次注入只跑这一回。
+   *
+   * 返回是否发起了重载请求。
+   */
+  /**
+   * 重载请求晚这么久再发。重新注入时新旧两条桥接连接会并存一小会儿，立刻发的话两条连接都会收到并各处理一遍，
+   * 用户脚本就被连着重载两次（在真实的 Codex 上测到过）。等旧连接让位之后再发，只重载一次。
+   */
+  const codexPlusRehomeDelayMs = 1000;
+
+  function codexPlusRehomeUserScriptsAfterReinjection(delayMs = codexPlusRehomeDelayMs) {
+    const note = (message) => codexPlusMarkExtensionFailure("", message);
+    try {
+      // 首次注入：用户脚本还没加载，稍后由 /user-scripts/load 直接跑在这一代内核上。
+      if (codexPlusInjectionGeneration <= 1) return false;
+      const runtime = window.__codexPlusUserScripts;
+      const scripts = Object.values(runtime?.scripts || {});
+      // 没有用户脚本（总开关关着、这次启动跳过了拓展、还没加载）就没有要搬的东西；整页刷新已经排上的也不用管。
+      if (!scripts.length || runtime.refreshPending) return false;
+      // 异步的清理函数 prepareReload 也等不了，同样退回整页刷新：async 函数一眼认得出，一并算进去。
+      const isAsync = (cleanup) => Object.prototype.toString.call(cleanup) === "[object AsyncFunction]";
+      const unsafe = scripts.filter((script) => !script?.cleanups?.length || script.cleanups.some(isAsync));
+      if (unsafe.length) {
+        note(`重复注入后没有重载用户脚本：${unsafe.map((script) => script?.key || script?.name || "?").join("、")} 没有登记清理函数（或登记的是异步清理函数），重载会刷新整个页面；用户脚本留在上一代内核上，重启 Codex 后恢复`);
+        return false;
+      }
+      new Promise((resolve) => setTimeout(resolve, delayMs)).then(() => {
+        // 等的这段时间里又注入了一次：交给更新的那一代去搬。
+        if (window.__codexPlusRuntimeGeneration !== codexPlusInjectionGeneration) return null;
+        const bridge = window.__codexSessionDeleteBridge;
+        if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接");
+        return bridge("/user-scripts/reload", {});
+      }).then((result) => {
+        if (result?.status === "failed" || result?.status === "unknown" || result?.error) {
+          note(`重复注入后重载用户脚本失败：${result.message || result.error || result.status}`);
+        }
+      }, (error) => note(`重复注入后重载用户脚本失败：${String(error?.message || error)}`));
+      return true;
+    } catch (error) {
+      note(`重复注入后重载用户脚本失败：${String(error?.message || error)}`);
+      return false;
+    }
   }

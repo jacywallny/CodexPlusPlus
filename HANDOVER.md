@@ -2,6 +2,15 @@
 
 ## Active Work
 
+### 2026-12-22 个人优化全量接入
+
+- 2026-12-22 18:13（Asia/Shanghai）在隔离工作树 `C:/Users/jacywalln/.codex/worktrees/codexpp-upstream-2914-absorb-1222/CodexPlusPlus` 接续，分支 `codex/personal-absorb-20261222`。个人版基线 `a1a27461abc0f054c45a711341beec99e58501e0`，目标发布快照 `175f82060f9b3ad9ba594b827603cbbe1f2d0ef6`。
+- 已完成全量合并，包括 AGY 原生账号与模型页接入、专属供应商池归属隔离、登录新建和重登写入归属、仅重排本池，以及个人配置、界面和扩展兼容；注入清单与生成资源检查通过。
+- 前端全量 3205 项，3189 通过、16 跳过、0 失败；TypeScript 检查与 Vite 生产构建通过。构建仅有既有的大 chunk 警告。
+- 本机 `release-meta.mjs check 2.9.15` 原先不能识别 CRLF `Cargo.lock`，已修正并加入 LF/CRLF 双回归测试，2 项通过。`npm audit --omit=dev` 为 0 个漏洞；开发依赖完整审计显示 8 项告警，基线与候选锁文件对应版本相同，未在本轮扩大依赖升级范围，完整 CI 将通过 `npm ci` 再确认。
+- 本地代码和文档检查完成，候选尚未推送。差异检查仅报告预览 bundle 中模板字面量的两格缩进，该空白属于生成字符串内容，保留以免改变呈现。没有运行 Rust 构建或测试。
+- 用户已明确取消目标模式验收。本轮不启动隔离桌面，不读取真实 AGY 账户或登录数据。仍需在推送个人候选后完成完整 Windows Actions、回读构建产物和版本元数据，再创建个人 PR 并发布。
+- 后续提速采用一次最终候选 Windows 全量验证与打包，并让发布流程复用同一成功运行的产物；目标模式不再纳入验收步骤。最终合入提交若与候选 SHA 不同，发布应以最终提交对应的完整 Windows 构建为准。
 ### v2.9.9.8 官方 v2.9.2/v2.9.3 Windows 修复
 
 - 2026-12-03（Asia/Shanghai）在独立工作树 `D:/github/CodexPlusPlus-upstream-2998` 的 `fix/upstream-293-windows` 开发，以灰字候选 `677af822` 为基线，保留个人版 Fast、直连列表和灰字资源分包适配。

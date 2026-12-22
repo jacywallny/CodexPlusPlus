@@ -45,7 +45,7 @@ pub const FOCUS_REQUEST_TTL_MS: i64 = 2 * 60 * 1000;
 
 /// 后台循环的节拍；看会话的间隔。
 const TICK: Duration = Duration::from_secs(2);
-const WATCH_EVERY_MS: i64 = 5_000;
+const WATCH_EVERY_MS: i64 = 45_000;
 /// 多久之内有更新的会话算「最近有动静」。
 const RECENT_WINDOW_SECS: i64 = 20 * 60;
 /// 一次最多看几个会话。
@@ -102,6 +102,9 @@ struct Watcher {
     primed: bool,
     last_ms: i64,
     pacer: Pacer,
+    chat_worker: Option<super::chat_notifications::Worker>,
+    chat_routes: super::chat_notifications::Routes,
+    chat_started: HashMap<super::chat_notifications::Provider, i64>,
 }
 
 pub struct Jiajia {
@@ -209,18 +212,42 @@ impl Jiajia {
 
     /// 起后台循环（看会话、投递事件、回访）。重复调用无效。
     pub fn start(self: &Arc<Self>) {
+        self.start_with_lan_port(None);
+    }
+
+    pub(super) fn start_with_lan_port(self: &Arc<Self>, lan_port: Option<u16>) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            // 回访仍按时钟推进；会话完成、报错及审批由桌面通知直接唤醒，不让每个设备各盯一遍。
+            let mut updates: Option<watch::Receiver<u64>> = None;
             loop {
-                tokio::time::sleep(TICK).await;
+                let changed = if let Some(rx) = updates.as_mut() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(TICK) => false,
+                        event = rx.changed() => {
+                            if event.is_err() { return; }
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                            rx.borrow_and_update();
+                            true
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(TICK).await;
+                    false
+                };
                 let Some(jiajia) = weak.upgrade() else { return };
-                if jiajia.service.upgrade().is_none() {
-                    return;
+                let Some(service) = jiajia.service.upgrade() else { return };
+                if !jiajia.store().settings.configured && super::chat_notifications::routes().is_empty() {
+                    updates = None;
+                } else if updates.is_none() {
+                    updates = Some(service.changes.subscribe(&service));
                 }
-                jiajia.tick().await;
+                drop(service);
+                if changed { jiajia.watcher.lock().await.last_ms = 0; }
+                jiajia.tick(lan_port).await;
             }
         });
     }
@@ -713,8 +740,12 @@ impl Jiajia {
 
     // ---------- 后台：看会话、投递事件、回访 ----------
 
-    async fn tick(self: &Arc<Self>) {
-        if !self.store().settings.configured {
+    async fn tick(self: &Arc<Self>, lan_port: Option<u16>) {
+        let configured = self.store().settings.configured;
+        let routes = super::chat_notifications::routes();
+        if !configured && routes.is_empty() {
+            let mut watcher = self.watcher.lock().await;
+            watcher.chat_routes.clear();
             return;
         }
         let now = now_ms();
@@ -727,8 +758,9 @@ impl Jiajia {
             due
         };
         if due_watch {
-            let _ = self.watch_threads().await;
+            let _ = self.watch_threads(&routes, lan_port).await;
         }
+        if !configured { return; }
         self.fire_later(now);
         self.deliver_events(now).await;
         if !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -787,8 +819,9 @@ impl Jiajia {
     }
 
     /// 看一眼最近有动静的会话，比对前后状态得出事件。
-    async fn watch_threads(self: &Arc<Self>) -> anyhow::Result<()> {
+    async fn watch_threads(self: &Arc<Self>, routes: &super::chat_notifications::Routes, lan_port: Option<u16>) -> anyhow::Result<()> {
         let service = self.service()?;
+        let dirty = service.changes.take_dirty();
         let list = service.list_threads(None).await?;
         let threads = list.get("threads").and_then(Value::as_array).cloned().unwrap_or_default();
         let now_secs = now_ms() / 1000;
@@ -803,16 +836,17 @@ impl Jiajia {
                 let Some(id) = thread.get("id").and_then(Value::as_str) else { continue };
                 let updated = thread.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
                 let busy = watcher.tracked.get(id).is_some_and(|tracked| tracked.snapshot.phase != Phase::Idle);
-                if busy || watched.iter().any(|watched| watched == id) || carded.iter().any(|carded| carded == id) || now_secs - updated <= RECENT_WINDOW_SECS {
+                if dirty.contains(id) || busy || watched.iter().any(|watched| watched == id) || carded.iter().any(|carded| carded == id) || now_secs - updated <= RECENT_WINDOW_SECS {
                     candidates.push((id.to_string(), updated));
                 }
             }
+            candidates.sort_by_key(|(id, _)| !dirty.contains(id));
             candidates.truncate(WATCH_BATCH);
             let to_view: Vec<(String, i64, Option<Snapshot>)> = candidates
                 .iter()
                 .filter_map(|(id, updated)| {
                     let previous = watcher.tracked.get(id);
-                    let unchanged = previous.is_some_and(|tracked| tracked.updated_at == *updated && tracked.snapshot.phase == Phase::Idle);
+                    let unchanged = !dirty.contains(id) && routes == &watcher.chat_routes && previous.is_some_and(|tracked| tracked.updated_at == *updated && tracked.snapshot.phase == Phase::Idle);
                     (!unchanged).then(|| (id.clone(), *updated, previous.map(|tracked| tracked.snapshot.clone())))
                 })
                 .collect();
@@ -824,9 +858,20 @@ impl Jiajia {
             viewed.push((id, updated, previous, events::snapshot(&view)));
         }
         let mut watcher = self.watcher.lock().await;
+        let fresh: super::chat_notifications::Routes = routes.iter().filter(|route| !watcher.chat_routes.contains(route)).cloned().collect();
+        for (provider, _) in &fresh {
+            watcher.chat_started.insert(*provider, now_secs);
+        }
+        watcher.chat_routes = routes.clone();
         let mut found: Vec<Event> = Vec::new();
         let mut settled: Vec<(String, Vec<String>)> = Vec::new();
         for (id, updated, previous, next) in viewed {
+            for route in routes {
+                let notices = super::chat_notifications::changes(&id, previous.as_ref(), &next,
+                    fresh.contains(route), primed && updated >= watcher.chat_started[&route.0]);
+                let worker = watcher.chat_worker.get_or_insert_with(|| super::chat_notifications::Worker::start(lan_port));
+                for event in &notices { worker.push(route, event); }
+            }
             let is_watched = watched.iter().any(|watched| watched == &id);
             let mut changes = events::transitions(&id, previous.as_ref(), &next, is_watched && primed);
             if !primed {
@@ -846,7 +891,7 @@ impl Jiajia {
         watcher.primed = true;
         let now = now_ms();
         let settings = self.store().settings.clone();
-        for event in found {
+        for event in found.into_iter().filter(|_| settings.configured) {
             let routed = self.route(&event, &settings, &watched, &mut watcher.pacer, now);
             self.store().record_event(store::EventRecord {
                 at: now,

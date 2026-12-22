@@ -1,4 +1,4 @@
-//! 供应商池里单独管理 API Key（#2782）：列出打码后的 Key，按标识添加、替换、删除，
+//! 共享供应商里单独管理 API Key（#2782）：列出打码后的 Key，按标识添加、替换、删除，
 //! 完整 Key 不出现在给界面的数据里；删改后 Key 池里对应的冷却、会话固定跟着清掉。
 //!
 //! Key 池状态是进程内全局的：每个用例用自己的供应商名，id 不和别的测试撞。
@@ -64,9 +64,11 @@ fn masks_keep_only_head_and_tail() {
     // 长 Key：前 6 后 4。
     assert_eq!(mask_api_key(KEY_A), "sk-alp…AAAA");
     assert_eq!(mask_api_key(&format!("  {KEY_A}\n")), "sk-alp…AAAA");
-    // 短 Key 按长度少露，露出的不到三分之一。
+    // 短 Key 按长度少露，露出的不到三分之一；凑不出头尾时不露单字（避免出现 "m…"）。
     assert_eq!(mask_api_key("sk-1234567890"), "sk…0");
-    assert_eq!(mask_api_key("abcdefg"), "a…");
+    assert_eq!(mask_api_key("abcdefgh"), "a…h");
+    assert_eq!(mask_api_key("abcdefg"), "••••");
+    assert_eq!(mask_api_key("magpie"), "••••");
     assert_eq!(mask_api_key("abcd"), "••••");
     assert_eq!(mask_api_key(""), "••••");
     for key in [KEY_A, "sk-1234567890", "abcdefghijklmnop"] {
@@ -236,22 +238,6 @@ fn deleting_or_replacing_a_key_clears_its_pool_state() {
         .map(|candidate| candidate.key.key_id.as_str())
         .collect::<Vec<_>>();
     assert_eq!(order, vec!["key-1", "key-2"]);
-    key_pool::reset(&id);
-}
-
-#[test]
-fn deleting_the_only_healthy_key_allows_one_remaining_key_to_retry() {
-    let (_temp, store, id) = setup("Keys Delete Auth Disabled", &[KEY_A, KEY_B, KEY_C]);
-    let before = relay(&store, &id);
-    let now = Instant::now();
-    for candidate in key_pool::expand_keys(&before).iter().skip(1) {
-        key_pool::record_failure(&candidate.key, "m1", &FailureClass::AuthInvalid, now);
-    }
-    delete_provider_key(&store, &id, "key-1").unwrap();
-    let after = relay(&store, &id);
-    let (available, _) = key_pool::order_keys(&after, KeyRotationMode::Sticky, None, now);
-    assert_eq!(available.len(), 1);
-    assert_eq!(available[0].key.key_id, "key-2");
     key_pool::reset(&id);
 }
 

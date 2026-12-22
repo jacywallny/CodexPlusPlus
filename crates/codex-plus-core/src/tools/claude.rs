@@ -83,6 +83,7 @@ const EXCLUSIVE_ENV: &[&str] = &[
     "CLAUDE_CODE_EXTRA_BODY",
     "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
     "CLAUDE_CODE_AUTO_MODE_SERVER",
+    "CLAUDE_CODE_AUTO_MODE_MODEL",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
@@ -749,7 +750,7 @@ fn host_label(base_url: &str) -> Option<String> {
 fn find_claude_cli(claude_home: &Path) -> Option<PathBuf> {
     let binary = if cfg!(windows) { "claude.exe" } else { "claude" };
     let mut candidates = vec![claude_home.join("local").join(binary)];
-    if let Some(dirs) = directories::BaseDirs::new() {
+    if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
         candidates.push(dirs.home_dir().join(".local").join("bin").join(binary));
     }
     if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {

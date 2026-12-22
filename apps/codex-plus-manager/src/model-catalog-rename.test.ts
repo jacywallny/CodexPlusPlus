@@ -182,7 +182,7 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
   const source = includeBuiltins ? installed : prefix;
   const pickerInstall = `  registerCodexPlusExtensionSelector('[data-codex-plus-ext="builtin-model-picker-groups"]');`;
   vm.runInNewContext(`${loadEarly ? source.replace(pickerInstall, `window.earlyCatalogLoad = loadCodexModelCatalog(true);\n${pickerInstall}`) : source}
-    ${includeBuiltins ? "" : "function findCodexQueryClient() { return null; } function codexPlusEmitExtensionEvent() {}"}
+    ${includeBuiltins ? "" : "function findCodexQueryClient() { return null; }"}
     function syncOfficialUsagePolicy() {}
     function refreshConversationViewControls() {}
     window.renameHarness = {
@@ -223,6 +223,8 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
 test("installed picker and native model/list use the renamed group after a settings heartbeat", async () => {
   const app = runtime();
   assert.ok(app.window.__codexPlusModelPickerGroupsRuntime, "71 must install from the generated artifact");
+  // 「最近使用」区块只在列表模式出现（图标模式三栏左侧是收藏）。
+  app.store.set("codexPlus.modelPicker.viewMode.v1", "list");
   const list = new Element();
   const native = row("Before rename");
   list.appendChild(native);
@@ -526,7 +528,6 @@ for (const staleFails of [false, true]) {
     app.setCatalogRead(() => ++calls === 1 ? old : Promise.resolve(catalog({ "group/stable": "After rename" })));
     const older = app.api.loadModelCatalog(true);
     await Promise.resolve();
-    app.api.setBackendSettings({modelCatalogFingerprint:"renamed"});
     await app.api.loadModelCatalog(true);
     if (staleFails) rejectOld(new Error("old request failed"));
     else resolveOld(catalog({ "group/stable": "Before rename" }));
@@ -534,14 +535,3 @@ for (const staleFails of [false, true]) {
     assert.equal(app.api.modelDescriptor("group/stable").displayName, "After rename");
   });
 }
-
-test("same catalog and deadline share concurrent forced reads but allow a later refresh", async () => {
-  const app = runtime();
-  let calls = 0;
-  app.setCatalogRead(async () => { calls++; return catalog({ "group/stable": "current" }); });
-  const replies = await Promise.all(Array.from({length:10}, () => app.api.loadModelCatalog(true)));
-  assert.equal(calls, 1);
-  assert.ok(replies.every(r => r.status === "ok" && r === replies[0]), JSON.stringify(replies[0]));
-  await app.api.loadModelCatalog(true);
-  assert.equal(calls, 2);
-});

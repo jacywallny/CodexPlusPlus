@@ -51,6 +51,21 @@ fn is_zero_u64(value: &u64) -> bool {
 /// Claude Desktop 完整功能模式的设置：类型定义在 claude-local（与 ClaudeMom 共用），这里只是重新导出。
 pub use claude_local::ClaudeLocalSettings;
 
+/// 沿用 imageCompress 的布尔格式，只有智能历史压缩写入字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ImageCompression {
+    #[serde(rename = "history")]
+    History,
+    #[serde(untagged)]
+    Standard(bool),
+}
+
+impl Default for ImageCompression {
+    fn default() -> Self {
+        Self::Standard(false)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayProfile {
@@ -78,6 +93,8 @@ pub struct RelayProfile {
     pub relay_mode: RelayMode,
     #[serde(rename = "officialMixApiKey", default)]
     pub official_mix_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_mixed_api: Option<InactiveMixedApi>,
     /// 供应商引用的网关/账号凭证；留空时沿用供应商自己的 auth 快照。
     #[serde(rename = "officialAccountRef", default, skip_serializing_if = "String::is_empty")]
     pub official_account_ref: String,
@@ -104,7 +121,8 @@ pub struct RelayProfile {
     #[serde(
         rename = "modelWindows",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
     )]
     pub model_windows: String,
     /// 每模型自动压缩百分比（JSON map: slug -> 百分比字符串，如 "90" 或 "90%"）。
@@ -112,17 +130,24 @@ pub struct RelayProfile {
     #[serde(
         rename = "modelAutoCompact",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
     )]
     pub model_auto_compact: String,
     /// 每模型元数据覆盖（JSON map: slug -> 字段覆盖）。
     #[serde(
         rename = "modelMetadata",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
     )]
     pub model_metadata: String,
-    #[serde(rename = "modelVlm", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "modelVlm",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
+    )]
     pub model_vlm: String,
     #[serde(
         rename = "vlmApiKey",
@@ -134,6 +159,25 @@ pub struct RelayProfile {
     pub vlm_model: String,
     #[serde(rename = "vlmBaseUrl", default)]
     pub vlm_base_url: String,
+    /// 图片压缩策略，默认关闭。
+    #[serde(rename = "imageCompress", default)]
+    pub image_compress: ImageCompression,
+    /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
+    /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
+    #[serde(
+        rename = "zstdRequestCompression",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）：空串沿用本地服务全局压缩模型；`"self"` / `"off"` 表示强制跟随当前主模型；
+    /// 填具体模型名（可带 `<供应商 id>/` 前缀）则优先用该模型承接本供应商的上下文压缩请求。
+    #[serde(
+        rename = "compactionModel",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub compaction_model: String,
     #[serde(
         rename = "userAgent",
         default,
@@ -183,9 +227,6 @@ pub struct RelayProfile {
     /// 明确选择严格 Responses 历史契约；默认不改写历史。
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_responses_reasoning: bool,
-    /// 仅为要求全局唯一 MCP namespace 的旧版 Responses 中转启用。
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub merge_tool_search_history: bool,
     /// 转发前从请求的 tools 里移除托管生图工具（`image_generation`）及指向它的 tool_choice。
     /// Codex App 会固定带上这个工具，不支持生图的第三方 Responses 上游会整条请求报 403（#228）。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -194,28 +235,11 @@ pub struct RelayProfile {
     /// OpenAI 扩展字段，只会返回泛化的 invalid_request（#2870）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub strip_responses_image_detail: bool,
-    /// 转发前压缩过大的内联图像。默认关闭。
+    /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
+    /// 部分严格上游只接受 `reasoning.encrypted_content`，带上该项会整单 400。
+    /// 默认关闭；Kimi 等已知上游仍由自动识别处理。
     #[serde(default, skip_serializing_if = "is_false")]
-    pub image_compress: bool,
-    /// 仅对旧的工具截图生效，优先于标准压缩。旧配置默认关闭。
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub history_image_compress: bool,
-    /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
-    /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
-    #[serde(
-        rename = "zstdRequestCompression",
-        default,
-        skip_serializing_if = "is_false"
-    )]
-    pub zstd_request_compression: bool,
-    /// 供应商专属压缩模型（#3575）：空串沿用本地服务全局压缩模型；`"self"` / `"off"` 表示强制跟随当前主模型；
-    /// 填具体模型名（可带 `<供应商 id>/` 前缀）则优先用该模型承接本供应商的上下文压缩请求。
-    #[serde(
-        rename = "compactionModel",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub compaction_model: String,
+    pub strip_responses_output_encrypted_content: bool,
     /// 不向该上游发送 `tool_search` 托管工具：部分第三方 Responses 上游不认识
     /// 它，供应商测试能过但实际聊天整单 400（#2868 / #2871）。Kimi 官方自动处理。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -274,7 +298,41 @@ pub struct RelayProfile {
     /// 网关与直连模式的供应商 id 各自独立，按 id 查会误用同名直连供应商的代理。
     #[serde(skip)]
     pub gateway_proxy: Option<String>,
+    /// 同一家供应商登录的其余账号（网关轮着用它们的额度）。第一个账号仍是 `auth_contents` 本身，
+    /// 只有一个账号时这里为空，和以前完全一样。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<RelayAccount>,
+    /// 按模型覆盖上游协议（#3410）：同一供应商内混用 Chat Completions / Responses / Anthropic / Gemini，
+    /// 键是上游模型名（不带 `[1M]` 窗口后缀，大小写不敏感）；未命中时回退供应商默认 `protocol`。
+    #[serde(
+        rename = "modelProtocols",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_protocols: BTreeMap<String, RelayProtocol>,
+    /// 仅用于直连模式（不自动以引用同步进共享供应商池，避免与池中原条目重复或联动删除，#3377）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
+    /// 运行时标记：这份 relay 是 `accounts` 里哪个账号的视图（`auth_contents` 已换成它的）。
+    /// 空串是第一个账号 / 供应商本身。只在内存里，不落盘。
+    #[serde(skip)]
+    pub account_id: String,
 }
+
+/// 供应商里的又一个登录账号，见 [`RelayProfile::accounts`]。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayAccount {
+    pub id: String,
+    /// 显示用的名字（套餐 · 邮箱 / 用户名），和单独登录时供应商的名字一样。
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub auth_contents: String,
+}
+
+/// 凭据引用里供应商 id 与账号 id 的分隔符：`<供应商 id>~<账号 id>`。也用在订阅的本地地址里，要 URL 安全。
+pub const ACCOUNT_REF_SEPARATOR: char = '~';
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -362,7 +420,7 @@ impl RelaySessionProvider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AggregateRelayProfile {
     pub id: String,
@@ -398,6 +456,34 @@ pub struct AggregateRelayProfile {
     /// 空串表示未设置，保持原有行为。
     #[serde(rename = "autoReviewRelayId", default, skip_serializing_if = "String::is_empty")]
     pub auto_review_relay_id: String,
+    /// 记忆成员（#3539）：单独指定一个聚合成员处理 Codex 后台记忆提取与整合。
+    /// 指定后由 Codex++ 写入 `[memories]` 的 `extract_model` / `consolidation_model`
+    /// 并在本地代理中固定路由给该成员；不可用时直接报错，不静默回落给其他成员。
+    #[serde(rename = "memoryRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub memory_relay_id: String,
+    /// 记忆提取阶段（`[memories].extract_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryExtractModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_extract_model: String,
+    /// 记忆整合阶段（`[memories].consolidation_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryConsolidationModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_consolidation_model: String,
+    /// 命名成员（#3560）：单独指定一个聚合成员处理 Codex 的自动命名 / 重新命名请求。
+    /// 只接管 Codex 自己发起的起名请求，普通对话照常路由；不可用时直接报错，不静默回落给其他成员。
+    /// 空串表示未设置，保持原有行为。
+    #[serde(rename = "titleRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub title_relay_id: String,
+    /// 命名请求在命名成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "titleModel", default, skip_serializing_if = "String::is_empty")]
+    pub title_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InactiveMixedApi {
+    pub config_contents: String,
+    pub upstream_base_url: String,
+    #[serde(default)]
+    pub model_routes: Vec<RelayModelRoute>,
 }
 
 impl Default for RelayProfile {
@@ -414,6 +500,7 @@ impl Default for RelayProfile {
             protocol: RelayProtocol::Responses,
             relay_mode: RelayMode::Official,
             official_mix_api_key: false,
+            inactive_mixed_api: None,
             official_account_ref: String::new(),
             no_auth: false,
             hide_official_usage_alert: false,
@@ -432,6 +519,9 @@ impl Default for RelayProfile {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            image_compress: Default::default(),
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -442,13 +532,9 @@ impl Default for RelayProfile {
             local_compaction_prompt_at_end: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
-            merge_tool_search_history: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
-            image_compress: false,
-            history_image_compress: false,
-            zstd_request_compression: false,
-            compaction_model: String::new(),
+            strip_responses_output_encrypted_content: false,
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -459,11 +545,132 @@ impl Default for RelayProfile {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
+            account_id: String::new(),
         }
     }
 }
 
+/// GitHub Copilot 订阅下默认仅开放 `/responses` 端点的已知模型系列兜底规则（#3410、#3712）：
+/// - GPT-6 及以上系列（`gpt-6`、`gpt-6-*`、`gpt-6.*`、`gpt-7*` 等）
+/// - `grok-4.7` 及其变体（`grok-4.7-*`）
+///
+/// 实际优先使用同步自上游 `supported_endpoints` 或用户显式配置的 `model_protocols`。
+pub(crate) fn is_copilot_responses_only_model(normalized: &str) -> bool {
+    if let Some(rest) = normalized.strip_prefix("gpt-") {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let tail = &rest[digits_len..];
+            if (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
+                && let Ok(major) = rest[..digits_len].parse::<u32>()
+                && major >= 6
+            {
+                return true;
+            }
+        }
+    }
+    normalized == "grok-4.7" || normalized.starts_with("grok-4.7-")
+}
+
 impl RelayProfile {
+    /// 按模型解析实际使用的上游协议（#3410、#3712）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（含从 Copilot `supported_endpoints` 同步的结果，忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的系列自动走 `RelayProtocol::Responses`；
+    /// 3. 其余回退供应商级默认 `self.protocol`。
+    pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
+        let normalized = model
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if let Some((_, proto)) = self.model_protocols.iter().find(|(key, _)| {
+                key.trim()
+                    .split('[')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(&normalized)
+            }) {
+                return *proto;
+            }
+            // GitHub Copilot 订阅中 GPT-6+ 及 grok-4.7 系列仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
+                && is_copilot_responses_only_model(&normalized)
+            {
+                return RelayProtocol::Responses;
+            }
+        }
+        self.protocol
+    }
+
+    /// 凭据引用：供应商本身 / 第一个账号是 `id`，其余账号是 `id~账号 id`。
+    pub fn credential_ref(&self) -> String {
+        if self.account_id.is_empty() {
+            self.id.clone()
+        } else {
+            format!("{}{ACCOUNT_REF_SEPARATOR}{}", self.id, self.account_id)
+        }
+    }
+
+    /// 某个账号的视图：`auth_contents` 换成它的，`account_id` 标上。空 id 是供应商本身（第一个账号）。
+    /// 视图里不带 `accounts`，免得被当成又一家多账号供应商展开。
+    pub fn account_view(&self, account_id: &str) -> Option<RelayProfile> {
+        let mut view = self.clone();
+        view.accounts = Vec::new();
+        if account_id.is_empty() {
+            view.account_id = String::new();
+            return Some(view);
+        }
+        let account = self.accounts.iter().find(|account| account.id == account_id)?;
+        view.auth_contents = account.auth_contents.clone();
+        view.account_id = account.id.clone();
+        // 登录型账号的 token 在 `auth_contents` 里，`api_key` 在请求前由凭据现推，不能沿用第一个账号的。
+        view.api_key = String::new();
+        Some(view)
+    }
+
+    /// 全部账号的视图：第一个账号在前，其余按添加顺序。没有其余账号时只有自己。
+    pub fn credential_views(&self) -> Vec<RelayProfile> {
+        if !self.account_id.is_empty() || self.accounts.is_empty() {
+            return vec![self.clone()];
+        }
+        std::iter::once(String::new())
+            .chain(self.accounts.iter().map(|account| account.id.clone()))
+            .filter_map(|id| self.account_view(&id))
+            .collect()
+    }
+
+    /// 某个账号的登录凭据（空 id 是第一个账号）。
+    pub fn account_auth(&self, account_id: &str) -> Option<&str> {
+        if account_id.is_empty() {
+            return Some(&self.auth_contents);
+        }
+        self.accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .map(|account| account.auth_contents.as_str())
+    }
+
+    /// 改某个账号的登录凭据；找不到这个账号返回 false。
+    pub fn set_account_auth(&mut self, account_id: &str, auth_contents: String) -> bool {
+        if account_id.is_empty() {
+            self.auth_contents = auth_contents;
+            return true;
+        }
+        match self.accounts.iter_mut().find(|account| account.id == account_id) {
+            Some(account) => {
+                account.auth_contents = auth_contents;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn selected_api_key(&self) -> Option<&RelayApiKey> {
         self.api_keys.iter().find(|entry| entry.id == self.active_api_key_id)
             .or_else(|| self.api_keys.first())
@@ -516,19 +723,33 @@ impl RelayProfile {
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
 
-    /// 经本地代理转发的 API 供应商可在发送前压缩内联图像。
-    pub fn compresses_large_images(&self) -> bool {
-        self.image_compress
+    /// 是否在转发前移除 Responses 顶层 `include` 里的
+    /// `output.encrypted_content`；只对经本地代理转发的第三方 Responses 上游生效。
+    pub fn strips_responses_output_encrypted_content(&self) -> bool {
+        self.strip_responses_output_encrypted_content
+            && self.protocol == RelayProtocol::Responses
             && self.relay_mode != RelayMode::Aggregate
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
 
+    /// 已在网关内的官方请求可按成员压缩，纯官方直连不能因此改走本机代理。
+    pub fn compression_requires_proxy(&self) -> bool {
+        (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+            && (self.compresses_large_images() || self.compresses_zstd_request_body())
+    }
+
+    /// 按实际转发的成员配置判断，聚合入口不重复处理。
+    pub fn compresses_large_images(&self) -> bool {
+        self.relay_mode != RelayMode::Aggregate && match self.image_compress {
+            ImageCompression::Standard(enabled) => enabled,
+            ImageCompression::History => self.protocol == RelayProtocol::Responses,
+        }
+    }
+
     /// 是否在转发给上游前以 Zstd（Level 3）无损压缩 HTTP JSON 请求体（#3578）；
-    /// 默认关闭，仅对经本地代理/网关发往第三方上游的 HTTP 请求生效。
+    /// 默认关闭，官方登录和第三方上游按各自开关处理。
     pub fn compresses_zstd_request_body(&self) -> bool {
-        self.zstd_request_compression
-            && self.relay_mode != RelayMode::Aggregate
-            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+        self.zstd_request_compression && self.relay_mode != RelayMode::Aggregate
     }
 
     pub fn has_model_routes(&self) -> bool {
@@ -584,27 +805,10 @@ impl RelayProfile {
     pub fn requires_protocol_proxy_conversion(&self) -> bool {
         matches!(
             self.protocol,
-            RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages | RelayProtocol::GeminiNative
+            RelayProtocol::ChatCompletions
+                | RelayProtocol::AnthropicMessages
+                | RelayProtocol::Gemini
         )
-    }
-
-    /// Responses 直连也可能需要本地转发；配置生成、启动判断与供应商列表共用此规则。
-    pub fn requires_local_request_processing(&self) -> bool {
-        self.has_model_routes()
-            || self.uses_no_auth()
-            || self.uses_independent_proxy()
-            || self.web_search_history_compat_enabled()
-            || self.local_compaction_prompt_at_end_enabled()
-            || self.request_compatibility_enabled()
-            || self.rewrites_auto_review_model()
-            || self.strips_image_generation_tool()
-            || self.enables_pure_api_image_generation()
-            || self.strips_responses_image_detail()
-            || (self.history_image_compress && self.protocol == RelayProtocol::Responses
-                && self.relay_mode != RelayMode::Aggregate
-                && (self.relay_mode != RelayMode::Official || self.official_mix_api_key))
-            || self.compresses_large_images()
-            || self.compresses_zstd_request_body()
     }
 
     /// Anthropic 上游的认证字段，空值表示默认的 `x-api-key`。
@@ -661,8 +865,8 @@ pub enum RelayProtocol {
     ChatCompletions,
     /// Anthropic Messages（`/v1/messages`）：由本地协议代理转成 Responses 供 Codex 使用。
     AnthropicMessages,
-    /// Gemini Developer API 的 generateContent / streamGenerateContent。
-    GeminiNative,
+    /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`）：由本地协议代理转成 Responses。
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -741,10 +945,6 @@ impl Default for DreamSkinThemeConfig {
         let mut extra_fields = Map::new();
         #[cfg(windows)]
         {
-            extra_fields.insert(
-                "image".to_string(),
-                Value::String("dream-reference.jpg".to_string()),
-            );
             extra_fields.insert("appearance".to_string(), Value::String("auto".to_string()));
             extra_fields.insert(
                 "art".to_string(),
@@ -758,10 +958,6 @@ impl Default for DreamSkinThemeConfig {
         }
         #[cfg(not(windows))]
         {
-            extra_fields.insert(
-                "image".to_string(),
-                Value::String("portal-hero.png".to_string()),
-            );
             extra_fields.insert(
                 "promoTitle".to_string(),
                 Value::String("感谢 Passion8 赞助".to_string()),
@@ -806,6 +1002,17 @@ pub enum DictationProvider {
     /// 本机 SenseVoiceSmall ONNX 模型。
     #[serde(rename = "sensevoice")]
     SenseVoice,
+}
+
+/// 「工作位置：WSL」配置同步（#3235）：把 Windows 侧 CODEX_HOME 的模型、供应商、插件与 hooks
+/// 配置同步一份到 WSL 侧 CODEX_HOME。默认关闭，只在 Windows 上起作用，见 [`crate::wsl_sync`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CodexWslSyncSettings {
+    pub enabled: bool,
+    /// 目标发行版；空串表示 WSL 默认发行版。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub distro: String,
 }
 
 /// 独立的听写服务配置；不复用编码供应商的密钥。
@@ -856,6 +1063,58 @@ impl DictationSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchProvider {
+    #[default]
+    Exa,
+    Tavily,
+}
+
+/// 服务端 Web 搜索配置。默认关闭，不影响既有 Chat/Responses 行为。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WebSearchSettings {
+    pub enabled: bool,
+    pub provider: WebSearchProvider,
+    pub exa_api_key: String,
+    pub exa_api_key_env: String,
+    pub tavily_api_key: String,
+    pub tavily_api_key_env: String,
+    pub result_limit: u8,
+    /// 单次用户请求内允许执行的最大 web_search 轮数。
+    pub max_rounds: u8,
+    pub timeout_seconds: u64,
+}
+
+impl Default for WebSearchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: String::new(),
+            exa_api_key_env: "EXA_API_KEY".to_string(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: "TAVILY_API_KEY".to_string(),
+            result_limit: 5,
+            max_rounds: 3,
+            timeout_seconds: 20,
+        }
+    }
+}
+
+impl WebSearchSettings {
+    pub fn normalize(&mut self) {
+        self.exa_api_key = self.exa_api_key.trim().to_string();
+        self.exa_api_key_env = self.exa_api_key_env.trim().to_string();
+        self.tavily_api_key = self.tavily_api_key.trim().to_string();
+        self.tavily_api_key_env = self.tavily_api_key_env.trim().to_string();
+        self.result_limit = self.result_limit.clamp(1, 20);
+        self.max_rounds = self.max_rounds.clamp(1, 10);
+        self.timeout_seconds = self.timeout_seconds.clamp(1, 60);
+    }
+}
+
 /// Agent 桌宠目前支持的宿主；其余值保存时过滤掉。
 pub const AGENT_PET_SUPPORTED_AGENTS: &[&str] = &["codex"];
 /// 随启动器内嵌的桌宠音效组。设置里还认可下载音效组 id 和 `custom`，其余值回落到 `duck`。
@@ -871,6 +1130,7 @@ pub const AGENT_PET_KIND_WHALE_WIDGET: &str = "whaleWidget";
 /// 旧版「Codex 用量挂件」开关；已并入 `agentPet`（类型选大肥鱼），只在迁移时读取，保存时不再写出。
 /// 余额相关的 `codexAppWhaleBalance*` 仍是大肥鱼的配置，照常保留。
 const LEGACY_PET_WIDGET_KEY: &str = "codexAppWhaleWidgetEnabled";
+const USAGE_DETAIL_CONSENT_KEY: &str = "usageExecutionDetailEnabled";
 const LEGACY_PET_WIDGET_KEYS: [&str; 1] = [LEGACY_PET_WIDGET_KEY];
 
 /// Agent 桌宠设置。反序列化是宽松的：任一字段类型不对只回落该字段默认值，
@@ -1151,14 +1411,6 @@ pub enum NativeAuthSelection {
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GatewayHeaderBackup {
-    pub enabled: bool,
-    pub provider_id: String,
-    pub model: String,
-}
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BackendSettings {
     /// 读取快照的版本，只用于条件保存，不写入 settings.json。
@@ -1166,6 +1418,8 @@ pub struct BackendSettings {
     pub settings_revision: String,
     #[serde(default)]
     pub dictation: DictationSettings,
+    #[serde(rename = "webSearch", default)]
+    pub web_search: WebSearchSettings,
     #[serde(rename = "codexAppPath", default)]
     pub codex_app_path: String,
     /// 自动接管官方 App：开启后用户自己双击启动官方 App 时由 Codex++ 接管并注入。
@@ -1183,9 +1437,6 @@ pub struct BackendSettings {
     pub codex_app_auto_takeover_when_active: String,
     #[serde(rename = "codexExtraArgs", default)]
     pub codex_extra_args: Vec<String>,
-    /// 纯 API 且未登录 ChatGPT 时，让 Windows 桌面端使用本地 CLI 服务。
-    #[serde(rename = "codexApiOnlyLocalAppServer", default)]
-    pub codex_api_only_local_app_server: bool,
     #[serde(rename = "providerSyncEnabled", default)]
     pub provider_sync_enabled: bool,
     /// 「启动前修复会话索引」：扫描 rollout 补 `thread_items` 投影，纯增量、不改 provider。
@@ -1208,32 +1459,36 @@ pub struct BackendSettings {
     /// 打开后启动前把容器挪走、项目留在顶层，切回官方登录时再放回。默认关闭。
     #[serde(rename = "keepProjectsWithoutAccount", default)]
     pub keep_projects_without_account: bool,
+    /// 纯 API Key 下解锁 ChatGPT 登录专属入口（代码审查、图像、资料库等）：启动时在
+    /// `https://localhost:8000` 起本地 ChatGPT 兼容服务，并改写 `~/.codex` 的配置和登录，
+    /// 关闭时还原。默认关闭。
+    #[serde(rename = "chatgptCompatEnabled", default)]
+    pub chatgpt_compat_enabled: bool,
+    /// 上面那个本地账号显示的名字、用户名、邮箱。留空用默认值（Local / local / local@codexplus.invalid）。
+    #[serde(rename = "chatgptCompatName", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_name: String,
+    #[serde(rename = "chatgptCompatUsername", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_username: String,
+    #[serde(rename = "chatgptCompatEmail", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_email: String,
     /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
     /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
-    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求，仍保留 5s 底层建连兜底）；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求）；经本地协议代理或网关转发的模型请求，其建连阶段由 `upstreamConnectTimeoutSecs` 单独控制，默认 5s、设为 0 可关闭；
     /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
-    #[serde(rename = "upstreamConnectTimeoutSecs", default = "default_upstream_connect_timeout_secs")]
+    /// 经本地协议代理或网关转发的模型请求的上游 TCP/TLS 建连超时（秒）：0 表示不单独限制连接阶段，仍受响应头超时约束；不影响模型列表、余额等辅助请求。
+    #[serde(
+        rename = "upstreamConnectTimeoutSecs",
+        default = "default_upstream_connect_timeout_secs"
+    )]
     pub upstream_connect_timeout_secs: u64,
-    #[serde(rename = "upstreamStreamIdleTimeoutSecs", default = "default_upstream_stream_idle_timeout_secs")]
+    /// 流式响应相邻数据块之间的最长等待（秒）。
+    #[serde(
+        rename = "upstreamStreamIdleTimeoutSecs",
+        default = "default_upstream_stream_idle_timeout_secs"
+    )]
     pub upstream_stream_idle_timeout_secs: u64,
-    #[serde(rename = "gatewayProviderStreamHeaderTimeoutSecs", default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub gateway_provider_stream_header_timeout_secs: BTreeMap<String, u64>,
-    #[serde(rename = "gatewayStreamHeaderBudgetSecs", default, skip_serializing_if = "Option::is_none")]
-    pub gateway_stream_header_budget_secs: Option<u64>,
-    #[serde(rename = "gatewayStreamHealthRoutingEnabled", default)]
-    pub gateway_stream_health_routing_enabled: bool,
-    #[serde(rename = "gatewayTextContinuationEnabled", default)]
-    pub gateway_text_continuation_enabled: bool,
-    #[serde(rename = "gatewayHeaderBackup", default)]
-    pub gateway_header_backup: GatewayHeaderBackup,
-    #[serde(rename = "gatewayReplayBeforeHeaders", default)]
-    pub gateway_replay_before_headers: bool,
-    #[serde(rename = "gatewayStreamFirstOutputTimeoutSecs", default, skip_serializing_if = "Option::is_none")]
-    pub gateway_stream_first_output_timeout_secs: Option<u64>,
-    #[serde(rename = "gatewayStreamBodyIdleTimeoutSecs", default, skip_serializing_if = "Option::is_none")]
-    pub gateway_stream_body_idle_timeout_secs: Option<u64>,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
     #[serde(rename = "nativeAuthSelection", default)]
     pub native_auth_selection: Option<NativeAuthSelection>,
@@ -1251,6 +1506,9 @@ pub struct BackendSettings {
     pub relay_profiles_enabled: bool,
     #[serde(rename = "enhancementsEnabled", default = "default_true")]
     pub enhancements_enabled: bool,
+    /// 管理器界面语言偏好（"zh" / "en" / "" 跟随宿主）；同步给 Codex 注入页使用。
+    #[serde(rename = "uiLanguage", default, skip_serializing_if = "String::is_empty")]
+    pub ui_language: String,
     /// 管理器启动时及运行期间自动检查 Codex++ 更新（#1272）。默认开；
     /// 关闭后只在用户手动点「检查更新」时联网检查。
     #[serde(rename = "updateAutoCheck", default = "default_true")]
@@ -1258,19 +1516,30 @@ pub struct BackendSettings {
     /// 检查到新版本时在后台把安装包下好，但不安装；用户点「安装」才安装。默认开。
     #[serde(rename = "updateAutoDownload", default = "default_true")]
     pub update_auto_download: bool,
-    #[serde(rename = "updateChannel", default)]
-    pub update_channel: String,
-    #[serde(rename = "updateDownloadMirror", default)]
-    pub update_download_mirror: String,
     /// 用户在更新提示里选择「跳过此版本」的版本号（#1272）。只压制该版本及更低版本的自动提示，
     /// 出现更高版本时重新提示；手动检查不受影响。空串表示没有跳过。
     #[serde(rename = "updateSkippedVersion", default)]
     pub update_skipped_version: String,
+    /// 更新通道（#3461）：空串或 `"stable"` 只接收正式稳定版；`"beta"` 同时接收预发布（Beta / RC）版本。
+    #[serde(rename = "updateChannel", default, skip_serializing_if = "String::is_empty")]
+    pub update_channel: String,
+    /// 可选的安装包下载镜像源（#3567）：支持 `https://` 加速前缀或含 `{url}` 占位符模板；
+    /// 仅用于下载安装包，哈希始终对照 GitHub 官方 `SHA256SUMS.txt` 校验。空串表示 GitHub 官方直连。
+    #[serde(
+        rename = "updateDownloadMirror",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub update_download_mirror: String,
     #[serde(rename = "codexAppStandaloneQuotaUnlock", default)]
     pub codex_app_standalone_quota_unlock: bool,
     /// 纯 API 供应商下启动前把详情模式写回 Codex 视图，避开 Work 视图要求 ChatGPT 账号（#2632）。
     #[serde(rename = "codexAppDisableWorkView", default)]
     pub codex_app_disable_work_view: bool,
+    /// 启动 Codex 时透传 `CODEX_APP_SERVER_FORCE_CLI=1`，跳过云端 durable 会话连接，
+    /// 避免纯 API / 未登录 ChatGPT 模式下打开 Codex 设置触发高频重连卡死（#3435）。
+    #[serde(rename = "codexAppSkipCloudSession", default)]
+    pub codex_app_skip_cloud_session: bool,
     #[serde(rename = "codexAppPluginMarketplaceUnlock", default = "default_true")]
     pub codex_app_plugin_marketplace_unlock: bool,
     #[serde(rename = "codexAppModelWhitelistUnlock", default = "default_true")]
@@ -1287,9 +1556,12 @@ pub struct BackendSettings {
     // 默认开启：纯展示层状态栏，不改变 Codex 的请求内容与本地数据，误开没有副作用。
     #[serde(rename = "codexAppUsageStatusLine", default = "default_true")]
     pub codex_app_usage_status_line: bool,
-    /// 本机用量历史默认关闭，仅显式开启后允许只读查询。
+    /// 本机用量历史默认关闭，开启后也允许按需回读工具内容。
     #[serde(rename = "usageHistoryEnabled", default)]
     pub usage_history_enabled: bool,
+    // 仅用于核对磁盘上的原文授权，不是第二个对外开关。
+    #[serde(rename = "usageExecutionDetailEnabled", default, skip_serializing)]
+    pub usage_execution_detail_consent: bool,
     #[serde(
         rename = "usageHistoryStorageMiB",
         default = "default_usage_history_storage_mib"
@@ -1306,6 +1578,10 @@ pub struct BackendSettings {
     /// 原版 Claude 的本地兼容服务，与增强副本的开关独立，默认不接管启动。
     #[serde(rename = "claudeDesktopLocal", default)]
     pub claude_desktop_local: ClaudeLocalSettings,
+    /// Claude Desktop 自动接管（默认关闭）：启动模式是完整功能模式时，用户自己打开的官方 Claude
+    /// 会被退出、再经本地服务重开。3p 模式和补丁副本不接管，见 `claude_auto_takeover`。
+    #[serde(rename = "claudeAppAutoTakeover", default)]
+    pub claude_app_auto_takeover: bool,
     // 默认开启：只在受管副本的页面里加一个语音入口，识别走 Codex++ 自己的听写服务，
     // 不改官方应用、不动输入框已有内容；关掉只是没有入口，已运行的副本需重启才生效。
     #[serde(rename = "claudeAppVoiceInput", default = "default_true")]
@@ -1323,6 +1599,10 @@ pub struct BackendSettings {
     pub claude_app_computer_use: bool,
     #[serde(rename = "claudeAppBashTimeout", default)]
     pub claude_app_bash_timeout: ClaudeBashTimeoutSettings,
+    /// Claude 增强的生效方式：`full`（完整功能模式，本地服务注入）或 `copy`（补丁副本，启动时注入）。
+    /// 没写过时按现状推断，见 `claude_localization::enhance_delivery`。
+    #[serde(rename = "claudeEnhanceDelivery", default, skip_serializing_if = "Option::is_none")]
+    pub claude_enhance_delivery: Option<String>,
     /// Codex++ Computer Use 的审批策略。
     ///
     /// - `auto`（默认）：代理就地放行，只留痕。适合信任调用方、只想少弹窗的场景。
@@ -1345,6 +1625,27 @@ pub struct BackendSettings {
     /// Computer Use 操作后台应用时，在屏幕右上角显示目标窗口的悬浮预览（同 Codex 的画中画）。
     #[serde(rename = "computerUsePip", default = "default_true")]
     pub computer_use_pip: bool,
+    /// 目标 Computer Use 运行时包：
+    /// - `codex`（默认）：ChatGPT.app / Codex.app 自带的 Computer Use（`cua_repl` / `SkyComputerUseClient`）；
+    /// - `claude`：Claude Desktop 安装包（或独立提取目录）里的原生 Computer Use（`computer_use.node` + `claude-native-binding.node`）。
+    ///
+    /// MCP 进程启动时读取，对之后新开的客户端会话生效，无需重新接入客户端。
+    #[serde(
+        rename = "computerUsePackage",
+        default = "default_computer_use_package"
+    )]
+    pub computer_use_package: String,
+    /// 自定义 Claude Computer Use 包路径（`.app` 包路径，或已提取的 `.node` 所在目录）；为空时自动探测本机 Claude.app。
+    #[serde(rename = "computerUseClaudePath", default)]
+    pub computer_use_claude_path: String,
+    /// Claude Desktop Computer Use 的默认运行模式（与官方 Claude Desktop 一致）：
+    /// - `background`（默认）：后台应用级控制（`app_*` 工具，不抢焦点），需要全屏时模型可调 `request_full_control` 切换；
+    /// - `full_control`：默认直接开放全屏控制，同时保留全部 `app_*` 后台工具，可调 `release_full_control` 切回后台。
+    #[serde(
+        rename = "computerUseClaudeMode",
+        default = "default_computer_use_claude_mode"
+    )]
+    pub computer_use_claude_mode: String,
     #[serde(rename = "codexAppPasteFix", default)]
     pub codex_app_paste_fix: bool,
     /// 发送 /prompts:<名字> 参数 时按 CLI 规则展开 $1…$9、$ARGUMENTS、$名字（Codex 应用原生只把参数拼在正文后）。
@@ -1354,10 +1655,18 @@ pub struct BackendSettings {
     /// 输入框键入 `/` 时是否弹出 Skills 快捷条（#3634），默认开启。
     #[serde(rename = "codexAppSlashSkillsBar", default = "default_true")]
     pub codex_app_slash_skills_bar: bool,
-    // 默认关闭：撤下的那版会主动从 settings.json 删掉这个键，老用户升级后读不到，
-    // 若默认开启等于替他们重新打开一个从没同意过的行为。要开请显式勾选。
-    #[serde(rename = "codexAppForceChineseLocale", default)]
-    pub codex_app_force_chinese_locale: bool,
+    /// Codex 界面语言强制（旧版是「强制中文界面」布尔开关）：
+    /// - `off`（默认）：不修改；
+    /// - `system`：跟随系统语言（写入 localeOverride = null）；
+    /// - `zh-CN`：简体中文；
+    /// - `zh-TW`：繁体中文。
+    /// 兼容旧版布尔值：`true` → `zh-CN`、`false` → `off`（deserializer 内完成，无需迁移）。
+    #[serde(
+        rename = "codexAppForceChineseLocale",
+        default = "default_force_chinese_locale",
+        deserialize_with = "deserialize_force_chinese_locale"
+    )]
+    pub codex_app_force_chinese_locale: String,
     #[serde(
         rename = "codexAppTypingEffect",
         default = "default_typing_effect",
@@ -1381,9 +1690,6 @@ pub struct BackendSettings {
     /// 原生输入预测（实验）：自定义 API 的本机对话使用 Codex 自带的灰字预测与 Tab 接受。默认关。
     #[serde(rename = "codexAppNativePredictions", default)]
     pub codex_app_native_predictions: bool,
-    /// 为本机官方对话单独生成灰字的已保存 API 档案。留空使用原有预测路径。
-    #[serde(rename = "composerPredictionRelayId", default)]
-    pub composer_prediction_relay_id: String,
     /// 第三方模型回答完自动折叠过程（#2659）：本地代理给没带阶段标记的助手消息补 `phase`。默认关。
     #[serde(rename = "codexAppThirdPartyReasoningCollapse", default)]
     pub codex_app_third_party_reasoning_collapse: bool,
@@ -1407,11 +1713,18 @@ pub struct BackendSettings {
     /// Codex App 与 CLI 的本地代理响应信任上报用量，不改 usage；旧会话首次响应前仍可能使用原估算。默认关。
     #[serde(rename = "codexAppReportedUsageCompaction", default)]
     pub codex_app_reported_usage_compaction: bool,
-    /// 管理器的使用模式（"codex" / "enhance" / "all"，空 = 没选过）。页面本地存储会丢（例如管理员身份启动时
-    /// WebView 数据目录不同），这里再存一份，启动时用它补回，问卷不再每次都弹（#2902）。
+    /// 管理器的启动引导出现过没有（空 = 没出现过）。页面本地存储会丢（例如管理员身份启动时 WebView 数据目录不同），
+    /// 这里再留一个记号，启动时两处都看，向导不会每次都弹（#2902）。
+    /// 字段原来记的是使用模式（"codex" / "enhance" / "all"，已取消），旧值照样算出现过；现在只写 "all"。
     #[serde(rename = "managerAgentFocus", default)]
     pub manager_agent_focus: String,
-    #[serde(rename = "hiddenSidebarAgents", default, skip_serializing_if = "Vec::is_empty")]
+    /// 侧栏与首页中隐藏的 Agent（如 `"claude"`、`"claude-desktop"`、`"codex"`，对应 #3356）。
+    /// 仅影响界面显示，不删除配置或停用本地服务；至少保留一个可见 Agent。
+    #[serde(
+        rename = "hiddenSidebarAgents",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub hidden_sidebar_agents: Vec<String>,
     #[serde(rename = "codexAppPetRealMouseLook", default)]
     pub codex_app_pet_real_mouse_look: bool,
@@ -1514,10 +1827,16 @@ pub struct BackendSettings {
         deserialize_with = "deserialize_image_overlay_fit_mode"
     )]
     pub codex_app_image_overlay_fit_mode: String,
+    /// None 兼容引入可选安装前的档案。显式卸载后，即使保留了自定义主题也不再加载运行时。
+    #[serde(rename = "codexAppDreamSkinInstalled", default, skip_serializing_if = "Option::is_none")]
+    pub codex_app_dream_skin_installed: Option<bool>,
     #[serde(rename = "codexAppDreamSkinEnabled", default)]
     pub codex_app_dream_skin_enabled: bool,
     #[serde(rename = "codexAppDreamSkinPaused", default)]
     pub codex_app_dream_skin_paused: bool,
+    /// 用户删除或就地替换内置默认主题后隐藏它，可在皮肤页「恢复内置主题」找回（#3888）。
+    #[serde(rename = "codexAppDreamSkinBuiltinHidden", default)]
+    pub codex_app_dream_skin_builtin_hidden: bool,
     #[serde(
         rename = "codexAppDreamSkinTheme",
         default = "default_dream_skin_theme",
@@ -1528,8 +1847,53 @@ pub struct BackendSettings {
     pub codex_app_dream_skin_theme_config: DreamSkinThemeConfig,
     #[serde(rename = "codexAppDreamSkinImagePath", default)]
     pub codex_app_dream_skin_image_path: String,
+    /// 皮肤面板透出壁纸的百分比（0–100，#3233）。是用户偏好，不写进主题包：
+    /// 注入时作为 `userTransparency` 并进交给上游渲染器的主题配置。
+    /// None 表示跟随主题（主题配色自带透明度就用它，否则上游默认透出 30%）。
+    #[serde(
+        rename = "codexAppDreamSkinUserTransparency",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_user_transparency: Option<u8>,
+    /// 皮肤壁纸模糊半径（#3234）：0–24 px，None 或 0 表示不额外模糊。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperBlur",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_blur"
+    )]
+    pub codex_app_dream_skin_wallpaper_blur: Option<u8>,
+    /// 皮肤壁纸缩放比例（#3234）：100–200%，None 或 100 表示原始尺寸。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperScale",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_scale"
+    )]
+    pub codex_app_dream_skin_wallpaper_scale: Option<u16>,
+    /// 皮肤壁纸水平偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetX",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_x: Option<u8>,
+    /// 皮肤壁纸垂直偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetY",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_y: Option<u8>,
     #[serde(rename = "codexGoalsEnabled", default)]
     pub codex_goals_enabled: bool,
+    /// 「工作位置：WSL」配置同步，默认关闭（#3235）。
+    #[serde(rename = "codexWslSync", default)]
+    pub codex_wsl_sync: CodexWslSyncSettings,
     #[serde(rename = "weixinConnectEnabled", default)]
     pub weixin_connect_enabled: bool,
     #[serde(
@@ -1597,26 +1961,43 @@ pub struct BackendSettings {
     pub active_aggregate_relay_id: String,
     #[serde(rename = "relayTestModel", default = "default_relay_test_model")]
     pub relay_test_model: String,
-    /// 协议代理自动重试：200 流内的过载/容量错误，以及用户在
+    /// 「请求避震」（协议代理自动重试）：200 流内的过载/容量错误，以及用户在
     /// `protocolProxyAutoRetryStatusCodes` 里勾选的 HTTP 错误，先在本地代理内部
-    /// 退避重试，不立刻把错误交给 Codex。只影响经过本地协议代理的请求。
-    /// 默认开启：用户看到的失败横幅会显著减少；关闭后恢复「失败立即返回」行为。
-    #[serde(rename = "protocolProxyAutoRetry", default = "default_true")]
+    /// 退避重试，不立刻把错误交给 Agent。只影响经过本地服务 / 本地协议代理的请求。
+    ///
+    /// 默认关闭（2.9.0 移除、#3336 恢复时定下）：关着时上游错误照旧交给 Codex 自己的
+    /// `request_max_retries` / `stream_max_retries`。旧 settings.json 里显式存过的值照常读入、
+    /// 保存时保留。只对当前这一个候选模型退避；网关模式下这个模型 / Key 已冷却、
+    /// 上游明确额度耗尽或登录失效时不重试（#3229）。
+    #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 与关闭开关等价。
+    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，仍受累计退避等待上限约束。
     #[serde(
         rename = "protocolProxyAutoRetryMaxAttempts",
         default = "default_protocol_proxy_auto_retry_max_attempts"
     )]
     pub protocol_proxy_auto_retry_max_attempts: u32,
-    /// 首次重试等待秒数；之后按 2 倍指数退避，单次上限 30 秒。
+    /// 旧配置里 `protocolProxyAutoRetryMaxAttempts: 0` 曾表示不重试。
+    /// 语义版本缺失时保留这个旧行为；新版本设置中的 0 表示不限次数。
+    #[serde(
+        rename = "protocolProxyAutoRetryAttemptsVersion",
+        default
+    )]
+    pub protocol_proxy_auto_retry_attempts_version: u32,
+    /// 首次重试退避基准；之后按 2 倍指数增长并加入 50%~100% 随机抖动，单次上限 30 秒。
     #[serde(
         rename = "protocolProxyAutoRetryIntervalSeconds",
         default = "default_protocol_proxy_auto_retry_interval_seconds"
     )]
     pub protocol_proxy_auto_retry_interval_seconds: u64,
+    /// 单个请求自动重试的累计退避等待上限（秒），不含每次上游请求耗时。
+    #[serde(
+        rename = "protocolProxyAutoRetryTotalWaitSeconds",
+        default = "default_protocol_proxy_auto_retry_total_wait_seconds"
+    )]
+    pub protocol_proxy_auto_retry_total_wait_seconds: u64,
     /// 上游直接返回这些 HTTP 状态码时由代理退避重发（Retry-After 优先），
-    /// 与重试次数、总等待预算共用。默认空列表：HTTP 错误一律直接交给 Codex，
+    /// 与重试次数和累计退避等待上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
     /// 需要的用户自行加入 429 等（issue #2653）。
     #[serde(
         rename = "protocolProxyAutoRetryStatusCodes",
@@ -1680,28 +2061,24 @@ impl Default for BackendSettings {
         Self {
             settings_revision: String::new(),
             dictation: DictationSettings::default(),
+            web_search: WebSearchSettings::default(),
             codex_app_path: String::new(),
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
             codex_extra_args: Vec::new(),
-            codex_api_only_local_app_server: false,
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
             session_source_rules: Vec::new(),
             session_retention_policies: Vec::new(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
+            chatgpt_compat_enabled: false,
+            chatgpt_compat_name: String::new(),
+            chatgpt_compat_username: String::new(),
+            chatgpt_compat_email: String::new(),
             upstream_stream_header_timeout_secs: None,
             upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
             upstream_stream_idle_timeout_secs: default_upstream_stream_idle_timeout_secs(),
-            gateway_provider_stream_header_timeout_secs: BTreeMap::new(),
-            gateway_stream_header_budget_secs: None,
-            gateway_stream_health_routing_enabled: false,
-            gateway_text_continuation_enabled: false,
-            gateway_header_backup: GatewayHeaderBackup::default(),
-            gateway_replay_before_headers: false,
-            gateway_stream_first_output_timeout_secs: None,
-            gateway_stream_body_idle_timeout_secs: None,
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
             provider_sync_manual_providers: Vec::new(),
@@ -1710,13 +2087,15 @@ impl Default for BackendSettings {
             ccs_import_sources: BTreeMap::new(),
             relay_profiles_enabled: true,
             enhancements_enabled: true,
+            ui_language: String::new(),
             update_auto_check: true,
             update_auto_download: true,
-            update_channel: "stable".into(),
-            update_download_mirror: String::new(),
             update_skipped_version: String::new(),
+            update_channel: String::new(),
+            update_download_mirror: String::new(),
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
+            codex_app_skip_cloud_session: false,
             codex_app_plugin_marketplace_unlock: true,
             codex_app_model_whitelist_unlock: true,
             codex_app_session_delete: true,
@@ -1725,22 +2104,28 @@ impl Default for BackendSettings {
             codex_app_markdown_export: true,
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
+            usage_execution_detail_consent: false,
             usage_history_storage_mib: default_usage_history_storage_mib(),
             usage_history_precise_days: default_usage_history_precise_days(),
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
+            claude_app_auto_takeover: false,
             claude_app_voice_input: true,
             claude_app_localization: true,
             claude_app_extensions: false,
             claude_app_computer_use: false,
             claude_app_bash_timeout: ClaudeBashTimeoutSettings::default(),
+            claude_enhance_delivery: None,
             computer_use_approval: default_computer_use_approval(),
             computer_use_mode: default_computer_use_mode(),
             computer_use_pip: true,
+            computer_use_package: default_computer_use_package(),
+            computer_use_claude_path: String::new(),
+            computer_use_claude_mode: default_computer_use_claude_mode(),
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
             codex_app_slash_skills_bar: true,
-            codex_app_force_chinese_locale: false,
+            codex_app_force_chinese_locale: default_force_chinese_locale(),
             codex_app_typing_effect: default_typing_effect(),
             codex_app_thread_id_badge: false,
             codex_app_conversation_view: false,
@@ -1750,7 +2135,6 @@ impl Default for BackendSettings {
             codex_app_native_browser_require_identification: false,
             codex_app_native_fast_unlock: false,
             codex_app_native_predictions: false,
-            composer_prediction_relay_id: String::new(),
             codex_app_third_party_reasoning_collapse: false,
             codex_app_offline_auto_review: false,
             codex_app_statsig_overrides: false,
@@ -1785,12 +2169,20 @@ impl Default for BackendSettings {
             codex_app_image_overlay_path: String::new(),
             codex_app_image_overlay_opacity: default_image_overlay_opacity(),
             codex_app_image_overlay_fit_mode: default_image_overlay_fit_mode(),
+            codex_app_dream_skin_installed: None,
             codex_app_dream_skin_enabled: false,
             codex_app_dream_skin_paused: false,
+            codex_app_dream_skin_builtin_hidden: false,
             codex_app_dream_skin_theme: default_dream_skin_theme(),
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
+            codex_app_dream_skin_user_transparency: None,
+            codex_app_dream_skin_wallpaper_blur: None,
+            codex_app_dream_skin_wallpaper_scale: None,
+            codex_app_dream_skin_wallpaper_offset_x: None,
+            codex_app_dream_skin_wallpaper_offset_y: None,
             codex_goals_enabled: false,
+            codex_wsl_sync: CodexWslSyncSettings::default(),
             weixin_connect_enabled: false,
             weixin_connect_base_url: default_weixin_connect_base_url(),
             weixin_connect_token: String::new(),
@@ -1818,11 +2210,15 @@ impl Default for BackendSettings {
             aggregate_relay_profiles: Vec::new(),
             active_aggregate_relay_id: String::new(),
             relay_test_model: default_relay_test_model(),
-            protocol_proxy_auto_retry: true,
+            protocol_proxy_auto_retry: false,
             protocol_proxy_auto_retry_max_attempts:
                 default_protocol_proxy_auto_retry_max_attempts(),
+            protocol_proxy_auto_retry_attempts_version:
+                PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION,
             protocol_proxy_auto_retry_interval_seconds:
                 default_protocol_proxy_auto_retry_interval_seconds(),
+            protocol_proxy_auto_retry_total_wait_seconds:
+                default_protocol_proxy_auto_retry_total_wait_seconds(),
             protocol_proxy_auto_retry_status_codes:
                 default_protocol_proxy_auto_retry_status_codes(),
             protocol_proxy_auto_retry_mode: default_protocol_proxy_auto_retry_mode(),
@@ -1837,6 +2233,16 @@ impl Default for BackendSettings {
 }
 
 impl BackendSettings {
+    pub fn dream_skin_installed(&self) -> bool {
+        // 兼容已发布的增强开关和旧版换肤链接：显式启用本身也表示用户选择了皮肤。
+        self.codex_app_dream_skin_enabled || self.codex_app_dream_skin_installed.unwrap_or_else(|| {
+            self.codex_app_dream_skin_paused
+                || !self.codex_app_dream_skin_image_path.trim().is_empty()
+                || self.codex_app_dream_skin_theme != default_dream_skin_theme()
+                || self.codex_app_dream_skin_theme_config != DreamSkinThemeConfig::default()
+        })
+    }
+
     pub fn native_model_modules_requested(&self) -> bool {
         self.enhancements_enabled && (self.codex_app_native_fast_unlock
             || self.codex_app_native_predictions)
@@ -1873,6 +2279,7 @@ impl BackendSettings {
                 protocol: RelayProtocol::Responses,
                 relay_mode: RelayMode::MixedApi,
                 official_mix_api_key: true,
+                inactive_mixed_api: None,
                 official_account_ref: String::new(),
                 no_auth: false,
                 hide_official_usage_alert: false,
@@ -1891,6 +2298,9 @@ impl BackendSettings {
                 vlm_api_key: String::new(),
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
+                image_compress: Default::default(),
+            zstd_request_compression: false,
+            compaction_model: String::new(),
                 user_agent: String::new(),
                 sub2api_enabled: false,
                 sub2api_multiplier: String::new(),
@@ -1901,13 +2311,9 @@ impl BackendSettings {
                 local_compaction_prompt_at_end: false,
                 trust_upstream_catalog_lite: false,
                 strict_responses_reasoning: false,
-                merge_tool_search_history: false,
                 strip_image_generation_tool: false,
                 strip_responses_image_detail: false,
-                image_compress: false,
-                history_image_compress: false,
-                zstd_request_compression: false,
-                compaction_model: String::new(),
+                strip_responses_output_encrypted_content: false,
                 disable_tool_search: false,
                 pure_api_image_generation: false,
                 auto_review_model: String::new(),
@@ -1918,6 +2324,10 @@ impl BackendSettings {
                 anthropic_impersonate_claude_code: false,
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
+                accounts: Vec::new(),
+                model_protocols: BTreeMap::new(),
+                direct_only: false,
+                account_id: String::new(),
             };
         }
 
@@ -1953,6 +2363,7 @@ impl BackendSettings {
             protocol: RelayProtocol::Responses,
             relay_mode: RelayMode::Official,
             official_mix_api_key: false,
+            inactive_mixed_api: None,
             official_account_ref: String::new(),
             no_auth: false,
             hide_official_usage_alert: false,
@@ -1971,6 +2382,9 @@ impl BackendSettings {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            image_compress: Default::default(),
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -1981,13 +2395,9 @@ impl BackendSettings {
             local_compaction_prompt_at_end: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
-            merge_tool_search_history: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
-            image_compress: false,
-            history_image_compress: false,
-            zstd_request_compression: false,
-            compaction_model: String::new(),
+            strip_responses_output_encrypted_content: false,
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -1998,6 +2408,10 @@ impl BackendSettings {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
+            account_id: String::new(),
         }
     }
 
@@ -2049,10 +2463,20 @@ impl BackendSettings {
     }
 
     pub fn active_relay_transport_uses_protocol_proxy(&self) -> bool {
-        let profile = self.active_relay_profile();
         self.active_aggregate_relay_profile().is_some()
-            || profile.requires_protocol_proxy_conversion()
-            || profile.requires_local_request_processing()
+            || self.active_relay_profile().requires_protocol_proxy_conversion()
+            || self.active_relay_profile().has_model_routes()
+            || self.active_relay_profile().uses_no_auth()
+            || self.active_relay_profile().uses_independent_proxy()
+            || self.active_relay_profile().web_search_history_compat_enabled()
+            || self.active_relay_profile().local_compaction_prompt_at_end_enabled()
+            || self.active_relay_profile().request_compatibility_enabled()
+            || self.active_relay_profile().rewrites_auto_review_model()
+            || self.active_relay_profile().strips_image_generation_tool()
+            || self.active_relay_profile().enables_pure_api_image_generation()
+            || self.active_relay_profile().strips_responses_image_detail()
+            || self.active_relay_profile().strips_responses_output_encrypted_content()
+            || self.active_relay_profile().compression_requires_proxy()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -2069,6 +2493,29 @@ pub fn normalize_typing_effect(value: &str) -> String {
     match value {
         "off" | "rainbow" | "fireworks" | "stars" => value.to_string(),
         _ => default_typing_effect(),
+    }
+}
+
+pub fn default_force_chinese_locale() -> String {
+    "off".to_string()
+}
+
+pub fn normalize_force_chinese_locale(value: &str) -> String {
+    valid_force_chinese_locale(value)
+        .map(str::to_owned)
+        .unwrap_or_else(default_force_chinese_locale)
+}
+
+fn valid_force_chinese_locale(value: &str) -> Option<&str> {
+    matches!(value, "off" | "system" | "zh-CN" | "zh-TW").then_some(value)
+}
+
+fn parse_force_chinese_locale(value: &Value) -> Option<&str> {
+    // 旧版设置文件和仍在运行的旧客户端都使用布尔值，true 表示强制简中。
+    match value {
+        Value::Bool(true) => Some("zh-CN"),
+        Value::Bool(false) => Some("off"),
+        _ => value.as_str().and_then(valid_force_chinese_locale),
     }
 }
 
@@ -2143,22 +2590,10 @@ fn default_dream_skin_schema_version() -> u8 {
     1
 }
 
-#[cfg(windows)]
 fn default_dream_skin_id() -> String {
-    "preset-arina-hashimoto".to_string()
+    "dream-neutral".to_string()
 }
 
-#[cfg(not(windows))]
-fn default_dream_skin_id() -> String {
-    "custom-1784123441349".to_string()
-}
-
-#[cfg(windows)]
-fn default_dream_skin_name() -> String {
-    "桥本有菜".to_string()
-}
-
-#[cfg(not(windows))]
 fn default_dream_skin_name() -> String {
     "Dream Skin".to_string()
 }
@@ -2293,6 +2728,16 @@ pub fn default_computer_use_mode() -> String {
     "js".to_string()
 }
 
+/// Computer Use 默认使用 Codex（ChatGPT.app）运行时，保持既有用户行为不变。
+pub fn default_computer_use_package() -> String {
+    "codex".to_string()
+}
+
+/// Claude Desktop Computer Use 默认以「后台控制」启动，和官方 Claude Desktop 一致。
+pub fn default_computer_use_claude_mode() -> String {
+    "background".to_string()
+}
+
 pub fn default_relay_base_url() -> String {
     String::new()
 }
@@ -2322,6 +2767,10 @@ pub fn default_protocol_proxy_auto_retry_max_attempts() -> u32 {
     5
 }
 
+/// `protocolProxyAutoRetryMaxAttempts` 的当前语义版本。版本 0 / 缺失表示旧配置，
+/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍受单独上限约束）。
+pub const PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION: u32 = 1;
+
 pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
     value.min(20)
 }
@@ -2332,6 +2781,16 @@ pub fn default_protocol_proxy_auto_retry_interval_seconds() -> u64 {
 
 pub fn clamp_protocol_proxy_auto_retry_interval_seconds(value: u64) -> u64 {
     value.min(30)
+}
+
+pub const PROTOCOL_PROXY_AUTO_RETRY_TOTAL_WAIT_SECONDS_MAX: u64 = 3_600;
+
+pub fn default_protocol_proxy_auto_retry_total_wait_seconds() -> u64 {
+    120
+}
+
+pub fn clamp_protocol_proxy_auto_retry_total_wait_seconds(value: u64) -> u64 {
+    value.clamp(1, PROTOCOL_PROXY_AUTO_RETRY_TOTAL_WAIT_SECONDS_MAX)
 }
 
 /// 默认不重试任何 HTTP 状态码：HTTP 错误重试曾按使用反馈整体下线（bd4e90d1），
@@ -2520,6 +2979,16 @@ where
         .unwrap_or_else(default_typing_effect))
 }
 
+fn deserialize_force_chinese_locale<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(parse_force_chinese_locale(&value)
+        .map(str::to_owned)
+        .unwrap_or_else(default_force_chinese_locale))
+}
+
 fn deserialize_stepwise_protocol<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2565,6 +3034,46 @@ where
         .unwrap_or_else(default_dream_skin_theme))
 }
 
+/// 皮肤「壁纸透出」偏好：数字取整并限制在 0–100；null 或不是数字都算跟随主题（None）。
+pub fn normalize_dream_skin_user_transparency(value: &Value) -> Option<u8> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(0.0, 100.0) as u8)
+}
+
+/// 皮肤壁纸模糊半径（#3234）：限制在 0–24 px。
+pub fn normalize_dream_skin_wallpaper_blur(value: &Value) -> Option<u8> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(0.0, 24.0) as u8)
+}
+
+/// 皮肤壁纸缩放比例（#3234）：限制在 100–200%。
+pub fn normalize_dream_skin_wallpaper_scale(value: &Value) -> Option<u16> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(100.0, 200.0) as u16)
+}
+
+/// 手改坏的值不能让整份设置读不出来：读不懂就当跟随主题。
+fn deserialize_dream_skin_user_transparency<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_user_transparency(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_blur<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_blur(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_scale<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_scale(&Value::deserialize(deserializer)?))
+}
+
 fn deserialize_stepwise_max_items<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2599,6 +3108,28 @@ where
     Ok(Option::<u64>::deserialize(deserializer)?
         .map(clamp_stepwise_timeout_ms)
         .unwrap_or_else(default_stepwise_timeout_ms))
+}
+
+// 兼容直接写入 JSON 对象的配置；保存时仍使用原有文本形态。
+// 对象里直接写数字的（`{"model-a": 500000}`）转成文本形态里的字符串：窗口、压缩百分比这两张表
+// 应用时只认字符串值，原样留着数字会在切换供应商时报「值必须是字符串」。
+fn deserialize_json_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text,
+        Some(Value::Object(mut map)) => {
+            for value in map.values_mut() {
+                if let Value::Number(number) = value {
+                    *value = Value::String(number.to_string());
+                }
+            }
+            Value::Object(map).to_string()
+        }
+        Some(other) => other.to_string(),
+    })
 }
 
 fn deserialize_profile_api_key<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -2922,6 +3453,8 @@ impl SettingsStore {
         }
         let mut raw = self.load_raw_object()?;
         let mut settings = committed_retention_settings(&raw)?;
+        // 来源和清理策略只写自己的字段；返回的配置仍按新版重试语义解释。
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         let previous_rules = settings.session_source_rules.clone();
         edit(&mut settings)?;
         validate_session_source_rules(&settings.session_source_rules)?;
@@ -2950,6 +3483,7 @@ impl SettingsStore {
                 self.path.display()
             )
         })?;
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         if !settings.session_retention_policies.is_empty() {
             #[derive(Deserialize)]
             struct Receipt<'a> {
@@ -2961,6 +3495,7 @@ impl SettingsStore {
                 .and_then(|value| value.approval);
             verify_retention_approval(&mut settings, receipt);
         }
+        settings.usage_history_enabled &= settings.usage_execution_detail_consent;
         Ok(settings)
     }
 
@@ -3089,7 +3624,19 @@ impl SettingsStore {
         serialize_settings_bounded(settings)?;
         let mut settings = normalize_settings_config_sections(settings.clone());
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
+        // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
+        let requested = raw.get("usageHistoryEnabled") == Some(&Value::Bool(true));
+        let consented = raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
+        settings.usage_history_enabled &= requested && consented;
         let mut next = settings_to_object(&settings);
+        // 旧配置待确认时，表单读到的是有效值 false，不是用户在权限页明确关闭。
+        if requested && !consented {
+            next.insert("usageHistoryEnabled".into(), Value::Bool(true));
+        }
+        next.insert(
+            USAGE_DETAIL_CONSENT_KEY.into(),
+            Value::Bool(settings.usage_history_enabled),
+        );
         next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
         preserve_unknown_settings_fields(&mut next, &raw)?;
@@ -3145,6 +3692,11 @@ impl SettingsStore {
 
         serialize_settings_bounded(&payload)?;
         let mut raw = self.load_raw_object()?;
+        // 先迁移已落盘的旧语义，再合并本次显式用户改动：这样旧文件中
+        // `enabled=true + attempts=0` 不会在升级后静默变成无限重试，
+        // 同一次更新里用户主动再次打开时则按新语义生效。
+        migrate_protocol_proxy_auto_retry_attempts_raw(&mut raw);
+        raw.remove("protocolProxyAutoRetryTotalBudgetSeconds");
         let original_raw = raw.clone();
         let existing_profile_count = raw
             .get("relayProfiles")
@@ -3170,6 +3722,9 @@ impl SettingsStore {
             raw.remove(key);
         }
         merge_known_setting_fields(&mut raw, &payload);
+        if let Some(enabled) = payload.get("usageHistoryEnabled").and_then(Value::as_bool) {
+            raw.insert(USAGE_DETAIL_CONSENT_KEY.into(), Value::Bool(enabled));
+        }
         serialize_settings_bounded(&raw)?;
         let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
         validate_session_source_rules(&candidate.session_source_rules)?;
@@ -3184,6 +3739,12 @@ impl SettingsStore {
             .unwrap_or_default();
         candidate.session_retention_policies =
             generic_retention_policies(&original_raw, &requested, &candidate.session_source_rules)?;
+        // raw 已合入显式开关；只对返回值应用授权，不能用有效值覆盖待迁移的原始开关。
+        candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
+        raw.insert(
+            USAGE_DETAIL_CONSENT_KEY.into(),
+            Value::Bool(candidate.usage_history_enabled),
+        );
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
         let mut settings = normalize_settings_config_sections(
             candidate,
@@ -3249,19 +3810,6 @@ impl SettingsStore {
                 )
             }),
         }
-    }
-
-    // 网关发布时只读登录引用，避免归一化设置再次进入网关，也不获取设置写锁。
-    pub(crate) fn read_native_selection(&self) -> anyhow::Result<Option<NativeAuthSelection>> {
-        #[derive(serde::Deserialize)]
-        struct Selection {
-            #[serde(rename = "nativeAuthSelection", default)]
-            selected: Option<NativeAuthSelection>,
-        }
-        let Some(raw) = self.read_contents()? else { return Ok(None) };
-        let selection = serde_json::from_str::<Selection>(&raw)
-            .map_err(|_| anyhow::anyhow!("无法确认 Codex 登录选择，请检查设置文件"))?;
-        Ok(selection.selected)
     }
 
     fn read_contents(&self) -> anyhow::Result<Option<String>> {
@@ -3355,7 +3903,51 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         }
         target.insert("dictation".to_string(), Value::Object(dictation));
     }
+    if let Some(patch) = source.get("webSearch").and_then(Value::as_object) {
+        let mut web_search = target
+            .get("webSearch")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merge_bool_setting(&mut web_search, patch, "enabled");
+        if let Some(value @ ("exa" | "tavily")) = patch.get("provider").and_then(Value::as_str) {
+            web_search.insert("provider".to_string(), Value::String(value.to_string()));
+        }
+        for key in [
+            "exaApiKey",
+            "exaApiKeyEnv",
+            "tavilyApiKey",
+            "tavilyApiKeyEnv",
+        ] {
+            if let Some(value) = patch.get(key).and_then(Value::as_str) {
+                let value = value.trim();
+                // 页面只收到已配置状态，不会回显密钥；空白或缺失表示保留已有的密钥。
+                if matches!(key, "exaApiKey" | "tavilyApiKey") && value.is_empty() {
+                    continue;
+                }
+                web_search.insert(key.to_string(), Value::String(value.to_string()));
+            }
+        }
+        for key in ["resultLimit", "maxRounds", "timeoutSeconds"] {
+            if let Some(value) = patch.get(key).and_then(Value::as_u64) {
+                let (min, max) = match key {
+                    "resultLimit" => (1, 20),
+                    "maxRounds" => (1, 10),
+                    _ => (1, 60),
+                };
+                web_search.insert(key.to_string(), Value::from(value.clamp(min, max)));
+            }
+        }
+        let mut normalized: WebSearchSettings =
+            serde_json::from_value(Value::Object(web_search)).unwrap_or_default();
+        normalized.normalize();
+        target.insert(
+            "webSearch".to_string(),
+            serde_json::to_value(normalized).unwrap_or_default(),
+        );
+    }
     merge_bool_setting(target, source, "claudeAppExtensions");
+    merge_bool_setting(target, source, "claudeAppAutoTakeover");
     merge_bool_setting(target, source, "relayPreserveNonproviderSettings");
     target.remove("codexAppPluginAutoExpand");
     target.remove("computerUseGuardEnabled");
@@ -3378,7 +3970,6 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(value.to_string()),
         );
     }
-    merge_bool_setting(target, source, "codexApiOnlyLocalAppServer");
     if let Some(value) = source.get("codexExtraArgs").and_then(Value::as_array) {
         let args = value
             .iter()
@@ -3421,6 +4012,17 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     {
         target.insert("keepProjectsWithoutAccount".to_string(), Value::Bool(value));
     }
+    if let Some(value) = source
+        .get("chatgptCompatEnabled")
+        .and_then(Value::as_bool)
+    {
+        target.insert("chatgptCompatEnabled".to_string(), Value::Bool(value));
+    }
+    for key in ["chatgptCompatName", "chatgptCompatUsername", "chatgptCompatEmail"] {
+        if let Some(value) = source.get(key).and_then(Value::as_str) {
+            target.insert(key.to_string(), Value::String(value.trim().to_string()));
+        }
+    }
     if let Some(value) = source.get("ccsDbPath").and_then(Value::as_str) {
         target.insert(
             "ccsDbPath".to_string(),
@@ -3435,64 +4037,29 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     // Codex++ 更新提醒偏好（#1272）：「跳过此版本」由管理器单独写入，必须在白名单里。
     merge_bool_setting(target, source, "updateAutoCheck");
     merge_bool_setting(target, source, "updateAutoDownload");
-    if let Some(channel) = source.get("updateChannel").and_then(Value::as_str) {
-        target.insert("updateChannel".into(), Value::String(if channel == "beta" { "beta" } else { "stable" }.into()));
-    }
-    if let Some(mirror) = source.get("updateDownloadMirror").and_then(Value::as_str) {
-        let mirror = mirror.trim();
-        if mirror.is_empty() || crate::update::apply_download_mirror("https://github.com/", mirror).is_ok() {
-            target.insert("updateDownloadMirror".into(), Value::String(mirror.to_owned()));
-        }
-    }
     if let Some(value) = source.get("updateSkippedVersion").and_then(Value::as_str) {
         target.insert(
             "updateSkippedVersion".to_string(),
             Value::String(value.trim().to_string()),
         );
     }
+    if let Some(value) = source.get("updateChannel").and_then(Value::as_str) {
+        let normalized = match value.trim().to_ascii_lowercase().as_str() {
+            "beta" | "prerelease" => "beta",
+            _ => "",
+        };
+        target.insert(
+            "updateChannel".to_string(),
+            Value::String(normalized.to_string()),
+        );
+    }
+    if let Some(value) = source.get("updateDownloadMirror").and_then(Value::as_str) {
+        target.insert(
+            "updateDownloadMirror".to_string(),
+            Value::String(value.trim().to_string()),
+        );
+    }
     merge_bool_setting(target, source, "protocolProxyAutoRetry");
-    merge_bool_setting(target, source, "gatewayStreamHealthRoutingEnabled");
-    merge_bool_setting(target, source, "gatewayTextContinuationEnabled");
-    merge_bool_setting(target, source, "gatewayReplayBeforeHeaders");
-    if let Some(id) = source.get("composerPredictionRelayId").and_then(Value::as_str) {
-        target.insert("composerPredictionRelayId".to_owned(), Value::String(id.trim().to_owned()));
-    }
-    if let Some(value) = source.get("gatewayHeaderBackup")
-        && serde_json::from_value::<GatewayHeaderBackup>(value.clone()).is_ok()
-    {
-        target.insert("gatewayHeaderBackup".to_owned(), value.clone());
-    }
-    if let Some(value) = source.get("upstreamConnectTimeoutSecs").and_then(Value::as_u64) {
-        target.insert("upstreamConnectTimeoutSecs".into(), Value::from(clamp_upstream_connect_timeout_secs(value)));
-    }
-    if let Some(value) = source.get("upstreamStreamIdleTimeoutSecs").and_then(Value::as_u64) {
-        target.insert("upstreamStreamIdleTimeoutSecs".into(), Value::from(clamp_upstream_stream_idle_timeout_secs(value)));
-    }
-    if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
-        if value.is_null() {
-            target.insert(
-                "upstreamStreamHeaderTimeoutSecs".to_string(),
-                Value::Null,
-            );
-        } else if let Some(secs) = value.as_u64() {
-            target.insert(
-                "upstreamStreamHeaderTimeoutSecs".to_string(),
-                Value::from(clamp_upstream_header_timeout_secs(secs)),
-            );
-        }
-    }
-    if let Some(value) = source.get("gatewayStreamHeaderBudgetSecs")
-        && (value.is_null()
-            || value.as_u64().is_some_and(|seconds| (1..=MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)))
-    {
-        target.insert("gatewayStreamHeaderBudgetSecs".to_owned(), value.clone());
-    }
-    if let Some(value) = source.get("gatewayProviderStreamHeaderTimeoutSecs")
-        && value.as_object().is_some_and(|providers| providers.values().all(Value::is_u64))
-    {
-        // 已手填的旧值由网关按实际范围截断。更新某个供应商时保留其他已有条目。
-        target.insert("gatewayProviderStreamHeaderTimeoutSecs".to_owned(), value.clone());
-    }
     // 目录外模型映射开关同上：漏登记会让 /settings/set 补丁「保存了但没生效」。
     merge_bool_setting(target, source, "protocolProxyMapUnlistedModels");
     if let Some(value) = source
@@ -3513,6 +4080,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         target.insert(
             "protocolProxyAutoRetryIntervalSeconds".to_string(),
             Value::from(clamp_protocol_proxy_auto_retry_interval_seconds(value)),
+        );
+    }
+    if let Some(value) = source
+        .get("protocolProxyAutoRetryTotalWaitSeconds")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "protocolProxyAutoRetryTotalWaitSeconds".to_string(),
+            Value::from(clamp_protocol_proxy_auto_retry_total_wait_seconds(value)),
         );
     }
     if let Some(items) = source
@@ -3552,11 +4128,43 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_helper_max_request_body_mib(clamped)),
         );
     }
+    // 模型请求等上游响应头的上限（#3130 / #3260 / #3637）：null 表示沿用内置默认，
+    // 0 表示关闭响应头超时，正数按 120~86400 夹取；负数或非数字值安全忽略。
+    // 同样漏登记会让「保存了但没生效」。
+    if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
+        if value.is_null() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::Null,
+            );
+        } else if let Some(secs) = value.as_u64() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::from(clamp_upstream_header_timeout_secs(secs)),
+            );
+        }
+    }
+    if let Some(value) = source.get("upstreamConnectTimeoutSecs").and_then(Value::as_u64) {
+        target.insert(
+            "upstreamConnectTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_connect_timeout_secs(value)),
+        );
+    }
+    if let Some(value) = source
+        .get("upstreamStreamIdleTimeoutSecs")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "upstreamStreamIdleTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_stream_idle_timeout_secs(value)),
+        );
+    }
     if let Some(value) = source.get("enhancementsEnabled").and_then(Value::as_bool) {
         target.insert("enhancementsEnabled".to_string(), Value::Bool(value));
     }
     merge_bool_setting(target, source, "codexAppStandaloneQuotaUnlock");
     merge_bool_setting(target, source, "codexAppDisableWorkView");
+    merge_bool_setting(target, source, "codexAppSkipCloudSession");
     merge_bool_setting(target, source, "codexAppPluginMarketplaceUnlock");
     merge_bool_setting(target, source, "codexAppModelWhitelistUnlock");
     merge_bool_setting(target, source, "codexAppSessionDelete");
@@ -3580,7 +4188,20 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
     merge_bool_setting(target, source, "codexAppSlashSkillsBar");
-    merge_bool_setting(target, source, "codexAppForceChineseLocale");
+    if let Some(value) = source
+        .get("codexAppForceChineseLocale")
+        .and_then(parse_force_chinese_locale)
+    {
+        target.insert(
+            "codexAppForceChineseLocale".to_string(),
+            Value::String(value.to_string()),
+        );
+    }
+    if let Some(value @ ("" | "zh" | "zh-TW" | "en")) =
+        source.get("uiLanguage").and_then(Value::as_str)
+    {
+        target.insert("uiLanguage".to_string(), Value::String(value.to_string()));
+    }
     if let Some(value @ ("off" | "rainbow" | "fireworks" | "stars")) =
         source.get("codexAppTypingEffect").and_then(Value::as_str)
     {
@@ -3615,15 +4236,23 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     {
         target.insert("managerAgentFocus".to_string(), Value::String(value.to_string()));
     }
-    if let Some(hidden) = source.get("hiddenSidebarAgents").and_then(Value::as_array) {
-        let agents = ["codex", "claude", "claude-desktop", "agy"];
-        let mut valid: Vec<_> = agents.into_iter()
-            .filter(|id| hidden.iter().any(|value| value.as_str() == Some(*id)))
-            .collect();
-        if valid.len() == agents.len() {
-            valid.retain(|id| *id != "codex");
+    if let Some(items) = source.get("hiddenSidebarAgents").and_then(Value::as_array) {
+        let mut normalized: Vec<String> = Vec::new();
+        for item in items {
+            if let Some(agent @ ("codex" | "claude" | "claude-desktop")) = item.as_str() {
+                if !normalized.iter().any(|existing| existing == agent) {
+                    normalized.push(agent.to_string());
+                }
+            }
         }
-        target.insert("hiddenSidebarAgents".into(), serde_json::json!(valid));
+        // 至少保留一个可见 Agent，避免侧栏 Agent 列表完全为空。
+        if normalized.len() >= 3 {
+            normalized.retain(|agent| agent != "codex");
+        }
+        target.insert(
+            "hiddenSidebarAgents".to_string(),
+            Value::Array(normalized.into_iter().map(Value::String).collect()),
+        );
     }
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");
@@ -3810,8 +4439,13 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(normalize_image_overlay_fit_mode(value)),
         );
     }
+    merge_bool_setting(target, source, "codexAppDreamSkinInstalled");
     merge_bool_setting(target, source, "codexAppDreamSkinEnabled");
+    if source.get("codexAppDreamSkinEnabled") == Some(&Value::Bool(true)) {
+        target.insert("codexAppDreamSkinInstalled".into(), Value::Bool(true));
+    }
     merge_bool_setting(target, source, "codexAppDreamSkinPaused");
+    merge_bool_setting(target, source, "codexAppDreamSkinBuiltinHidden");
     if let Some(value) = source.get("codexAppDreamSkinTheme").and_then(Value::as_str) {
         target.insert(
             "codexAppDreamSkinTheme".to_string(),
@@ -3832,8 +4466,40 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(value.trim().to_string()),
         );
     }
+    // null 清回「跟随主题」；数字按 0–100 归一；其它值不动原设置。
+    match source.get("codexAppDreamSkinUserTransparency") {
+        Some(Value::Null) => {
+            target.remove("codexAppDreamSkinUserTransparency");
+        }
+        Some(value) => {
+            if let Some(percent) = normalize_dream_skin_user_transparency(value) {
+                target.insert(
+                    "codexAppDreamSkinUserTransparency".to_string(),
+                    Value::from(percent),
+                );
+            }
+        }
+        None => {}
+    }
     if let Some(value) = source.get("codexGoalsEnabled").and_then(Value::as_bool) {
         target.insert("codexGoalsEnabled".to_string(), Value::Bool(value));
+    }
+    if let Some(patch) = source.get("codexWslSync").and_then(Value::as_object) {
+        let mut wsl_sync = target
+            .get("codexWslSync")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merge_bool_setting(&mut wsl_sync, patch, "enabled");
+        if let Some(distro) = patch.get("distro").and_then(Value::as_str) {
+            let distro = distro.trim();
+            if distro.is_empty() {
+                wsl_sync.remove("distro");
+            } else {
+                wsl_sync.insert("distro".to_string(), Value::String(distro.to_string()));
+            }
+        }
+        target.insert("codexWslSync".to_string(), Value::Object(wsl_sync));
     }
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");
@@ -4113,7 +4779,12 @@ fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>
                 crate::relay_config::normalize_relay_profile_for_storage(&mut without_legacy_auth)?;
                 continue;
             }
-            return Err(error).with_context(|| format!("供应商 {} 配置无效，原存档未修改", profile.id));
+            // issue #3375：外层 {error} 只会打印这一条上下文，内层「具体哪个字段不通过」的
+            // 原因链会被吞掉，用户完全无从修起。这里把整条原因链（{:#}）直接拼进消息。
+            return Err(anyhow::anyhow!(
+                "供应商 {} 配置无效（原因：{error:#}），原存档未修改",
+                profile.id
+            ));
         }
     }
     Ok(())
@@ -4133,6 +4804,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "protocol",
     "relayMode",
     "officialMixApiKey",
+    "inactiveMixedApi",
     "officialAccountRef",
     "noAuth",
     "hideOfficialUsageAlert",
@@ -4161,11 +4833,10 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "localCompactionPromptAtEnd",
     "trustUpstreamCatalogLite",
     "strictResponsesReasoning",
-    "mergeToolSearchHistory",
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
+    "stripResponsesOutputEncryptedContent",
     "imageCompress",
-    "historyImageCompress",
     "zstdRequestCompression",
     "compactionModel",
     "disableToolSearch",
@@ -4177,6 +4848,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "anthropicPromptCache",
     "anthropicImpersonateClaudeCode",
     "anthropicThinkingMode",
+    "accounts",
 ];
 
 fn preserve_unknown_settings_fields(
@@ -4278,6 +4950,8 @@ fn preserve_unknown_settings_fields(
         "codexAppPluginAutoExpand",
         "codexAppSessionShare",
         "computerUseGuardEnabled",
+        // 旧版曾暴露可配置累计等待预算；现在由代理固定封顶，保存时清理旧键。
+        "protocolProxyAutoRetryTotalBudgetSeconds",
     ]
     .into_iter()
     .chain(LEGACY_PET_WIDGET_KEYS)
@@ -4291,11 +4965,16 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    migrate_protocol_proxy_auto_retry_attempts(&mut settings);
     settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
         USAGE_HISTORY_MIN_STORAGE_MIB,
         USAGE_HISTORY_MAX_STORAGE_MIB,
     );
+    settings.usage_history_precise_days = settings
+        .usage_history_precise_days
+        .clamp(1, USAGE_HISTORY_MAX_PRECISE_DAYS);
     settings.dictation.normalize();
+    settings.web_search.normalize();
     settings.claude_app_bash_timeout.normalize();
     settings.agent_pet.normalize();
     settings.codex_app_whale_balance_protocol =
@@ -4317,6 +4996,8 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         settings.codex_app_whale_balance_scale = default_whale_balance_scale();
     }
     settings.codex_app_typing_effect = normalize_typing_effect(&settings.codex_app_typing_effect);
+    settings.codex_app_force_chinese_locale =
+        normalize_force_chinese_locale(&settings.codex_app_force_chinese_locale);
     settings.ccs_db_path = settings.ccs_db_path.trim().to_string();
     settings.ccs_import_sources.retain(|id, _| settings.relay_profiles.iter().any(|profile| &profile.id == id));
     let (common, extracted_context) =
@@ -4416,6 +5097,10 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         clamp_protocol_proxy_auto_retry_interval_seconds(
             settings.protocol_proxy_auto_retry_interval_seconds,
         );
+    settings.protocol_proxy_auto_retry_total_wait_seconds =
+        clamp_protocol_proxy_auto_retry_total_wait_seconds(
+            settings.protocol_proxy_auto_retry_total_wait_seconds,
+        );
     settings.protocol_proxy_auto_retry_mode =
         normalize_protocol_proxy_auto_retry_mode(&settings.protocol_proxy_auto_retry_mode);
     settings.protocol_proxy_auto_retry_status_codes =
@@ -4432,6 +5117,8 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
+    // 模型请求响应头等待上限：None 表示沿用默认（流式 120s / 非流式与压缩 600s）；
+    // 0 表示关闭响应头超时；正数夹取到 120~86400 秒（与运行时 resolve_configured_header_timeout 一致）。
     settings.upstream_stream_header_timeout_secs = settings
         .upstream_stream_header_timeout_secs
         .map(clamp_upstream_header_timeout_secs);
@@ -4444,6 +5131,45 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
     // 都会经过，两边不会漂移。
     settings.sync_tool_shards();
     settings
+}
+
+fn migrate_protocol_proxy_auto_retry_attempts(settings: &mut BackendSettings) {
+    if settings.protocol_proxy_auto_retry_attempts_version
+        >= PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+    {
+        return;
+    }
+    // 旧版中 0 次重试等同于关闭；新版 0 才表示不限次数。
+    if settings.protocol_proxy_auto_retry && settings.protocol_proxy_auto_retry_max_attempts == 0 {
+        settings.protocol_proxy_auto_retry = false;
+    }
+    settings.protocol_proxy_auto_retry_attempts_version =
+        PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION;
+}
+
+fn migrate_protocol_proxy_auto_retry_attempts_raw(raw: &mut Map<String, Value>) {
+    let version = raw
+        .get("protocolProxyAutoRetryAttemptsVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if version >= u64::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION) {
+        return;
+    }
+    let retry_enabled = raw
+        .get("protocolProxyAutoRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attempts = raw
+        .get("protocolProxyAutoRetryMaxAttempts")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| u64::from(default_protocol_proxy_auto_retry_max_attempts()));
+    if retry_enabled && attempts == 0 {
+        raw.insert("protocolProxyAutoRetry".to_string(), Value::Bool(false));
+    }
+    raw.insert(
+        "protocolProxyAutoRetryAttemptsVersion".to_string(),
+        Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION),
+    );
 }
 
 fn split_context_config_sections(config: &str) -> (String, String) {
@@ -4730,26 +5456,220 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn model_timeouts_preserve_zero_connect_and_clamp_idle() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-        store.update(serde_json::json!({"upstreamConnectTimeoutSecs":0,"upstreamStreamIdleTimeoutSecs":2})).unwrap();
-        let saved = store.load().unwrap();
-        assert_eq!(saved.upstream_connect_timeout_secs, 0);
-        assert_eq!(saved.upstream_stream_idle_timeout_secs, 30);
+    fn retry_and_upstream_timeout_settings_default_clamp_and_round_trip() {
+        let defaults = BackendSettings::default();
+        assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
+        assert_eq!(defaults.protocol_proxy_auto_retry_total_wait_seconds, 120);
+        assert_eq!(
+            defaults.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        assert_eq!(defaults.upstream_connect_timeout_secs, 5);
+        assert_eq!(defaults.upstream_stream_idle_timeout_secs, 300);
         assert_eq!(upstream_connect_timeout_from_secs(0), None);
-        assert_eq!(clamp_upstream_stream_idle_timeout_secs(u64::MAX), 3600);
+        assert_eq!(
+            upstream_connect_timeout_from_secs(5),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            upstream_connect_timeout_from_secs(500),
+            Some(std::time::Duration::from_secs(300))
+        );
+
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        for key in [
+            "protocolProxyAutoRetryAttemptsVersion",
+            "upstreamConnectTimeoutSecs",
+            "upstreamStreamIdleTimeoutSecs",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: BackendSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.protocol_proxy_auto_retry_attempts_version, 0);
+        assert_eq!(legacy.protocol_proxy_auto_retry_total_wait_seconds, 120);
+        assert_eq!(legacy.upstream_connect_timeout_secs, 5);
+        assert_eq!(legacy.upstream_stream_idle_timeout_secs, 300);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 0,
+                "protocolProxyAutoRetryTotalWaitSeconds": 3600,
+                "upstreamConnectTimeoutSecs": 0,
+                "upstreamStreamIdleTimeoutSecs": 36_000,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 3600);
+        assert_eq!(
+            updated.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        assert_eq!(updated.upstream_connect_timeout_secs, 0);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 3_600);
+
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 99,
+                "protocolProxyAutoRetryTotalWaitSeconds": 9999,
+                "upstreamConnectTimeoutSecs": 500,
+                "upstreamStreamIdleTimeoutSecs": 1,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 20);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 3600);
+        assert_eq!(updated.upstream_connect_timeout_secs, 300);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 30);
+        let stored = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!stored.contains("protocolProxyAutoRetryTotalBudgetSeconds"));
+    }
+
+    #[test]
+    fn legacy_zero_attempt_retry_migrates_off_but_new_zero_remains_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut old = serde_json::to_value(BackendSettings::default()).unwrap();
+        let raw = old.as_object_mut().unwrap();
+        raw.remove("protocolProxyAutoRetryAttemptsVersion");
+        raw.insert("protocolProxyAutoRetry".into(), Value::Bool(true));
+        raw.insert("protocolProxyAutoRetryMaxAttempts".into(), Value::from(0));
+        raw.insert("protocolProxyAutoRetryTotalBudgetSeconds".into(), Value::from(0));
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(!loaded.protocol_proxy_auto_retry);
+        assert_eq!(
+            loaded.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        // 仅保存会话规则不能顺带改写重试开关、版本或旧预算字段。
+        let (returned, _) = store
+            .save_session_source_rules_and_sync_retention(loaded.session_source_rules.clone(), None)
+            .unwrap();
+        assert!(!returned.protocol_proxy_auto_retry);
+        let retained: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for key in [
+            "protocolProxyAutoRetry",
+            "protocolProxyAutoRetryMaxAttempts",
+            "protocolProxyAutoRetryAttemptsVersion",
+            "protocolProxyAutoRetryTotalBudgetSeconds",
+        ] {
+            assert_eq!(retained.get(key), old.get(key), "{key}");
+        }
+        // 普通部分更新会先把旧语义落盘，且清除已废弃的可配置预算键。
+        let migrated = store.update(json!({ "providerSyncEnabled": false })).unwrap();
+        assert!(!migrated.protocol_proxy_auto_retry);
+        let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored.get("protocolProxyAutoRetryAttemptsVersion"),
+            Some(&Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION))
+        );
+        assert_eq!(stored.get("protocolProxyAutoRetry"), Some(&Value::Bool(false)));
+        assert!(stored.get("protocolProxyAutoRetryTotalBudgetSeconds").is_none());
+
+        // 整份表单保存走 prepare_save_bytes，也必须迁移旧语义并删除废弃预算键。
+        let save_path = dir.path().join("save-settings.json");
+        let save_store = SettingsStore::new(save_path.clone());
+        let mut old_for_save = serde_json::to_value(BackendSettings::default()).unwrap();
+        let raw = old_for_save.as_object_mut().unwrap();
+        raw.remove("protocolProxyAutoRetryAttemptsVersion");
+        raw.insert("protocolProxyAutoRetry".into(), Value::Bool(true));
+        raw.insert("protocolProxyAutoRetryMaxAttempts".into(), Value::from(0));
+        raw.insert("protocolProxyAutoRetryTotalBudgetSeconds".into(), Value::from(0));
+        fs::write(&save_path, serde_json::to_vec(&old_for_save).unwrap()).unwrap();
+        let loaded_for_save = save_store.load().unwrap();
+        save_store.save(&loaded_for_save).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&save_path).unwrap()).unwrap();
+        assert_eq!(saved.get("protocolProxyAutoRetry"), Some(&Value::Bool(false)));
+        assert_eq!(
+            saved.get("protocolProxyAutoRetryAttemptsVersion"),
+            Some(&Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION))
+        );
+        assert!(saved.get("protocolProxyAutoRetryTotalBudgetSeconds").is_none());
+
+        // 用户明确重新开启并把次数设为 0 后，新语义允许不限次数。
+        let explicitly_enabled = store
+            .update(json!({
+                "protocolProxyAutoRetry": true,
+                "protocolProxyAutoRetryMaxAttempts": 0,
+            }))
+            .unwrap();
+        assert!(explicitly_enabled.protocol_proxy_auto_retry);
+        assert_eq!(explicitly_enabled.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(
+            explicitly_enabled.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+    }
+
+    #[test]
+    fn usage_history_enabled_reads_current_settings_and_retains_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        assert!(!store.usage_history_enabled().unwrap());
+        fs::write(
+            &path,
+            br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+        )
+        .unwrap();
+        assert!(store.usage_history_enabled().unwrap());
+        fs::write(&path, br#"{"usageHistoryEnabled":false}"#).unwrap();
+        assert!(!store.usage_history_enabled().unwrap());
+        fs::write(&path, br#"{"usageHistoryEnabled":true,"relayProfiles":42}"#).unwrap();
+        assert!(store.usage_history_enabled().is_err());
+        assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn usage_history_metadata_only_requires_explicit_consent_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+
+        for legacy in [
+            json!({"usageHistoryEnabled": true, "otherSetting": 7}),
+            json!({
+                "usageHistoryEnabled": true,
+                "usageExecutionDetailEnabled": false,
+                "otherSetting": 7,
+            }),
+        ] {
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert!(!store.usage_history_enabled().unwrap());
+            let mut form = store.load().unwrap();
+            assert!(!form.usage_history_enabled);
+            form.usage_history_enabled = true;
+            store.save(&form).unwrap();
+            assert!(!store.usage_history_enabled().unwrap());
+            assert!(!store.update(json!({"usageExecutionDetailEnabled": true})).unwrap().usage_history_enabled);
+            assert_eq!(store.load_raw_object().unwrap()["otherSetting"], 7);
+        }
+
+        assert!(store.update(json!({"usageHistoryEnabled": true})).unwrap().usage_history_enabled);
+        assert!(store.usage_history_enabled().unwrap());
+        let granted = store.load().unwrap();
+        assert!(granted.usage_history_enabled);
+        assert!(serde_json::to_value(&granted).unwrap().get(USAGE_DETAIL_CONSENT_KEY).is_none());
+        store.save(&granted).unwrap();
+        assert!(store.usage_history_enabled().unwrap());
+        store.update(json!({"usageHistoryEnabled": false})).unwrap();
+        assert!(!store.usage_history_enabled().unwrap());
+        assert_eq!(store.load_raw_object().unwrap()[USAGE_DETAIL_CONSENT_KEY], false);
     }
 
     #[test]
     fn usage_history_policy_round_trips_without_changing_the_grant() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, br#"{"usageHistoryEnabled":true}"#).unwrap();
+        fs::write(&path, br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
         let store = SettingsStore::new(path);
         let defaults = store.load().unwrap();
         assert_eq!(defaults.usage_history_storage_mib, 4096);
         assert_eq!(defaults.usage_history_precise_days, 60);
+
         store
             .update(json!({"usageHistoryStorageMiB": 3072, "usageHistoryPreciseDays": 90}))
             .unwrap();
@@ -4761,7 +5681,6 @@ mod tests {
         assert_eq!(saved.usage_history_storage_mib, 3072);
         assert_eq!(saved.usage_history_precise_days, 90);
         assert!(saved.usage_history_enabled);
-        assert!(store.load_raw_object().unwrap().get("usageExecutionDetailEnabled").is_none());
         for value in [USAGE_HISTORY_MIN_STORAGE_MIB, USAGE_HISTORY_MAX_STORAGE_MIB] {
             let updated = store.update(json!({"usageHistoryStorageMiB": value})).unwrap();
             assert_eq!(updated.usage_history_storage_mib, value);
@@ -4769,9 +5688,28 @@ mod tests {
         let mut full = store.load().unwrap();
         full.usage_history_storage_mib = 1;
         store.save(&full).unwrap();
-        let saved = store.load().unwrap();
-        assert_eq!(saved.usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
-        assert_eq!(saved.usage_history_precise_days, 90);
+        assert_eq!(store.load().unwrap().usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
+    }
+
+    #[test]
+    fn usage_history_precise_days_is_clamped_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"usageHistoryEnabled":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let mut full = store.load().unwrap();
+        for (input, expected) in [
+            (0, 1),
+            (400, USAGE_HISTORY_MAX_PRECISE_DAYS),
+            (60, 60),
+            (1, 1),
+            (USAGE_HISTORY_MAX_PRECISE_DAYS, USAGE_HISTORY_MAX_PRECISE_DAYS),
+        ] {
+            full.usage_history_precise_days = input;
+            store.save(&full).unwrap();
+            full = store.load().unwrap();
+            assert_eq!(full.usage_history_precise_days, expected);
+        }
     }
 
     #[test]
@@ -4955,25 +5893,24 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_existing_file_and_removes_temp_file() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         std::fs::write(&path, b"old").unwrap();
+        let check = |expected: &[u8]| {
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
+                .map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(entries, [path.clone()], "不应遗留临时文件");
+        };
 
+        let failed = atomic_write_with(&path, |file| {
+            std::io::Write::write_all(file, b"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(failed.is_err());
+        check(b"old");
         atomic_write(&path, b"new").unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn temp_paths_are_distinct_for_the_same_file() {
-        let destination = Path::new("config.toml");
-        let first = temp_path_for(destination);
-        let second = temp_path_for(destination);
-        assert_ne!(first, second);
-        assert_eq!(first.extension().and_then(|value| value.to_str()), Some("tmp"));
-        assert_eq!(first.parent(), destination.parent());
+        check(b"new");
     }
 
     #[test]
@@ -4984,7 +5921,7 @@ mod tests {
         assert!(settings.relay_profiles_enabled);
         assert!(settings.enhancements_enabled);
         assert!(settings.codex_app_plugin_marketplace_unlock);
-        assert!(!settings.codex_app_force_chinese_locale);
+        assert_eq!(settings.codex_app_force_chinese_locale, "off");
         assert!(!settings.codex_app_thread_id_badge);
         assert!(!settings.codex_goals_enabled);
         assert!(settings.codex_app_path.is_empty());
@@ -5019,6 +5956,112 @@ mod tests {
         assert!(settings.weixin_connect_reasoning_effort.is_empty());
         assert!(settings.weixin_connect_project_id.is_empty());
         assert_eq!(settings.weixin_connect_sandbox, "read-only");
+    }
+
+    #[test]
+    fn web_search_settings_default_off_and_round_trip_per_provider() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut settings = BackendSettings::default();
+        assert_eq!(settings.web_search.max_rounds, 3);
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Tavily,
+            exa_api_key: " exa-key ".to_string(),
+            exa_api_key_env: "EXA_TEST_KEY".to_string(),
+            tavily_api_key: "tavily-key".to_string(),
+            tavily_api_key_env: "TAVILY_TEST_KEY".to_string(),
+            result_limit: 99,
+            max_rounds: 99,
+            timeout_seconds: 0,
+        };
+
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.web_search.enabled);
+        assert_eq!(loaded.web_search.provider, WebSearchProvider::Tavily);
+        assert_eq!(loaded.web_search.exa_api_key, "exa-key");
+        assert_eq!(loaded.web_search.exa_api_key_env, "EXA_TEST_KEY");
+        assert_eq!(loaded.web_search.tavily_api_key, "tavily-key");
+        assert_eq!(loaded.web_search.tavily_api_key_env, "TAVILY_TEST_KEY");
+        assert_eq!(loaded.web_search.result_limit, 20);
+        assert_eq!(loaded.web_search.max_rounds, 10);
+        assert_eq!(loaded.web_search.timeout_seconds, 1);
+    }
+
+    #[test]
+    fn web_search_update_patch_merges_without_resetting_other_settings() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let initial = BackendSettings::default();
+        store.save(&initial).unwrap();
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": true,
+                    "provider": "tavily",
+                    "tavilyApiKey": "tavily-key",
+                    "resultLimit": 99,
+                    "maxRounds": 99,
+                    "timeoutSeconds": 61
+                }
+            }))
+            .unwrap();
+        let raw = store.load_raw_object().unwrap();
+        assert_eq!(raw["webSearch"]["enabled"], json!(true));
+
+        assert!(updated.web_search.enabled);
+        assert_eq!(updated.web_search.provider, WebSearchProvider::Tavily);
+        assert_eq!(updated.web_search.tavily_api_key, "tavily-key");
+        assert_eq!(updated.web_search.tavily_api_key_env, "TAVILY_API_KEY");
+        assert_eq!(updated.web_search.result_limit, 20);
+        assert_eq!(updated.web_search.max_rounds, 10);
+        assert_eq!(updated.web_search.timeout_seconds, 60);
+        assert_eq!(updated.codex_app_path, initial.codex_app_path);
+        assert_eq!(updated.relay_profiles, initial.relay_profiles);
+    }
+
+    #[test]
+    fn web_search_update_preserves_stored_keys_when_fields_are_blank_or_missing() {
+        const EXA_SENTINEL: &str = "SENTINEL_EXA_KEY_DO_NOT_LEAK";
+        const TAVILY_SENTINEL: &str = "SENTINEL_TAVILY_KEY_DO_NOT_LEAK";
+
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut initial = BackendSettings::default();
+        initial.web_search.exa_api_key = EXA_SENTINEL.to_string();
+        initial.web_search.tavily_api_key = TAVILY_SENTINEL.to_string();
+        store.save(&initial).unwrap();
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": true,
+                    "provider": "tavily",
+                    "exaApiKey": "",
+                    "tavilyApiKey": "   ",
+                    "resultLimit": 7
+                }
+            }))
+            .unwrap();
+        assert_eq!(updated.web_search.exa_api_key, EXA_SENTINEL);
+        assert_eq!(updated.web_search.tavily_api_key, TAVILY_SENTINEL);
+        assert_eq!(updated.web_search.result_limit, 7);
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": false,
+                    "exaApiKeyConfigured": false,
+                    "tavilyApiKeyConfigured": false
+                }
+            }))
+            .unwrap();
+        assert_eq!(updated.web_search.exa_api_key, EXA_SENTINEL);
+        assert_eq!(updated.web_search.tavily_api_key, TAVILY_SENTINEL);
+        assert!(!updated.web_search.enabled);
     }
 
     #[test]
@@ -5188,6 +6231,29 @@ mod tests {
         };
 
         assert!(settings.active_relay_uses_protocol_proxy());
+    }
+
+    #[test]
+    fn relay_profile_accepts_json_text_fields_written_as_maps() {
+        let profile: RelayProfile = serde_json::from_value(serde_json::json!({
+            "id": "relay",
+            "name": "Relay",
+            "modelWindows": { "model-a": 500000 },
+            "modelAutoCompact": { "model-a": 80 },
+            "modelMetadata": { "model-a": { "supports_search_tool": true } },
+            "modelVlm": { "model-a": "strip" }
+        }))
+        .unwrap();
+
+        let saved = serde_json::to_value(&profile).unwrap();
+        // 数字值转成字符串：应用供应商时这两张表只认字符串值。
+        assert_eq!(saved["modelWindows"], r#"{"model-a":"500000"}"#);
+        assert_eq!(saved["modelAutoCompact"], r#"{"model-a":"80"}"#);
+        assert_eq!(
+            saved["modelMetadata"],
+            r#"{"model-a":{"supports_search_tool":true}}"#
+        );
+        assert_eq!(saved["modelVlm"], r#"{"model-a":"strip"}"#);
     }
 
     #[test]
@@ -5933,6 +6999,11 @@ experimental_bearer_token = "sk-existing""#
                 model_aggregation_enabled: true,
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
                 strategy: AggregateRelayStrategy::WeightedRoundRobin,
                 members: vec![
                     AggregateRelayMember {
@@ -6000,7 +7071,7 @@ experimental_bearer_token = "sk-existing""#
 
     #[test]
     fn settings_store_update_persists_manager_agent_focus() {
-        // #2902：使用模式存进设置文件，只认已知的三个值。
+        // #2902：记号存进设置文件，只认已知的三个值（沿用旧的使用模式取值）。
         let dir = temp_dir();
         let store = SettingsStore::new(dir.join("settings.json"));
         store.save(&BackendSettings::default()).unwrap();
@@ -6015,57 +7086,36 @@ experimental_bearer_token = "sk-existing""#
     }
 
     #[test]
-    fn gateway_stream_settings_round_trip_through_settings_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-        let initial = store.load().unwrap();
-        assert!(!initial.gateway_text_continuation_enabled);
-        assert_eq!(initial.upstream_stream_header_timeout_secs, None);
-        assert_eq!(initial.gateway_stream_header_budget_secs, None);
-        assert!(initial.gateway_provider_stream_header_timeout_secs.is_empty());
+    fn settings_store_update_persists_hidden_sidebar_agents() {
+        // #3356：隐藏的侧栏 Agent 存进 settings.json，过滤未知值并去重，且不能把所有 Agent 全隐藏。
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        store.save(&BackendSettings::default()).unwrap();
+        assert!(store.load().unwrap().hidden_sidebar_agents.is_empty());
 
-        store.update(json!({
-            "gatewayTextContinuationEnabled": true,
-            "upstreamStreamHeaderTimeoutSecs": 180,
-            "gatewayStreamHeaderBudgetSecs": 240,
-            "gatewayProviderStreamHeaderTimeoutSecs": { "provider-a": 200, "provider-b": 220 },
-        })).unwrap();
-        let saved = store.load().unwrap();
-        assert!(saved.gateway_text_continuation_enabled);
-        assert_eq!(saved.upstream_stream_header_timeout_secs, Some(180));
-        assert_eq!(saved.gateway_stream_header_budget_secs, Some(240));
+        let updated = store
+            .update(json!({
+                "hiddenSidebarAgents": ["claude", "claude-desktop", "claude", "unknown"]
+            }))
+            .unwrap();
         assert_eq!(
-            saved.gateway_provider_stream_header_timeout_secs,
-            BTreeMap::from([("provider-a".into(), 200), ("provider-b".into(), 220)])
+            updated.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
+        assert_eq!(
+            store.load().unwrap().hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
         );
 
-        let invalid = store.update(json!({
-            "gatewayTextContinuationEnabled": 1,
-            "upstreamStreamHeaderTimeoutSecs": -1,
-            "gatewayStreamHeaderBudgetSecs": 86_401,
-            "gatewayProviderStreamHeaderTimeoutSecs": { "provider-a": -1 },
-        })).unwrap();
-        assert!(invalid.gateway_text_continuation_enabled);
-        assert_eq!(invalid.upstream_stream_header_timeout_secs, Some(180));
-        assert_eq!(invalid.gateway_stream_header_budget_secs, Some(240));
+        // 传入全部三个时至少保留 codex 可见。
+        let guarded = store
+            .update(json!({
+                "hiddenSidebarAgents": ["codex", "claude", "claude-desktop"]
+            }))
+            .unwrap();
         assert_eq!(
-            invalid.gateway_provider_stream_header_timeout_secs,
-            saved.gateway_provider_stream_header_timeout_secs
-        );
-
-        store.update(json!({
-            "gatewayTextContinuationEnabled": false,
-            "upstreamStreamHeaderTimeoutSecs": null,
-            "gatewayStreamHeaderBudgetSecs": null,
-            "gatewayProviderStreamHeaderTimeoutSecs": { "provider-b": 220 },
-        })).unwrap();
-        let reset = store.load().unwrap();
-        assert!(!reset.gateway_text_continuation_enabled);
-        assert_eq!(reset.upstream_stream_header_timeout_secs, None);
-        assert_eq!(reset.gateway_stream_header_budget_secs, None);
-        assert_eq!(
-            reset.gateway_provider_stream_header_timeout_secs,
-            BTreeMap::from([("provider-b".into(), 220)])
+            guarded.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
         );
     }
 
@@ -6875,6 +7925,33 @@ experimental_bearer_token = "sk-existing""#
         }
     }
     #[test]
+    fn compression_modes_roundtrip_and_honor_provider_switches() {
+        use super::ImageCompression;
+        for mode in [serde_json::json!(false), serde_json::json!(true), serde_json::json!("history")] {
+            let mut relay = super::RelayProfile::default();
+            relay.protocol = super::RelayProtocol::Responses;
+            relay.image_compress = serde_json::from_value(mode.clone()).unwrap();
+            assert_eq!(serde_json::to_value(relay.image_compress).unwrap(), mode);
+            for transport in [super::RelayMode::Official, super::RelayMode::PureApi] {
+                relay.relay_mode = transport;
+                assert_eq!(relay.compresses_large_images(), mode != false);
+                relay.zstd_request_compression = false;
+                assert!(!relay.compresses_zstd_request_body());
+                relay.zstd_request_compression = true;
+                assert!(relay.compresses_zstd_request_body());
+                relay.official_mix_api_key = false;
+                assert_eq!(relay.compression_requires_proxy(), transport != super::RelayMode::Official);
+                relay.official_mix_api_key = true;
+                assert!(relay.compression_requires_proxy());
+            }
+            relay.relay_mode = super::RelayMode::Aggregate;
+            assert!(!relay.compresses_large_images());
+            assert!(!relay.compresses_zstd_request_body());
+        }
+        assert_eq!(super::RelayProfile::default().image_compress, ImageCompression::Standard(false));
+    }
+
+    #[test]
     fn pure_api_image_generation_is_default_off_and_only_for_pure_api() {
         let legacy = serde_json::to_value(RelayProfile::default()).unwrap();
         assert!(legacy.get("pureApiImageGeneration").is_none());
@@ -6930,53 +8007,56 @@ experimental_bearer_token = "sk-existing""#
         assert!(!off.active_relay_transport_uses_protocol_proxy());
     }
 
+    /// 「不发送 output.encrypted_content」也只在代理里执行：开启后必须改走本地代理，
+    /// 关闭后立即恢复直连，并确认配置按 camelCase 往返。
     #[test]
-    fn zstd_opt_in_enables_local_processing_only_for_api_upstreams() {
-        let mut profile = RelayProfile {
+    fn strip_responses_output_encrypted_content_routes_through_protocol_proxy() {
+        let enabled = RelayProfile {
+            id: "on".to_string(),
             relay_mode: RelayMode::PureApi,
-            ..Default::default()
+            protocol: RelayProtocol::Responses,
+            base_url: "https://responses.example.test/v1".to_string(),
+            strip_responses_output_encrypted_content: true,
+            ..RelayProfile::default()
         };
-        let saved = serde_json::to_value(&profile).unwrap();
-        assert!(saved.get("zstdRequestCompression").is_none());
-        assert!(saved.get("compactionModel").is_none());
-        assert!(!profile.compresses_zstd_request_body());
-        profile.zstd_request_compression = true;
-        assert!(profile.compresses_zstd_request_body());
-        assert!(profile.requires_local_request_processing());
-        for mode in [RelayMode::Official, RelayMode::Aggregate] {
-            profile.relay_mode = mode;
-            assert!(!profile.compresses_zstd_request_body());
-        }
-    }
+        assert!(enabled.strips_responses_output_encrypted_content());
+        let value = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(value["stripResponsesOutputEncryptedContent"], true);
+        let restored: RelayProfile = serde_json::from_value(value).unwrap();
+        assert!(restored.strips_responses_output_encrypted_content());
 
-    #[test]
-    fn image_compress_routes_through_protocol_proxy_only_when_enabled() {
-        let mut profile: RelayProfile = serde_json::from_str(
-            r#"{"id":"image-relay","name":"Image Relay","relayMode":"pureApi","baseUrl":"https://example.test/v1"}"#,
-        )
-        .unwrap();
-        let settings_with = |profile: RelayProfile| BackendSettings {
-            active_relay_id: profile.id.clone(),
-            relay_profiles: vec![profile],
+        let settings = BackendSettings {
+            active_relay_id: "on".to_string(),
+            relay_profiles: vec![enabled.clone()],
             ..BackendSettings::default()
         };
-        assert!(!profile.image_compress && !profile.history_image_compress);
-        profile.history_image_compress = true;
-        assert!(settings_with(profile.clone()).active_relay_transport_uses_protocol_proxy());
-        assert_eq!(serde_json::to_value(&profile).unwrap()["historyImageCompress"], true);
-        profile.history_image_compress = false;
-        assert!(serde_json::to_value(&profile)
-            .unwrap()
-            .get("imageCompress")
-            .is_none());
-        assert!(!settings_with(profile.clone()).active_relay_transport_uses_protocol_proxy());
-        profile.image_compress = true;
-        assert_eq!(serde_json::to_value(&profile).unwrap()["imageCompress"], true);
-        assert!(settings_with(profile.clone()).active_relay_transport_uses_protocol_proxy());
-        for mode in [RelayMode::Official, RelayMode::Aggregate] {
-            profile.relay_mode = mode;
-            assert!(!profile.compresses_large_images());
-        }
+        assert!(settings.active_relay_transport_uses_protocol_proxy());
+        let off = BackendSettings {
+            active_relay_id: "on".to_string(),
+            relay_profiles: vec![RelayProfile {
+                strip_responses_output_encrypted_content: false,
+                ..enabled
+            }],
+            ..BackendSettings::default()
+        };
+        assert!(!off.active_relay_transport_uses_protocol_proxy());
+
+        let default = serde_json::to_value(RelayProfile::default()).unwrap();
+        assert!(
+            default
+                .get("stripResponsesOutputEncryptedContent")
+                .is_none()
+        );
+
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut persisted = settings.clone();
+        store.save(&persisted).unwrap();
+        persisted = store.load().unwrap();
+        assert!(persisted.relay_profiles[0].strip_responses_output_encrypted_content);
+        persisted.relay_profiles[0].strip_responses_output_encrypted_content = false;
+        store.save(&persisted).unwrap();
+        assert!(!store.load().unwrap().relay_profiles[0].strip_responses_output_encrypted_content);
     }
 
     #[test]
@@ -7045,6 +8125,25 @@ experimental_bearer_token = "sk-existing""#
         let reloaded = store.load().unwrap();
         assert!(reloaded.codex_app_auto_takeover);
         assert_eq!(reloaded.codex_app_auto_takeover_when_active, "immediate");
+    }
+
+    // Claude 的自动接管开关：默认关闭，老配置缺键按关闭，经 update 能写进同一份 settings.json。
+    #[test]
+    fn claude_auto_takeover_setting_is_off_by_default_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        assert!(!BackendSettings::default().claude_app_auto_takeover);
+        store.save(&BackendSettings::default()).unwrap();
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(temp.path().join("settings.json")).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("claudeAppAutoTakeover");
+        let legacy: BackendSettings = serde_json::from_value(raw).unwrap();
+        assert!(!legacy.claude_app_auto_takeover, "缺键时必须按关闭处理");
+
+        let updated = store.update(json!({ "claudeAppAutoTakeover": true })).unwrap();
+        assert!(updated.claude_app_auto_takeover);
+        assert!(store.load().unwrap().claude_app_auto_takeover);
+        // 不影响 Codex 的开关。
+        assert!(!store.load().unwrap().codex_app_auto_takeover);
     }
 
     #[test]

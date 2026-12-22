@@ -491,7 +491,7 @@ pub(crate) fn is_claude_msix_path(path: &Path) -> bool {
 }
 
 fn home_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
         .unwrap_or_default()
 }
@@ -663,51 +663,71 @@ fn restore_saved_locales(configs: &[PathBuf]) -> Result<Option<Option<String>>> 
     Ok(first)
 }
 
-#[cfg(windows)]
-fn windows_runtime_candidates(
-    name: &str,
-    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+// Finder 启动时没有 shell 的 nvm PATH；直接扫描安装目录，不运行用户的 shell 初始化脚本。
+fn node_runtime_candidates(
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = env("CODEX_PLUS_NODE").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        candidates.push(path);
+    }
+    #[cfg(unix)]
+    {
+        let mut roots = Vec::new();
+        if let Some(root) = env("NVM_DIR").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            roots.push(root);
+        }
+        roots.push(home.join(".nvm"));
+        let mut versions = Vec::new();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root.join("versions/node")) else { continue; };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(version) = name.to_str().and_then(node_install_version) else { continue; };
+                versions.push((version, entry.path().join("bin/node")));
+            }
+        }
+        // 按数字版本排序，v24.10.0 应排在 v24.9.0 前；旧版本仍由能力探测兜底。
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.extend(versions.into_iter().map(|(_, path)| path));
+        candidates.push(home.join(".volta/bin/node"));
+    }
+    #[cfg(not(unix))]
+    let _ = home;
+    candidates
+}
+
+#[cfg(unix)]
+fn node_install_version(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.strip_prefix('v')?.split('.');
+    let version = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    if parts.next().is_some() { return None; }
+    Some(version)
+}
+
+fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "windows")]
     let names: Vec<String> = if name == "python3" {
         vec!["python.exe".to_string(), "py.exe".to_string(), "python3.exe".to_string()]
     } else {
         vec![format!("{name}.exe"), name.to_string()]
     };
-    let absolute = |name| var(name).map(PathBuf::from).filter(|path| path.is_absolute());
-    let mut candidates = Vec::new();
-    if name == "node" {
-        candidates.extend(absolute("CODEX_PLUS_NODE"));
-    }
-    candidates.extend(var("PATH")
+    #[cfg(target_os = "windows")]
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>()));
+        .collect();
+    // 进程 PATH 可能早于 Node 安装：补上常见安装目录，和完整功能模式找 Node 的位置一致（#3291）。
+    #[cfg(target_os = "windows")]
     if name == "node" {
-        // 桌面进程启动后，安装程序或 nvm-windows 更新的 PATH 可能尚未生效。
-        let mut dirs = Vec::new();
-        dirs.extend(absolute("NVM_SYMLINK"));
-        for root in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-            dirs.extend(absolute(root).map(|path| path.join("nodejs")));
-        }
-        if let Some(path) = absolute("LOCALAPPDATA") {
-            dirs.push(path.join("Volta/bin"));
-            dirs.push(path.join("Programs/nodejs"));
-        }
-        if let Some(path) = absolute("APPDATA") {
-            dirs.push(path.join("fnm/aliases/default"));
-        }
-        if let Some(path) = absolute("USERPROFILE") {
-            dirs.push(path.join("scoop/apps/nodejs/current"));
-            dirs.push(path.join("scoop/apps/nodejs-lts/current"));
-        }
-        candidates.extend(dirs.into_iter().map(|dir| dir.join("node.exe")));
+        dirs.extend(claude_local::node::windows_install_dirs(|name| std::env::var_os(name)));
     }
-    candidates
-}
-
-fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
-    #[cfg(windows)]
-    let candidates = windows_runtime_candidates(name, |name| std::env::var_os(name));
+    #[cfg(target_os = "windows")]
+    let mut candidates: Vec<PathBuf> = dirs
+        .into_iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>())
+        .collect();
     #[cfg(not(target_os = "windows"))]
     let mut candidates = vec![home_dir().join(".local/bin").join(name)];
     #[cfg(not(target_os = "windows"))]
@@ -718,6 +738,19 @@ fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
     if let Some(paths) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&paths).map(|dir| dir.join(name)));
     }
+    if name == "node" {
+        let mut node_candidates = node_runtime_candidates(&home_dir(), |name| std::env::var_os(name));
+        node_candidates.extend(candidates);
+        candidates = node_candidates;
+    }
+    find_runtime_in_candidates(name, candidates, deadline)
+}
+
+fn find_runtime_in_candidates(
+    name: &str,
+    candidates: Vec<PathBuf>,
+    deadline: Instant,
+) -> Result<Option<PathBuf>> {
     let mut checked = std::collections::BTreeSet::new();
     for path in candidates {
         if !checked.insert(path.clone()) || !path.is_file() { continue; }
@@ -946,6 +979,78 @@ pub fn set_computer_use(enabled: bool) -> Result<ClaudeLocalizationStatus> {
     status()
 }
 
+/// Claude 增强的生效方式。
+pub const DELIVERY_FULL: &str = "full";
+pub const DELIVERY_COPY: &str = "copy";
+
+/// 当前的生效方式。没选过时按现状推断：做过补丁副本、又没开完整功能模式的，是在用副本；其余按完整功能模式。
+pub fn enhance_delivery(settings: &crate::settings::BackendSettings) -> &'static str {
+    enhance_delivery_at(&runtime_dir(), settings)
+}
+
+fn enhance_delivery_at(root: &Path, settings: &crate::settings::BackendSettings) -> &'static str {
+    match settings.claude_enhance_delivery.as_deref() {
+        Some(DELIVERY_COPY) => DELIVERY_COPY,
+        Some(DELIVERY_FULL) => DELIVERY_FULL,
+        _ if root.join("prepared.json").is_file() && !settings.claude_desktop_local.enabled => DELIVERY_COPY,
+        _ => DELIVERY_FULL,
+    }
+}
+
+pub fn set_enhance_delivery(mode: &str) -> Result<&'static str> {
+    let mode = match mode {
+        DELIVERY_FULL => DELIVERY_FULL,
+        DELIVERY_COPY => DELIVERY_COPY,
+        _ => bail!("未知的生效方式"),
+    };
+    let store = crate::settings::SettingsStore::default();
+    let mut settings = store.load()?;
+    settings.claude_enhance_delivery = Some(mode.to_string());
+    store.save(&settings)?;
+    Ok(mode)
+}
+
+/// 要注入页面的内容交给副本的主进程 hook：一份注入计划（旧格式页面扩展、拓展包的页面运行时和每个包、
+/// 页面调后台用的通道名），hook.js 照着执行。计划由 claude-local 渲染，完整功能模式下本地服务用的是同一份规则。
+///
+/// 没有东西要注入时也照写：通道名在里面，副本启动之后才启用的拓展刷新页面就能用上。
+const PAGE_INJECT_FILE: &str = "page-inject.json";
+/// 旧版副本用的清单，现在由注入计划取代；留着会让人以为它还生效。
+const LEGACY_PAGE_EXTENSIONS_FILE: &str = "page-extensions.json";
+
+fn write_page_injection(root: &Path, plan: &claude_local::extensions::PagePlan) -> Result<()> {
+    let _ = fs::remove_file(root.join(LEGACY_PAGE_EXTENSIONS_FILE));
+    let path = root.join(PAGE_INJECT_FILE);
+    let body = serde_json::to_vec(plan)?;
+    if fs::read(&path).is_ok_and(|existing| existing == body) {
+        return Ok(());
+    }
+    crate::settings::atomic_write(&path, &body)?;
+    // 计划里有给后台的配置（可能含密钥）：只有本人可读。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// 「万物皆拓展」里对 Claude 的开关、拓展配置、拓展包的装卸变了之后调：两种生效方式的注入计划都重新生成。
+/// 完整功能模式、补丁副本都是刷新 Claude 页面就按新的来，不用重启（旧格式页面扩展在副本里仍是重启生效）。
+pub fn refresh_page_injection() {
+    crate::claude_local_backend::refresh_page_plan();
+    let root = runtime_dir();
+    // 副本还没制作过就没有这个目录，不为了写计划去建它。
+    if root.is_dir() {
+        if let Err(error) = write_page_injection(&root, &crate::claude_local_backend::page_injection_plan()) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "claude_localization.page_injection_failed",
+                json!({ "error": format!("{error:#}") }),
+            );
+        }
+    }
+}
+
 fn bash_timeout_settings() -> crate::settings::ClaudeBashTimeoutSettings {
     crate::settings::SettingsStore::default()
         .load()
@@ -1066,7 +1171,7 @@ fn hidden_script_command(program: &Path) -> Command {
     command
 }
 
-fn merged_plugin_dirs(existing: Option<&std::ffi::OsStr>, plugin: &Path) -> Result<std::ffi::OsString> {
+pub(crate) fn merged_plugin_dirs(existing: Option<&std::ffi::OsStr>, plugin: &Path) -> Result<std::ffi::OsString> {
     ensure!(plugin.is_absolute(), "Claude 拓展插件路径必须是绝对路径");
     let mut paths: Vec<PathBuf> = existing
         .map(std::env::split_paths)
@@ -1348,6 +1453,7 @@ pub fn perform_with_progress(
                         .to_string(),
                 }
             };
+            write_page_injection(&root, &crate::claude_local_backend::page_injection_plan())?;
             let script = if cfg!(target_os = "windows") { "inject-cn.ps1" } else { "inject-cn.js" };
             if let Err(error) = run_script(&launcher, script, &source, &copy, &[if cfg!(windows) { "-Locale" } else { "--locale" }, locale.as_str()], &|_, _| {}) {
                 // 启动失败后只在应用未运行时还原本次外壳语言，避免与 Claude 写盘竞争。
@@ -1384,40 +1490,77 @@ pub fn perform_with_progress(
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(unix)]
+    fn node_fixture(path: &Path, supported: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 模拟 Node 对实际能力探测的返回值，拒绝意外改成只读版本号。
+        fs::write(path, format!(
+            "#!/bin/sh\n[ \"$1\" = '-e' ] || exit 2\ncase \"$2\" in *WebSocket*fetch*) exit {} ;; *) exit 2 ;; esac\n",
+            if supported { 0 } else { 1 },
+        )).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn windows_node_candidates_honor_override_and_search_install_dirs_after_path() {
-        let root = tempfile::tempdir().unwrap();
-        let override_node = root.path().join("custom/node.exe");
-        let path_dir = root.path().join("path");
-        let installed_programs = root.path().join("Program Files");
-        let nvm_current = root.path().join("nvm-current");
-        let env = |name: &str| match name {
-            "CODEX_PLUS_NODE" => Some(override_node.clone().into_os_string()),
-            "PATH" => Some(std::env::join_paths([&path_dir]).unwrap()),
-            "NVM_SYMLINK" => Some(nvm_current.clone().into_os_string()),
-            "ProgramFiles" => Some(installed_programs.clone().into_os_string()),
-            "ProgramW6432" => Some("relative".into()),
+    fn node_runtime_finds_newest_compatible_nvm_without_shell_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".nvm/versions/node");
+        let old = node_fixture(&root.join("v20.19.0/bin/node"), false);
+        let nine = node_fixture(&root.join("v24.9.0/bin/node"), true);
+        let ten = node_fixture(&root.join("v24.10.0/bin/node"), true);
+        let unsupported = node_fixture(&root.join("v25.0.0/bin/node"), false);
+        node_fixture(&root.join("not-a-version/bin/node"), true);
+        let candidates = node_runtime_candidates(home, |_| None);
+        assert_eq!(&candidates[..4], &[unsupported, ten.clone(), nine, old]);
+        assert_eq!(
+            find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+            Some(ten),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_honors_override_and_custom_nvm_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let nvm = dir.path().join("custom nvm");
+        let installed = node_fixture(&nvm.join("versions/node/v24.10.0/bin/node"), true);
+        let explicit = node_fixture(&dir.path().join("explicit node"), true);
+        let candidates = node_runtime_candidates(&home, |name| match name {
+            "CODEX_PLUS_NODE" => Some(explicit.clone().into_os_string()),
+            "NVM_DIR" => Some(nvm.clone().into_os_string()),
             _ => None,
-        };
+        });
+        assert_eq!(&candidates[..2], &[explicit.clone(), installed]);
         assert_eq!(
-            windows_runtime_candidates("node", env),
-            [
-                override_node.clone(),
-                path_dir.join("node.exe"),
-                path_dir.join("node"),
-                nvm_current.join("node.exe"),
-                installed_programs.join("nodejs").join("node.exe"),
-            ],
+            find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+            Some(explicit),
         );
-        assert_eq!(
-            windows_runtime_candidates("powershell", env),
-            [path_dir.join("powershell.exe"), path_dir.join("powershell")],
-        );
-        assert!(windows_runtime_candidates("node", |name| {
-            (name == "CODEX_PLUS_NODE").then(|| "relative/node.exe".into())
-        })
-        .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_skips_stale_unsupported_and_nonexecutable_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = node_fixture(&dir.path().join("old-node"), false);
+        let current = node_fixture(&dir.path().join(".nvm/versions/node/v24.10.0/bin/node"), true);
+        let not_executable = dir.path().join("not-executable");
+        fs::write(&not_executable, b"not a program").unwrap();
+        for explicit in [dir.path().join("missing"), old, not_executable] {
+            let candidates = node_runtime_candidates(dir.path(), |name| {
+                (name == "CODEX_PLUS_NODE").then(|| explicit.clone().into_os_string())
+            });
+            assert_eq!(
+                find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+                Some(current.clone()),
+            );
+        }
+        assert!(find_runtime_in_candidates("node", vec![], Instant::now() + STATUS_TIMEOUT).unwrap().is_none());
+        assert!(!node_runtime_candidates(dir.path(), |_| Some("relative".into())).contains(&PathBuf::from("relative")));
     }
 
     #[test]
@@ -1434,6 +1577,44 @@ mod tests {
             vec![plugin],
         );
         assert!(merged_plugin_dirs(None, Path::new("relative-plugin")).is_err());
+    }
+
+    /// 没选过生效方式时按现状推断；选过就按选的。
+    #[test]
+    fn enhance_delivery_follows_choice_then_existing_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::BackendSettings::default();
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_FULL);
+        fs::write(root.path().join("prepared.json"), "{}").unwrap();
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_COPY, "做过副本、没开完整功能模式");
+        settings.claude_desktop_local.enabled = true;
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_FULL);
+        settings.claude_enhance_delivery = Some(DELIVERY_COPY.into());
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_COPY);
+        settings.claude_enhance_delivery = Some("bogus".into());
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_FULL);
+    }
+
+    /// 副本的注入计划：照 claude-local 给的原样写出，只有本人可读；旧版的清单文件顺手清掉。
+    #[test]
+    fn page_injection_plan_is_written_privately_and_replaces_the_old_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(LEGACY_PAGE_EXTENSIONS_FILE), "[]").unwrap();
+        let plan = claude_local::extensions::plan::page_plan_in(home.path(), &[], claude_local::extensions::PageTransport::Binding);
+        write_page_injection(root.path(), &plan).unwrap();
+        assert!(!root.path().join(LEGACY_PAGE_EXTENSIONS_FILE).exists());
+        let written: Value = serde_json::from_slice(&fs::read(root.path().join(PAGE_INJECT_FILE)).unwrap()).unwrap();
+        // 没有拓展启用时也有通道名：之后启用的拓展刷新页面就能调后台。
+        assert_eq!(written["transport"], "binding");
+        assert_eq!(written["binding"], json!({ "name": "__codexPlusClaudeCall", "deliver": "__codexPlusClaudeDeliver" }));
+        assert_eq!((written["runtime"].clone(), written["packages"].clone(), written["legacy"].clone()), (Value::Null, json!([]), json!([])));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(root.path().join(PAGE_INJECT_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        write_page_injection(root.path(), &plan).unwrap();
     }
 
     /// Windows 上 Claude 的 config.json 带 UTF-8 BOM 时也能读、能汉化（#2728）。
@@ -2036,5 +2217,272 @@ print(found.name if found else "dir")
         fs::write(dir.path().join("prepared.json"), b"{}").unwrap();
         assert!(voice_input_needs_helper_at(dir.path(), true));
         assert!(!voice_input_needs_helper_at(dir.path(), false));
+    }
+
+    #[test]
+    fn sign_and_check_scripts_guard_restricted_macos_entitlements() {
+        let sign = std::str::from_utf8(
+            ASSETS.iter().find(|(name, _)| *name == "sign-copy.py").unwrap().1,
+        )
+        .unwrap();
+        let build = std::str::from_utf8(
+            ASSETS.iter().find(|(name, _)| *name == "build-copy.py").unwrap().1,
+        )
+        .unwrap();
+        let inject = std::str::from_utf8(
+            ASSETS.iter().find(|(name, _)| *name == "inject-cn.js").unwrap().1,
+        )
+        .unwrap();
+        for prefix in ["com.apple.developer.", "com.apple.vm.", "com.apple.private."] {
+            assert!(sign.contains(prefix), "sign-copy.py 应剥离 {prefix}");
+            assert!(build.contains(prefix), "build-copy.py --check 应拦截 {prefix}");
+        }
+        assert!(
+            inject.contains("Launchd job spawn failed"),
+            "inject-cn.js 应对 Launchd job spawn failed 给出重建提示"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_synthetic_macos_app(app: &Path, entitlements_xml: &str, helper_entitlements_xml: Option<&str>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let macos_dir = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        let exe = macos_dir.join("Claude");
+        fs::copy("/usr/bin/true", &exe).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Claude</string>
+<key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop</string>
+<key>CFBundleName</key><string>Claude</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>19.9903.1</string>
+<key>CFBundleVersion</key><string>19.9903.1</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(app.join("Contents/embedded.provisionprofile"), b"dummy-profile").unwrap();
+
+        let sign_with = |target: &Path, xml: &str| {
+            let ent = target.with_extension("entitlements.plist");
+            fs::write(&ent, xml).unwrap();
+            let out = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", "--entitlements"])
+                .arg(&ent)
+                .arg(target)
+                .output()
+                .unwrap();
+            let _ = fs::remove_file(&ent);
+            assert!(out.status.success(), "codesign {:?} failed: {}", target, String::from_utf8_lossy(&out.stderr));
+        };
+
+        if let Some(helper_xml) = helper_entitlements_xml {
+            let helper = app.join("Contents/Frameworks/Claude Helper.app");
+            let helper_macos = helper.join("Contents/MacOS");
+            fs::create_dir_all(&helper_macos).unwrap();
+            let helper_exe = helper_macos.join("Claude Helper");
+            fs::copy("/usr/bin/true", &helper_exe).unwrap();
+            fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(
+                helper.join("Contents/Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Claude Helper</string>
+<key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop.helper</string>
+<key>CFBundleName</key><string>Claude Helper</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>19.9903.1</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            fs::write(helper.join("Contents/embedded.provisionprofile"), b"dummy-helper-profile").unwrap();
+            sign_with(&helper, helper_xml);
+        }
+
+        sign_with(app, entitlements_xml);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sign_copy_strips_restricted_entitlements_and_launches_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets_dir = dir.path().join("assets");
+        install_assets(&assets_dir).unwrap();
+
+        let outer_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.application-identifier</key><string>Q6L2SF6YDW.com.anthropic.claudefordesktop</string>
+<key>com.apple.developer.team-identifier</key><string>Q6L2SF6YDW</string>
+<key>com.apple.developer.associated-domains</key><array><string>applinks:claude.ai</string></array>
+<key>com.apple.vm.networking</key><true/>
+<key>keychain-access-groups</key><array><string>Q6L2SF6YDW.com.anthropic.claude.webauthn</string></array>
+<key>com.apple.security.automation.apple-events</key><true/>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.virtualization</key><true/>
+</dict></plist>"#;
+        let helper_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.vm.networking</key><true/>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.virtualization</key><true/>
+</dict></plist>"#;
+
+        let source = dir.path().join("Claude.app");
+        let copy = dir.path().join("Claude Enhanced.app");
+        create_synthetic_macos_app(&source, outer_ent, Some(helper_ent));
+        let cp = Command::new("/bin/cp").args(["-R"]).arg(&source).arg(&copy).output().unwrap();
+        assert!(cp.status.success(), "cp failed: {}", String::from_utf8_lossy(&cp.stderr));
+
+        let sign = Command::new("/usr/bin/python3")
+            .arg(assets_dir.join("sign-copy.py"))
+            .arg(&source)
+            .arg(&copy)
+            .env("CODEX_PLUS_CLAUDE_SIGN_IDENTITY", "-")
+            .output()
+            .unwrap();
+        assert!(
+            sign.status.success(),
+            "sign-copy.py 失败:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&sign.stdout),
+            String::from_utf8_lossy(&sign.stderr)
+        );
+
+        // 原包的 embedded.provisionprofile 不动，副本里的必须移除。
+        assert!(source.join("Contents/embedded.provisionprofile").is_file());
+        assert!(!copy.join("Contents/embedded.provisionprofile").exists());
+        assert!(!copy.join("Contents/Frameworks/Claude Helper.app/Contents/embedded.provisionprofile").exists());
+
+        let dump = |target: &Path| -> String {
+            let out = Command::new("/usr/bin/codesign")
+                .args(["-d", "--entitlements", ":-", "--xml"])
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let copy_ent = dump(&copy);
+        for forbidden in [
+            "com.apple.developer.associated-domains",
+            "com.apple.developer.team-identifier",
+            "com.apple.application-identifier",
+            "com.apple.vm.networking",
+            "keychain-access-groups",
+        ] {
+            assert!(!copy_ent.contains(forbidden), "外层副本不应保留受限权限 {forbidden}: {copy_ent}");
+        }
+        for required in [
+            "com.apple.security.virtualization",
+            "com.apple.security.cs.allow-jit",
+            "com.apple.security.automation.apple-events",
+            "com.apple.security.cs.disable-library-validation",
+        ] {
+            assert!(copy_ent.contains(required), "外层副本应保留正常权限 {required}: {copy_ent}");
+        }
+
+        let helper_copy_ent = dump(&copy.join("Contents/Frameworks/Claude Helper.app"));
+        assert!(!helper_copy_ent.contains("com.apple.vm.networking"), "嵌套 Helper 不应保留受限权限: {helper_copy_ent}");
+        assert!(helper_copy_ent.contains("com.apple.security.virtualization"));
+
+        // 真正走 LaunchServices / RunningBoard / AMFI 启动，验证不再报 Launchd job spawn failed。
+        let open = Command::new("/usr/bin/open")
+            .args(["-n", "-W", "-a"])
+            .arg(&copy)
+            .output()
+            .unwrap();
+        assert!(
+            open.status.success(),
+            "open 启动重签副本失败: {}",
+            String::from_utf8_lossy(&open.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_check_copy_rejects_existing_copy_with_restricted_entitlements() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets_dir = dir.path().join("assets");
+        install_assets(&assets_dir).unwrap();
+
+        let restricted_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.developer.associated-domains</key><array><string>applinks:claude.ai</string></array>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>"#;
+
+        let source = dir.path().join("Claude.app");
+        let copy = dir.path().join("Claude Enhanced.app");
+        for app in [&source, &copy] {
+            let fw_root = app.join("Contents/Frameworks/Electron Framework.framework");
+            let ef = fw_root.join("Versions/A");
+            fs::create_dir_all(ef.join("Resources")).unwrap();
+            let mut fuse_blob = Vec::from(&b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"[..]);
+            fuse_blob.push(1);
+            fuse_blob.push(6);
+            fuse_blob.extend_from_slice(b"000100");
+            fs::write(ef.join("Electron Framework"), fuse_blob).unwrap();
+            fs::write(
+                ef.join("Resources/Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Electron Framework</string>
+<key>CFBundleIdentifier</key><string>com.github.Electron.framework</string>
+<key>CFBundleName</key><string>Electron Framework</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1.0</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("A", fw_root.join("Versions/Current")).unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Electron Framework", fw_root.join("Electron Framework")).unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Resources", fw_root.join("Resources")).unwrap();
+
+            let ion = app.join("Contents/Resources/ion-dist");
+            fs::create_dir_all(ion.join("i18n/dynamic")).unwrap();
+            fs::create_dir_all(ion.join("assets")).unwrap();
+            fs::write(ion.join("assets/app.js"), b"console.log(1);").unwrap();
+            fs::write(ion.join("i18n/zh-Hans.json"), b"{}").unwrap();
+            fs::write(ion.join("i18n/dynamic/zh-Hans.json"), b"{}").unwrap();
+            fs::write(ion.join("index.html"), r#"<head><meta name="i18n-catalogs" data-i18n-catalogs="zh-Hans:1.1.1"></head>"#).unwrap();
+
+            let sign_fw = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(&fw_root)
+                .output()
+                .unwrap();
+            assert!(sign_fw.status.success(), "codesign framework failed: {}", String::from_utf8_lossy(&sign_fw.stderr));
+
+            create_synthetic_macos_app(app, restricted_ent, None);
+        }
+
+        let check = Command::new("/usr/bin/python3")
+            .arg(assets_dir.join("build-copy.py"))
+            .arg("--check")
+            .env("CODEX_PLUS_CLAUDE_SOURCE", &source)
+            .env("CODEX_PLUS_CLAUDE_COPY", &copy)
+            .output()
+            .unwrap();
+        assert!(
+            !check.status.success(),
+            "包含受限权限的旧副本必须被 --check 拦下，stdout={}",
+            String::from_utf8_lossy(&check.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert!(stderr.contains("受限权限"), "错误信息应提示受限权限: {stderr}");
+        assert!(
+            stderr.contains("com.apple.developer.associated-domains"),
+            "错误信息应列出具体受限权限名: {stderr}"
+        );
     }
 }

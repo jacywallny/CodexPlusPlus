@@ -1,46 +1,40 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { VERSION_FILES, packageVersionForRelease, windowsReleaseVersion } from "../release-meta.mjs";
 
-test("four-part Windows release tags map to numeric SemVer build metadata", () => {
-  assert.equal(packageVersionForRelease("2.9.3.1"), "2.9.3+1");
-  assert.equal(packageVersionForRelease("2.9.4"), "2.9.4");
-  assert.equal(packageVersionForRelease("2.9.4-rc.1"), "2.9.4-rc.1");
-  assert.equal(packageVersionForRelease("2.9.3.65536"), "2.9.3.65536");
-  assert.equal(windowsReleaseVersion("2.9.3+1"), "2.9.3.1");
-  assert.equal(windowsReleaseVersion("2.9.4"), "2.9.4");
-});
+import { VERSION_FILES } from "../release-meta.mjs";
 
-const lockFile = VERSION_FILES.find(({ file }) => file === "Cargo.lock");
-for (const [name, eol] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
-  test(`workspace lock versions support ${name} without changing dependencies`, () => {
-    const before = [
+const cargoLock = VERSION_FILES.find((entry) => entry.file === "Cargo.lock");
+assert.ok(cargoLock, "Cargo.lock version handling is registered");
+
+for (const [name, lineEnding] of [
+  ["LF", "\n"],
+  ["CRLF", "\r\n"],
+]) {
+  test(`Cargo.lock version read and bump preserve ${name} line endings`, () => {
+    const lock = [
       "version = 4",
       "",
       "[[package]]",
       'name = "codex-plus-core"',
-      'version = "2.7.1"',
+      'version = "2.9.9+49"',
       "",
       "[[package]]",
-      'name = "codex-plus-data"',
-      'version = "2.7.1"',
+      'name = "codex-plus-launcher"',
+      'version = "2.9.9+49"',
       "",
       "[[package]]",
-      'name = "tauri-plugin-dialog"',
-      'version = "2.7.1"',
-      'source = "registry+https://github.com/rust-lang/crates.io-index"',
-      "",
-    ].join(eol);
-    assert.equal(lockFile.read(before), "2.7.1");
-    const after = lockFile.bump(before, "2.7.1", "2.7.2");
-    assert.equal(lockFile.read(after), "2.7.2");
-    assert.equal(
-      after,
-      before
-        .replace(`name = "codex-plus-core"${eol}version = "2.7.1"`,
-          `name = "codex-plus-core"${eol}version = "2.7.2"`)
-        .replace(`name = "codex-plus-data"${eol}version = "2.7.1"`,
-          `name = "codex-plus-data"${eol}version = "2.7.2"`),
-    );
+      'name = "codex-plus-core"',
+      'version = "2.9.9+49"',
+      'source = "registry+https://example.invalid/index"',
+    ].join(lineEnding);
+
+    assert.equal(cargoLock.read(lock), "2.9.9+49");
+
+    const bumped = cargoLock.bump(lock, "2.9.9+49", "2.9.15");
+
+    assert.equal(cargoLock.read(bumped), "2.9.15");
+    assert.equal(bumped.split('version = "2.9.9+49"').length - 1, 1);
+    assert.equal(bumped.split('version = "2.9.15"').length - 1, 2);
+    assert.equal(bumped.includes(`[[package]]${lineEnding}name = "codex-plus-launcher"${lineEnding}`), true);
   });
 }

@@ -86,11 +86,9 @@ function harness({ stored = "", extMenu = false, sections = [] } = {}) {
     runCodexPlusExtensionCallback: (scriptKey, label, fn) => {
       try { return { ok: true, value: fn() }; } catch (error) { return { ok: false, error: String(error?.message || error) }; }
     },
-    closeCodexPlusPage: () => {},
+    returnFromCodexPlusPage: () => {},
     // 左栏最上面「页面」一节（收进 Codex++ 入口的页面）：这段代码之外定义，这里给一项。
     codexPlusActiveEntry: () => "home",
-    codexPlusRailSelector: "[data-app-navigation-rail]",
-    codexPlusPageIcons: () => ({ extensions: "<svg></svg>", tasks: "<svg></svg>", home: "<svg></svg>" }),
     codexPlusFoldedPages: () => [{ entry: "provider", label: "供应商", icon: "<svg></svg>" }],
   });
   vm.runInContext(source, context);
@@ -111,8 +109,6 @@ function harness({ stored = "", extMenu = false, sections = [] } = {}) {
 test("左栏列出有内容的分组，没记住时选第一组", () => {
   const h = harness();
   const html = h.renderNav();
-  assert.equal((html.match(/data-codex-plus-page-link="tasks"/g) ?? []).length, 1);
-  assert.equal((html.match(/data-codex-plus-page-link="extensions"/g) ?? []).length, 1, "无图标栏也有独立拓展入口");
   assert.deepEqual([...html.matchAll(/data-codex-plus-settings-nav="([^"]+)"/g)].map((m) => m[1]), ["core", "plugins", "tools"], "没有拓展菜单项时不列「拓展设置」");
   assert.match(html, /<span class="codex-plus-page-nav-item-icon" aria-hidden="true"><svg [^]*?<\/svg><\/span><span class="codex-plus-page-nav-item-name">常规<\/span><\/button>/, "每项前面有图标");
   assert.match(html, /data-codex-plus-settings-nav="core" data-active="true" aria-current="page"/);
@@ -152,9 +148,11 @@ test("有拓展菜单项时左栏多出「拓展设置」，可以切过去", ()
 
 test("拓展注册的设置分区：左栏排在内置分组之后、带原生对应图标，选中才画，切走调清理并清空", () => {
   const calls = [];
+  let closePage;
   const hooks = {
     id: "builtin:hooks-editor:settingsSection:hooks-editor", title: "Hooks 编辑器", icon: "hooks-editor",
-    render: ({ container }) => {
+    render: ({ container, close }) => {
+      closePage = close;
       calls.push("render");
       container.innerHTML = "<div>编辑器</div>";
       return () => calls.push("cleanup");
@@ -170,6 +168,7 @@ test("拓展注册的设置分区：左栏排在内置分组之后、带原生�
   assert.deepEqual(calls, [], "没选中的分区不画");
   h.context.selectCodexPlusSettingsGroup(`ext-section:${hooks.id}`);
   assert.deepEqual(calls, ["render"]);
+  assert.equal(closePage, h.context.returnFromCodexPlusPage, "分区关闭使用原生页面返回入口");
   assert.equal(h.mountOf(hooks.id).innerHTML, "<div>编辑器</div>");
   h.context.syncCodexPlusSettingsGroups();
   assert.deepEqual(calls, ["render"], "重复同步不重画");

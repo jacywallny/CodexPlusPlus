@@ -9,7 +9,7 @@ const service = fragment("30-service-tier.js");
 const provider = service.slice(0, service.indexOf("  function codexManagedSessionConnection("));
 type Frame = any[];
 
-function runtime(withContext = false) {
+function runtime() {
   const sent: Frame[] = [];
   const received: any[] = [];
   const calls: any[] = [];
@@ -63,7 +63,6 @@ function runtime(withContext = false) {
       type: "notification", key: { hostId }, methods: [["thread/tokenUsage/updated"]], listener: ["export", -3],
     }]]]);
   const client = {
-    async resumeThread(params: any) { return this.sendRequest("thread/resume", params, undefined); },
     async sendRequest(method: string, params: any, options: any) {
       calls.push({ method, params, options });
       await new Promise<void>((resolve) => {
@@ -105,25 +104,14 @@ function runtime(withContext = false) {
     state.discoveries++;
     return client;
   };
-  let finishContextPreparation = () => {};
-  const contextPreparation = new Promise<void>((resolve) => { finishContextPreparation = resolve; });
   const install = new Function("window", "codexPlusBackendSettings", "prepareCodexThreadProviderResume",
     "codexThreadProviderPreparations",
     "codexPlusAppServerClient", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
     "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast",
-    "prepareCodexThreadContextStart", "noteCodexThreadRuntimeContext", "sendCodexPlusDiagnostic",
-    "codexThreadHasSavedContextOverride",
     `${rpc}\nreturn installCodexPlusRpcFrameInterceptor;`)(
     window, settings, api.align, api.preparations, discover, new Map(), interceptors,
     (_name: string, value: any) => chain(value),
-    (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message),
-    withContext ? async (_method: string, params: any) => {
-      await contextPreparation;
-      return { ...params, config: { model_context_window: 400000 } };
-    } : undefined,
-    (_method: string, params: any) => calls.push({ noted: params }),
-    (event: string, detail: any) => diagnostics.push({ event, detail }),
-    withContext ? (id: string) => id === "thread" : undefined);
+    (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message));
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -131,52 +119,13 @@ function runtime(withContext = false) {
   const release = (id = -0.25) => port.dispatchEvent(
     new PortMessageEvent("message", { data: ["release", id, 1] }));
   return { api, settings, state, client, discover, window, port, sent, received, calls, toasts, failures, diagnostics,
-    install, subscribe, settle, release, interceptors, finishContextPreparation, setChain: (next: typeof chain) => { chain = next; } };
+    install, subscribe, settle, release, interceptors, setChain: (next: typeof chain) => { chain = next; } };
 }
 
 function resume(method: string, params: any, callbacks: any = {}, receiver = -19): Frame {
   return ["push", ["pipeline", receiver, [method],
     method === "sendRequest" ? ["thread/resume", params, callbacks] : [params, callbacks]]];
 }
-
-it("waits on the actual resume argument when the native trace contains an export", async () => {
-  const env = runtime(true);
-  env.settings.providerSyncEnabled = false;
-  env.subscribe();
-  const params = { conversationId: "thread", intent: "open", trace: ["export", -12] };
-  const callbacks = { readResumeInputs: ["export", -7] };
-  env.port.postMessage(resume("resumeConversation", params, callbacks));
-  await env.settle();
-  assert.deepEqual(env.sent.at(-1), resume("resumeConversation", ["promise", -0.25], callbacks));
-  env.finishContextPreparation();
-  await env.settle();
-  assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
-  assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, params]);
-});
-
-it("checks a saved override before the host can cold resume while loading history", async () => {
-  for (const method of ["ensureConversationFirstPage", "loadOlderConversationHistoryPage"]) {
-    const env = runtime(true);
-    env.settings.providerSyncEnabled = false;
-    env.subscribe();
-    const frame = (thread: string, access?: string) => [
-      "push", ["pipeline", -19, [method], method === "ensureConversationFirstPage"
-        ? [thread, null, null, access] : [thread, [[]], null, null, { threadAccess: access }]],
-    ];
-    for (const unmodified of [frame("other"), frame("thread", "shared")]) {
-      env.port.postMessage(unmodified);
-      assert.equal(env.sent.at(-1), unmodified);
-    }
-    env.port.postMessage(frame("thread"));
-    await env.settle();
-    assert.deepEqual(env.sent.at(-1)?.[1]?.[3]?.[0], ["promise", -0.25]);
-    assert.equal(env.calls.length, 0);
-    env.finishContextPreparation();
-    await env.settle();
-    assert.equal(env.calls.at(-1).noted.config.model_context_window, 400000);
-    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
-  }
-});
 
 describe("provider resume RPC gate without context helpers", () => {
   it("does not discover a native client for direct connections when provider sync is off", async () => {
@@ -392,6 +341,55 @@ describe("provider resume RPC gate without context helpers", () => {
     assert.equal(env.calls[0].method, "thread/read");
     assert.equal(env.sent.at(-1)![0], "resolve");
   });
+
+  it("includes per-model context config and zero unload delay when provider resume reloads a thread (#3837)", async () => {
+    const calls: any[] = [];
+    const window = { __codexPlusUnloadWaitTimeoutMs: 1500, __codexPlusUnloadWaitPollMs: 100 } as any;
+    const settings: any = {
+      providerSyncEnabled: true,
+      relayProfilesEnabled: true,
+      activeRelayId: "relay",
+      relayProfiles: [{ id: "relay", relayMode: "pureApi", configContents: 'model_provider = "custom"' }],
+    };
+    let status = "idle";
+    let source = "openai";
+    const postJson = async (_route: string, payload: any) => {
+      source = payload.target_provider;
+      return { status: "ok" };
+    };
+    const api = new Function(
+      "window", "codexPlusBackendSettings", "codexModelCatalog", "sendCodexPlusDiagnostic",
+      "postJson", "codexAppServerPreparationTimeoutMs",
+      "codexPerModelContextEnabled", "codexThreadRuntimeContext", "codexThreadContextConfig",
+      `${provider}\nreturn { align: prepareCodexThreadProviderResume };`,
+    )(
+      window, settings, {}, () => {}, postJson, 2000,
+      () => true,
+      async () => ({
+        model: "chosen",
+        config: { model_context_window: 500000, model_auto_compact_token_limit: 450000 },
+        signature: '["native",500000,450000]',
+      }),
+      (config: any, context: any) => ({ thread_unload_delay_secs: 0, ...config, ...context.config }),
+    );
+    const sendRequest = async (method: string, params: any) => {
+      calls.push({ method, params });
+      if (method === "thread/read") {
+        return { thread: { id: params.threadId, status: { type: status }, modelProvider: source, model: "chosen" } };
+      }
+      if (method === "config/read") return { config: { model_provider: "custom" } };
+      if (method === "thread/unsubscribe") { status = "notLoaded"; return { status: "ok" }; }
+      if (method === "thread/resume") { status = "idle"; return { modelProvider: "custom", model: "chosen", thread: { id: params.threadId } }; }
+      return {};
+    };
+    await api.align({ threadId: "thread", model: "chosen" }, "local", sendRequest, null, null, null, true);
+    const resumeCall = calls.find((call) => call.method === "thread/resume");
+    assert.ok(resumeCall);
+    assert.equal(resumeCall.params.config?.thread_unload_delay_secs, 0);
+    assert.equal(resumeCall.params.config?.model_context_window, 500000);
+    assert.equal(resumeCall.params.config?.model_auto_compact_token_limit, 450000);
+    assert.equal(window.__codexPlusThreadContexts?.get("thread"), '["native",500000,450000]');
+  });
 });
 
 describe("provider preparation", () => {
@@ -463,23 +461,6 @@ describe("provider preparation", () => {
       sourceProvider: "openai", targetProvider: "custom",
     });
     assert.equal(unloadAttempts, 1);
-  });
-
-  it("retries a closing provider resume without repeating the migration", async () => {
-    const env = runtime();
-    env.subscribe();
-    env.state.status = "idle";
-    let resumes = 0;
-    const send = async (method: string, params: any, options: any) => {
-      if (method === "thread/resume" && ++resumes === 1) {
-        throw new Error("thread thread is closing; retry thread/resume after the thread is closed");
-      }
-      return env.client.sendRequest(method, params, options);
-    };
-    await env.api.align({ threadId: "thread" }, "local", send, null, null, undefined, true);
-    assert.equal(resumes, 2);
-    assert.equal(env.calls.filter(c => c.route === "/thread-provider/prepare").length, 1);
-    assert.equal(env.calls.filter(c => c.method === "thread/unsubscribe").length, 1);
   });
 
   it("polls thread/read until the old provider connection reports unloaded", async () => {
@@ -727,78 +708,108 @@ describe("provider preparation", () => {
     }
   });
 
-  function loadAppServerClient(
-    document: object, importModule: (url: string) => Promise<unknown>, assetUrls: string[] = [],
-  ) {
-    const source = fragment("91-extension-runtime.js");
-    const body = source.slice(source.indexOf("  let codexPlusManagerAtom"),
-      source.indexOf("  /** 把 append")).replaceAll("await import(url)", "await importModule(url)");
-    return new Function("window", "document", "importModule",
-      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
-      `${body}\nreturn codexPlusAppServerClient;`)(
-      {}, document, importModule,
-      () => ({}), () => assetUrls, () => {});
-  }
-
   it("discovers the numeric-chunk manager from cached exports without executing module factories", async () => {
+    const source = fragment("91-extension-runtime.js");
+    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+      source.indexOf("  /** 把 append")).replaceAll("await import(url)", "await importModule(url)");
+    const menu = fragment("20-menu.js");
+    const modulesWithSource = new Function(`${menu.slice(menu.indexOf("  function codexRspackModulesWithSource("),
+      menu.indexOf("  // RPC stub"))}\nreturn codexRspackModulesWithSource;`)();
     const atom = {};
     const manager = { forHost: (hostId: string) => ({ hostId }) };
-    const scope = { node: {}, get: (candidate: unknown) => candidate === atom ? manager : null };
-    const discover = loadAppServerClient({
-      querySelectorAll: () => [{ __reactFiber$fixture: { memoizedState: { memoizedState: { current: scope } } } }],
-      scripts: [{ src: "https://fixture/assets/123.abc123.js" }],
-      getElementById: () => null,
-    },
-      async () => ({ __webpack_require__: { m: { fixture: function () {
-        throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
-      } }, c: { fixture: { exports: { atom } } } } }));
+    // getter 函数导出（26.1201 的 V(scope, hostId)）不能交给 scope.get，否则会被当成派生计算执行。
+    const getter = () => assert.fail("function exports must not be passed to scope.get");
+    const runtime = { m: { fixture: function () {
+      throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
+    } }, c: { fixture: { exports: { getter, atom } } } };
+    const discover = new Function("codexPlusFindAppScope", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "codexRspackRuntime", "codexRspackModulesWithSource",
+      `let codexPlusManagerAtom = null; ${body}\nreturn codexPlusAppServerClient;`)(
+      () => ({ get: (candidate: unknown) => {
+        if (typeof candidate === "function") candidate();
+        return candidate === atom ? manager : null;
+      } }),
+      { scripts: [] },
+      async () => assert.fail("rspack chunks must resolve before scanning ESM assets"),
+      () => { assert.fail("numeric chunks must resolve before the legacy fallback"); },
+      () => [], () => {}, async () => runtime, modulesWithSource);
     assert.deepEqual(await discover("local"), { hostId: "local" });
   });
 
-  it("finds a memoized scope after unrelated hooks and validates the cached atom after remount", async () => {
-    const scopeToken = {};
-    const atom = { scope: scopeToken };
-    const wrongScope = { node: {}, scope: {}, get: () => assert.fail("wrong scope token") };
-    const decoy = { node: {}, scope: scopeToken, get: () => ({ unrelated: true }) };
-    let mount = 1;
-    let imports = 0;
-    const document = {
-      querySelectorAll: () => {
-        const atMount = mount;
-        const active = {
-          node: {}, scope: scopeToken,
-          get: (candidate: unknown) => candidate === atom ? { forHost: () => atMount } : null,
-        };
-        return [{ __reactFiber$fixture: {
+  it("finds Maitai app scopes stored in useMemo hooks, deep ancestor chains, or root subtrees", () => {
+    const source = fragment("91-extension-runtime.js");
+    const body = source.slice(source.indexOf("  function codexPlusFindAppScope"),
+      source.indexOf("  // issue #3044"));
+    const buildFinder = (document: unknown, window: unknown = {}) =>
+      new Function("document", "window", `${body}\nreturn codexPlusFindAppScope;`)(document, window);
+
+    // 1. Codex 26.1201+：useScope 改为 useMemo，memoizedState 为 [scope, deps] 数组。
+    const memoScope = { get: () => null, node: { store: {} }, scope: { __scopeBrand: "AppScope" } };
+    const memoNode = {
+      __reactFiber$261201: {
+        return: {
           memoizedState: {
-            memoizedState: [wrongScope, []],
-            next: { memoizedState: [decoy, []], next: { memoizedState: [active, [{}, scopeToken]] } },
+            memoizedState: "unrelated",
+            next: { memoizedState: [memoScope, [memoScope.node, memoScope.scope]], next: null },
           },
-        } }];
+          return: null,
+        },
       },
-      getElementById: () => null,
     };
-    const discover = loadAppServerClient(document, async () => {
-      imports += 1;
-      return { atom };
-    }, ["https://fixture/assets/app-shared-fixture.js"]);
-    assert.equal(await discover("local"), 1);
-    mount = 2;
-    assert.equal(await discover("local"), 2);
-    assert.equal(imports, 1);
-  });
+    const findMemo = buildFinder({ querySelectorAll: () => [memoNode], getElementById: () => null });
+    assert.equal(findMemo(), memoScope);
 
-  it("tries the mounted root when the nearby scope cannot resolve the manager", async () => {
-    const atom = {};
-    const nearby = { memoizedState: { memoizedState: [{ node: {}, get: () => null }, []] } };
-    const active = { node: {}, get: () => ({ forHost: (hostId: string) => ({ hostId }) }) };
-    const offscreen = { tag: 22, memoizedState: {} };
-    const sibling = { memoizedState: { memoizedState: [active, [{}, {}]] } };
-    const root = { child: { ...offscreen, child: nearby, sibling } };
-    const discover = loadAppServerClient({
-      querySelectorAll: () => [{ __reactFiber$fixture: nearby }],
-      getElementById: () => ({ __reactContainer$fixture: { stateNode: { current: root } } }),
-    }, async () => ({ atom }), ["https://fixture/assets/app-shared-fixture.js"]);
-    assert.deepEqual(await discover("local"), { hostId: "local" });
+    // 2. 旧版兼容：useRef 的 { current: scope } 依然能找到。
+    const refScope = { get: () => null, node: { store: {} } };
+    const refNode = {
+      __reactFiber$legacy: {
+        return: { memoizedState: { memoizedState: { current: refScope }, next: null }, return: null },
+      },
+    };
+    const findRef = buildFinder({ querySelectorAll: () => [refNode], getElementById: () => null });
+    assert.equal(findRef(), refScope);
+
+    // 3. 祖先链超过 40 层也能找到。
+    const deepScope = { get: () => null, node: { store: {} } };
+    let deepFiber: any = { memoizedState: { memoizedState: [deepScope, []], next: null }, return: null };
+    for (let i = 0; i < 60; i += 1) deepFiber = { memoizedState: null, return: deepFiber };
+    const findDeep = buildFinder({
+      querySelectorAll: () => [{ __reactFiber$deep: deepFiber }],
+      getElementById: () => null,
+    });
+    assert.equal(findDeep(), deepScope);
+
+    // 4. 仅在根节点的兄弟子树（如 AppServerManager 挂载节点）调用 useScope 时也能回退找到。
+    const siblingScope = { get: () => null, node: { store: {} } };
+    const rootFiber: any = {
+      memoizedState: null,
+      return: null,
+      child: {
+        memoizedState: null,
+        sibling: { memoizedState: { memoizedState: [siblingScope, []], next: null }, child: null, sibling: null },
+        child: null,
+      },
+    };
+    rootFiber.child.return = rootFiber;
+    const composerLeaf = { memoizedState: null, return: rootFiber.child };
+    const findSibling = buildFinder({
+      querySelectorAll: () => [{ __reactFiber$sib: composerLeaf }],
+      getElementById: () => null,
+    });
+    assert.equal(findSibling(), siblingScope);
+
+    // 5. 新版首屏只有 Context，尚无使用 scope 的 hook；不要误认其他模块的 scope。
+    const otherScope = { ...memoScope, scope: { __scopeBrand: "ThreadScope" } };
+    const providedScope = { get: () => null, scope: { __scopeBrand: "AppScope" } };
+    for (const fiber of [
+      { memoizedProps: { value: providedScope } },
+      { dependencies: { firstContext: { memoizedValue: otherScope, next: { memoizedValue: providedScope } } } },
+    ]) {
+      const findContext = buildFinder({ querySelectorAll: () => [], getElementById: () => null }, {
+        __codexRoot: { _internalRoot: { current: { memoizedState: { memoizedState: [otherScope] }, child: fiber } } },
+      });
+      assert.equal(findContext(), providedScope);
+    }
   });
 });

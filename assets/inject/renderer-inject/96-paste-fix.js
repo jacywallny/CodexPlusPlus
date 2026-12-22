@@ -48,26 +48,20 @@
       const controller = codexPlusPasteController(editor);
       // Chromium 的 insertText 会逐行拆分 DOM。新版输入框用一次事务替换选区。
       if (!controller || !controller.view.editable || controller.view.composing) return;
-      const before = controller.view.state?.doc;
-      try {
-        if (controller.insertTextAtSelection(text.replace(/\r\n?/g, "\n")) === false &&
-            before === controller.view.state?.doc) return;
-      } catch {
-        if (before === controller.view.state?.doc) return;
-      }
       event.preventDefault();
       event.stopImmediatePropagation();
+      controller.insertTextAtSelection(text.replace(/\r\n?/g, "\n"));
       return;
     }
+    event.preventDefault();
+    event.stopImmediatePropagation();
     let ok = false;
     try {
       ok = document.execCommand("insertText", false, text);
     } catch (error) {
       console.warn("[PasteFix]", "execCommand threw:", error && error.message);
     }
-    if (!ok) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    if (!ok) console.warn("[PasteFix]", "execCommand failed; please paste again");
   }
 
   function codexPlusPasteFixExtension(ctx) {

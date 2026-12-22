@@ -4,7 +4,8 @@
 //! - 登录：浏览器 Google 登录（Antigravity 的 OAuth 客户端，本机回调 `/oauth-callback`）；
 //!   粘贴 refresh token 或凭据 JSON（Antigravity 的登录在系统钥匙串里，不做本机导入）。
 //! - 项目：按 Antigravity 的流程 loadCodeAssist / onboardUser 自动分配，个人账号也可以用。
-//! - 模型：fetchAvailableModels 列出这个账号能用的模型（去掉补全专用、停用的），拉不到时用默认列表。
+//! - 模型：fetchAvailableModels 列出这个账号能用的模型（去掉补全专用、停用的）。登录、本机适配入口
+//!   拉不到时用默认列表（记诊断日志）；「从上游同步」拉不到就报错，不拿默认列表冒充上游结果。
 
 use anyhow::bail;
 use serde_json::Value;
@@ -13,46 +14,6 @@ use crate::gateway::subscriptions::google::{self, ANTIGRAVITY, GoogleCredentials
 use crate::gateway::subscriptions::{ChatStream, LoginDone, LoginMethod, LoginStart, Subscription};
 
 pub struct Antigravity;
-
-pub const VERIFY_MESSAGE: &str = "Antigravity 返回 403。请在 Google 官方页面完成账号验证，再在 Codex++ 重新登录此 AGY 订阅。";
-const VERIFY_FLAG: &str = "codex_plus_agy_verification_required";
-
-/// 只识别明确的 Google 账号验证要求。项目、地区、套餐类 403 保留原错误。
-pub fn verification_challenge(status: u16, body: &str) -> bool {
-    if status != 403 { return false; }
-    let message = |text: &str| text.to_ascii_lowercase().contains("verify your account to continue");
-    let Ok(value) = serde_json::from_str::<Value>(body) else { return message(body) };
-    let error = value.get("error").unwrap_or(&value);
-    error.get("message").and_then(Value::as_str).or_else(|| error.as_str()).is_some_and(message)
-        || error.get("details").and_then(Value::as_array).is_some_and(|items| {
-            items.iter().any(|d| d["reason"] == "VALIDATION_REQUIRED" || d["reason"] == "ACCOUNT_VERIFICATION_REQUIRED")
-        })
-}
-
-pub fn needs_verification(relay: &crate::settings::RelayProfile) -> bool {
-    relay.auth_contents.contains(VERIFY_FLAG)
-        && serde_json::from_str::<Value>(&relay.auth_contents).is_ok_and(|auth| {
-            auth[crate::gateway::accounts::ACCOUNT_KIND_FIELD] == "sub:antigravity" && auth[VERIFY_FLAG] == true
-        })
-}
-
-/// 只标记发出本次请求的授权。重新登录会整体替换 auth_contents，普通模型同步不会解除验证。
-pub(super) fn mark_verification(
-    store: &crate::gateway::store::GatewayStore, id: &str, credentials: &Value,
-) -> anyhow::Result<()> {
-    store.update(|gateway| {
-        let Some(p) = gateway.providers.iter_mut().find(|p| p.relay.id == id) else { return Ok(()) };
-        let Ok(mut auth) = serde_json::from_str::<Value>(&p.relay.auth_contents) else { return Ok(()) };
-        if auth[crate::gateway::accounts::ACCOUNT_KIND_FIELD] == "sub:antigravity"
-            && credentials.is_object() && auth.get("credentials") == Some(credentials)
-        {
-            auth[VERIFY_FLAG] = Value::Bool(true);
-            p.relay.auth_contents = serde_json::to_string(&auth)?;
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
 
 /// 拉不到模型列表时用的。
 pub const DEFAULT_MODELS: &[&str] = &[
@@ -102,18 +63,12 @@ pub fn parse_available_models(value: &Value) -> Vec<String> {
             }
         }
     }
-    // A tiered backend can have a display name even though it is absent from
-    // the selector. Keep the selectable level, not the duplicate backing ID.
-    let tiered = value.get("tieredModelIds").and_then(Value::as_array);
     let mut out: Vec<String> = models
         .iter()
         .filter(|(id, info)| {
             !id.starts_with("chat_")
                 && !id.starts_with("tab_")
                 && !id.contains("-image")
-                && !(id.contains("-tiered-") && !rank.contains(id)
-                    && tiered.is_some_and(|items| items.iter().any(|v| v.as_str() == Some(id.as_str())))
-                    && rank.contains(&id.replace("-tiered-", "-")))
                 && !HIDDEN_MODELS.contains(&id.as_str())
                 && !info
                     .get("disabled")
@@ -144,45 +99,31 @@ fn default_models() -> Vec<String> {
         .collect()
 }
 
-// 同步预览必须使用真实目录。登录时允许的兜底列表不能用于建议用户移除模型。
-async fn live_models(
+/// 照实拉模型列表（`base` 是对话、模型列表走的地址，测试时指到本机）：凭据不对、没有项目、
+/// 接口失败都报错，不用默认列表兜底。
+async fn fetch_models(
     http: &reqwest::Client,
-    credentials: &GoogleCredentials,
+    base: &str,
+    credentials: &Value,
 ) -> anyhow::Result<Vec<String>> {
-    live_models_at(http, credentials, ANTIGRAVITY.base).await
-}
-
-async fn live_models_at(
-    http: &reqwest::Client, credentials: &GoogleCredentials, base: &str,
-) -> anyhow::Result<Vec<String>> {
-    let reply = ANTIGRAVITY.call(
-        http,
-        base,
-        "fetchAvailableModels",
-        &credentials.access_token,
-        &serde_json::json!({ "project": credentials.project_id }),
-        &[],
-    ).await?;
-    let models = parse_available_models(&reply);
-    if models.is_empty() {
-        bail!("Antigravity 没有返回可识别的模型，已保留当前列表");
+    let mut credentials = GoogleCredentials::from_value(credentials)?;
+    if credentials.project_id.is_empty() {
+        match ANTIGRAVITY.setup(http, &credentials).await? {
+            Setup::Ready { project, .. } => credentials.project_id = project,
+            Setup::NeedsProject(message) => bail!(message),
+        }
     }
-    Ok(models)
-}
-
-pub(crate) async fn sync_models(
-    relay: &crate::settings::RelayProfile,
-    value: &Value,
-) -> anyhow::Result<Vec<String>> {
-    let credentials = GoogleCredentials::from_value(value)?;
-    if credentials.project_id.trim().is_empty() {
-        bail!("Antigravity 订阅缺少项目，请重新登录该订阅");
-    }
-    if credentials.access_token.is_empty() || super::oauth::expiring(value, "expires_at", 0) {
-        bail!("Antigravity 订阅登录已过期，请重新登录该订阅后同步");
-    }
-    let http = crate::http_client::relay_client_for_request("", relay, ANTIGRAVITY.base, false)?;
-    live_models(&http, &credentials).await
+    let reply = ANTIGRAVITY
+        .call(
+            http,
+            base,
+            "fetchAvailableModels",
+            &credentials.access_token,
+            &serde_json::json!({ "project": credentials.project_id }),
+            &[],
+        )
+        .await?;
+    Ok(parse_available_models(&reply))
 }
 
 #[async_trait::async_trait]
@@ -239,16 +180,20 @@ impl Subscription for Antigravity {
         http: &reqwest::Client,
         credentials: &Value,
     ) -> anyhow::Result<Vec<String>> {
-        let Ok(mut credentials) = GoogleCredentials::from_value(credentials) else {
-            return Ok(default_models());
-        };
-        if credentials.project_id.is_empty() {
-            match ANTIGRAVITY.setup(http, &credentials).await {
-                Ok(Setup::Ready { project, .. }) => credentials.project_id = project,
-                _ => return Ok(default_models()),
-            }
-        }
-        Ok(live_models(http, &credentials).await.unwrap_or_else(|_| default_models()))
+        // 宽松版：拉不到时用默认列表（记诊断日志）。登录、本机适配入口的 `/models` 用。
+        Ok(crate::gateway::subscriptions::models_or_fallback(
+            self.id(),
+            fetch_models(http, ANTIGRAVITY.base, credentials).await,
+            default_models,
+        ))
+    }
+
+    async fn list_models(
+        &self,
+        http: &reqwest::Client,
+        credentials: &Value,
+    ) -> anyhow::Result<Vec<String>> {
+        fetch_models(http, ANTIGRAVITY.base, credentials).await
     }
 
     async fn chat(
@@ -265,29 +210,6 @@ impl Subscription for Antigravity {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[tokio::test]
-    async fn agy_live_models_sends_current_client_header_and_keeps_gemini_four() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path}};
-        let server = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/v1internal:fetchAvailableModels"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "models":{"gemini-4-neon-medium":{"displayName":"Gemini 4 Neon Medium"}}
-            }))).expect(1).mount(&server).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let credentials = GoogleCredentials {
-            project_id: "demo".into(), access_token: "synthetic".into(), ..Default::default()
-        };
-        let models = live_models_at(&client, &credentials, &server.uri()).await.unwrap();
-        assert_eq!(models, ["gemini-4-neon-medium"]);
-        let received = server.received_requests().await.unwrap();
-        let ua = received[0].headers.get("user-agent").unwrap().to_str().unwrap();
-        assert_eq!(ua, ANTIGRAVITY.user_agent(""));
-        let version = ua.strip_prefix("antigravity/hub/").unwrap().split_whitespace().next().unwrap();
-        use crate::codex_cli_version::CodexVersion;
-        assert!(CodexVersion::parse(version).unwrap() >= CodexVersion::parse("2.40.0").unwrap());
-        assert_eq!(received[0].body_json::<Value>().unwrap(), json!({"project":"demo"}));
-    }
 
     #[test]
     fn available_models_are_filtered_and_ranked() {
@@ -319,84 +241,120 @@ mod tests {
     }
 
     #[test]
-    fn agy_240_shows_eleven_gemini_four_choices_without_tiered_duplicates() {
-        let mut models = json!({
-            "gemini-4-hydrogen-sonar": {},
-            "gemini-4-hydrogen-tiered-high": {"displayName":"Hydrogen (High)"},
-            "gemini-4-hydrogen-tiered-xhigh": {"displayName":"Hydrogen (Extra)"}
-        });
-        let mut choices = Vec::new();
-        for family in ["neon", "carbon", "hydrogen"] {
-            for level in ["low", "medium", "high", "xhigh"] {
-                if family == "carbon" && level == "xhigh" { continue; }
-                let id = format!("gemini-4-{family}-{level}");
-                models[id.as_str()] = json!({"displayName": id});
-                choices.push(id);
-            }
-        }
-        let value = json!({
-            "models": models,
-            "tieredModelIds": ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh"],
-            "agentModelSorts": [{"groups":[{"modelIds":choices}]}]
-        });
-        assert_eq!(choices.len(), 11);
-        assert_eq!(parse_available_models(&value), choices);
-    }
-
-    #[test]
     fn note_warns_about_account_risk() {
         assert!(Antigravity.note().contains("可以承受损失的账号"));
     }
-}
 
-#[cfg(test)]
-mod verification_tests {
-    use super::*;
-    use crate::gateway::{apply, quota, store::GatewayStore};
-    use crate::settings::RelayProfile;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn agy_verification_response_preserves_403_without_echoing_private_details() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
-        let server = MockServer::start().await;
-        Mock::given(method("POST")).respond_with(ResponseTemplate::new(403).set_body_json(json!({
-            "error": {"message": "Verify your account to continue.", "details": [
-                {"reason": "VALIDATION_REQUIRED", "metadata": {"validation_url": "https://example.invalid/private"}}
-            ]}
-        }))).expect(1).mount(&server).await;
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let response = http.post(server.uri()).send().await.unwrap();
-        let error = crate::gateway::subscriptions::chat::upstream_failure(response, "Antigravity").await;
-        let err = error.downcast_ref::<crate::gateway::subscriptions::SubscriptionError>().unwrap();
-        assert_eq!(err.status, 403);
-        assert_eq!(error.to_string(), VERIFY_MESSAGE);
-        assert!(!err.message.contains("private"));
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
-    #[test]
-    fn agy_verify_403_is_not_a_generic_failure_and_stops_only_that_login() {
-        assert!(verification_challenge(403, r#"{"error":{"message":"Verify your account to continue."}}"#));
-        assert!(verification_challenge(403, r#"{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}"#));
-        assert!(!verification_challenge(401, "Verify your account to continue."));
-        assert!(!verification_challenge(403, "Permission denied for project"));
-        let dir = tempfile::tempdir().unwrap();
-        let store = GatewayStore::at(dir.path().join("gateway.json"));
-        let login = |n| json!({"codex_plus_account":"sub:antigravity","credentials":{"generation":n}}).to_string();
-        let mut ids = vec![];
-        for n in [1, 2] {
-            let relay = RelayProfile { name: "demo".into(), auth_contents: login(n), ..Default::default() };
-            ids.push(apply::add_provider(&store, relay, "login:sub:antigravity", None).unwrap().1);
-        }
-        let stale = json!({"generation":1});
-        mark_verification(&store, &ids[0], &stale).unwrap();
-        let current = store.load().unwrap();
-        let blocked = quota::dispatch_decision(&current, &current.providers[0].relay).unwrap_err();
-        assert_eq!(blocked.status, 403);
-        assert_eq!(blocked.message, VERIFY_MESSAGE);
-        assert!(quota::dispatch_decision(&current, &current.providers[1].relay).is_ok());
-        store.update(|g| { g.providers[0].relay.auth_contents = login(3); Ok(()) }).unwrap();
-        mark_verification(&store, &ids[0], &stale).unwrap();
-        assert!(!needs_verification(&store.load().unwrap().providers[0].relay));
+    /// 已有项目、token 没过期的凭据：拉模型不用再查项目、也不用刷新。
+    fn ready_credentials() -> Value {
+        json!({
+            "access_token": "ya29.test-3221",
+            "refresh_token": "1//test-3221",
+            "expires_at": u64::MAX,
+            "project_id": "proj-3221",
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_models_reads_fetch_available_models() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:fetchAvailableModels"))
+            .and(header("authorization", "Bearer ya29.test-3221"))
+            .and(body_json(json!({ "project": "proj-3221" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": {
+                    "gemini-3.9-pro-high": { "displayName": "Gemini 3.9 Pro (High)" },
+                    "claude-opus-5-5": { "displayName": "Claude Opus 5.5" },
+                    "tab_flash_lite_preview": {},
+                },
+                "agentModelSorts": [{ "groups": [{ "modelIds": ["gemini-3.9-pro-high", "claude-opus-5-5"] }] }],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let models = fetch_models(&http(), &server.uri(), &ready_credentials())
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["gemini-3.9-pro-high", "claude-opus-5-5"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_sends_modern_antigravity_user_agent() {
+        use crate::codex_cli_version::CodexVersion;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:fetchAvailableModels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": {
+                    "gemini-4-neon-high": { "displayName": "Gemini 4 Neon (High)" },
+                    "gemini-4-carbon-high": { "displayName": "Gemini 4 Carbon (High)" },
+                },
+                "agentModelSorts": [{ "groups": [{ "modelIds": ["gemini-4-neon-high", "gemini-4-carbon-high"] }] }],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let models = fetch_models(&http(), &server.uri(), &ready_credentials())
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["gemini-4-neon-high", "gemini-4-carbon-high"]);
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let ua = requests[0]
+            .headers
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok())
+            .expect("user-agent header");
+        let version = ua
+            .strip_prefix("antigravity/hub/")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(CodexVersion::parse)
+            .expect("valid antigravity UA semver");
+        let minimum = CodexVersion::parse("2.40.0").expect("valid minimum semver");
+        assert!(
+            version >= minimum,
+            "fetchAvailableModels 发送了过旧的 Antigravity User-Agent：{ua}"
+        );
+    }
+
+    /// #3221：照实拉取失败要报错（「从上游同步」据此提示原因），不能悄悄换成默认列表。
+    #[tokio::test]
+    async fn failed_fetch_reports_the_upstream_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:fetchAvailableModels"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_json(json!({ "error": { "message": "backend unavailable" } })),
+            )
+            .mount(&server)
+            .await;
+        let error = fetch_models(&http(), &server.uri(), &ready_credentials())
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("503"), "{text}");
+        assert!(text.contains("backend unavailable"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn fetch_models_rejects_credentials_without_token() {
+        let error = fetch_models(&http(), "http://127.0.0.1:9", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("重新登录"), "{error:#}");
     }
 }

@@ -15,6 +15,9 @@
    * capnweb 的 import id 按 push 顺序隐式分配，所以改写 push 时后面的帧必须按原顺序发出。
    * 本地上下文刷新单独等待 resolve，允许它的预检请求通过；没有拓展或上下文刷新时同步放行。
    *
+   * 插件请求（`plugin/*`）也只走这里：插件市场适配层（62）按请求给出「自己作答」或「在原生结果上补条目」，
+   * 本层负责把回包对上号、摘下来、改好再投回（见 codexPlusRpcNoteFrame / codexPlusRpcAnswerIncoming）。
+   *
    * 语义（`ctx.on(name, async (params, next) => …)`，先 `await next()` 拿下游决定再改）：
    *   - `agent/pre-step`：params `{ agent, turn, step, messages, signal }`，决定是
    *     `{ kind: "enter", messages }` 或 `{ kind: "reject", reason? }`。拒绝时这一轮不发出。
@@ -28,16 +31,67 @@
   const codexPlusRpcPreparationTimeoutMs = 120000;
   const codexPlusRpcOpaque = Symbol("codexPlusRpcOpaque");
   const codexPlusRpcSourceItem = Symbol("codexPlusRpcSourceItem");
-  const codexPlusRpcPushFailure = Symbol("codexPlusRpcPushFailure");
+  const codexPlusRpcPushFailure = window.__codexPlusRpcFrameInterceptor?.pushFailure || Symbol("codexPlusRpcPushFailure");
   const codexPlusRpcPortQueues = new WeakMap();
   const codexPlusRpcRejectionPorts = window.__codexPlusRpcRejectionPorts ||= new WeakMap();
   const codexPlusRpcCreationFailures = window.__codexPlusRpcCreationFailures ||= new WeakMap();
   const codexPlusRpcResumeGates = window.__codexPlusRpcResumeGates ||= new WeakMap();
   const codexPlusRpcTurnCache = new Map();
+  // startConversation 原帧 → 发出时的参数与连接代数，回包到了按会话 id 记下（见 codexPlusRpcNoteConversationStart）。
+  const codexPlusRpcStartRecords = new WeakMap();
   const codexPlusRpcTurnCacheLimit = 64;
   const codexPlusRpcHostReceivers = window.__codexPlusRpcHostReceivers
     ||= new WeakMap();
   const codexPlusRpcTurnPreparations = window.__codexPlusRpcTurnPreparations ||= new Map();
+  const codexPlusRpcColdContextResuming = window.__codexPlusRpcColdContextResuming ||= new Set();
+  // 每个端口的 push 计数与待处理的回包；frames 记下要由本层作答的 push（planFrame 可能对同一帧调用多次）。
+  const codexPlusRpcAnswers = window.__codexPlusRpcAnswers ||= { trackers: new WeakMap(), frames: new WeakMap(), seq: 0 };
+  const codexPlusRpcAnswerTimeoutMs = 15_000;
+  const codexPlusRpcAnswerPendingMs = 90_000;
+  // 中间件熔断阈值：连续这么多个改写计划等满超时，就认定有拓展的中间件挂住了。
+  const codexPlusRpcBreakerThreshold = 3;
+  // 熔断冷却时间：这段时间内当作没有拓展中间件，帧原样放行；到点后再试，头一个计划又超时就立刻重新熔断。
+  const codexPlusRpcBreakerCooldownMs = 60_000;
+
+  /**
+   * 中间件熔断。超时是逐帧等的（codexPlusRpcRunPlan），一个不 resolve 的中间件会让端口队列里每一帧
+   * 各等满一次；连续超时到阈值后，冷却期内下面几个「有没有拓展要拦」的判断一律答没有：
+   * 只为拓展拦的帧同步放行，上下文刷新、供应商预检这些原生环节照常走。
+   *
+   * 状态挂在 window.__codexPlusRpcFrameInterceptor.breaker 上、每次安装都换新的：同版本重新注入时
+   * 已打补丁的 postMessage（连同它的发送循环）还是上一代闭包，判断帧的却是新一代，两边得读同一份。
+   */
+  function codexPlusRpcNewBreaker() {
+    return { timeouts: 0, openUntil: 0 };
+  }
+
+  function codexPlusRpcBreakerOpen() {
+    const breaker = window.__codexPlusRpcFrameInterceptor?.breaker;
+    return !!breaker && Date.now() < breaker.openUntil;
+  }
+
+  /** 每个计划的中间件阶段结束时记一次：超时累加，没超时（正常完成或出错放行）清零。 */
+  function codexPlusRpcNoteMiddlewareOutcome(timedOut) {
+    const breaker = window.__codexPlusRpcFrameInterceptor?.breaker;
+    if (!breaker) return;
+    const now = Date.now();
+    // 熔断前就在等的计划（别的端口）此时才回来：冷却期内不计数，也不再记日志。
+    if (now < breaker.openUntil) return;
+    if (!timedOut) {
+      breaker.timeouts = 0;
+      return;
+    }
+    breaker.timeouts += 1;
+    if (breaker.timeouts < codexPlusRpcBreakerThreshold) {
+      codexPlusMarkExtensionFailure("", "rpc 拓展中间件超时，已跳过它的改写");
+      return;
+    }
+    // 计数停在阈值前一格：冷却结束后头一个计划又超时就直接重新熔断，不必再等满三次。
+    breaker.timeouts = codexPlusRpcBreakerThreshold - 1;
+    breaker.openUntil = now + codexPlusRpcBreakerCooldownMs;
+    codexPlusMarkExtensionFailure("",
+      `rpc 拓展中间件持续超时，接下来 ${Math.round(codexPlusRpcBreakerCooldownMs / 1000)} 秒跳过拓展拦截、原样放行`);
+  }
 
   async function codexPlusRpcSerializeTurn(threadId, prepare) {
     if (typeof threadId !== "string" || !threadId) return prepare();
@@ -118,7 +172,7 @@
 
   function codexPlusRpcHasListeners(name) {
     try {
-      return !!codexPlusExtensionListeners.get(name)?.size;
+      return !codexPlusRpcBreakerOpen() && !!codexPlusExtensionListeners.get(name)?.size;
     } catch {
       return false;
     }
@@ -126,7 +180,7 @@
 
   function codexPlusRpcWantsRequestChain() {
     try {
-      return codexPlusExtensionInterceptors.has("codex/request");
+      return !codexPlusRpcBreakerOpen() && codexPlusExtensionInterceptors.has("codex/request");
     } catch {
       return false;
     }
@@ -279,7 +333,16 @@
 
   function codexPlusRpcRejectNotice(reason) {
     try {
-      if (typeof showToast === "function") showToast(reason, { type: "warn" });
+      if (typeof showToast !== "function") return;
+      const options = { type: "warn" };
+      if (String(reason).includes("Provider sync recovery is pending:")) {
+        options.actionLabel = "打开会话维护";
+        options.onAction = async () => {
+          const result = await postJson("/manager/open", { page: "sessions" });
+          if (result?.status !== "ok") throw new Error(result?.message || "打开管理器失败");
+        };
+      }
+      showToast(reason, options);
     } catch {}
   }
 
@@ -290,13 +353,131 @@
   }
 
   /**
+   * 回包对号。capnweb 的回包只带 import 序号，序号由对端按 push 顺序隐式分配，帧里看不到，
+   * 注入又可能晚于会话开始。所以每个端口从接管起数 push（count），再用看得见的序号校准起点（base）：
+   * 页面 pull 的、对端 resolve / reject 的序号都不会超过「起点 + 已发 push 数」，取这些下界里最大的。
+   * 页面 await 一次调用就会 pull 刚发的那个 push，所以起点很快就是准的，之后一直准。
+   */
+  function codexPlusRpcCalibrate(tracker, id) {
+    if (!Number.isInteger(id) || id <= 0) return;
+    const base = id - tracker.count;
+    if (tracker.base === null || base > tracker.base) tracker.base = base;
+  }
+
+  /** 页面每发一帧调用一次（排队后重放的帧不再经过这里）：数 push、校准序号、登记要处理的插件请求。 */
+  function codexPlusRpcNoteFrame(frame, port) {
+    if (!Array.isArray(frame) || (frame[0] !== "push" && frame[0] !== "pull")) return;
+    let tracker = codexPlusRpcAnswers.trackers.get(port);
+    if (!tracker) {
+      tracker = { count: 0, base: null, requests: new Map(), markers: new Map() };
+      codexPlusRpcAnswers.trackers.set(port, tracker);
+    }
+    if (frame[0] === "pull") {
+      codexPlusRpcCalibrate(tracker, frame[1]);
+      return;
+    }
+    const ordinal = ++tracker.count;
+    const expr = frame[1];
+    if (!Array.isArray(expr) || expr[0] !== "pipeline" || !Array.isArray(expr[2]) || expr[2].length !== 1
+        || !Array.isArray(expr[3])) return;
+    let handler = null;
+    if (expr[2][0] === "startConversation") {
+      // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接/上下文快照记到这个会话上。
+      const hostId = codexPlusRpcReceiverHost(port, expr);
+      if (!codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
+      handler = { extend: (result) => { codexPlusRpcNoteConversationStart(frame, result); return null; } };
+    } else if (
+      (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork", "thread/resume"].includes(expr[3][0]))
+      || expr[2][0] === "resumeThread"
+    ) {
+      // 26.1201+ 侧边聊天分叉 / 新建会话与冷恢复经 sendRequest / resumeThread 发出，
+      // 必须把发出时注入的上下文配置记到会话上，避免首轮 turn/start 触发 60 秒卸载等待（#3615、#3837）。
+      const hostId = codexPlusRpcReceiverHost(port, expr);
+      if (hostId !== "local" || !codexPlusRpcContextEnabled()) return;
+      handler = { extend: (result) => { codexPlusRpcNoteSendRequestContext(frame, result); return null; } };
+    } else {
+      if (typeof codexPlusPluginNativeRpcHandler !== "function" || expr[2][0] !== "sendRequest"
+          || typeof expr[3][0] !== "string" || !expr[3][0].startsWith("plugin/")) return;
+      handler = codexPlusPluginNativeRpcHandler(expr[3][0], codexPlusRpcDecode(expr[3][1]),
+        codexPlusRpcReceiverHost(port, expr));
+    }
+    if (!handler) return;
+    const now = Date.now();
+    // 回包一直没来的登记项顺手清掉，不另起定时器。
+    for (const [key, item] of tracker.requests) {
+      if (now - item.at < codexPlusRpcAnswerPendingMs) continue;
+      tracker.requests.delete(key);
+      if (item.marker) tracker.markers.delete(item.marker);
+    }
+    const entry = { ordinal, handler, at: now };
+    if (handler.answer) {
+      // 拒绝理由会原样出现在对端的 reject 里，用它认回包，不依赖序号。
+      entry.marker = `Codex++ answers ${expr[3][0]} itself (#${++codexPlusRpcAnswers.seq})`;
+      entry.outcome = Promise.resolve().then(handler.answer).then((result) => ({ result }), (error) => ({ error }));
+      tracker.markers.set(entry.marker, entry);
+      codexPlusRpcAnswers.frames.set(frame, entry.marker);
+    }
+    tracker.requests.set(ordinal, entry);
+  }
+
+  /**
+   * 对端回包先过这里。命中登记的请求时把这一帧摘下来（换成协议空操作），等适配层给出结果后
+   * 向同一端口投一帧 resolve / reject。补条目限时，超时或出错把原帧原样投回，不能让页面的请求一直挂着。
+   */
+  function codexPlusRpcAnswerIncoming(port, frame) {
+    if (!Array.isArray(frame) || (frame[0] !== "resolve" && frame[0] !== "reject")
+        || !Number.isInteger(frame[1]) || frame[1] <= 0) return null;
+    const tracker = codexPlusRpcAnswers.trackers.get(port);
+    if (!tracker) return null;
+    codexPlusRpcCalibrate(tracker, frame[1]);
+    if (!tracker.requests.size) return null;
+    const rejected = frame[0] === "reject";
+    const message = rejected && Array.isArray(frame[2]) && frame[2][0] === "error" ? String(frame[2][2] ?? "") : "";
+    let entry = rejected ? tracker.markers.get(message) : null;
+    if (entry) tracker.base = frame[1] - entry.ordinal;
+    else entry = tracker.requests.get(frame[1] - tracker.base);
+    if (!entry) return null;
+    tracker.requests.delete(entry.ordinal);
+    if (entry.marker) tracker.markers.delete(entry.marker);
+    let pending;
+    if (entry.outcome) {
+      // 自己作答的请求在对端一定被拒；收到 resolve 说明对错了号，不动它。
+      if (!rejected) return null;
+      pending = entry.outcome.then(({ result, error }) => (error
+        ? ["reject", frame[1], ["error", "Error", String(error?.message || error)]]
+        : ["resolve", frame[1], codexPlusRpcEncode(result)]));
+    } else {
+      let extended = null;
+      try {
+        extended = rejected ? entry.handler.extend(undefined, message) : entry.handler.extend(codexPlusRpcDecode(frame[2]));
+      } catch {}
+      if (!extended) return null;
+      let timer = null;
+      pending = Promise.race([
+        Promise.resolve(extended).then((result) => ["resolve", frame[1], codexPlusRpcEncode(result)]),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("回包处理超时")), codexPlusRpcAnswerTimeoutMs);
+        }),
+      ]).finally(() => clearTimeout(timer));
+    }
+    void pending.catch((error) => {
+      codexPlusMarkExtensionFailure("", `rpc 回包处理失败，已原样转发：${String(error?.message || error)}`);
+      return frame;
+    }).then((next) => port.dispatchEvent(new MessageEvent("message", { data: next })))
+      .catch((error) => codexPlusMarkExtensionFailure("", `rpc 回包投递失败：${String(error?.message || error)}`));
+    // 未知 import 的 resolve 是协议空操作；正半整数不属于任何原生或本层编号。
+    return ["resolve", 0.5, ["undefined"]];
+  }
+
+  /**
    * 处理一轮对话的参数（就地改 decoded 里的对象）。
    * carriers：[{ method, params, conversationId }]，第一个用来取 input；settings 是本轮的模型设置
    * （缺省取第一个 carrier 的）。settingsHolders：需要同步模型设置的对象（resume 等）。返回 { reject } 或 {}。
    */
   async function codexPlusRpcProcessTurn({ messageId, carriers, settings, settingsHolders, signal }) {
     const primary = carriers[0];
-    const outcome = await codexPlusRpcTurnHooksOnce(messageId, () => codexPlusRpcRunTurnHooks({
+    // 熔断期间不碰缓存：同一条消息挂住的那次 hooks 还缓存在里面，等它就又是一次超时。
+    const outcome = codexPlusRpcBreakerOpen() ? {} : await codexPlusRpcTurnHooksOnce(messageId, () => codexPlusRpcRunTurnHooks({
       messageId,
       conversationId: primary.conversationId,
       input: primary.params.input,
@@ -345,12 +526,65 @@
     return plan;
   }
 
+  /**
+   * 新会话要不要做起点准备：聚合受管连接（固定本地受管 provider）和本地服务连接代数记录。
+   * 旧版由请求客户端补丁在 thread/start / prewarm 上做；26.1201 起页面只发 startConversation，
+   * 宿主把它的 config 并进 thread/start，所以在这里改参数，回包到了再按会话 id 记下。
+   */
+  function codexPlusRpcWantsStartNotes(hostId) {
+    if (hostId !== "local") return false;
+    return (typeof codexManagedSessionConnection === "function" && !!codexManagedSessionConnection())
+      || (typeof codexRemoteSessionActiveProfile === "function"
+        && codexRemoteSessionActiveProfile()?.relayMode === "aggregate")
+      || (typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled());
+  }
+
+  async function codexPlusRpcPrepareConversationStart(params, hostId) {
+    // 和旧版预创建一致：聚合模式先刷新一次受管连接，避免用页面加载时的旧端口。
+    if (hostId === "local" && window.__codexSessionDeleteBridge && typeof loadBackendSettingsState === "function"
+        && typeof codexRemoteSessionActiveProfile === "function"
+        && codexRemoteSessionActiveProfile()?.relayMode === "aggregate") {
+      await loadBackendSettingsState(codexAppServerPreparationTimeoutMs);
+    }
+    return typeof applyCodexManagedSessionConnection === "function"
+      ? applyCodexManagedSessionConnection("thread/start", params, hostId) : params;
+  }
+
+  function codexPlusRpcNoteSendRequestContext(frame, result) {
+    const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
+    if (!record || !result) return;
+    if (typeof noteCodexThreadRuntimeContext === "function") {
+      noteCodexThreadRuntimeContext(record.method, record.params, result, "local");
+    }
+  }
+
+  function codexPlusRpcNoteConversationStart(frame, result) {
+    const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
+    const threadId = result?.conversationId;
+    if (!record || typeof threadId !== "string" || !threadId) return;
+    const started = { thread: { id: threadId } };
+    if (record.startNotes) {
+      if (typeof noteCodexGatewayThreadStart === "function") {
+        noteCodexGatewayThreadStart("thread/start", record.params, started, "local", record.generation);
+      }
+      if (typeof noteCodexManagedSessionStart === "function") {
+        noteCodexManagedSessionStart("thread/start", record.params, started, "local");
+      }
+    }
+    if (record.refreshContext && typeof noteCodexThreadRuntimeContext === "function") {
+      noteCodexThreadRuntimeContext("thread/start", record.params, started, "local");
+    }
+  }
+
   function codexPlusRpcPlanStartConversation(frame, hostId) {
     const expr = frame[1];
     const args = expr[3];
     const refreshContext = hostId === "local" && codexPlusRpcContextEnabled();
+    const startNotes = codexPlusRpcWantsStartNotes(hostId);
     if (!codexPlusRpcIsPlainObject(args[0]) || !Array.isArray(args[0].input)
-        || (!codexPlusRpcWantsTurnHooks() && !refreshContext)) return null;
+        || (!codexPlusRpcWantsTurnHooks() && !refreshContext && !startNotes)) return null;
     const plan = async (signal) => {
       let params = codexPlusRpcDecode(args[0]);
       const outcome = await codexPlusRpcProcessTurn({
@@ -365,63 +599,24 @@
       }
       return ["push", [...expr.slice(0, 3), [codexPlusRpcEncode(params), ...args.slice(1)], ...expr.slice(4)], ...frame.slice(2)];
     };
-    if (refreshContext) {
+    if (refreshContext || startNotes) {
       plan.context = async (nextFrame) => {
         if (nextFrame[1][2][0] !== "startConversation") return nextFrame;
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
-        const params = await prepareCodexThreadContextStart("thread/start", codexPlusRpcDecode(nextArgs[0]), hostId);
-        codexPlusRpcStartRecords.set(frame, { method: "thread/start", params });
+        let params = codexPlusRpcDecode(nextArgs[0]);
+        if (startNotes) params = await codexPlusRpcPrepareConversationStart(params, hostId);
+        if (refreshContext) params = await prepareCodexThreadContextStart("thread/start", params, hostId);
+        if (startNotes || refreshContext) {
+          const generation = startNotes && typeof prepareCodexGatewayReconnect === "function"
+            ? await prepareCodexGatewayReconnect("thread/start", params, hostId) : undefined;
+          codexPlusRpcStartRecords.set(frame, { params, generation, startNotes, refreshContext });
+        }
         return ["push", [...nextExpr.slice(0, 3), [codexPlusRpcEncode(params), ...nextArgs.slice(1)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
       plan.contextFailure = (reason) => codexPlusRpcRejectPush(frame, reason);
     }
-    return plan;
-  }
-
-  async function codexPlusRpcPrepareColdConversation(params, client, signal) {
-    const preflight = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
-    const send = codexPlusRpcContextSendRequest(client, preflight);
-    const resume = { threadId: params.conversationId, excludeTurns: true,
-      ...(typeof params.model === "string" && params.model ? { model: params.model } : {}) };
-    try {
-      const prepared = await prepareCodexThreadContextStart("thread/resume", resume, "local", send);
-      if (prepared === resume) return;
-      preflight.throwIfAborted();
-      const result = await send("thread/resume", prepared);
-      noteCodexThreadRuntimeContext("thread/resume", prepared, result, "local");
-    } catch (error) {
-      signal.throwIfAborted();
-      sendCodexPlusDiagnostic("thread_model_context_cold_resume_failed", {
-        message: String(error?.message || error),
-      });
-    }
-  }
-
-  function codexPlusRpcPlanHistoryOpen(frame, hostId) {
-    const [, , [method], args] = frame[1];
-    const threadId = args[0];
-    const access = method === "ensureConversationFirstPage" ? args[3] : args[4]?.threadAccess;
-    if (hostId !== "local" || typeof threadId !== "string" || !threadId
-        || (access != null && access !== "owned")
-        || typeof codexThreadHasSavedContextOverride !== "function"
-        || !codexThreadHasSavedContextOverride(threadId)) return null;
-    // 历史首屏也可能在宿主内部冷恢复线程，必须和打开会话使用同一份上下文预检。
-    const plan = async () => null;
-    plan.resumeIndex = 0;
-    plan.before = async (id, _dataOnly, _args, signal) => {
-      let client;
-      try {
-        client = await codexPlusAppServerClient(hostId);
-      } catch {
-        return id;
-      }
-      signal.throwIfAborted();
-      await codexPlusRpcSerializeTurn(id,
-        () => codexPlusRpcPrepareColdConversation({ conversationId: id }, client, signal));
-      return id;
-    };
     return plan;
   }
 
@@ -441,71 +636,104 @@
         return inner ? inner(signal) : null;
       };
     }
-    if (hostId !== "local" || typeof prepareCodexThreadProviderResume !== "function"
+    if (hostId !== "local"
         || (method === "sendRequest" && expr[3][0] !== "thread/resume")
         || !codexPlusRpcIsPlainObject(expr[3][index])) return plan;
     if ([expr[3][index].hostId, expr[3][index].host_id]
         .some((host) => typeof host === "string" && host !== "local")) return plan;
     // 在中间件改写前识别内部恢复；它已持有会话准备锁，不能再次排队等待自己。
     const original = expr[3][index];
-    const coldConversation = method === "resumeConversation" && original.intent === "open"
-      && typeof original.conversationId === "string" && !!original.conversationId
-      && (original.threadAccess == null || original.threadAccess === "owned")
-      && (original.knownCatalogEntry?.hostId == null || original.knownCatalogEntry.hostId === "local")
-      && !original.sideConversation && original.config == null && original.path == null
-      && original.permissions == null
-      && typeof prepareCodexThreadContextStart === "function"
-      && typeof noteCodexThreadRuntimeContext === "function";
+    const threadId = String(original.threadId || original.conversationId || "").trim();
     const preparation = typeof codexThreadProviderPreparations !== "undefined"
       ? codexThreadProviderPreparations.get(original.threadId || original.conversationId) : null;
     const resuming = preparation?.resuming;
     if (method === "sendRequest" && resuming && internalResume === resuming) return plan;
     if (method === "sendRequest" && typeof codexGatewayPreparations !== "undefined"
         && internalResume !== undefined && internalResume === codexGatewayPreparations.get(original.threadId)?.resuming) return plan;
+    if (threadId && (codexPlusRpcColdContextResuming.has(threadId)
+        || (method === "resumeThread" && window.__codexPlusContextRefreshPending?.has(threadId)))) return plan;
+    const providerSyncEnabled = typeof codexPlusBackendSettings !== "undefined"
+      && !!codexPlusBackendSettings.providerSyncEnabled;
     const managed = typeof codexManagedSessionConnection === "function" && codexManagedSessionConnection();
     const previousManaged = (original.modelProvider ?? original.model_provider
       ?? original.config?.model_provider) === "codex_plus_managed";
     const inspectManaged = typeof codexRemoteSessionActiveProfile === "function" && !!codexRemoteSessionActiveProfile();
-    if (!codexPlusBackendSettings.providerSyncEnabled && !preparation?.tail
-        && !managed && !previousManaged && !inspectManaged && !coldConversation) return plan;
+    const needsProvider = typeof prepareCodexThreadProviderResume === "function"
+      && (providerSyncEnabled || !!preparation?.tail || !!managed || previousManaged || inspectManaged);
+    const needsColdContext = codexPlusRpcContextEnabled()
+      && !!threadId
+      && !original.excludeTurns
+      && !original.config?.model_context_window
+      && (method === "resumeConversation"
+        ? typeof preloadCodexThreadColdContext === "function"
+        : typeof prepareCodexThreadContextStart === "function");
+    if (!needsProvider && !needsColdContext) return plan;
     plan ||= async () => null;
     plan.resumeIndex = index;
-    plan.gateResumeParams = coldConversation;
     plan.before = async (wireParams, dataOnly, _candidate, signal) => {
       signal?.throwIfAborted();
+      let nextWireParams = wireParams;
       const params = codexPlusRpcDecode(wireParams);
-      const prepareProvider = codexPlusBackendSettings.providerSyncEnabled || managed || previousManaged || inspectManaged;
-      if (!prepareProvider) {
-        await preparation?.tail;
+      let client = null;
+      const sendRequest = async (reqMethod, reqParams, reqOptions) => {
         signal?.throwIfAborted();
-        if (!coldConversation) return wireParams;
-      }
-      let client;
-      try {
-        client = await codexPlusAppServerClient(hostId);
-      } catch (error) {
-        if (prepareProvider) throw error;
-        return wireParams;
-      }
-      signal?.throwIfAborted();
-      const prepared = prepareProvider ? await prepareCodexThreadProviderResume(params, hostId,
-        (method, params, options) => client.sendRequest(method, params, options), client, null, signal,
-        false, previousManaged || inspectManaged) : null;
-      signal?.throwIfAborted();
-      if (coldConversation) {
-        await codexPlusRpcSerializeTurn(params.conversationId,
-          () => codexPlusRpcPrepareColdConversation(params, client, signal));
-      }
-      if (prepared && dataOnly && method === "resumeConversation") {
-        const cached = await client.getConversation(params.conversationId);
+        client ||= await codexPlusAppServerClient(hostId);
         signal?.throwIfAborted();
-        const error = cached?.providerBlock?.error;
-        if (error?.type === "modelProviderMismatch" && error.modelProvider === prepared.sourceProvider
-            && error.currentModelProvider === prepared.targetProvider) {
-          return { ...wireParams, intent: "open" };
+        return client.sendRequest(reqMethod, reqParams, reqOptions);
+      };
+      if (needsProvider) {
+        if (!providerSyncEnabled && !managed && !previousManaged && !inspectManaged) {
+          await preparation.tail;
+          signal?.throwIfAborted();
+        } else {
+          client ||= await codexPlusAppServerClient(hostId);
+          signal?.throwIfAborted();
+          const prepared = await prepareCodexThreadProviderResume(params, hostId,
+            (reqMethod, reqParams, reqOptions) => client.sendRequest(reqMethod, reqParams, reqOptions), client, null, signal,
+            false, previousManaged || inspectManaged);
+          signal?.throwIfAborted();
+          if (prepared && dataOnly && method === "resumeConversation") {
+            const cached = await client.getConversation(params.conversationId);
+            signal?.throwIfAborted();
+            const error = cached?.providerBlock?.error;
+            if (error?.type === "modelProviderMismatch" && error.modelProvider === prepared.sourceProvider
+                && error.currentModelProvider === prepared.targetProvider) {
+              nextWireParams = { ...nextWireParams, intent: "open" };
+            }
+          }
         }
       }
-      return wireParams;
+      if (needsColdContext) {
+        try {
+          if (method === "resumeConversation" || !dataOnly) {
+            if (typeof preloadCodexThreadColdContext === "function") {
+              codexPlusRpcColdContextResuming.add(threadId);
+              try {
+                await preloadCodexThreadColdContext(params, hostId, sendRequest);
+              } finally {
+                codexPlusRpcColdContextResuming.delete(threadId);
+              }
+            }
+          } else if (typeof prepareCodexThreadContextStart === "function") {
+            const nextParams = await prepareCodexThreadContextStart("thread/resume", params, hostId, sendRequest);
+            if (nextParams !== params) {
+              codexPlusRpcStartRecords.set(frame, { method: "thread/resume", params: nextParams });
+              nextWireParams = codexPlusRpcEncode(nextParams);
+            }
+          }
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (typeof sendCodexPlusDiagnostic === "function") {
+            sendCodexPlusDiagnostic("rpc_cold_context_resume_failed", {
+              method,
+              threadId,
+              errorMessage: String(error?.message || error),
+            });
+          }
+        }
+      }
+      signal?.throwIfAborted();
+      return nextWireParams;
     };
     return plan;
   }
@@ -583,7 +811,7 @@
         } catch (error) {
           signal?.throwIfAborted();
           if (refreshContext) throw error;
-          codexPlusMarkExtensionFailure("", `网关连接检查不可用：${String(error?.message || error)}`);
+          codexPlusMarkExtensionFailure("", `本地服务连接检查不可用：${String(error?.message || error)}`);
           return nextFrame;
         }
         signal?.throwIfAborted();
@@ -689,13 +917,13 @@
       }
       const hostId = codexPlusRpcReceiverHost(port, expr);
       if (expr[2][0] === "sendRequest") {
+        // 由本层作答的请求不交给对端执行：让它带着拒绝理由被拒，回包到了再换成我们的结果。
+        const answered = codexPlusRpcAnswers.frames.get(frame);
+        if (answered) return async () => codexPlusRpcRejectPush(frame, answered);
         return codexPlusRpcPlanResume(frame, hostId, codexPlusRpcPlanSendRequest(frame, hostId));
       }
       if (["resumeConversation", "resumeThread"].includes(expr[2][0])) {
         return codexPlusRpcPlanResume(frame, hostId, null);
-      }
-      if (["ensureConversationFirstPage", "loadOlderConversationHistoryPage"].includes(expr[2][0])) {
-        return codexPlusRpcPlanHistoryOpen(frame, hostId);
       }
       if (expr[2][0] === "startConversation") return codexPlusRpcPlanStartConversation(frame, hostId);
       return null;
@@ -708,12 +936,14 @@
   async function codexPlusRpcRunPlan(plan, frame, deferContext = false) {
     const controller = new AbortController();
     let timer = null;
+    let timedOut = false;
     let replaced = null;
     try {
       replaced = await Promise.race([
         Promise.resolve().then(() => plan(controller.signal)),
         new Promise((resolve) => {
           timer = setTimeout(() => {
+            timedOut = true;
             controller.abort(new Error("Codex++ 拓展中间件超时"));
             resolve(null);
           }, codexPlusRpcMiddlewareTimeoutMs);
@@ -724,6 +954,9 @@
     } finally {
       clearTimeout(timer);
     }
+    try {
+      codexPlusRpcNoteMiddlewareOutcome(timedOut);
+    } catch {}
     if (!plan.context || deferContext || replaced?.[codexPlusRpcPushFailure]) return replaced;
     // plan.context 里会等 app-server 往返（网关预检、模型刷新）；一旦挂住，
     // 端口队列会卡死后续所有帧，渲染层首批请求就永远停在 fetching（issue #3098）。
@@ -756,53 +989,9 @@
     }
   }
 
-  // 原生 RPC 的序号由每个端口的 push 顺序隐式决定；pull 和回包校准中途挂载的起点。
-  const codexPlusRpcStartRecords = new WeakMap();
-  const codexPlusRpcStartPorts = window.__codexPlusRpcStartPorts ||= new WeakMap();
-  function codexPlusTrackStart(port, frame) {
-    if (!Array.isArray(frame) || !["push", "pull"].includes(frame[0])) return;
-    let tracker = codexPlusRpcStartPorts.get(port);
-    if (!tracker) {
-      tracker = { count: 0, base: null, pending: new Map() };
-      codexPlusRpcStartPorts.set(port, tracker);
-    }
-    if (frame[0] === "pull") {
-      if (Number.isInteger(frame[1]) && frame[1] > 0) {
-        tracker.base = Math.max(tracker.base ?? 0, frame[1] - tracker.count);
-      }
-      return;
-    }
-    const ordinal = ++tracker.count;
-    const expr = frame[1];
-    if (expr?.[0] !== "pipeline" || !Array.isArray(expr[3])) return;
-    const entry = expr[2]?.[0];
-    if (entry !== "startConversation" && !(entry === "sendRequest" && ["thread/start", "thread/fork"].includes(expr[3][0]))) return;
-    if (!codexPlusRpcContextEnabled() || codexPlusRpcReceiverHost(port, expr) !== "local") return;
-    tracker.pending.set(ordinal, frame);
-    if (tracker.pending.size > 64) tracker.pending.delete(tracker.pending.keys().next().value);
-  }
-
-  function codexPlusNoteStartReply(port, incoming) {
-    const tracker = codexPlusRpcStartPorts.get(port);
-    if (!tracker) return;
-    if (incoming === null) return void codexPlusRpcStartPorts.delete(port);
-    if (!["resolve", "reject"].includes(incoming?.[0]) || !Number.isInteger(incoming[1]) || incoming[1] <= 0) return;
-    tracker.base = Math.max(tracker.base ?? 0, incoming[1] - tracker.count);
-    const ordinal = incoming[1] - tracker.base;
-    const frame = tracker.pending.get(ordinal);
-    if (!frame) return;
-    tracker.pending.delete(ordinal);
-    const record = codexPlusRpcStartRecords.get(frame);
-    codexPlusRpcStartRecords.delete(frame);
-    if (!record || incoming[0] !== "resolve" || typeof noteCodexThreadRuntimeContext !== "function") return;
-    const result = codexPlusRpcDecode(incoming[2]);
-    const id = result?.thread?.id || result?.threadId || (result?.status === "created" && result.conversationId);
-    if (typeof id !== "string" || !id) return;
-    noteCodexThreadRuntimeContext(record.method, record.params, { thread: { id } }, "local");
-  }
-
   function codexPlusRpcIncomingFrame(port, incoming) {
-    try { codexPlusNoteStartReply(port, incoming); } catch {}
+    const answered = codexPlusRpcAnswerIncoming(port, incoming);
+    if (answered) return answered;
     const creation = codexPlusRpcCreationFailures.get(port);
     const rejections = codexPlusRpcRejectionPorts.get(port);
     const gates = codexPlusRpcResumeGates.get(port);
@@ -846,6 +1035,23 @@
     return transformed;
   }
 
+  /**
+   * 发出改写后的帧；发不出去（中间件给的参数里带函数、DOM 节点这类不可克隆的值，postMessage 抛
+   * DataCloneError）就退回原帧。import 序号按 push 顺序隐式分配，丢一帧后面的回包全部错位，
+   * 所以宁可不要这次改写。没改写过的帧只发一次，原帧也发不出去时照旧抛给调用方。
+   * 改写结果是「拒绝本轮」时不退回：改发原帧会把本该拦下的消息发出去。
+   */
+  function codexPlusRpcSendFrame(original, port, replaced, message, rest) {
+    if (!replaced || replaced === message) return original.call(port, message, ...rest);
+    try {
+      return original.call(port, replaced, ...rest);
+    } catch (error) {
+      if (replaced[0] === "reject" && message[0] !== "reject") throw error;
+      codexPlusMarkExtensionFailure("", `rpc 改写后的帧发送失败，已改发原帧：${String(error?.message || error)}`);
+    }
+    return original.call(port, message, ...rest);
+  }
+
   /** 某个端口开始等中间件：之后的帧全部排队，按原顺序逐个处理、发出。 */
   async function codexPlusRpcDrainPort(port, original, first) {
     let finish;
@@ -858,6 +1064,8 @@
         const deferContext = message[0] === "resolve" && plan?.before && plan.context;
         const replaced = plan ? await codexPlusRpcRunPlan(plan, message, deferContext) : null;
         try {
+          // 带拒绝标记的帧是原帧的副本（内容没改写），下面两支发送失败时不改发原帧：
+          // 原帧同样发不出去，发得出去也不行，那是把要拒绝的请求真发给对端。
           const failure = replaced?.[codexPlusRpcPushFailure];
           const readInputs = failure && replaced[1][2][0] === "startConversation"
             && replaced[1][3][1]?.readThreadCreationInputs;
@@ -895,20 +1103,36 @@
             gates.pending.add(id);
             const controller = new AbortController();
             (gates.controllers ||= new Map()).set(id, controller);
-            const next = replaced || message;
-            const resolving = next[0] === "resolve";
-            const expr = next[1];
-            const args = resolving ? { ...next[2] } : [...expr[3]];
-            const params = args[plan.resumeIndex];
-            const dataOnly = codexPlusRpcDataOnly(params);
-            const gateParams = resolving || dataOnly || plan.gateResumeParams;
-            // 含 export 的参数留在原 push 导入，失败时由 Capnweb 正常释放。
-            // 冷恢复必须等预热完成才启动原生恢复。把完整参数（含 trace）放到 resolve，保留原回调参数。
-            if (gateParams) args[plan.resumeIndex] = ["promise", id];
-            else args.push(["promise", id]);
-            original.call(port, resolving
-              ? ["resolve", next[1], args, ...next.slice(3)]
-              : ["push", [...expr.slice(0, 3), args, ...expr.slice(4)], ...next.slice(2)], ...rest);
+            const sendGated = (next) => {
+              const resolving = next[0] === "resolve";
+              const expr = next[1];
+              const args = resolving ? { ...next[2] } : [...expr[3]];
+              const params = args[plan.resumeIndex];
+              const dataOnly = codexPlusRpcDataOnly(params);
+              // 含 export 的参数留在原 push 导入，失败时由 Capnweb 正常释放。
+              if (resolving || dataOnly) {
+                // 留在闸门后面的参数要等预检完才随 resolve 发出，那时这一帧已经占了序号、退不回原帧，
+                // 所以改写过的现在就验一遍能不能克隆。
+                if (next !== message && typeof structuredClone === "function") structuredClone(params);
+                args[plan.resumeIndex] = ["promise", id];
+              } else {
+                args.push(["promise", id]);
+              }
+              original.call(port, resolving
+                ? ["resolve", next[1], args, ...next.slice(3)]
+                : ["push", [...expr.slice(0, 3), args, ...expr.slice(4)], ...next.slice(2)], ...rest);
+              return { next, resolving, args, params, dataOnly };
+            };
+            let gated;
+            try {
+              gated = sendGated(replaced || message);
+            } catch (error) {
+              if (!replaced || replaced === message) throw error;
+              // 改写后的帧发不出去：用原帧按同一个闸门重发，理由见 codexPlusRpcSendFrame。
+              codexPlusMarkExtensionFailure("", `rpc 改写后的帧发送失败，已改发原帧：${String(error?.message || error)}`);
+              gated = sendGated(message);
+            }
+            const { next, resolving, args, params, dataOnly } = gated;
             // 先释放整个发送队列，再让预检经同一端口发出。
             void state.done.then(async () => {
               let timer;
@@ -939,7 +1163,7 @@
               }
             }).then(
               (prepared) => {
-                if (gates.pending.has(id)) original.call(port, ["resolve", id, gateParams ? prepared : ["undefined"]]);
+                if (gates.pending.has(id)) original.call(port, ["resolve", id, dataOnly ? prepared : ["undefined"]]);
               },
               (error) => {
                 if (gates.pending.has(id)) {
@@ -950,7 +1174,7 @@
               },
             ).catch((error) => codexPlusMarkExtensionFailure("", `rpc 帧发送失败：${String(error?.message || error)}`));
           } else {
-            original.call(port, replaced || message, ...rest);
+            codexPlusRpcSendFrame(original, port, replaced, message, rest);
           }
         } catch (error) {
           // 已经是异步发送，异常没法还给调用方；记下来，后面的帧照常发。
@@ -960,7 +1184,7 @@
         if (!queued) break;
         let nextPlan = null;
         try {
-          nextPlan = codexPlusRpcPlanFrame(queued[0], port);
+          nextPlan = window.__codexPlusRpcFrameInterceptor.planFrame(queued[0], port);
         } catch {}
         entry = [queued[0], queued[1], nextPlan];
       }
@@ -974,10 +1198,17 @@
     const proto = window.MessagePort?.prototype;
     if (!proto || typeof proto.postMessage !== "function") return false;
     const installed = window.__codexPlusRpcFrameInterceptor;
-    if (installed?.version >= codexPlusRpcInterceptorVersion && proto.postMessage === installed.patched) return true;
+    if (installed?.version > codexPlusRpcInterceptorVersion && proto.postMessage === installed.patched) return true;
+    window.__codexPlusRpcIncomingFrame = codexPlusRpcIncomingFrame;
+    if (installed?.version === codexPlusRpcInterceptorVersion && proto.postMessage === installed.patched) {
+      installed.planFrame = codexPlusRpcPlanFrame;
+      installed.noteFrame = codexPlusRpcNoteFrame;
+      // 熔断状态跟注入代际走：重新注入后从头计数。
+      installed.breaker = codexPlusRpcNewBreaker();
+      return true;
+    }
     // 重复注入时包原生的那个，不叠层。
     const original = installed?.original || proto.postMessage;
-    window.__codexPlusRpcIncomingFrame = codexPlusRpcIncomingFrame;
     const eventProto = window.MessageEvent?.prototype;
     if (eventProto && !window.__codexPlusRpcMessageData) {
       const descriptor = Object.getOwnPropertyDescriptor(eventProto, "data");
@@ -1000,19 +1231,24 @@
       if (message?.[0] === "release" && codexPlusRpcCreationFailures.get(this)?.pending.delete(message[1])) {
         return undefined;
       }
-      try { codexPlusTrackStart(this, message); } catch {}
       const state = codexPlusRpcPortQueues.get(this);
       let plan = null;
       try {
-        plan = codexPlusRpcPlanFrame(message, this);
+        window.__codexPlusRpcFrameInterceptor.noteFrame(message, this);
+      } catch {}
+      try {
+        plan = window.__codexPlusRpcFrameInterceptor.planFrame(message, this);
       } catch {}
       // resolve 不分配隐式 RPC 序号。单独等待它，预检发出的请求才能通过同一端口。
       if (message?.[0] === "resolve" && plan?.context && !plan.before) {
         const port = this;
         void (async () => {
-          if (state) await state.done;
+          if (state) {
+            await state.done;
+            return proto.postMessage.call(port, message, ...rest);
+          }
           const replaced = await codexPlusRpcRunPlan(plan, message);
-          original.call(port, replaced || message, ...rest);
+          codexPlusRpcSendFrame(original, port, replaced, message, rest);
         })().catch((error) => {
           codexPlusMarkExtensionFailure("", `rpc 帧发送失败：${String(error?.message || error)}`);
         });
@@ -1027,7 +1263,9 @@
       return undefined;
     };
     proto.postMessage = patched;
-    window.__codexPlusRpcFrameInterceptor = { version: codexPlusRpcInterceptorVersion, original, patched };
+    window.__codexPlusRpcFrameInterceptor = { version: codexPlusRpcInterceptorVersion, original, patched,
+      planFrame: codexPlusRpcPlanFrame, noteFrame: codexPlusRpcNoteFrame, pushFailure: codexPlusRpcPushFailure,
+      breaker: codexPlusRpcNewBreaker() };
     return true;
   }
 

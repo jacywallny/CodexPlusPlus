@@ -16,7 +16,8 @@
 //!    activate 不重注入。这种状态必须显式暴露，不能显示成「已接管」。
 //! 4. **多开**：`osascript quit` 按应用名发事件，会把用户正在用的多开实例一起退出，
 //!    必须先跳过。
-//! 5. **平台**：Windows 走 AUMID 激活，语义完全不同，非 macOS 一律 `Skip`。
+//! 5. **平台**：macOS、Linux、Windows 支持，其它平台一律 `Skip`。Windows 自动接管只向
+//!    核验过的主窗口请求正常退出，不按 PID 强停进程树或清理子进程。
 
 use std::path::Path;
 use std::time::Duration;
@@ -27,6 +28,8 @@ pub const TAKEOVER_GRACE_MS: u64 = 10_000;
 pub const WAKE_GRACE_MS: u64 = 30_000;
 /// 活跃探针间隔。
 pub const PROBE_INTERVAL_ACTIVE_MS: u64 = 2_000;
+/// 判定「需要接管」前，CDP 要连续探测失败这么多次。
+pub const CDP_MISS_CONFIRMATIONS: u32 = 3;
 /// App 长时间未出现后的探针间隔（降频，避免白烧 CPU）。
 pub const PROBE_INTERVAL_IDLE_MS: u64 = 10_000;
 /// 进入降频前，「App 未出现」需要持续多久。
@@ -50,6 +53,21 @@ impl InstanceKey {
             pid,
             lstart: lstart.into(),
         }
+    }
+
+    /// 旧版 Windows 的秒级创建时间只用于延续「本次不接管」，绝不用于授权退出。
+    pub fn matches_pause(&self, paused: &Self) -> bool {
+        #[cfg(windows)]
+        use crate::windows_integration::process_started_at_secs_from_birth_id;
+        #[cfg(windows)]
+        if self.pid == paused.pid
+            && let Ok(birth) = self.lstart.parse::<u64>()
+            && let Some(seconds) = process_started_at_secs_from_birth_id(birth)
+            && seconds.to_string() == paused.lstart
+        {
+            return true;
+        }
+        self == paused
     }
 
     /// 落盘用的稳定串（跳过标记按这个比对）。
@@ -133,9 +151,7 @@ impl Default for ActivePolicy {
 /// `current_pid` 是正在评估的那个主进程（`AppProbe::Running` 里的 pid）：
 /// 必须把它排除，否则任何一次裸启动都会被判成「有多开实例」而永远跳过接管。
 ///
-/// 为什么必须跳过：`osascript quit`（macOS）与 `taskkill /T`（Windows）都是按
-/// **进程/应用**动作的，会把用户正在用的第二实例一起收掉。多开实例各自带着自己的
-/// 调试端口，所以「端口不同」就是最可靠的判据。
+/// 不能干扰多开窗口，或接管其他工具拉起的调试实例。
 pub fn has_other_desktop_instance(
     app_dir: &Path,
     exclude_port: u16,
@@ -148,34 +164,27 @@ pub fn has_other_desktop_instance(
             .to_string();
         let all = crate::watcher::find_macos_codex_desktop_main_processes(None);
         let excluded = crate::watcher::find_macos_codex_desktop_main_processes(Some(exclude_port));
-        let mut excluded = excluded
+        let on_our_port = excluded
             .into_iter()
             .map(|process| process.pid)
             .collect::<Vec<_>>();
-        if let Some(pid) = current_pid {
-            excluded.push(pid);
-        }
-        return all
-            .iter()
-            .any(|process| process.executable == expected && !excluded.contains(&process.pid));
+        return all.iter().any(|process| {
+            process.executable == expected
+                && counts_as_other_instance(
+                    process.pid,
+                    process.has_debug_port,
+                    &on_our_port,
+                    current_pid,
+                )
+        });
     }
     #[cfg(windows)]
     {
-        let expected = crate::app_paths::build_codex_executable(app_dir);
-        let processes = crate::windows_integration::enumerate_processes();
-        // 主实例 = 同名同路径且**不是** Electron 子进程。调试端口相同的那个是
-        // 「我们正在管的实例」，也不算多开。
-        let debug_port_pids = crate::watcher::find_codex_processes_for_debug_port(exclude_port);
-        let main_pids = processes
-            .iter()
-            .filter(|process| {
-                windows_executable_matches(process, &expected)
-                    && windows_is_electron_child(process) != Some(true)
-            })
-            .map(|process| process.process_id)
-            .collect::<Vec<_>>();
-        return main_pids.iter().any(|process_id| {
-            !debug_port_pids.contains(process_id) && Some(*process_id) != current_pid
+        let Ok(instances) = windows_instances(app_dir) else {
+            return true;
+        };
+        return instances.iter().any(|(key, port)| {
+            Some(key.pid) != current_pid || port.is_some_and(|port| port != exclude_port)
         });
     }
     #[cfg(target_os = "linux")]
@@ -184,19 +193,22 @@ pub fn has_other_desktop_instance(
         let expected_str = expected.to_string_lossy();
         let all = crate::watcher::find_linux_codex_desktop_main_processes(None);
         let excluded = crate::watcher::find_linux_codex_desktop_main_processes(Some(exclude_port));
-        let mut excluded = excluded
+        let on_our_port = excluded
             .into_iter()
             .map(|process| process.pid)
             .collect::<Vec<_>>();
-        if let Some(pid) = current_pid {
-            excluded.push(pid);
-        }
         return all.iter().any(|process| {
             let matches_expected = process.executable == expected_str
                 || std::fs::read_link(format!("/proc/{}/exe", process.pid))
                     .map(|target| target == expected || target.starts_with(app_dir))
                     .unwrap_or(false);
-            matches_expected && !excluded.contains(&process.pid)
+            matches_expected
+                && counts_as_other_instance(
+                    process.pid,
+                    process.has_debug_port,
+                    &on_our_port,
+                    current_pid,
+                )
         });
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
@@ -204,6 +216,25 @@ pub fn has_other_desktop_instance(
         let _ = (app_dir, exclude_port, current_pid);
         false
     }
+}
+
+/// 一个主进程算不算「别的实例」（多开判据的纯逻辑部分）。
+///
+/// - 跑在我们调试端口上的，是我们管的实例，不算。
+/// - 当前评估的实例本身也不算——**除非**它自带了别的调试端口：那是多开实例、
+///   截图/调试用的隔离实例，或别的工具拉起的，不是用户裸启动的。接管它要先
+///   `osascript quit`，而那会按应用名把所有实例一起退出。
+#[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
+fn counts_as_other_instance(
+    pid: u32,
+    has_debug_port: bool,
+    on_our_port: &[u32],
+    current_pid: Option<u32>,
+) -> bool {
+    if on_our_port.contains(&pid) {
+        return false;
+    }
+    Some(pid) != current_pid || has_debug_port
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,43 +328,56 @@ fn probe_linux_desktop_app(app_dir: &Path) -> AppProbe {
     }
 }
 
-#[cfg(windows)]
-/// 进程是否「与官方 App 主进程同名同路径」。Windows 上 renderer / gpu / utility /
-/// crashpad 全都叫 `ChatGPT.exe` 且在同一目录，只能靠命令行区分。
-fn windows_executable_matches(
-    process: &crate::windows_integration::WindowsProcessInfo,
-    expected: &Path,
-) -> bool {
-    let Some(path) = process.executable_path.as_deref() else {
-        return false;
-    };
+#[cfg(any(windows, test))]
+/// 从 WindowsApps 路径提取 Package Family（`<Name>__<PublisherId>`），忽略中间版本号与架构段（#3504）。
+/// 例如 `C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.0_x64__abc\app\Codex.exe`
+/// -> `openai.codex__abc`。
+fn windows_store_package_family(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let segments: Vec<&str> = raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    let windows_apps_idx = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("WindowsApps"))?;
+    let package_dir = segments.get(windows_apps_idx + 1)?;
+    let (before_pub, publisher_id) = package_dir.rsplit_once("__")?;
+    let (package_name, _) = before_pub.split_once('_')?;
+    if package_name.is_empty() || publisher_id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}__{}",
+        package_name.to_ascii_lowercase(),
+        publisher_id.to_ascii_lowercase()
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn windows_executable_path_matches(path: &Path, expected: &Path) -> bool {
     if path == expected {
         return true;
     }
-    let same_name = path
-        .file_name()
-        .zip(expected.file_name())
-        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
-    let same_dir = path
-        .parent()
-        .zip(expected.parent())
-        .is_some_and(|(left, right)| {
-            left.to_string_lossy()
-                .eq_ignore_ascii_case(&right.to_string_lossy())
-        });
-    same_name && same_dir
-}
-
-/// 是否是 Electron 的**子进程**（renderer / gpu-process / utility / crashpad-handler …）。
-///
-/// 判据必须是「命令行里有 `--type=`」，不能只看父进程：本机 Windows 11 实测
-/// crashpad 会再 fork 一个 crashpad，父进程同样叫 `ChatGPT.exe`，
-/// 于是「父进程同名就当成子进程」会漏掉它，把子进程误判成主进程。
-#[cfg(windows)]
-fn windows_is_electron_child(process: &crate::windows_integration::WindowsProcessInfo) -> Option<bool> {
-    crate::windows_integration::process_command_line(process.process_id).map(
-        |command_line| windows_command_line_is_electron_child(&process.exe_file, &command_line),
-    )
+    let path_str = path.to_string_lossy();
+    let expected_str = expected.to_string_lossy();
+    fn file_name(text: &str) -> &str {
+        text.rsplit(['\\', '/']).next().unwrap_or("")
+    }
+    fn parent_dir(text: &str) -> &str {
+        text.rfind(['\\', '/'])
+            .map(|idx| &text[..idx])
+            .unwrap_or("")
+    }
+    let same_name = !file_name(&path_str).is_empty()
+        && file_name(&path_str).eq_ignore_ascii_case(file_name(&expected_str));
+    if !same_name {
+        return false;
+    }
+    if parent_dir(&path_str).eq_ignore_ascii_case(parent_dir(&expected_str)) {
+        return true;
+    }
+    // Windows Store 升级版本号后会换 WindowsApps 子目录，同 Package Family + 同文件名仍视为同一应用（#3504）。
+    windows_store_package_family(path)
+        .zip(windows_store_package_family(expected))
+        .is_some_and(|(left, right)| left == right)
 }
 
 #[cfg(any(windows, test))]
@@ -362,42 +406,82 @@ fn windows_command_line_is_electron_child(executable_name: &str, command_line: &
 }
 
 #[cfg(windows)]
-fn probe_windows_desktop_app(app_dir: &Path) -> AppProbe {
+fn windows_instances(app_dir: &Path) -> anyhow::Result<Vec<(InstanceKey, Option<u16>)>> {
+    use crate::windows_integration::VerifiedStopProcess;
+    use anyhow::Context;
+
     let expected = crate::app_paths::build_codex_executable(app_dir);
-    let self_pid = std::process::id();
-    for process in crate::windows_integration::enumerate_processes() {
-        if process.process_id == self_pid {
+    let name = expected
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| crate::app_paths::is_windows_desktop_app_executable_name(name))
+        .context("无法确认 Codex 入口")?;
+    let owner = VerifiedStopProcess::capture(std::process::id(), false)?
+        .context("无法确认管理器身份")?
+        .stop_owner()?;
+    let mut instances = Vec::new();
+    for pid in crate::watcher::session_candidates(name, owner.session_id)? {
+        if pid == std::process::id() {
             continue;
         }
-        if !windows_executable_matches(&process, &expected) {
+        let Some(process) = VerifiedStopProcess::capture(pid, false)? else {
             continue;
-        }
-        match windows_is_electron_child(&process) {
-            Some(true) => continue,
-            // 无法排除 renderer/crashpad 时，不对不明归属进程发起接管。
-            None => return AppProbe::Unknown,
-            Some(false) => {}
-        }
-        // 实例代际：用进程启动时刻（秒）。Windows 上也用于「本次不接管」的比对。
-        let incarnation = match crate::watcher::inspect_process_instance(process.process_id) {
-            crate::watcher::ProcessInstanceState::Running {
-                started_at_secs, ..
-            } => started_at_secs.unwrap_or_default(),
-            _ => 0,
         };
-        return AppProbe::Running(InstanceKey::new(
-            process.process_id,
-            incarnation.to_string(),
-        ));
+        if !process.is_alive()?
+            || process.stop_owner()? != owner
+            || !windows_executable_path_matches(&process.image()?, &expected)
+        {
+            continue;
+        }
+        let line = process.command_line()?;
+        if windows_command_line_is_electron_child(name, &line) || !process.is_alive()? {
+            continue;
+        }
+        let port = crate::watcher::debug_port_from_command_line(&line);
+        anyhow::ensure!(
+            port.is_some() || !line.contains("--remote-debugging-port"),
+            "无法确认 Codex 调试端口"
+        );
+        // 不能用秒级时间或 0 代替创建身份，换代时必须取消旧请求。
+        anyhow::ensure!(process.birth_id != 0, "无法确认 Codex 创建身份");
+        instances.push((InstanceKey::new(pid, process.birth_id.to_string()), port));
     }
-    AppProbe::NotRunning
+    Ok(instances)
 }
 
-/// 要求官方 App 退出，返回是否真的退出了。
-///
-/// macOS 走 AppleEvent `quit`（能触发完整的退出流程：未保存内容询问、before-quit），
-/// Windows 走 `taskkill`（先不带 `/F`，让窗口收到关闭请求；超时再强制结束）。
-/// 两边的「不强制」窗口都由调用方给的预算控制。
+#[cfg(windows)]
+fn probe_windows_desktop_app(app_dir: &Path) -> AppProbe {
+    match windows_instances(app_dir) {
+        Ok(instances) => instances
+            .into_iter()
+            .next()
+            .map_or(AppProbe::NotRunning, |(instance, _)| {
+                AppProbe::Running(instance)
+            }),
+        Err(_) => AppProbe::Unknown,
+    }
+}
+
+/// Windows 的回环端口由所有登录会话共享。附着只认已核验的主实例，重启时连
+/// 暂时不响应 CDP 的监听者也要保护（MSIX 主进程可能没有调试命令行参数）。
+#[cfg(windows)]
+pub fn windows_takeover_port_matches(
+    app_dir: &Path,
+    port: u16,
+    attaching: Option<&InstanceKey>,
+) -> bool {
+    use crate::windows_integration::{capture_debug_listener, loopback_listener_process_ids};
+    let Some(instance) = attaching else {
+        return loopback_listener_process_ids(port).is_ok_and(|ids| ids.is_empty());
+    };
+    let expected = crate::app_paths::build_codex_executable(app_dir);
+    matches!(capture_debug_listener(port, &expected), Ok(Some(listener))
+        if listener.process_id == instance.pid
+            && listener.birth_id.to_string() == instance.lstart
+            && listener.is_alive().unwrap_or(false))
+}
+
+/// 返回退出请求是否送达。实际退出需要调用方另行确认。
 #[allow(unused_variables)]
 pub fn request_desktop_exit(app_dir: &Path, instance: &InstanceKey, graceful: bool) -> bool {
     #[cfg(target_os = "macos")]
@@ -406,7 +490,8 @@ pub fn request_desktop_exit(app_dir: &Path, instance: &InstanceKey, graceful: bo
     }
     #[cfg(windows)]
     {
-        return request_windows_exit(instance, graceful);
+        let executable = crate::app_paths::build_codex_executable(app_dir);
+        return graceful && crate::watcher::request_takeover_close(&executable, instance).unwrap_or(false);
     }
     #[cfg(target_os = "linux")]
     {
@@ -507,31 +592,10 @@ fn request_macos_exit(app_dir: &Path, _instance: &InstanceKey, _graceful: bool) 
     }
 }
 
-#[cfg(windows)]
-fn request_windows_exit(instance: &InstanceKey, graceful: bool) -> bool {
-    // 优雅路径只发 `WM_CLOSE`：Windows 11 实测 `taskkill /T`（不带 /F）对 GUI 应用
-    // 完全不生效——11 个 ChatGPT 进程一个都没退，静默失败比报错更糟。
-    // 强制路径才用 `taskkill /F /T`（TerminateProcess 语义，会丢未落盘状态）。
-    let accepted = crate::windows_integration::close_process_tree(instance.pid, !graceful);
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        if accepted {
-            "takeover.exit_request"
-        } else {
-            "takeover.exit_request_failed"
-        },
-        serde_json::json!({
-            "pid": instance.pid,
-            "force": !graceful,
-            "accepted": accepted,
-        }),
-    );
-    accepted
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct TakeoverInputs {
     pub enabled: bool,
-    /// 仅 macOS 为 true；其它平台恒 `Skip`。
+    /// macOS、Linux、Windows 为 true；其它平台恒 `Skip`。
     pub platform_supported: bool,
     pub session: SessionSnapshot,
     pub app: AppProbe,
@@ -631,6 +695,41 @@ pub fn backoff_delay_ms(consecutive_failures: u32) -> u64 {
     (30_000_u64.saturating_mul(factor)).min(BACKOFF_CAP_MS)
 }
 
+/// 唤醒检测（纯逻辑，供探针线程与单测共用）。
+///
+/// 单调时钟的间隙**在 macOS 上不可靠**：`Instant` 走的是
+/// `CLOCK_UPTIME_RAW`（mach 绝对时间），系统睡眠期间不走字，
+/// 「长睡眠后唤醒」不会留下单调间隙，于是唤醒宽限从未生效，
+/// CDP 还没恢复就被判成「需要接管」，形成 quit 风暴（#3188）。
+/// 墙钟（`SystemTime`）在睡眠期间照常前进，必须一并参与判定。
+/// 墙钟也可能因 NTP 校时前跳，误报一次唤醒的代价只是多等一段宽限，无害。
+pub fn is_wake_gap(
+    mono_gap: Option<Duration>,
+    wall_gap: Option<Result<Duration, std::time::SystemTimeError>>,
+    threshold: Duration,
+) -> bool {
+    let mono_jumped = mono_gap.is_some_and(|gap| gap > threshold);
+    let wall_jumped = match wall_gap {
+        Some(Ok(gap)) => gap > threshold,
+        // 墙钟倒拨：几毫秒的 NTP 校时不算，大幅回拨才当作唤醒给一段宽限。
+        Some(Err(back)) => back.duration() > threshold,
+        None => false,
+    };
+    mono_jumped || wall_jumped
+}
+
+/// CDP 探测失败要连续够次数才算数。
+///
+/// 探针单次只等 300ms，App 刚启动或正忙时端口明明在却会偶发超时（#3188 的日志里
+/// `cdpReady` 两秒内真假交替）。只凭一次失败就接管，会把刚拉起来的 App 再杀一遍。
+pub fn confirm_cdp_miss(decision: TakeoverDecision, consecutive_cdp_misses: u32) -> TakeoverDecision {
+    if decision.is_takeover() && consecutive_cdp_misses < CDP_MISS_CONFIRMATIONS {
+        TakeoverDecision::Wait("cdp_unconfirmed")
+    } else {
+        decision
+    }
+}
+
 /// 滑动一小时窗口内的重启次数。
 pub fn restarts_in_window(history_ms: &[u64], now_ms: u64) -> usize {
     history_ms
@@ -684,6 +783,10 @@ pub fn decide(inputs: &TakeoverInputs) -> TakeoverDecision {
     if inputs.cdp_ready && inputs.session.is_running() {
         return TakeoverDecision::Wait("already_attached");
     }
+    // #3788：内存里仍有 launcher 会话时，CDP 失联不能作为重启依据。
+    if !inputs.cdp_ready && inputs.session.owned {
+        return TakeoverDecision::Wait("session_owned");
+    }
     // 唤醒后的 CDP 恢复宽限：睡眠/唤醒后端口常短暂不可连，等它自己恢复。
     if matches!(inputs.ms_since_wake, Some(elapsed) if elapsed < WAKE_GRACE_MS) {
         return TakeoverDecision::Wait("wake_grace");
@@ -734,6 +837,21 @@ mod tests {
         ));
     }
 
+    /// 只剩一个自带别的调试端口的实例（截图隔离实例、别的工具拉起的）：
+    /// 它不是裸启动，不能当成要接管的那个去 quit。
+    #[test]
+    fn instance_with_a_foreign_debug_port_counts_as_other() {
+        // 当前实例、没带端口：裸启动，不算别的实例。
+        assert!(!counts_as_other_instance(10, false, &[], Some(10)));
+        // 当前实例、自带别的端口：算。
+        assert!(counts_as_other_instance(10, true, &[], Some(10)));
+        // 跑在我们端口上的：不算。
+        assert!(!counts_as_other_instance(10, true, &[10], Some(10)));
+        assert!(!counts_as_other_instance(20, true, &[20], Some(10)));
+        // 另一个进程：算。
+        assert!(counts_as_other_instance(20, false, &[], Some(10)));
+    }
+
     fn running_instance() -> AppProbe {
         AppProbe::Running(InstanceKey::new(4242, "Tue Oct 13 13:19:56 2026"))
     }
@@ -764,6 +882,23 @@ mod tests {
     #[test]
     fn bare_launch_is_taken_over() {
         assert!(decide(&base_inputs()).is_takeover());
+    }
+
+    #[test]
+    fn single_cdp_probe_miss_does_not_trigger_takeover() {
+        let takeover = decide(&base_inputs());
+        for misses in 0..CDP_MISS_CONFIRMATIONS {
+            assert_eq!(
+                confirm_cdp_miss(takeover, misses),
+                TakeoverDecision::Wait("cdp_unconfirmed")
+            );
+        }
+        assert!(confirm_cdp_miss(takeover, CDP_MISS_CONFIRMATIONS).is_takeover());
+        // 其它决策不受影响。
+        assert_eq!(
+            confirm_cdp_miss(TakeoverDecision::Wait("grace"), 0),
+            TakeoverDecision::Wait("grace")
+        );
     }
 
     #[test]
@@ -803,6 +938,31 @@ mod tests {
             started_at_ms: Some(1),
         };
         assert_eq!(decide(&inputs), TakeoverDecision::Wait("already_attached"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn old_seconds_key_preserves_pause_but_never_matches_exact_creation_time() {
+        let current = InstanceKey::new(10, "116444736123456789");
+        let old = InstanceKey::new(10, "12");
+        assert!(current.matches_pause(&old));
+        assert_ne!(current, old);
+        assert!(!current.matches_pause(&InstanceKey::new(11, "12")));
+        assert!(!current.matches_pause(&InstanceKey::new(10, "13")));
+    }
+
+    #[test]
+    fn repeated_cdp_misses_never_restart_an_owned_session() {
+        let mut inputs = base_inputs();
+        inputs.session.owned = true;
+        inputs.session.ready = true;
+        for status in [Some("running"), None] {
+            inputs.session.status = status.map(str::to_owned);
+            assert_eq!(
+                confirm_cdp_miss(decide(&inputs), 100),
+                TakeoverDecision::Wait("session_owned")
+            );
+        }
     }
 
     /// 端口在、会话却降级：不能显示「已接管」，也不能重启 App。
@@ -907,6 +1067,39 @@ mod tests {
     }
 
     #[test]
+    fn wake_gap_detects_wall_clock_jump_after_sleep() {
+        // macOS 长睡眠：单调时钟没走（间隙 < 阈值），墙钟走了一晚。
+        let threshold = Duration::from_secs(90);
+        assert!(is_wake_gap(
+            Some(Duration::from_secs(2)),
+            Some(Ok(Duration::from_secs(12 * 3600))),
+            threshold,
+        ));
+        // 单调间隙足够大（Windows 等睡眠也走字的平台）照旧检测。
+        assert!(is_wake_gap(
+            Some(Duration::from_secs(120)),
+            Some(Ok(Duration::from_secs(120))),
+            threshold,
+        ));
+        // 两个钟都没跳：不是唤醒。
+        assert!(!is_wake_gap(
+            Some(Duration::from_secs(2)),
+            Some(Ok(Duration::from_secs(2))),
+            threshold,
+        ));
+        // 首次 tick（无历史）：不算唤醒。
+        assert!(!is_wake_gap(None, None, threshold));
+        // 墙钟倒拨：大幅回拨当唤醒给宽限，几毫秒的 NTP 校时不算。
+        let back = |by: Duration| {
+            Some(Err(std::time::UNIX_EPOCH
+                .duration_since(std::time::UNIX_EPOCH + by)
+                .unwrap_err()))
+        };
+        assert!(is_wake_gap(Some(Duration::from_secs(2)), back(Duration::from_secs(1_000)), threshold));
+        assert!(!is_wake_gap(Some(Duration::from_secs(2)), back(Duration::from_millis(5)), threshold));
+    }
+
+    #[test]
     fn wake_grace_blocks_restart() {
         let mut inputs = base_inputs();
         inputs.ms_since_wake = Some(WAKE_GRACE_MS - 1);
@@ -976,5 +1169,30 @@ mod tests {
         assert_eq!(ActivePolicy::parse("defer"), ActivePolicy::Defer);
         assert_eq!(ActivePolicy::parse("immediate"), ActivePolicy::Immediate);
         assert_eq!(ActivePolicy::Immediate.as_str(), "immediate");
+    }
+
+    #[test]
+    fn windows_executable_path_matches_store_package_family_across_versions() {
+        // #3504：Windows Store 升级版本号换目录后，同 Package Family + 同文件名仍应识别为同一应用。
+        let old = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1101.0.0_x64__2p2nqsd0c76g0\app\Codex.exe",
+        );
+        let newer = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.41126.0_x64__2p2nqsd0c76g0\app\Codex.exe",
+        );
+        let different_pub = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.41126.0_x64__otherpub1234\app\Codex.exe",
+        );
+        let different_exe = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.41126.0_x64__2p2nqsd0c76g0\app\Other.exe",
+        );
+        assert!(windows_executable_path_matches(old, old));
+        assert!(windows_executable_path_matches(newer, old));
+        assert!(!windows_executable_path_matches(different_pub, old));
+        assert!(!windows_executable_path_matches(different_exe, old));
+        assert_eq!(
+            windows_store_package_family(newer).as_deref(),
+            Some("openai.codex__2p2nqsd0c76g0")
+        );
     }
 }

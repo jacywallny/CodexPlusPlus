@@ -36,7 +36,6 @@ fn fixture() -> Fixture {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
-            agy_efforts: Default::default(),
             name: "DeepSeek".into(),
             base_url: "https://api.deepseek.test/v1".into(),
             protocol: RelayProtocol::ChatCompletions,
@@ -49,11 +48,12 @@ fn fixture() -> Fixture {
             strip_image_generation_tool: None,
             subscription_policy: None,
             strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
             image_compress: None,
-            history_image_compress: None,
             zstd_request_compression: None,
             compaction_model: None,
             disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
         },
@@ -99,25 +99,195 @@ fn snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
+fn editor_preserves_user_fields_through_gateway_refresh_and_disconnect() {
+    use agents::editor::config;
+    for (id, first, changed, forbidden) in [
+        (
+            "pi", r#"{"theme":"light"}"#, r#"{"theme":"dark"}"#,
+            r#"{"defaultProvider":"override"}"#,
+        ),
+        (
+            "opencode", r#"{"autoupdate":false}"#, r#"{"autoupdate":true}"#,
+            r#"{"provider":"override"}"#,
+        ),
+        (
+            "jcode", "theme = 'light'", "theme = 'dark'",
+            "model = 'override'",
+        ),
+    ] {
+        let fixture = fixture();
+        let ctx = &fixture.ctx;
+        let agent = ToolId::Unknown(id.to_owned());
+        let spec = agents::spec(id).unwrap();
+        let path = (spec.config_path)(&ctx.agent_env);
+        let initial = config(ctx, id, None).unwrap();
+        let saved = config(ctx, id, Some((&initial.snapshot, first))).unwrap();
+        enable_binding(ctx, &agent, binding()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(config(ctx, id, Some((&saved.snapshot, forbidden))).is_err(), "{id}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let bindings = ctx.gateway.load().unwrap().bindings;
+        let edited = config(ctx, id, Some((&saved.snapshot, changed))).unwrap();
+        assert!(config(ctx, id, Some((&saved.snapshot, first))).is_err(), "{id}: stale snapshot");
+        assert_eq!(ctx.gateway.load().unwrap().bindings, bindings);
+        codex_plus_core::gateway::apply::refresh_enabled(ctx).unwrap();
+        assert!(agents::connect::points_at_gateway(ctx, spec), "{id}");
+        assert_eq!(config(ctx, id, None).unwrap().snapshot.contents, edited.snapshot.contents, "{id}");
+        disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+        assert_eq!(config(ctx, id, None).unwrap().snapshot.contents, edited.snapshot.contents, "{id}");
+    }
+}
+
+#[test]
+fn editor_shows_resolved_read_only_sources_without_granting_writes() {
+    use agents::editor::config;
+    for (id, initial) in [
+        ("hermes", "display:\n  skin: dark\n"),
+        ("omp", "theme: dark\n"),
+        ("openclaw", "{theme:'dark',}"),
+        ("openchamber", r#"{"version":1,"fields":{"theme":{"value":"dark","updatedAt":1}}}"#),
+        ("stepcode", "theme = 'dark'\n"),
+        ("jetbrains-air", r#"{"agent_servers":{}}"#),
+    ] {
+        let fixture = fixture();
+        let ctx = &fixture.ctx;
+        let resolved = (agents::spec(id).unwrap().config_path)(&ctx.agent_env);
+        let dir = resolved.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let path = match id {
+            "hermes" => {
+                std::fs::write(dir.join("active_profile"), "work\n").unwrap();
+                dir.join("profiles/work/config.yaml")
+            }
+            "omp" => dir.join("config.yaml"),
+            _ => resolved,
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, initial).unwrap();
+        let view = config(ctx, id, None).unwrap();
+        assert_eq!(std::path::Path::new(&view.snapshot.source), path, "{id}");
+        assert!(!view.editable && view.snapshot.contents.is_empty(), "{id}");
+        assert!(
+            config(ctx, id, Some((&view.snapshot, "{}"))).is_err(),
+            "{id}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        if id == "jetbrains-air" {
+            assert!(!path.with_file_name("codexplus-opencode.json").exists());
+        }
+    }
+}
+
+#[test]
+fn editor_vscode_writes_only_default_user_settings() {
+    use agents::editor::config;
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    for id in ["vscode", "vscode-insiders", "vscodium"] {
+        let models = (agents::spec(id).unwrap().config_path)(&ctx.agent_env);
+        let user_dir = models.parent().unwrap();
+        let default_settings = user_dir.join("settings.json");
+        let profile_settings = user_dir.join("profiles/work/settings.json");
+        let initial = r#"{"editor.fontSize":12}"#;
+        std::fs::create_dir_all(profile_settings.parent().unwrap()).unwrap();
+        std::fs::write(&profile_settings, initial).unwrap();
+        std::fs::write(&default_settings, initial).unwrap();
+        let before = config(ctx, id, None).unwrap();
+        assert!(before.snapshot.source.contains("默认 User/settings.json"));
+        assert!(
+            before
+                .snapshot
+                .source
+                .contains(default_settings.to_str().unwrap())
+        );
+        config(
+            ctx,
+            id,
+            Some((&before.snapshot, r#"{"editor.fontSize":16}"#)),
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(default_settings).unwrap()).unwrap();
+        assert_eq!(saved["editor.fontSize"], 16);
+        assert_eq!(std::fs::read_to_string(profile_settings).unwrap(), initial);
+        assert!(!models.exists());
+    }
+}
+
+#[test]
+fn editor_opens_supported_adapters_without_connecting_or_creating_files() {
+    let fixture = fixture();
+    let before = snapshot(&fixture.home);
+    let ctx = &fixture.ctx;
+    let bindings = ctx.gateway.load().unwrap().bindings;
+    assert!(agents::editor::config(ctx, "codex", None).is_err());
+    let revision = ctx.settings.revision().unwrap();
+    let codex = agents::editor::ConfigSnapshot { source: String::new(), contents: String::new() };
+    assert!(agents::editor::config(ctx, "codex", Some((&codex, "personality = 'friendly'"))).is_err());
+    assert_eq!(ctx.settings.revision().unwrap(), revision);
+    for id in agents::all().iter().map(|spec| spec.id).chain([
+        "claude",
+        "grok",
+        "claude-desktop-local",
+    ]) {
+        let view =
+            agents::editor::config(ctx, id, None).unwrap_or_else(|error| panic!("{id}: {error:#}"));
+        assert!(!view.snapshot.source.is_empty(), "{id}");
+    }
+    assert_eq!(bindings, ctx.gateway.load().unwrap().bindings);
+    assert_eq!(before, snapshot(&fixture.home));
+}
+
+#[test]
+fn editor_preserves_siblings_and_rejects_ambiguous_drafts() {
+    use agents::editor::config;
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    for (id, original, updated, draft, invalid) in [
+        (
+            "jcode",
+            "[display]\ntheme  =  'dark' # mine\n[provider]\nname = 'mine'\n",
+            "[display]\ntheme  =  \"light\" # mine\n[provider]\nname = 'mine'\n",
+            "theme = 'light' # draft only",
+            "theme = 'a'\ntheme = 'b'",
+        ),
+        (
+            "gemini-cli",
+            "{\r\n  // mine\r\n  \"ui\": {\"theme\": \"dark\", \"other\": [1, 2,],},\r\n}\r\n",
+            "{\r\n  // mine\r\n  \"ui\": {\"theme\": \"light\", \"other\": [1, 2,],},\r\n}\r\n",
+            "{/* draft */ \"theme\": \"light\",}",
+            "{\"theme\":\"a\",\"theme\":\"b\"}",
+        ),
+    ] {
+        let path = (agents::spec(id).unwrap().config_path)(&ctx.agent_env);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+        let view = config(ctx, id, None).unwrap();
+        assert!(
+            !view.snapshot.contents.contains("mine") && view.snapshot.contents.contains("dark")
+        );
+        assert!(config(ctx, id, Some((&view.snapshot, invalid))).is_err());
+        if id == "gemini-cli" {
+            assert!(config(ctx, id, Some((&view.snapshot, "// no object"))).is_err());
+            assert!(config(ctx, id, Some((&view.snapshot, "{} /* unclosed"))).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let saved = config(ctx, id, Some((&view.snapshot, draft))).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        assert_eq!(
+            config(ctx, id, None).unwrap().snapshot.contents,
+            saved.snapshot.contents
+        );
+    }
+}
+
+#[test]
 fn every_generic_agent_connects_and_restores_exactly() {
     for spec in agents::all() {
         let fixture = fixture();
         let ctx = &fixture.ctx;
         let agent = ToolId::Unknown(spec.id.to_string());
         let before = snapshot(&fixture.home);
-        if spec.id == "agy" {
-            // 旧夹具只有 OpenAI 协议。先验证不能跨池接入，再用同名的 Gemini 供应商走完整流程。
-            assert!(enable_binding(&fixture.ctx, &agent, binding()).is_err());
-            fixture.ctx.gateway.update(|gateway| {
-                let mut gemini = gateway.providers[0].clone();
-                gemini.source = "custom".into();
-                gemini.relay.id = "agy-fixture".into();
-                gemini.relay.base_url = "https://gemini.test".into();
-                gemini.relay.protocol = RelayProtocol::GeminiNative;
-                gateway.providers.push(gemini);
-                Ok(())
-            }).unwrap();
-        }
 
         enable_binding(ctx, &agent, binding())
             .unwrap_or_else(|error| panic!("{} 接入失败：{error:#}", spec.id));
@@ -460,4 +630,183 @@ fn dsh_disconnect_keeps_user_patch_changes() {
         std::fs::read_to_string(&path).unwrap(),
         format!("- id: mine\n  config:\n    value: edited\n{added}")
     );
+}
+
+#[test]
+fn dsh_disconnect_repairs_only_a_provably_missing_final_marker() {
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    let original = "# custom\r\n- id: mine\r\n  config:\r\n    value: saved\r\n";
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, original).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    let truncated = stored.strip_suffix("# <<< codex-plus-gateway\n").unwrap();
+    let env_path = path.with_file_name(".env");
+    let connected_env = std::fs::read(&env_path).unwrap();
+
+    // 用户改动过内容时，不猜测缺失标记的边界，更不能还原一整份旧文件。
+    let edited = format!("{truncated}- id: new-patch\n  config:\n    enabled: true\n");
+    std::fs::write(&path, &edited).unwrap();
+    assert!(disable_binding(ctx, &BackendSettings::default(), &agent).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert!(std::fs::read(&env_path).is_ok_and(|contents| contents == connected_env));
+
+    // 只有补齐唯一末行即可逐字节匹配上次写入指纹时才可还原。
+    std::fs::write(&path, truncated).unwrap();
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn dsh_disconnect_after_reconnecting_with_a_preexisting_broken_block() {
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let user = "# >>> codex-plus-gateway-notes\n- id: user-entry\n";
+    let partial = "# >>> codex-plus-gateway\n- id: llm-pi-ai\n  config:\n    model: old\n";
+    let tail = "- id: unchanged\n  config:\n    usage: compact\n";
+    std::fs::write(&path, format!("{user}{partial}{tail}")).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let refreshed = std::fs::read_to_string(&path).unwrap();
+    assert!(refreshed.starts_with(&format!("{user}{tail}")));
+    let added = "- id: new-user-entry\n";
+    std::fs::write(&path, format!("{refreshed}{added}")).unwrap();
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{user}{tail}{added}"));
+}
+
+#[test]
+fn dsh_refresh_retains_user_patches_between_a_broken_and_a_complete_block() {
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    let original = "- id: first\n  config:\n    a: 1\n";
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, original).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    let block = stored.strip_prefix(original).unwrap();
+    let partial = block.strip_suffix("# <<< codex-plus-gateway\n").unwrap();
+    let middle = "- id: keep\n  config:\n    color: blue\n";
+    let last = "- id: final\n";
+    let mixed = format!("{original}{partial}{middle}{block}{last}");
+    std::fs::write(&path, &mixed).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let refreshed = std::fs::read_to_string(&path).unwrap();
+    assert!(refreshed.starts_with(&format!("{original}{middle}{last}")));
+    assert_eq!(refreshed.matches("# >>> codex-plus-gateway").count(), 1);
+    assert_eq!(refreshed.matches("# <<< codex-plus-gateway").count(), 1);
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{original}{middle}{last}"));
+}
+
+#[test]
+fn dsh_cordis_patch_disambiguates_same_named_group_and_bare_model_on_disk() {
+    use codex_plus_core::gateway::apply::{GroupInput, save_group};
+    use codex_plus_core::gateway::store::{GroupMember, GroupMode, GroupSticky};
+
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "Zhipu".into(),
+            base_url: "https://api.zhipu.test/v1".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            keys: vec!["sk-zp".into()],
+            model: "glm-5.3-flash".into(),
+            model_list: "glm-5.3-flash".into(),
+            price: None,
+            model_prices: None,
+            proxy: None,
+            strip_image_generation_tool: None,
+            subscription_policy: None,
+            strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
+            image_compress: None,
+            zstd_request_compression: None,
+            compaction_model: None,
+            disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
+            multi_agent: None,
+            custom_headers: None,
+        },
+        "preset:zhipu",
+        None,
+    )
+    .unwrap();
+    let pool = ctx.gateway.load().unwrap().providers;
+    let zhipu_id = pool.iter().find(|p| p.relay.name == "Zhipu").unwrap().relay.id.clone();
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: "glm-5.3-flash".into(),
+            name: "GLM-5.3-Flash".into(),
+            mode: GroupMode::InOrder,
+            sticky: GroupSticky::Cache,
+            members: vec![GroupMember {
+                model: format!("{zhipu_id}/glm-5.3-flash"),
+                weight: 1,
+            }],
+            disabled: None,
+            hide_members: false,
+            pick: String::new(),
+            image_input_model: None,
+            shared_with: None,
+        },
+    )
+    .unwrap();
+
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    enable_binding(
+        ctx,
+        &agent,
+        AgentBinding {
+            model: "group/glm-5.3-flash".into(),
+            context_window: Some(128_000),
+            ..AgentBinding::default()
+        },
+    )
+    .unwrap();
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains("id: \"group/glm-5.3-flash\""),
+        "应写入路由组条目：{content}"
+    );
+    assert!(
+        content.contains("id: \"glm-5.3-flash\""),
+        "应写入裸模型条目：{content}"
+    );
+    assert!(
+        content.contains("name: \"GLM-5.3-Flash（模型组）\""),
+        "路由组应带模型组后缀：{content}"
+    );
+    // 解析磁盘上所有 models 条目的 name: 行，确保不存在同名路由导致 dsh 启动报错。
+    let names: Vec<String> = content
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("name:").map(|s| s.trim().trim_matches('"').to_string()))
+        .filter(|name| !name.starts_with("@deepseek-ai/"))
+        .collect();
+    assert!(names.len() >= 2, "应写出至少两条模型路由：{content}");
+    let unique: std::collections::HashSet<&String> = names.iter().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "cordis.patch.yml 里不应有重复的路由 name：{names:?}\n{content}"
+    );
+
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert!(!path.exists(), "原本不存在时断开后应清理干净");
 }

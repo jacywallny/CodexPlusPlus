@@ -15,7 +15,8 @@ use codex_plus_core::protocol_proxy::{
     open_responses_proxy_request_with_settings_for_path_and_session_headers,
     annotate_gateway_upstream_error, request_has_compaction_trigger, responses_compact_url,
     responses_error_from_upstream, upstream_error_log_text,
-    responses_to_chat_completions, responses_to_chat_completions_for_relay, responses_to_chat_completions_with_options,
+    responses_to_chat_completions, responses_to_chat_completions_for_relay,
+    responses_to_chat_completions_with_options,
     send_upstream_request_with_header_timeout, upstream_header_timeout, upstream_http_client,
     upstream_stream_header_timeout, wrap_non_stream_response_as_compaction,
 };
@@ -579,6 +580,7 @@ async fn encrypted_agent_content_degrades_to_placeholder_before_chat_upstream() 
         let _ = stop.send(());
         let request = upstream.await.unwrap();
         let result = result.expect("不可读加密内容应降级为占位说明而不是拒绝请求");
+        assert!(result.is_success(), "unexpected HTTP status: {}", result.status_code);
         let request = request.expect("降级后的请求应照常发给 Chat 上游");
         let sent = request.1.to_string();
         assert!(sent.contains("[Context note]"), "上游应收到占位说明");
@@ -869,6 +871,31 @@ fn compaction_converter_accepts_complete_chat_message_without_delta() {
         .find(|event| event["type"] == "response.output_item.done")
         .unwrap();
     assert_local_compaction_summary(&compaction["item"], "Chat summary");
+}
+
+#[test]
+fn compaction_unframed_tail_still_requires_a_real_success_event() {
+    for (chat, tail, success) in [
+        (true, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n", true),
+        (true, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}", false),
+        (true, "data: [DONE]", false),
+        (true, "data: {\"choices\":[{\"finish_reason\":\"stop\"", false),
+        (false, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}", true),
+        (false, "event: response.completed\r\ndata: {", false),
+        (false, "data: [DONE]", false),
+    ] {
+        let mut converter = CompactionSseConverter::new("fixture");
+        if chat {
+            converter = converter.with_chat_upstream();
+        }
+        converter.push_summary_text("summary");
+        for bytes in tail.as_bytes().chunks(3) {
+            converter.push_upstream_bytes(bytes);
+        }
+        let events = compaction_sse_events(&converter.finish());
+        assert_eq!(events.last().unwrap()["type"], if success { "response.completed" } else { "response.failed" });
+        assert_eq!(events.iter().any(|e| e["type"] == "response.output_item.done"), success);
+    }
 }
 
 #[test]
@@ -1211,27 +1238,14 @@ fn non_glm_image_urls_keep_data_url_prefix() {
     assert_eq!(url, "data:image/png;base64,QUJD");
 }
 
-/// 远端 https 图片既没有前缀可剥，也不该被改动。
+/// 远端 https 图片既没有前缀可剥，也不该被改动（智谱官方上游也一样）。
 #[test]
 fn remote_image_urls_are_untouched_for_glm() {
-    let converted = responses_to_chat_completions(json!({
-        "model": "glm-5.3-flash",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    { "type": "input_image", "image_url": "https://example.com/a.png" }
-                ]
-            }
-        ]
-    }))
-    .unwrap();
-
-    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
-        .as_str()
-        .expect("image part survives");
-    assert_eq!(url, "https://example.com/a.png");
+    let relay = chat_relay("https://open.bigmodel.cn/api/paas/v4");
+    assert_eq!(
+        first_image_url_for_relay("glm-5.3-flash", "https://example.com/a.png", &relay),
+        "https://example.com/a.png"
+    );
 }
 
 fn remote_compaction_settings(base_url: &str, protocol: RelayProtocol) -> BackendSettings {
@@ -2079,6 +2093,62 @@ fn responses_request_converts_to_chat_completions() {
 }
 
 #[test]
+fn responses_chat_conversion_preserves_terminal_tool_definitions() {
+    for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+        let parameters = json!({"type":"object", "properties":{"cmd":{"type":"string"}}, "required":["cmd"]});
+        let request = json!({
+            "model": model, "input": "tool schema test", "tool_choice":"auto",
+            "tools": [
+                {"type":"function", "name":"exec_command", "parameters":parameters},
+                {"type":"function", "name":"shell_command", "parameters":parameters}
+            ]
+        });
+        let converted = responses_to_chat_completions(request.clone()).unwrap();
+        assert!(converted.get("tool_choice").is_none());
+        let tools = converted["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        for (tool, expected) in tools.iter().zip(["exec_command", "shell_command"]) {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["function"]["name"], expected);
+            assert_eq!(tool["function"]["parameters"]["required"], json!(["cmd"]));
+        }
+        let reply = chat_completion_to_response_with_request(
+            json!({
+                "id":"chatcmpl_fixture", "model":model,
+                "choices":[{"finish_reason":"tool_calls", "message":{
+                    "role":"assistant", "tool_calls":[{
+                        "type":"function", "id":"call_terminal",
+                        "function":{"name":"exec_command", "arguments":"{\"cmd\":\"fixture\"}"}
+                    }]
+                }}]
+            }),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(reply["output"][0]["type"], "function_call");
+        assert_eq!(reply["output"][0]["name"], "exec_command");
+        assert_eq!(reply["output"][0]["call_id"], "call_terminal");
+    }
+}
+
+#[test]
+fn terminal_tool_choice_keeps_flat_and_nested_function_names() {
+    for choice in [
+        json!({"type":"function", "name":"exec_command"}),
+        json!({"type":"function", "function":{"name":"exec_command"}}),
+    ] {
+        let converted = responses_to_chat_completions(json!({
+            "model":"fixture", "input":"fixture",
+            "tools":[{"type":"function", "name":"exec_command", "parameters":{"type":"object"}}],
+            "tool_choice":choice
+        }))
+        .unwrap();
+        assert_eq!(converted["tool_choice"]["function"]["name"], "exec_command");
+        assert_eq!(converted["tools"][0]["function"]["name"], "exec_command");
+    }
+}
+
+#[test]
 fn responses_request_matches_ccs_reasoning_and_tool_choice_edges() {
     let non_reasoning = responses_to_chat_completions(json!({
         "model": "gpt-4o",
@@ -2266,6 +2336,81 @@ fn responses_request_applies_ccswitch_reasoning_dialects() {
     .unwrap();
     assert_eq!(kimi["thinking"]["type"], "enabled");
     assert!(kimi.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn responses_request_maps_opencode_go_hy4_reasoning_to_upstream_binary_levels() {
+    let go = RelayProfile {
+        base_url: "https://opencode.ai/zen/go/v1".into(),
+        protocol: RelayProtocol::ChatCompletions,
+        ..RelayProfile::default()
+    };
+    for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        let converted = responses_to_chat_completions_for_relay(
+            json!({
+                "model": "hy4-flash-free",
+                "reasoning": { "effort": effort },
+                "input": "hi"
+            }),
+            &go,
+        )
+        .unwrap();
+        assert_eq!(converted["reasoning_effort"], "high", "{effort}");
+        assert!(converted.get("reasoning").is_none(), "{effort}");
+    }
+
+    let off = responses_to_chat_completions_for_relay(
+        json!({
+            "model": "hy4-flash-free",
+            "reasoning": { "effort": "none" },
+            "input": "hi"
+        }),
+        &go,
+    )
+    .unwrap();
+    assert!(off.get("reasoning_effort").is_none());
+    assert!(off.get("reasoning").is_none());
+
+    // 标准 OpenAI 协议线也不能丢掉 HY4 唯一支持的推理开关。
+    let standard_go = RelayProfile {
+        standard_openai_protocol: true,
+        ..go.clone()
+    };
+    let standard = responses_to_chat_completions_for_relay(
+        json!({
+            "model": "hy4-flash-free",
+            "reasoning": { "effort": "medium" },
+            "input": "hi"
+        }),
+        &standard_go,
+    )
+    .unwrap();
+    assert_eq!(standard["reasoning_effort"], "high");
+
+    // 同名模型在其它供应商上不能被 OpenCode Go 的模型名规则误伤。
+    for base_url in [
+        "https://opencode.ai/zen/v1",
+        "https://api.example.test/v1",
+    ] {
+        let other = RelayProfile {
+            base_url: base_url.into(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let converted = responses_to_chat_completions_for_relay(
+            json!({
+                "model": "hy4-flash-free",
+                "reasoning": { "effort": "medium" },
+                "input": "hi"
+            }),
+            &other,
+        )
+        .unwrap();
+        assert!(
+            converted.get("reasoning_effort").is_none(),
+            "{base_url}: {converted}"
+        );
+    }
 }
 
 #[test]
@@ -4903,6 +5048,61 @@ data: [DONE]
 }
 
 #[test]
+fn chat_unframed_last_chunk_is_consumed_once_without_inventing_a_terminal() {
+    let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"stop\"}]}";
+    for suffix in ["", "\n", "\r\n", "\r\n\r\ndata: [DONE]"] {
+        let mut converter = ChatSseToResponsesConverter::default();
+        let mut bytes = Vec::new();
+        for byte in format!("{stop}{suffix}").as_bytes().chunks(1) {
+            bytes.extend(converter.push_bytes(byte));
+        }
+        bytes.extend(converter.finish());
+        assert!(converter.finish().is_empty());
+        let output = String::from_utf8(bytes).unwrap();
+        assert_eq!(output.matches("event: response.output_text.delta").count(), 1);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"delta\":\"你好\""));
+    }
+    for input in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\r\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}\r\n\r\ndata: [DONE]",
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"",
+    ] {
+        let output = chat_sse_to_responses_sse(input);
+        assert_eq!(output.matches("event: response.failed").count(), 1);
+        assert!(output.contains("\"code\":\"stream_incomplete\""));
+        assert!(!output.contains("event: response.completed"));
+    }
+}
+
+#[test]
+fn chat_done_ends_the_stream_even_if_more_events_share_the_chunk() {
+    let output = chat_sse_to_responses_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"error\":null}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"late error\"}}\n\n"
+    ));
+    assert_eq!(output.matches("event: response.completed").count(), 1);
+    assert_eq!(output.matches("event: response.output_text.delta").count(), 1);
+    assert!(!output.contains("event: response.failed"));
+}
+
+#[test]
+fn chat_resource_failure_followed_by_done_is_not_a_success() {
+    let output = chat_sse_to_responses_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"insufficient_system_resource\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    ));
+    assert_eq!(output.matches("event: response.failed").count(), 1);
+    assert!(output.contains("\"code\":\"insufficient_system_resource\""));
+    assert!(!output.contains("event: response.completed"));
+}
+
+#[test]
 fn chat_sse_converter_handles_partial_chunks_and_utf8_boundaries() {
     let sse = "data: {\"id\":\"chatcmpl_utf8\",\"created\":123,\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
     let bytes = sse.as_bytes();
@@ -5328,6 +5528,11 @@ async fn aggregate_official_member_forwards_with_oauth_credentials() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -5401,6 +5606,11 @@ fn official_aggregate_test_settings(official_id: &str, aggregate_id: &str) -> Ba
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     }
@@ -5762,6 +5972,11 @@ async fn aggregate_official_member_refreshes_and_retries_after_401() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -6323,6 +6538,93 @@ async fn aggregate_auto_review_member_drift_does_not_fall_back() {
     assert_eq!(body["model"], "gpt-9.9-unknown");
 }
 
+/// #3539：聚合指定记忆成员后，记忆提取与整合两阶段在模型聚合与轮转池两种模式下
+/// 均严格发给记忆成员对应的阶段模型，不走默认成员或轮转池。
+#[tokio::test]
+async fn aggregate_memory_member_routes_both_stages_in_both_modes() {
+    for model_aggregation in [true, false] {
+        for (stage_slug, expected_model) in [
+            (
+                codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+                "deepseek-v4-flash",
+            ),
+            (
+                codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+                "deepseek-v4-pro",
+            ),
+        ] {
+            let default_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let default_addr = default_listener.local_addr().unwrap();
+            let memory_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let memory_addr = memory_listener.local_addr().unwrap();
+            let default_server = tokio::spawn(respond_once(
+                default_listener,
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+            ));
+            let memory_server = tokio::spawn(capture_json_request_once(memory_listener));
+            let mut settings = aggregate_proxy_settings(
+                "memory-member",
+                format!("http://{default_addr}/v1"),
+                format!("http://{memory_addr}/v1"),
+            );
+            let aggregate = &mut settings.aggregate_relay_profiles[0];
+            aggregate.model_aggregation_enabled = model_aggregation;
+            aggregate.strategy = AggregateRelayStrategy::Failover;
+            aggregate.default_relay_id = settings.relay_profiles[0].id.clone();
+            aggregate.memory_relay_id = settings.relay_profiles[1].id.clone();
+            aggregate.memory_extract_model = "deepseek-v4-flash".to_string();
+            aggregate.memory_consolidation_model = "deepseek-v4-pro".to_string();
+
+            let request = format!(
+                r#"{{"model":"{stage_slug}","input":"memory","stream":false}}"#
+            );
+            let result = open_responses_proxy_request_with_settings(&request, settings)
+                .await
+                .unwrap();
+            assert_eq!(result.status_code, 200, "aggregation={model_aggregation} stage={stage_slug}");
+            let (_, body) = memory_server.await.unwrap();
+            assert_eq!(body["model"], expected_model);
+            default_server.abort();
+        }
+    }
+}
+
+/// #3539：记忆成员不可用（已移出或未就绪）时返回明确 400 错误，绝不静默转给默认成员。
+#[tokio::test]
+async fn aggregate_memory_member_unavailable_returns_400_without_fallback() {
+    let default_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let default_addr = default_listener.local_addr().unwrap();
+    let default_server = tokio::spawn(capture_json_request_once(default_listener));
+    let mut settings = aggregate_proxy_settings(
+        "memory-drift",
+        format!("http://{default_addr}/v1"),
+        format!("http://{default_addr}/v1"),
+    );
+    settings.aggregate_relay_profiles[0].model_aggregation_enabled = true;
+    settings.aggregate_relay_profiles[0].default_relay_id = settings.relay_profiles[0].id.clone();
+    settings.aggregate_relay_profiles[0].memory_relay_id = "removed-member".to_string();
+
+    let memory_req = format!(
+        r#"{{"model":"{}","input":"extract","stream":false}}"#,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL
+    );
+    let result = open_responses_proxy_request_with_settings(&memory_req, settings.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.status_code, 400);
+    let err_text = String::from_utf8_lossy(result.buffered_body.as_deref().unwrap_or_default());
+    assert!(err_text.contains("记忆成员"), "{err_text}");
+
+    // 普通主对话请求不受记忆成员故障影响，照常走默认成员。
+    let normal = r#"{"model":"gpt-9.9-unknown","input":"hi","stream":false}"#;
+    let result = open_responses_proxy_request_with_settings(normal, settings)
+        .await
+        .unwrap();
+    assert_eq!(result.status_code, 200);
+    let (_, body) = default_server.await.unwrap();
+    assert_eq!(body["model"], "gpt-9.9-unknown");
+}
+
 #[tokio::test]
 async fn aggregate_live_settings_updates_preserve_selected_model_and_failover() {
     let _lock = settings_path_test_lock();
@@ -6658,6 +6960,11 @@ fn aggregate_proxy_settings(
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     }
@@ -7783,6 +8090,38 @@ fn tool_output_images_do_not_break_tool_call_pairing() {
 }
 
 #[test]
+fn tool_replay_preserves_images_before_and_between_results_across_turns() {
+    let converted = responses_to_chat_completions(json!({
+        "model":"fixture",
+        "input":[
+            {"type":"function_call","call_id":"a","name":"view_image","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},
+            {"role":"user","content":[{"type":"input_image","image_url":"https://example.org/before"}]},
+            {"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":TEST_PNG_DATA_URL}]},
+            {"role":"user","content":"between"},
+            {"type":"function_call_output","call_id":"b","output":"first"},
+            {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+            {"role":"user","content":"second notice"},
+            {"type":"function_call_output","call_id":"a","output":"second"}
+        ]
+    }))
+    .unwrap();
+    let messages = converted["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 9);
+    assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[1]["tool_call_id"], "a");
+    assert_eq!(messages[2]["tool_call_id"], "b");
+    assert_eq!(messages[3]["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
+    assert_eq!(messages[4]["content"][0]["image_url"]["url"], "https://example.org/before");
+    assert_eq!(messages[5]["content"], "between");
+    assert_eq!(messages[6]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[7]["tool_call_id"], "a");
+    assert_eq!(messages[7]["content"], "second");
+    assert_eq!(messages[8]["content"], "second notice");
+    assert_no_base64_in_text(&converted);
+}
+
+#[test]
 fn orphan_tool_output_image_stays_inline_in_user_message() {
     // 没有配对 function_call 的 output 会降级成 user 消息；它本就是 user 角色，
     // 图片可以直接内联，不必再搬一次。
@@ -7809,6 +8148,34 @@ fn orphan_tool_output_image_stays_inline_in_user_message() {
     assert_eq!(message["content"][1]["type"], "image_url");
     assert_eq!(message["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
     assert_no_base64_in_text(&converted);
+}
+
+#[test]
+fn replay_deduplicates_custom_and_legacy_images_only_within_each_call() {
+    let image = json!([{"type":"input_image", "image_url":TEST_PNG_DATA_URL}]);
+    for (call, result) in [
+        (
+            json!({"type":"custom_tool_call", "call_id":"same", "name":"view_image", "input":"a"}),
+            json!({"type":"custom_tool_call_output", "call_id":"same", "output":image}),
+        ),
+        (
+            json!({"type":"tool_call", "tool_use":{"id":"same", "name":"view_image", "input":{}}}),
+            json!({"type":"tool_result", "content":{"tool_use_id":"same", "content":image}}),
+        ),
+    ] {
+        let converted = responses_to_chat_completions(json!({
+            "model":"fixture", "input":[call, result, result, call, result, result]
+        }))
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        for turn in messages.chunks_exact(3) {
+            assert_eq!(turn[0]["tool_calls"][0]["id"], "same");
+            assert_eq!(turn[1]["tool_call_id"], "same");
+            assert_eq!(turn[2]["content"].as_array().unwrap().len(), 2);
+            assert_eq!(turn[2]["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
+        }
+    }
 }
 
 #[test]
@@ -8675,6 +9042,7 @@ async fn proxy_auto_retry_does_not_retry_http_status_errors() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -8704,6 +9072,7 @@ async fn proxy_auto_retry_does_not_retry_http_5xx_errors() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let result = open_responses_proxy_request_with_settings(
@@ -8753,6 +9122,7 @@ async fn proxy_auto_retry_does_not_retry_client_errors() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let result = open_responses_proxy_request_with_settings(
@@ -8792,6 +9162,7 @@ async fn proxy_auto_retry_retries_opted_in_status_and_honors_retry_after() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_status_codes = vec![429];
@@ -8824,6 +9195,106 @@ async fn proxy_auto_retry_retries_opted_in_status_and_honors_retry_after() {
 }
 
 #[tokio::test]
+async fn proxy_auto_retry_is_off_by_default_even_with_status_codes_listed() {
+    // #3336：恢复后默认关闭。状态码列表里有 503 也只打上游一次，错误原样交回。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response(
+        "503 Service Unavailable",
+        r#"{"error":{"message":"upstream unavailable"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    assert!(!settings.protocol_proxy_auto_retry, "默认关闭");
+    settings.protocol_proxy_auto_retry_status_codes = vec![503];
+
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 503);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 1);
+    assert_eq!(trace.auto_retries, 0);
+    assert_eq!(server.await.unwrap().len(), 1, "默认关闭时不重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_never_retries_quota_exhaustion() {
+    // 勾了 429，但上游说的是额度耗尽：重试也不会好，只打一次，错误体与响应头原样交回。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+    let responses = vec![proxy_http_response_with_retry_after(
+        "429 Too Many Requests",
+        "1",
+        body,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_status_codes = vec![429];
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 429);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.auto_retries, 0);
+    let retry_after = result
+        .response
+        .as_ref()
+        .and_then(|response| response.headers().get("retry-after"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    assert_eq!(retry_after.as_deref(), Some("1"), "预读错误体后响应头照旧");
+    let returned = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert_eq!(returned, body, "预读过的错误体原样交回");
+    assert_eq!(server.await.unwrap().len(), 1, "额度耗尽不重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_retry_before_a_longer_retry_after() {
+    // 上游要求 2 分钟后再试，超过单次等待上限：提前重发只会再挨一次，直接交回。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response_with_retry_after(
+        "503 Service Unavailable",
+        "120",
+        r#"{"error":{"message":"maintenance"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_status_codes = vec![503];
+
+    let started = Instant::now();
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 503);
+    assert!(started.elapsed() < Duration::from_secs(5), "不应等待");
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn proxy_auto_retry_skips_status_codes_not_opted_in() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -8834,6 +9305,7 @@ async fn proxy_auto_retry_skips_status_codes_not_opted_in() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_status_codes = vec![429];
 
@@ -8859,6 +9331,7 @@ async fn proxy_auto_retry_returns_last_status_body_when_budget_is_exhausted() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 1;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_status_codes = vec![429, 503];
@@ -8926,6 +9399,7 @@ async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -8966,6 +9440,149 @@ async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
 }
 
 #[tokio::test]
+async fn proxy_auto_retry_recovers_from_eof_before_first_output() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let interrupted = ": ping\r\n\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"lost\"}}\n\n";
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(interrupted), proxy_sse_response(&success_stream())],
+    ));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    let trace = result.request_trace.as_ref().unwrap();
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.retry_reasons, ["upstream_stream_failed:stream_incomplete"]);
+    assert_eq!(result.read_body().await.unwrap(), success_stream().as_bytes());
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_replay_partial_output_on_eof() {
+    for interrupted in [
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n",
+        "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"resp",
+        "data: [DONE]\n\n",
+    ] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_scripted_responses(listener, vec![proxy_sse_response(interrupted)]));
+        let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_max_attempts = 2;
+        settings.protocol_proxy_auto_retry_commit_delay_ms = 1000;
+        let mut result = open_responses_proxy_request_with_settings(
+            r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+            settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+        assert_eq!(result.read_body().await.unwrap(), interrupted.as_bytes());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn buffered_mode_recognizes_json_completion_with_generic_event_name() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = success_stream().replace("event: response.completed", "event: message");
+    let server = tokio::spawn(serve_scripted_responses(listener, vec![proxy_sse_response(&body)]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pre_read_transport_failure_cannot_become_clean_eof_or_replay() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let prefix = "data: {\"type\":\"response.created\"}\n\n";
+    let body = format!("{prefix}data: {{\"type\":\"response.completed\"}}");
+    // 完整 HTTP 数据块后直接断开，缺少 HTTP 分块结束标记和 SSE 空行。
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+        body.len()
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener, vec![reply]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.stream_prefix, prefix.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn buffered_mode_does_not_retry_a_complete_terminal_json_at_eof() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = success_stream().replace('\n', "\r\n");
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(body.strip_suffix("\r\n").unwrap())],
+    ));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn buffered_mode_delivers_joined_tail_once_without_charging_for_a_retry() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"end\"}\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"id\":\"resp_one\"}}",
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener,vec![proxy_sse_response(body)]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".into();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#, settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts,1);
+    let bytes = result.read_body().await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("\"end\"}\n\ndata: {\"type\":\"response.completed\""),"{text}");
+    assert_eq!(server.await.unwrap().len(),1);
+}
+
+#[tokio::test]
 async fn proxy_auto_retry_does_not_retry_after_commit_with_zero_delay() {
     // 首字提交延迟显式设为 0：正文一出现就提交，回到旧行为，之后的过载只能
     // 交给 Codex 原生重试，代理不得再重放流。
@@ -8983,6 +9600,7 @@ async fn proxy_auto_retry_does_not_retry_after_commit_with_zero_delay() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_commit_delay_ms = 0;
 
@@ -9022,6 +9640,7 @@ async fn proxy_auto_retry_recovers_from_overload_during_tool_arguments() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     // 显式 0 宽限：证明工具调用参数阶段不依赖首字提交延迟也会被整项缓冲。
@@ -9070,6 +9689,7 @@ async fn proxy_auto_retry_recovers_from_overload_within_first_output_grace() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     // 宽限设得足够长，证明重试发生在宽限内、且不依赖窗口到期。
@@ -9138,6 +9758,7 @@ async fn proxy_auto_retry_does_not_retry_after_commit_delay_elapsed() {
     });
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_commit_delay_ms = 100;
@@ -9166,6 +9787,7 @@ async fn proxy_auto_retry_short_reply_commits_on_completion_without_full_grace_w
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     // 宽限放大到 20 秒：如果实现傻等窗口，下面的断言会因超时而失败。
     settings.protocol_proxy_auto_retry_commit_delay_ms = 20_000;
@@ -9206,6 +9828,7 @@ async fn legacy_streaming_mode_keeps_old_immediate_commit() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_mode = "streaming-legacy".to_string();
@@ -9244,6 +9867,7 @@ async fn failed_after_visible_output_keeps_first_token_timing() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9312,6 +9936,7 @@ async fn retry_budget_exhausted_commits_without_waiting_grace() {
     });
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 1;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     // 宽限远大于测试阈值：预算耗尽后如果不退回旧提交时机，这里会等满窗口。
@@ -9347,6 +9972,7 @@ async fn proxy_auto_retry_does_not_retry_non_capacity_stream_failures() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let mut result = open_responses_proxy_request_with_settings(
@@ -9401,6 +10027,7 @@ async fn proxy_auto_retry_recovers_from_server_is_overloaded_error_event() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9434,6 +10061,7 @@ async fn proxy_auto_retry_stream_stops_after_configured_attempts() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 1;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9474,6 +10102,7 @@ async fn proxy_auto_retry_recovers_from_overload_during_reasoning() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9517,6 +10146,7 @@ async fn buffered_mode_retries_overload_and_returns_complete_stream() {
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
     settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9660,4 +10290,754 @@ fn responses_item_id_normalization_keeps_opaque_compaction_and_long_ids() {
     assert_eq!(body["input"][0]["id"].as_str().unwrap().len(), 389, "不透明压缩 id 原样保留");
     assert_eq!(body["input"][1]["id"], json!(long_message), "改写后超过 64 字符时不改写");
     assert_eq!(body["input"][2]["id"], "cmp_resp_compact_1", "旧 cp_ 前缀仍然修复");
+}
+
+#[test]
+fn chat_sse_length_with_only_reasoning_fails_without_retry() {
+    // issue #3301：只输出思考就用满输出上限，不能当正常结束静默吞掉；
+    // 也不发 response.incomplete（Codex 会当流错误重放这一轮）。
+    let sse = chat_sse_to_responses_sse(
+        r#"data: {"id":"chatcmpl_len","created":1,"model":"m","choices":[{"delta":{"reasoning_content":"thinking"}}]}
+
+data: {"id":"chatcmpl_len","created":1,"model":"m","choices":[{"delta":{},"finish_reason":"length"}]}
+
+data: [DONE]
+
+"#,
+    );
+    assert!(sse.contains("event: response.failed"), "{sse}");
+    assert!(!sse.contains("event: response.incomplete"));
+    assert!(!sse.contains("event: response.completed"));
+    assert!(sse.contains("\"code\":\"invalid_prompt\""));
+    assert!(sse.contains("finish_reason=length"));
+}
+
+#[test]
+fn chat_sse_length_with_partial_answer_stays_completed() {
+    // 已有正文的截断照旧 completed（status incomplete），已产出的内容照常显示。
+    let sse = chat_sse_to_responses_sse(
+        r#"data: {"id":"chatcmpl_len2","created":1,"model":"m","choices":[{"delta":{"content":"partial"}}]}
+
+data: {"id":"chatcmpl_len2","created":1,"model":"m","choices":[{"delta":{},"finish_reason":"length"}]}
+
+data: [DONE]
+
+"#,
+    );
+    assert!(sse.contains("event: response.completed"), "{sse}");
+    assert!(sse.contains("\"status\":\"incomplete\""));
+    assert!(sse.contains("max_output_tokens"));
+    assert!(!sse.contains("event: response.failed"));
+}
+
+#[test]
+fn chat_sse_content_filter_fails_with_upstream_refusal() {
+    // issue #3301：上游拒绝时发 response.failed，优先透出上游的 refusal 文本。
+    let sse = chat_sse_to_responses_sse(
+        r#"data: {"id":"chatcmpl_cf","created":1,"model":"m","choices":[{"delta":{"refusal":"I can't help with that."}}]}
+
+data: {"id":"chatcmpl_cf","created":1,"model":"m","choices":[{"delta":{},"finish_reason":"content_filter"}]}
+
+data: [DONE]
+
+"#,
+    );
+    assert!(sse.contains("event: response.failed"), "{sse}");
+    assert!(sse.contains("\"code\":\"invalid_prompt\""));
+    assert!(sse.contains("I can't help with that."));
+    assert!(!sse.contains("event: response.completed"));
+}
+
+/// 真实 HTTP 端到端测试（#3408）：Claude Desktop Anthropic Messages 请求（带 MCP 缺 description、
+/// required: null、array 缺 items、tool_use.input: null、thinking + output_config.effort=max、图片）
+/// 经 `anthropic_to_responses` + `gateway::pipeline::open` 走真实 TCP Socket 发给本地 mock Copilot 服务器，
+/// 抓取线上实际 HTTP 请求头与 JSON 请求体验证清洗结果，并验证 200 响应完整返回。
+#[tokio::test]
+async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
+    use codex_plus_core::gateway::anthropic_inbound::anthropic_to_responses;
+    use codex_plus_core::gateway::pipeline::{self, GatewayRequest, GatewayUpstream};
+    use codex_plus_core::gateway::route;
+    use codex_plus_core::gateway::store::{AgentBinding, GatewayProvider, GatewaySettings};
+    use codex_plus_core::tools::ToolId;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<(String, Value)>));
+    let captured_server = captured.clone();
+
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (end, length) = loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..pos]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                break (pos + 4, length);
+            }
+        };
+        while buffer.len() < end + length {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let body: Value = serde_json::from_slice(&buffer[end..end + length]).unwrap();
+        *captured_server.lock().await = Some((head, body));
+
+        let resp_body = json!({
+            "id": "chatcmpl_copilot_e2e",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "claude-sonnet-4.5",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Copilot E2E OK" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16 }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    // 1) 模拟真实 Claude Desktop 发给 /gw/claude-desktop-local/v1/messages 的 Anthropic 请求
+    let anthropic_req = json!({
+        "model": "claude-sonnet-4.5",
+        "max_tokens": 4096,
+        "stream": false,
+        "thinking": { "type": "adaptive" },
+        "output_config": { "effort": "max" },
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search" },
+            {
+                "name": "mcp_list_files",
+                "description": null,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "description": null }
+                    },
+                    "required": null
+                }
+            }
+        ],
+        "tool_choice": { "type": "tool", "name": "web_search" },
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe image" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "prior thought", "signature": "sig" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "mcp_list_files", "input": null }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "done" }
+                ]
+            }
+        ]
+    });
+    let responses_body = anthropic_to_responses(&anthropic_req).unwrap();
+
+    // 2) 配置一个新鲜的 Copilot 账号供应商，指向本地 mock 服务器
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    let copilot_provider = GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
+        enabled: true,
+        source: String::new(),
+        price: None,
+        model_prices: Default::default(),
+        model_windows: Default::default(),
+        context_window: None,
+        proxy: String::new(),
+        key_rpm: None,
+        key_concurrency: None,
+        upstream_new: Vec::new(),
+        upstream_gone: Vec::new(),
+        models_checked_at_ms: 0,
+        newapi_access: None,
+        subscription_policy: None,
+        upstream_meta: Default::default(),
+        upstream_reasoning: None,
+        auto_compact: Default::default(),
+        relay: RelayProfile {
+            id: "copilot-e2e-3408".into(),
+            name: "Copilot E2E".into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: format!("http://{addr}"),
+            api_key: String::new(),
+            model_list: "claude-sonnet-4.5".into(),
+            auth_contents: json!({
+                "codex_plus_account": "copilot",
+                "copilot_token": "tid=mock-copilot-token",
+                "expires_at_ms": future_ms,
+                "api_base": format!("http://{addr}")
+            })
+            .to_string(),
+            ..RelayProfile::default()
+        },
+        extra: Default::default(),
+        credentials: Default::default(),
+    };
+    let mut gw = GatewaySettings {
+        providers: vec![copilot_provider],
+        auto_models: false,
+        ..GatewaySettings::default()
+    };
+    gw.bindings.insert(
+        "claude".into(),
+        AgentBinding {
+            enabled: true,
+            model: "claude-sonnet-4.5".into(),
+            ..AgentBinding::default()
+        },
+    );
+    let plan = route::resolve_plan(&gw, &ToolId::Claude, "claude-sonnet-4.5", None).unwrap();
+
+    let outcome = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body,
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: None,
+                thread_id: None,
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3) 断言真实 HTTP 返回 200
+    let response = match outcome.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        GatewayUpstream::Native(_) => panic!("期望走 Pipeline 代理链路，实际走了 Native"),
+        GatewayUpstream::Cooling(_) => panic!("期望走 Pipeline 代理链路，实际返回 Cooling"),
+    };
+    assert_eq!(response.status_code, 200);
+    let body_bytes = response
+        .response
+        .expect("应拿到真实 HTTP 响应体")
+        .bytes()
+        .await
+        .unwrap();
+    let upstream_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(upstream_json["choices"][0]["message"]["content"], "Copilot E2E OK");
+
+    // 4) 断言 mock Copilot 服务端在线路上真正收到的 HTTP 头和 JSON body 完全合规
+    let (raw_head, wire_body) = captured
+        .lock()
+        .await
+        .clone()
+        .expect("mock Copilot 服务端应收到真实 HTTP 请求");
+    assert!(
+        raw_head.starts_with("POST /chat/completions "),
+        "应打到 /chat/completions：{raw_head}"
+    );
+    assert!(
+        raw_head.to_ascii_lowercase().contains("copilot-vision-request: true"),
+        "含图片请求必须带 Copilot-Vision-Request: true：{raw_head}"
+    );
+    // claude-sonnet-4.5 不在 OpenAI reasoning_effort 白名单里，应干净省略而不发未知字段
+    assert!(wire_body.get("reasoning_effort").is_none(), "{wire_body}");
+    assert!(wire_body.get("thinking").is_none(), "{wire_body}");
+    assert!(wire_body.get("enable_thinking").is_none(), "{wire_body}");
+    assert!(wire_body.get("reasoning_split").is_none(), "{wire_body}");
+    assert!(wire_body.get("tool_choice").is_none(), "悬空的 web_search tool_choice 应被移除：{wire_body}");
+    let func = &wire_body["tools"][0]["function"];
+    assert!(func.get("description").is_none(), "null description 不应下发：{func}");
+    assert!(func.get("strict").is_none(), "不应下发 strict: false：{func}");
+    assert_eq!(func["parameters"]["required"], json!([]), "null required 应正规化为空数组：{func}");
+    assert_eq!(func["parameters"]["properties"]["paths"]["items"], json!({}));
+    assert!(func["parameters"]["properties"]["paths"].get("description").is_none(), "嵌套属性 description: null 不应下发：{func}");
+    let assistant_msg = wire_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert!(assistant_msg.get("reasoning_content").is_none(), "{assistant_msg}");
+    assert_eq!(assistant_msg["tool_calls"][0]["function"]["arguments"], "{}");
+}
+
+#[tokio::test]
+async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() {
+    use codex_plus_core::gateway::pipeline::{self, GatewayRequest, GatewayUpstream};
+    use codex_plus_core::gateway::route;
+    use codex_plus_core::gateway::store::{AgentBinding, GatewayProvider, GatewaySettings};
+    use codex_plus_core::protocol_proxy::ProxySessionHeaders;
+    use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, RelayProtocol};
+    use codex_plus_core::tools::ToolId;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    // 改进程级环境变量必须持全局锁并 RAII 还原。
+    let _global_lock = crate::common::global_state_lock();
+    struct EnvRestore {
+        codex_home: Option<std::ffi::OsString>,
+        state_dir: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.codex_home {
+                    Some(val) => std::env::set_var("CODEX_HOME", val),
+                    None => std::env::remove_var("CODEX_HOME"),
+                }
+                match &self.state_dir {
+                    Some(val) => std::env::set_var("CODEX_PLUS_STATE_DIR", val),
+                    None => std::env::remove_var("CODEX_PLUS_STATE_DIR"),
+                }
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex-home");
+    let state_dir = temp.path().join("state");
+    let sessions_dir = codex_home.join("sessions").join("2026").join("12").join("07");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let thread_id = "019c9999-aaaa-7bbb-8ccc-dddddddddddd";
+    let rollout_path = sessions_dir.join(format!("rollout-2026-12-07T00-00-00-{thread_id}.jsonl"));
+    let rollout_lines = [
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-07T00:00:01Z",
+            "payload": {
+                "type": "message",
+                "id": "msg_u1",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "GOAL_MARKER: fix foreign compaction handoff" }]
+            }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-07T00:00:02Z",
+            "payload": {
+                "type": "message",
+                "id": "msg_a1",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "PROGRESS_MARKER: inspected proxy retry path" }]
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&rollout_path, rollout_lines).unwrap();
+
+    let _restore = EnvRestore {
+        codex_home: std::env::var_os("CODEX_HOME"),
+        state_dir: std::env::var_os("CODEX_PLUS_STATE_DIR"),
+    };
+    unsafe {
+        std::env::set_var("CODEX_HOME", &codex_home);
+        std::env::set_var("CODEX_PLUS_STATE_DIR", &state_dir);
+    }
+
+    // 1) 启动本地 mock Responses 上游（支持多请求：拒收 400 -> 摘要 200 -> 交接重试 200 -> 缓存命中 200）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen_bodies);
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (end, length) = loop {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buffer[..pos]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    break (pos + 4, length);
+                }
+            };
+            while buffer.len() < end + length {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body: Value = serde_json::from_slice(&buffer[end..end + length]).unwrap();
+            seen_server.lock().await.push(body.clone());
+
+            let has_compaction = body["input"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"));
+            let is_summary_req = body["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("text handoff"));
+
+            let (status_line, resp_body) = if has_compaction {
+                (
+                    "HTTP/1.1 400 Bad Request",
+                    json!({
+                        "error": {
+                            "code": "foreign_compaction_checkpoint",
+                            "message": "This conversation contains an opaque compaction checkpoint that WorkBuddy cannot read."
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if is_summary_req {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "id": "resp_summary",
+                        "object": "response",
+                        "status": "completed",
+                        "output_text": "HANDOFF_FROM_MOCK_UPSTREAM"
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "id": "resp_final",
+                        "object": "response",
+                        "status": "completed",
+                        "output_text": "FINAL_ANSWER_OK"
+                    })
+                    .to_string(),
+                )
+            };
+            let response = format!(
+                "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let make_provider = |id: &str, key: &str| GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
+        enabled: true,
+        source: String::new(),
+        price: None,
+        model_prices: Default::default(),
+        model_windows: Default::default(),
+        context_window: None,
+        proxy: String::new(),
+        key_rpm: None,
+        key_concurrency: None,
+        upstream_new: Vec::new(),
+        upstream_gone: Vec::new(),
+        models_checked_at_ms: 0,
+        newapi_access: None,
+        subscription_policy: None,
+        upstream_meta: Default::default(),
+        upstream_reasoning: None,
+        auto_compact: Default::default(),
+        relay: RelayProfile {
+            id: id.into(),
+            name: id.into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            base_url: format!("http://{addr}/v1"),
+            api_key: key.into(),
+            model: "hy4flash-free".into(),
+            model_list: "hy4flash-free".into(),
+            ..RelayProfile::default()
+        },
+        extra: Default::default(),
+        credentials: Default::default(),
+    };
+
+    let mut gw = GatewaySettings {
+        providers: vec![make_provider("workbuddy-3533", "sk-wb")],
+        auto_models: false,
+        ..GatewaySettings::default()
+    };
+    gw.bindings.insert(
+        "codex".into(),
+        AgentBinding {
+            enabled: true,
+            model: "hy4flash-free".into(),
+            ..AgentBinding::default()
+        },
+    );
+    let plan = route::resolve_plan(&gw, &ToolId::Codex, "hy4flash-free", None).unwrap();
+
+    let request_body = json!({
+        "model": "hy4flash-free",
+        "stream": false,
+        "input": [
+            { "type": "compaction", "encrypted_content": "foreign-encrypted-blob-3533" },
+            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "continue please" }] }
+        ]
+    });
+
+    // 2) 第一次请求：上游 400 -> 读 rollout 发摘要 -> 自动替换为文字交接重试成功（共 3 次上游交互）
+    let outcome = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body: request_body.clone(),
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: Some(thread_id),
+                thread_id: Some(thread_id),
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+    let resp = match outcome.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        _ => panic!("期望走 Pipeline"),
+    };
+    assert_eq!(resp.status_code, 200);
+    let bytes = resp.response.unwrap().bytes().await.unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(payload["output_text"], "FINAL_ANSWER_OK");
+
+    {
+        let bodies = seen_bodies.lock().await;
+        assert_eq!(bodies.len(), 3, "应经历 400 拒收 -> 摘要请求 -> 交接重试");
+        assert!(
+            bodies[1]["input"].to_string().contains("GOAL_MARKER"),
+            "摘要请求应携带 rollout 可见历史"
+        );
+        assert!(
+            bodies[2]["input"]
+                .to_string()
+                .contains("HANDOFF_FROM_MOCK_UPSTREAM"),
+            "重试请求应使用生成的文字交接替换压缩检查点"
+        );
+    }
+
+    // 3) 第二次发给同一拒收 scope：直接命中缓存，不先挨 400（只增加 1 次请求）
+    let outcome2 = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body: request_body.clone(),
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: Some(thread_id),
+                thread_id: Some(thread_id),
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+    let resp2 = match outcome2.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        _ => panic!("期望走 Pipeline"),
+    };
+    assert_eq!(resp2.status_code, 200);
+    assert_eq!(
+        seen_bodies.lock().await.len(),
+        4,
+        "同一拒收 scope 后续请求应直接命中缓存，只发 1 次请求"
+    );
+
+    server.abort();
+}
+
+/// #3879：第三方中转回 413（openresty HTML 页）时，代理自动带 Zstd 重发一次就成功；
+/// 请求轨迹记下请求体大小、413 缩小重发的尝试详情与重试原因。
+#[tokio::test]
+async fn upstream_413_is_recovered_with_zstd_and_recorded_in_trace() {
+    use codex_plus_core::protocol_proxy::{ForcedRelay, open_responses_proxy_request_for_relay};
+    use std::sync::{Arc, Mutex};
+
+    const PAGE: &str = "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<(bool, Value)>>> = Arc::default();
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        let mut index = 0;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let zstd = head.contains("content-encoding: zstd");
+            let raw = if zstd {
+                zstd::stream::decode_all(std::io::Cursor::new(&body)).unwrap()
+            } else {
+                body
+            };
+            record.lock().unwrap().push((zstd, serde_json::from_slice(&raw).unwrap()));
+            let response = if index == 0 {
+                format!(
+                    "HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                )
+            } else {
+                let ok = r#"{"id":"resp_it413","object":"response","status":"completed","output":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                )
+            };
+            index += 1;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let relay = RelayProfile {
+        id: format!("it-413-shrink-{}", addr.port()),
+        name: "IT 413".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/v1"),
+        api_key: "sk-test".to_string(),
+        ..Default::default()
+    };
+    let request = json!({"model": "gpt-5", "input": "hello ".repeat(2048)});
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        open_responses_proxy_request_for_relay(
+            &request.to_string(),
+            BackendSettings::default(),
+            ForcedRelay { relay, upstream_model: None, auto_retry: false, gateway_retry: None },
+            None,
+            "/responses",
+            ProxySessionHeaders::default(),
+            None,
+        ),
+    )
+    .await
+    .expect("413 自救不能打转")
+    .unwrap();
+    assert_eq!(response.status_code, 200);
+    let trace = response.request_trace.clone().unwrap();
+    assert!(trace.request_body_bytes.is_some_and(|bytes| bytes > 10_000), "{trace:?}");
+    assert_eq!(trace.payload_shrunk, Some(false));
+    assert_eq!(trace.inline_image_count, None);
+    assert!(trace.retry_reasons.iter().any(|reason| reason == "payload_too_large_shrink"));
+    assert!(trace.attempt_details.iter().any(|detail| {
+        detail.code.as_deref() == Some("413")
+            && detail
+                .message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("payload_too_large_shrink"))
+    }));
+    // 请求轨迹序列化后带上新字段（只有数字），旧字段不受影响。
+    let serialized = serde_json::to_value(&trace).unwrap();
+    assert!(serialized["requestBodyBytes"].as_u64().is_some());
+    assert_eq!(serialized["payloadShrunk"], false);
+
+    let seen = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(seen.len(), 2, "最初 413 + 一次 Zstd 重发");
+    assert!(!seen[0].0);
+    assert!(seen[1].0);
+    assert_eq!(seen[1].1["input"], request["input"]);
+}
+
+/// #3879：只有 413 的 HTML 错误页会被摘成一句话；502 的 HTML 原样保留。
+#[test]
+fn upstream_413_html_error_is_summarized_but_502_html_is_untouched() {
+    let page = b"<html><head><title>413 Request Entity Too Large</title></head><body><center><h1>413 Request Entity Too Large</h1></center><hr><center>nginx</center></body></html>";
+    let error = responses_error_from_upstream(413, "text/html", page);
+    assert_eq!(error["error"]["message"], "413 Request Entity Too Large (nginx)");
+    assert_eq!(error["error"]["type"], "upstream_error");
+    assert_eq!(error["error"]["code"], "413");
+
+    let bad_gateway = responses_error_from_upstream(502, "text/html", b"<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["message"], "<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["code"], "502");
 }

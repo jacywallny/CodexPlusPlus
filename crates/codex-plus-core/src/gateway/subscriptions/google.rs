@@ -6,6 +6,7 @@
 //! - 请求：`POST {base}/v1internal:<方法>`，带 Bearer token 和官方客户端的 User-Agent。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::codex_cli_version::CodexVersion;
 use crate::gateway::subscriptions::code_assist::{self, Flavor};
 use crate::gateway::subscriptions::{
     ChatStream, LoginDone, LoginStart, SubscriptionError, chat, fail, oauth,
@@ -87,24 +89,67 @@ pub static ANTIGRAVITY: GoogleApp = GoogleApp {
 
 /// 冒充的 Gemini CLI 版本。
 const GEMINI_CLI_VERSION: &str = "0.61.0";
-/// 目录兼容基线。2.9.1 请求未返回 Gemini 4。参考上游 PR #3707 的版本下限。
+/// 冒充的 Antigravity 版本基线（未探测到更高本机版本时使用；过旧会导致上游过滤新模型）。
 const ANTIGRAVITY_VERSION: &str = "2.40.0";
 
-fn agy_catalog_version(installed: Option<&str>) -> String {
-    use crate::codex_cli_version::CodexVersion;
-    let baseline = CodexVersion::parse(ANTIGRAVITY_VERSION).expect("valid AGY baseline");
-    installed.and_then(CodexVersion::parse)
-        .filter(|version| version > &baseline)
-        .map(|version| version.whole())
-        .unwrap_or_else(|| ANTIGRAVITY_VERSION.to_owned())
+/// 从 macOS `Info.plist` XML 中读取 `CFBundleShortVersionString` 并归一化为 `X.Y.Z`。
+fn parse_plist_short_version(plist_xml: &str) -> Option<String> {
+    let (_, after_key) = plist_xml.split_once("<key>CFBundleShortVersionString</key>")?;
+    let rest = after_key.trim_start().strip_prefix("<string>")?;
+    let (value, _) = rest.split_once("</string>")?;
+    let parsed = CodexVersion::parse(value.trim())?;
+    Some(parsed.whole())
 }
 
+/// 从候选 `Info.plist` 路径中读取最高的合法 Antigravity 版本号。
+fn detect_antigravity_version_from_plists(paths: &[PathBuf]) -> Option<String> {
+    paths
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|xml| parse_plist_short_version(&xml))
+        .filter_map(|text| CodexVersion::parse(&text))
+        .max()
+        .map(|version| version.whole())
+}
+
+/// 本机已安装 Antigravity Desktop 的 `Info.plist` 候选路径。
+fn antigravity_plist_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut paths = vec![PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Info.plist",
+        )];
+        if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+            paths.push(
+                dirs.home_dir()
+                    .join("Applications/Antigravity.app/Contents/Info.plist"),
+            );
+        }
+        paths
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// 在内置基线与本机已探测版本之间取较新者，避免降级也避免再次落后于新版本。
+fn pick_antigravity_version(detected: Option<&str>) -> String {
+    if let (Some(detected), Some(baseline)) = (
+        detected.and_then(CodexVersion::parse),
+        CodexVersion::parse(ANTIGRAVITY_VERSION),
+    ) && detected > baseline
+    {
+        return detected.whole();
+    }
+    ANTIGRAVITY_VERSION.to_string()
+}
+
+/// 请求 Antigravity Code Assist 时自报的客户端版本。
 fn antigravity_version() -> String {
-    #[cfg(windows)]
-    let detected = crate::gateway::agents::agy::desktop::installed_version();
-    #[cfg(not(windows))]
-    let detected: Option<String> = None;
-    agy_catalog_version(detected.as_deref())
+    let candidates = antigravity_plist_candidates();
+    let detected = detect_antigravity_version_from_plists(&candidates);
+    pick_antigravity_version(detected.as_deref())
 }
 
 /// 存在 gateway.json 里的凭据。
@@ -183,7 +228,8 @@ impl GoogleApp {
                     "aarch64" => "arm64",
                     other => other,
                 };
-                format!("antigravity/hub/{} {os}/{arch}", antigravity_version())
+                let version = antigravity_version();
+                format!("antigravity/hub/{version} {os}/{arch}")
             }
         }
     }
@@ -582,10 +628,7 @@ impl GoogleApp {
         if tier.id.is_empty() || tier.id == "legacy-tier" {
             tier.id = "free-tier".to_string();
         }
-        // 在同一次请求中固定版本，避免安装程序恰好更新时头和正文不一致。
-        let agent = self.user_agent("");
-        let version = agent.strip_prefix("antigravity/hub/")
-            .and_then(|v| v.split_whitespace().next()).unwrap_or(ANTIGRAVITY_VERSION);
+        let version = antigravity_version();
         let request = json!({
             "tier_id": tier.id,
             "metadata": {
@@ -594,7 +637,7 @@ impl GoogleApp {
                 "ide_name": "antigravity",
             },
         });
-        let user_agent = format!("{agent} google-api-nodejs-client/10.3.0");
+        let user_agent = format!("{} google-api-nodejs-client/10.3.0", self.user_agent(""));
         let headers = [
             ("user-agent", user_agent.as_str()),
             ("x-goog-api-client", "gl-node/22.21.1"),
@@ -1110,15 +1153,74 @@ mod tests {
                 .user_agent("gemini-2.5-flash")
                 .contains("/gemini-2.5-flash (")
         );
-        assert!(ANTIGRAVITY.user_agent("").starts_with(&format!("antigravity/hub/{} ", antigravity_version())));
+        assert!(ANTIGRAVITY.user_agent("").starts_with("antigravity/hub/"));
     }
 
     #[test]
-    fn agy_catalog_never_downgrades_and_tracks_installed_versions() {
-        for value in [None, Some("2.9.1"), Some("2.39.9"), Some("2.40.0"), Some("3.1"), Some("invalid")] {
-            assert_eq!(agy_catalog_version(value), "2.40.0");
-        }
-        assert_eq!(agy_catalog_version(Some("2.100.1+win")), "2.100.1");
+    fn antigravity_version_and_user_agent_meet_gemini4_minimum() {
+        let minimum = CodexVersion::parse("2.40.0").expect("valid minimum semver");
+        let baseline = CodexVersion::parse(ANTIGRAVITY_VERSION).expect("valid baseline semver");
+        assert!(
+            baseline >= minimum,
+            "ANTIGRAVITY_VERSION 基线过旧（{ANTIGRAVITY_VERSION} < 2.40.0），上游会过滤掉 Gemini 4 等新模型"
+        );
+
+        let ua = ANTIGRAVITY.user_agent("");
+        let ua_version_text = ua
+            .strip_prefix("antigravity/hub/")
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("User-Agent 应包含 antigravity/hub/<version>");
+        let ua_version = CodexVersion::parse(ua_version_text).expect("valid UA semver");
+        assert!(
+            ua_version >= minimum,
+            "Antigravity User-Agent 版本过旧：{ua}"
+        );
+    }
+
+    #[test]
+    fn parse_and_pick_antigravity_version_prefers_newer_without_downgrade() {
+        let plist = r#"
+            <dict>
+                <key>CFBundleShortVersionString</key>
+                <string>2.45.1-beta.1</string>
+                <key>CFBundleVersion</key>
+                <string>2.45.1</string>
+            </dict>
+        "#;
+        assert_eq!(
+            parse_plist_short_version(plist).as_deref(),
+            Some("2.45.1")
+        );
+        assert_eq!(
+            parse_plist_short_version("<key>CFBundleShortVersionString</key><integer>1</integer>"),
+            None
+        );
+
+        assert_eq!(pick_antigravity_version(None), ANTIGRAVITY_VERSION);
+        assert_eq!(pick_antigravity_version(Some("2.9.1")), ANTIGRAVITY_VERSION);
+        assert_eq!(pick_antigravity_version(Some("2.39.0")), ANTIGRAVITY_VERSION);
+        assert_eq!(pick_antigravity_version(Some("not-a-semver")), ANTIGRAVITY_VERSION);
+        assert_eq!(pick_antigravity_version(Some("2.45.1")), "2.45.1");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old_plist = dir.path().join("old.plist");
+        let new_plist = dir.path().join("new.plist");
+        let missing_plist = dir.path().join("missing.plist");
+        std::fs::write(
+            &old_plist,
+            "<dict><key>CFBundleShortVersionString</key><string>2.39.0</string></dict>",
+        )
+        .expect("write old plist");
+        std::fs::write(
+            &new_plist,
+            "<dict><key>CFBundleShortVersionString</key><string>2.46.2</string></dict>",
+        )
+        .expect("write new plist");
+        assert_eq!(
+            detect_antigravity_version_from_plists(&[missing_plist, old_plist, new_plist])
+                .as_deref(),
+            Some("2.46.2")
+        );
     }
 
     #[test]

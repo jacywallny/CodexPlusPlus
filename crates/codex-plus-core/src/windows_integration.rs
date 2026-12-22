@@ -43,9 +43,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -188,28 +188,6 @@ pub fn create_shortcut(spec: &ShortcutSpec) -> anyhow::Result<()> {
             .context("保存快捷方式失败")?;
     }
     Ok(())
-}
-
-/// 只读取快捷方式中保存的本地路径和参数，调用方自行比对预期程序。
-#[cfg(windows)]
-pub(crate) fn shortcut_command(path: &std::path::Path) -> Option<(PathBuf, Vec<String>)> {
-    use windows::Win32::System::Com::STGM_READ;
-    use windows::Win32::UI::Shell::SLGP_RAWPATH;
-    let _com = ComApartment::init().ok()?;
-    let mut target = vec![0u16; 32768];
-    let mut arguments = vec![0u16; 32768];
-    // SAFETY: COM 在当前线程初始化，路径以 NUL 结尾，两个缓冲区均覆盖调用期间。
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file: IPersistFile = link.cast().ok()?;
-        file.Load(PCWSTR(wide_null(path).as_ptr()), STGM_READ).ok()?;
-        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
-        link.GetArguments(&mut arguments).ok()?;
-    }
-    let target = PathBuf::from(nul_terminated_wide_to_string(&target));
-    let arguments = nul_terminated_wide_to_string(&arguments);
-    let argv = command_line_arguments(&format!("shortcut {arguments}"))?;
-    Some((target, argv.into_iter().skip(1).collect()))
 }
 
 #[cfg(windows)]
@@ -378,6 +356,16 @@ pub fn delete_current_user_key(subkey: &str) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
+    enumerate_processes_matching(|_| true)
+}
+
+/// 枚举 Windows 进程，但只对进程文件名命中 `match_exe` 的条目调用 `OpenProcess` /
+/// `QueryFullProcessImageNameW`（#3623：高频检查单个应用是否在跑时，避免扫全系统 200+ 进程路径）。
+#[cfg(windows)]
+pub fn enumerate_processes_matching<F>(match_exe: F) -> Vec<WindowsProcessInfo>
+where
+    F: Fn(&str) -> bool,
+{
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return Vec::new();
     };
@@ -394,13 +382,16 @@ pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
         return Vec::new();
     }
     loop {
-        let process_id = entry.th32ProcessID;
-        processes.push(WindowsProcessInfo {
-            process_id,
-            parent_process_id: entry.th32ParentProcessID,
-            exe_file: nul_terminated_wide_to_string(&entry.szExeFile),
-            executable_path: query_process_image_path(process_id),
-        });
+        let exe_file = nul_terminated_wide_to_string(&entry.szExeFile);
+        if match_exe(&exe_file) {
+            let process_id = entry.th32ProcessID;
+            processes.push(WindowsProcessInfo {
+                process_id,
+                parent_process_id: entry.th32ParentProcessID,
+                exe_file,
+                executable_path: query_process_image_path(process_id),
+            });
+        }
         if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
             break;
         }
@@ -788,10 +779,12 @@ impl VerifiedStopProcess {
             .ok_or_else(|| anyhow::anyhow!("无法读取多开进程映像"))
     }
 
+    pub fn command_line(&self) -> anyhow::Result<String> {
+        process_command_line_from_handle(self.native()).context("无法读取进程命令行")
+    }
+
     pub fn arguments(&self) -> anyhow::Result<Vec<String>> {
-        process_command_line_from_handle(self.native())
-            .and_then(|line| command_line_arguments(&line))
-            .ok_or_else(|| anyhow::anyhow!("无法读取多开进程参数"))
+        command_line_arguments(&self.command_line()?).context("无法读取多开进程参数")
     }
 
     pub fn stop_environment(&self) -> anyhow::Result<StopProcessEnvironment> {
@@ -995,6 +988,13 @@ struct RemoteUnicodeString {
 #[cfg(windows)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        information_class: u32,
+        information: *mut core::ffi::c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+
     fn NtQueryInformationProcess(
         process_handle: HANDLE,
         information_class: u32,
@@ -1182,7 +1182,6 @@ fn process_environment_address(handle: HANDLE) -> anyhow::Result<usize> {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> BOOL;
-    fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 
     fn ReadProcessMemory(
         process_handle: HANDLE,
@@ -1193,317 +1192,67 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Windows Generic Credential（`advapi32!Cred*`）。不扩大 `windows` crate 的 feature 面，
-/// 沿用本文件 IP Helper / `advapi32` FFI 约定。
+/// ProcessIdToSessionId 对其他 RDP 用户可能拒绝访问。独立读取系统进程快照，
+/// 仅供排除已确认的其他会话；不打开目标进程，也不授予任何停止权限。
 #[cfg(windows)]
-#[repr(C)]
-struct WinCredentialW {
-    flags: u32,
-    cred_type: u32,
-    target_name: *mut u16,
-    comment: *mut u16,
-    last_written: FILETIME,
-    credential_blob_size: u32,
-    credential_blob: *mut u8,
-    persist: u32,
-    attribute_count: u32,
-    attributes: *mut core::ffi::c_void,
-    target_alias: *mut u16,
-    user_name: *mut u16,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct CryptDataBlob {
-    cb_data: u32,
-    pb_data: *mut u8,
-}
-
-#[cfg(windows)]
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn CredReadW(
-        target_name: *const u16,
-        cred_type: u32,
-        flags: u32,
-        credential: *mut *mut WinCredentialW,
-    ) -> i32;
-    fn CredWriteW(credential: *const WinCredentialW, flags: u32) -> i32;
-    fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
-    fn CredFree(buffer: *mut core::ffi::c_void);
-}
-
-#[cfg(windows)]
-#[link(name = "crypt32")]
-unsafe extern "system" {
-    fn CryptProtectData(
-        data_in: *const CryptDataBlob,
-        data_descr: *const u16,
-        optional_entropy: *const CryptDataBlob,
-        reserved: *mut core::ffi::c_void,
-        prompt_struct: *const core::ffi::c_void,
-        flags: u32,
-        data_out: *mut CryptDataBlob,
-    ) -> i32;
-    fn CryptUnprotectData(
-        data_in: *const CryptDataBlob,
-        data_descr: *mut *mut u16,
-        optional_entropy: *const CryptDataBlob,
-        reserved: *mut core::ffi::c_void,
-        prompt_struct: *const core::ffi::c_void,
-        flags: u32,
-        data_out: *mut CryptDataBlob,
-    ) -> i32;
-}
-
-#[cfg(windows)]
-const CRED_TYPE_GENERIC: u32 = 1;
-#[cfg(windows)]
-const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
-#[cfg(windows)]
-const ERROR_NOT_FOUND_CODE: i32 = 1168;
-#[cfg(windows)]
-const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-
-/// 读取 Windows 凭据管理器中的 Generic 凭据（UTF-8 原始字节）。不存在时返回 `Ok(None)`。
-#[cfg(windows)]
-pub(crate) fn read_generic_credential(target: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    let target_w = wide_null(target);
-    let mut ptr: *mut WinCredentialW = std::ptr::null_mut();
-    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
-    if ok == 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_NOT_FOUND_CODE) {
-            return Ok(None);
-        }
-        return Err(error).context("读取 Windows 凭据管理器失败");
+pub(crate) fn process_session_snapshot() -> anyhow::Result<std::collections::HashMap<u32, u32>> {
+    // winternl.h 的 SYSTEM_PROCESS_INFORMATION 前缀。只读取整数，不解引用映像名。
+    #[repr(C)]
+    struct ProcessHeader {
+        next: u32,
+        _threads: u32,
+        _reserved: [u8; 48],
+        _image: RemoteUnicodeString,
+        _priority: i32,
+        pid: usize,
+        _parent: usize,
+        _handles: u32,
+        session: u32,
     }
-    struct CredGuard(*mut WinCredentialW);
-    impl Drop for CredGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CredFree(self.0.cast()) };
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
+    let mut size = 1024_usize * 1024;
+    loop {
+        anyhow::ensure!(size <= 64 * 1024 * 1024, "Windows 会话快照超过安全上限");
+        let mut buffer = vec![0_u64; size.div_ceil(8)];
+        let mut returned = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+                &mut returned,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            size = (size * 2).max(returned as usize);
+            continue;
+        }
+        let mut remaining = returned as usize;
+        anyhow::ensure!(status == 0 && remaining <= size, "无法读取 Windows 会话快照");
+        let mut entries = std::collections::HashMap::new();
+        let mut cursor = buffer.as_ptr().cast::<u8>();
+        loop {
+            let header_size = std::mem::size_of::<ProcessHeader>();
+            anyhow::ensure!(remaining >= header_size, "Windows 会话快照不完整");
+            // 每个偏移都在本次返回的有效字节内，进程记录长度可变。
+            let entry = unsafe { cursor.cast::<ProcessHeader>().read_unaligned() };
+            anyhow::ensure!(
+                entries.insert(u32::try_from(entry.pid)?, entry.session).is_none(),
+                "Windows 会话快照包含重复 PID"
+            );
+            let step = entry.next as usize;
+            if step == 0 {
+                return Ok(entries);
             }
+            anyhow::ensure!((header_size..remaining).contains(&step), "Windows 会话快照偏移无效");
+            cursor = cursor.wrapping_add(step);
+            remaining -= step;
         }
     }
-    let _guard = CredGuard(ptr);
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    let cred = unsafe { &*ptr };
-    if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    let slice = unsafe {
-        std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
-    };
-    Ok(Some(slice.to_vec()))
-}
-
-/// 写入 Windows 凭据管理器 Generic 凭据（`CRED_PERSIST_LOCAL_MACHINE`，匹配 AGY 2.40 Desktop）。
-#[cfg(windows)]
-pub(crate) fn write_generic_credential(
-    target: &str,
-    user_name: &str,
-    blob: &[u8],
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        blob.len() <= u32::MAX as usize,
-        "凭据内容过大，无法写入 Windows 凭据管理器"
-    );
-    let mut target_w = wide_null(target);
-    let mut user_w = wide_null(user_name);
-    let mut bytes = blob.to_vec();
-    let cred = WinCredentialW {
-        flags: 0,
-        cred_type: CRED_TYPE_GENERIC,
-        target_name: target_w.as_mut_ptr(),
-        comment: std::ptr::null_mut(),
-        last_written: FILETIME::default(),
-        credential_blob_size: bytes.len() as u32,
-        credential_blob: if bytes.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            bytes.as_mut_ptr()
-        },
-        persist: CRED_PERSIST_LOCAL_MACHINE,
-        attribute_count: 0,
-        attributes: std::ptr::null_mut(),
-        target_alias: std::ptr::null_mut(),
-        user_name: user_w.as_mut_ptr(),
-    };
-    let ok = unsafe { CredWriteW(&cred, 0) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error()).context("写入 Windows 凭据管理器失败");
-    }
-    Ok(())
-}
-
-/// 删除 Windows 凭据管理器中的 Generic 凭据；若本就不存在则视为成功。
-#[cfg(windows)]
-pub(crate) fn delete_generic_credential(target: &str) -> anyhow::Result<()> {
-    let target_w = wide_null(target);
-    let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
-    if ok == 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_NOT_FOUND_CODE) {
-            return Ok(());
-        }
-        return Err(error).context("删除 Windows 凭据管理器条目失败");
-    }
-    Ok(())
-}
-
-/// 使用当前 Windows 用户 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）加密敏感字节。
-#[cfg(windows)]
-pub(crate) fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(plaintext.len() <= u32::MAX as usize, "DPAPI 输入过大");
-    anyhow::ensure!(entropy.len() <= u32::MAX as usize, "DPAPI 熵过长");
-    let data_in = CryptDataBlob {
-        cb_data: plaintext.len() as u32,
-        pb_data: if plaintext.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            plaintext.as_ptr().cast_mut()
-        },
-    };
-    let entropy_blob = CryptDataBlob {
-        cb_data: entropy.len() as u32,
-        pb_data: if entropy.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            entropy.as_ptr().cast_mut()
-        },
-    };
-    let entropy_ptr = if entropy.is_empty() {
-        std::ptr::null()
-    } else {
-        &entropy_blob as *const CryptDataBlob
-    };
-    let mut data_out = CryptDataBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    let ok = unsafe {
-        CryptProtectData(
-            &data_in,
-            std::ptr::null(),
-            entropy_ptr,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut data_out,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error()).context("DPAPI 加密凭据失败");
-    }
-    struct LocalGuard(*mut core::ffi::c_void);
-    impl Drop for LocalGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(self.0);
-                }
-            }
-        }
-    }
-    let _guard = LocalGuard(data_out.pb_data.cast());
-    if data_out.pb_data.is_null() || data_out.cb_data == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize) };
-    Ok(slice.to_vec())
-}
-
-/// 使用当前 Windows 用户 DPAPI 解密字节。
-#[cfg(windows)]
-pub(crate) fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(ciphertext.len() <= u32::MAX as usize, "DPAPI 密文过大");
-    anyhow::ensure!(entropy.len() <= u32::MAX as usize, "DPAPI 熵过长");
-    let data_in = CryptDataBlob {
-        cb_data: ciphertext.len() as u32,
-        pb_data: if ciphertext.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            ciphertext.as_ptr().cast_mut()
-        },
-    };
-    let entropy_blob = CryptDataBlob {
-        cb_data: entropy.len() as u32,
-        pb_data: if entropy.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            entropy.as_ptr().cast_mut()
-        },
-    };
-    let entropy_ptr = if entropy.is_empty() {
-        std::ptr::null()
-    } else {
-        &entropy_blob as *const CryptDataBlob
-    };
-    let mut data_out = CryptDataBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    let ok = unsafe {
-        CryptUnprotectData(
-            &data_in,
-            std::ptr::null_mut(),
-            entropy_ptr,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut data_out,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error()).context("DPAPI 解密凭据失败");
-    }
-    struct LocalGuard(*mut core::ffi::c_void);
-    impl Drop for LocalGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(self.0);
-                }
-            }
-        }
-    }
-    let _guard = LocalGuard(data_out.pb_data.cast());
-    if data_out.pb_data.is_null() || data_out.cb_data == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize) };
-    Ok(slice.to_vec())
-}
-
-/// 检查指定 PID 当前是否仍在运行（无法打开或已退出时返回 `false`）。
-#[cfg(windows)]
-pub(crate) fn is_process_alive(process_id: u32) -> bool {
-    if process_id == 0 {
-        return false;
-    }
-    let Ok(handle) = (unsafe {
-        OpenProcess(
-            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            false,
-            process_id,
-        )
-    }) else {
-        return false;
-    };
-    if handle.is_invalid() {
-        return false;
-    }
-    let _guard = HandleGuard(handle);
-    unsafe { WaitForSingleObject(handle, 0) == windows::Win32::Foundation::WAIT_TIMEOUT }
 }
 
 /// 读取进程所属的 Windows 会话；已经退出的 PID 返回 `None`。
-///
-/// 该查询不需要打开进程句柄，停止主实例前先用它排除其他交互式会话，
-/// 避免无关用户的 `ChatGPT.exe` 因句柄权限或坏 argv 阻断当前实例。
 #[cfg(windows)]
 pub(crate) fn process_session_id(process_id: u32) -> anyhow::Result<Option<u32>> {
     anyhow::ensure!(process_id != 0, "拒绝查询无效进程 PID");
@@ -1687,6 +1436,17 @@ impl TrackedWindowsProcess {
         }))
     }
 
+    /// 只从已确认退出的原始句柄取退出码，避免 PID 复用或把 STILL_ACTIVE 当成退出码。
+    pub fn exit_code(&self) -> anyhow::Result<Option<u32>> {
+        use std::os::windows::io::AsRawHandle;
+        if self.is_alive()? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(HANDLE(self.handle.as_raw_handle()), &mut code) }?;
+        Ok(Some(code))
+    }
+
     pub fn is_alive(&self) -> anyhow::Result<bool> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -1718,7 +1478,11 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
-    const OWNER_PID_LISTENER: i32 = 3;
+    tcp_owner_table(family, 3)
+}
+
+#[cfg(windows)]
+fn tcp_owner_table(family: u32, class: i32) -> anyhow::Result<Vec<u8>> {
     const INSUFFICIENT_BUFFER: u32 = 122;
     let mut size = 0_u32;
     // Vec<u32> 保持 SDK table 的 DWORD 对齐；大小变化时有限重试。
@@ -1733,7 +1497,7 @@ fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
             words.as_mut_ptr().cast()
         };
         let result =
-            unsafe { GetExtendedTcpTable(pointer, &mut size, 0, family, OWNER_PID_LISTENER, 0) };
+            unsafe { GetExtendedTcpTable(pointer, &mut size, 0, family, class, 0) };
         match result {
             0 => {
                 let bytes = words
@@ -1756,6 +1520,70 @@ fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("Windows TCP listener table kept changing during query")
 }
 
+/// Match both ends of this connection, not just a process name or the client port.
+#[cfg(windows)]
+fn image_connection_pid(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<u32> {
+    if !peer.ip().is_loopback() || peer.ip() != local.ip() {
+        return None;
+    }
+    let v6 = peer.is_ipv6();
+    let table = tcp_owner_table(if v6 { 23 } else { 2 }, 4).ok()?;
+    image_peer_from_table(&table, v6, peer.port(), local.port())
+}
+
+#[cfg(any(windows, test))]
+fn image_peer_from_table(table: &[u8], v6: bool, source: u16, destination: u16) -> Option<u32> {
+    let rows = table.get(4..)?;
+    let word = |bytes: &[u8]| u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+    let len = if v6 { 56 } else { 24 };
+    let count = word(table) as usize;
+    if count > rows.len() / len { return None; }
+    let mut matches = rows.chunks_exact(len).take(count).filter_map(|row| {
+        let (src, dst, state, pid) = if v6 {
+            if row[..16] != std::net::Ipv6Addr::LOCALHOST.octets() || row[24..40] != row[..16] { return None; }
+            (20, 44, 48, 52)
+        } else {
+            if row[4..8] != [127, 0, 0, 1] || row[12..16] != row[4..8] { return None; }
+            (8, 16, 0, 20)
+        };
+        if word(&row[state..]) != 5 || u16::from_be(word(&row[src..]) as u16) != source
+            || u16::from_be(word(&row[dst..]) as u16) != destination { return None; }
+        Some(word(&row[pid..]))
+    });
+    let id = matches.next()?;
+    (id > 0 && matches.next().is_none()).then_some(id)
+}
+
+/// 本机图片请求必须来自当前已接管窗口的主进程或它的网络服务子进程。
+/// 端口相同、进程名相同均不足以确认登录用户或窗口归属。
+#[cfg(windows)]
+pub(crate) fn native_image_peer(
+    peer: std::net::SocketAddr, local: std::net::SocketAddr, port: u16, exe: &std::path::Path,
+) -> Option<(u32, u64)> {
+    if !crate::app_paths::is_windows_desktop_app_executable_name(exe.file_name()?.to_str()?) {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("WindowsApps");
+    if !crate::app_paths::is_codex_store_package_dir(dir) || !dir.starts_with(&root) { return None; }
+    let pid = image_connection_pid(peer, local)?;
+    let listener = capture_debug_listener(port, exe).ok()??;
+    let root = VerifiedStopProcess::capture(listener.process_id, false).ok()??;
+    let caller = VerifiedStopProcess::capture(pid, false).ok()??;
+    let owner = VerifiedStopProcess::capture(std::process::id(), false).ok()??.stop_owner().ok()?;
+    if root.birth_id == 0 || root.birth_id != listener.birth_id || caller.birth_id < root.birth_id
+        || root.stop_owner().ok()? != owner || caller.stop_owner().ok()? != owner
+        || caller.image().ok()? != root.image().ok()? { return None; }
+    if pid != listener.process_id {
+        let processes = bounded_process_snapshot(32768).ok()?;
+        let child = processes.iter().find(|p| p.process_id == pid)?;
+        if child.parent_process_id != listener.process_id || !caller.arguments().ok()?.iter()
+            .any(|arg| arg == "--utility-sub-type=network.mojom.NetworkService") { return None; }
+    }
+    if !listener.is_alive().ok()? || !caller.is_alive().ok()? || image_connection_pid(peer, local)? != pid { return None; }
+    Some((listener.process_id, listener.birth_id))
+}
+
 #[cfg(windows)]
 pub(crate) fn loopback_listener_process_ids(port: u16) -> anyhow::Result<Vec<u32>> {
     let mut ids = Vec::new();
@@ -1775,33 +1603,6 @@ pub(crate) fn loopback_listener_process_ids(port: u16) -> anyhow::Result<Vec<u32
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
-}
-
-#[cfg(windows)]
-pub(crate) fn allow_guard_owner_foreground(port: u16) {
-    let Ok(ids) = loopback_listener_process_ids(port) else {
-        return;
-    };
-    let Ok(Some(pid)) = unique_listener_process_id(&ids) else {
-        return;
-    };
-    if pid == std::process::id() {
-        return;
-    }
-    let Some(path) = query_process_image_path(pid) else {
-        return;
-    };
-    let Some(name) = path.file_name() else {
-        return;
-    };
-    if !["codex-plus-plus.exe", "codex-plus-plus-manager.exe"]
-        .iter()
-        .any(|expected| name.eq_ignore_ascii_case(expected))
-    {
-        return;
-    }
-    // SAFETY: only grant the matching manager guard owner permission to activate its own window.
-    let _ = unsafe { AllowSetForegroundWindow(pid) };
 }
 
 /// 停止后复核失败时的监听者脱敏身份摘要：只暴露 PID 与映像文件名，不记录完整路径或参数（#3074）。
@@ -1950,6 +1751,29 @@ mod listener_owner_tests {
     }
 
     #[test]
+    fn native_image_peer_requires_one_established_loopback_pair() {
+        for v6 in [true, false] {
+            let mut bytes = table(v6, &[(42, 49160, true, 5)]);
+            let row = &mut bytes[4..];
+            let port = if v6 {
+                row[39] = 1;
+                44
+            } else {
+                row[12..16].copy_from_slice(&[127, 0, 0, 1]);
+                16
+            };
+            row[port..port+4].copy_from_slice(&(8000_u16.to_be() as u32).to_ne_bytes());
+            assert_eq!(super::image_peer_from_table(&bytes, v6, 49160, 8000), Some(42));
+            assert!(super::image_peer_from_table(&bytes, v6, 49160, 8001).is_none());
+            assert!(super::image_peer_from_table(&bytes, v6, 49161, 8000).is_none());
+            bytes[..4].copy_from_slice(&2_u32.to_ne_bytes());
+            assert!(super::image_peer_from_table(&bytes, v6, 49160, 8000).is_none());
+            bytes.extend_from_within(4..);
+            assert!(super::image_peer_from_table(&bytes, v6, 49160, 8000).is_none());
+        }
+    }
+
+    #[test]
     fn listener_owners_match_only_requested_loopback_port_for_both_address_families() {
         for ipv6 in [false, true] {
             let bytes = table(
@@ -2035,11 +1859,37 @@ pub fn activate_process_window(process_id: u32) -> bool {
     let Some(hwnd) = process_window(process_id, false) else {
         return false;
     };
+    // 枚举和显示窗口期间 HWND 可能失效或被其他进程复用。
+    let still_owned = || {
+        let mut owner = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        thread != 0 && owner == process_id
+    };
+    if !still_owned() {
+        return false;
+    }
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        still_owned() && SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+/// 只唤起该进程已经显示（含最小化）的窗口，绝不把隐藏窗口翻出来。
+/// 给管理器二次启动用：Win32 直接 ShowWindow 隐藏的 Tauri 窗口会绕过 tao 的可见标记，
+/// 轻量模式下主窗口已销毁时还会翻出仅剩的、隐藏着的托盘快捷面板，且之后 hide() 不生效（issue #3223）。
+/// 主窗口隐藏或已销毁时返回 false，交给 window-activation 请求文件由主进程用 tauri 显示。
+#[cfg(windows)]
+pub fn activate_visible_process_window(process_id: u32) -> bool {
+    let Some(hwnd) = visible_window_for_process(process_id) else {
+        return false;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         SetForegroundWindow(hwnd).as_bool()
     }
@@ -2084,57 +1934,13 @@ fn visible_window_for_process(process_id: u32) -> Option<HWND> {
     process_window(process_id, true)
 }
 
-/// 统计指定进程可见的顶层应用窗口数（排除工具窗口与 IME/托盘辅助窗口），用于多窗口切号保护。
-#[cfg(windows)]
-pub(crate) fn visible_app_window_count(process_id: u32) -> usize {
-    struct CountState {
-        process_id: u32,
-        count: usize,
-    }
-    unsafe extern "system" fn count_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let state = unsafe { &mut *(lparam.0 as *mut CountState) };
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return BOOL(1);
-        }
-        let mut window_process_id = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut window_process_id));
-        }
-        if window_process_id == state.process_id {
-            let title_length = unsafe { GetWindowTextLengthW(hwnd) };
-            let extended_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-            let mut class_name = [0u16; 256];
-            let class_name_length =
-                unsafe { GetClassNameW(hwnd, &mut class_name) }.max(0) as usize;
-            let class_name = String::from_utf16_lossy(&class_name[..class_name_length]);
-            if process_window_score(title_length > 0, extended_style, &class_name)
-                >= ProcessWindowScore::Titled
-            {
-                state.count += 1;
-            }
-        }
-        BOOL(1)
-    }
-    let mut state = CountState {
-        process_id,
-        count: 0,
-    };
-    unsafe {
-        let _ = EnumWindows(
-            Some(count_window_proc),
-            LPARAM((&mut state as *mut CountState) as isize),
-        );
-    }
-    state.count
-}
-
 #[cfg(windows)]
 fn process_window(process_id: u32, visible_only: bool) -> Option<HWND> {
     let mut state = ActivateWindowState {
         process_id,
         hwnd: HWND::default(),
         visible_only,
-        score: ProcessWindowScore::None,
+        rank: (ProcessWindowScore::None, false),
     };
     unsafe {
         let _ = EnumWindows(
@@ -2154,7 +1960,7 @@ struct ActivateWindowState {
     process_id: u32,
     hwnd: HWND,
     visible_only: bool,
-    score: ProcessWindowScore,
+    rank: (ProcessWindowScore, bool),
 }
 
 #[cfg(windows)]
@@ -2184,15 +1990,34 @@ unsafe extern "system" fn find_process_window_proc(hwnd: HWND, lparam: LPARAM) -
         let class_name_length = unsafe { GetClassNameW(hwnd, &mut class_name) }.max(0) as usize;
         let class_name = String::from_utf16_lossy(&class_name[..class_name_length]);
         let score = process_window_score(title_length > 0, extended_style, &class_name);
-        if score > state.score {
+        let rank = if state.visible_only {
+            (score, true)
+        } else {
+            activation_window_rank(score, &class_name, unsafe { IsWindowVisible(hwnd) }.as_bool())
+        };
+        if rank > state.rank {
             state.hwnd = hwnd;
-            state.score = score;
+            state.rank = rank;
         }
-        if score == ProcessWindowScore::TauriWindow {
+        if rank == (ProcessWindowScore::TauriWindow, true) {
             return BOOL(0);
         }
     }
     BOOL(1)
+}
+
+// 仅用于可恢复隐藏窗口的激活路径。同分优先可见窗口，主窗已销毁时不显示 IME 或托盘窗口。
+#[cfg(windows)]
+fn activation_window_rank(
+    score: ProcessWindowScore,
+    class_name: &str,
+    visible: bool,
+) -> (ProcessWindowScore, bool) {
+    if class_name.is_empty() || is_auxiliary_window_class(class_name) {
+        (ProcessWindowScore::None, false)
+    } else {
+        (score, visible)
+    }
 }
 
 #[cfg(windows)]
@@ -2325,19 +2150,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dpapi_round_trips_and_rejects_wrong_entropy() {
-        let secret = br#"{"refresh_token":"demo-token-123"}"#;
-        let entropy = b"codex-plus-agy-native-v1";
-        let encrypted = dpapi_protect(secret, entropy).unwrap();
-        assert_ne!(encrypted, secret);
-        assert_eq!(dpapi_unprotect(&encrypted, entropy).unwrap(), secret);
-        assert!(dpapi_unprotect(&encrypted, b"wrong-entropy").is_err());
-    }
-
-    #[test]
-    fn current_process_is_reported_alive_and_zero_is_not() {
-        assert!(is_process_alive(std::process::id()));
-        assert!(!is_process_alive(0));
+    fn activation_prefers_visible_peers_and_skips_orphaned_helper_windows() {
+        let rank = |class: &str, visible| {
+            activation_window_rank(process_window_score(true, 0, class), class, visible)
+        };
+        let none = (ProcessWindowScore::None, false);
+        let hidden = rank("Chrome_WidgetWin_1", false);
+        assert!(hidden > none);
+        assert!(rank("Chrome_WidgetWin_1", true) > hidden);
+        for class in ["", "IME", "MSCTFIME UI", "tray_icon_app", "Tao Thread Event Target"] {
+            assert_eq!(rank(class, false), none);
+            assert_eq!(rank(class, true), none);
+        }
     }
 
     #[test]
@@ -2352,6 +2176,13 @@ mod tests {
         assert!(app_score > ime_score);
         assert_eq!(ime_score, tool_score);
         assert_eq!(auxiliary_app_score, ProcessWindowScore::Fallback);
+    }
+
+    #[test]
+    fn system_snapshot_matches_current_process_session() {
+        let pid = std::process::id();
+        let sessions = process_session_snapshot().unwrap();
+        assert_eq!(sessions[&pid], process_session_id(pid).unwrap().unwrap());
     }
 
     /// 只能在 Windows 上跑：读自身进程命令行（走 PEB）应能看到测试二进制。
@@ -2442,6 +2273,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(held.is_alive().unwrap());
+        let tracked = TrackedWindowsProcess::capture(child.0.id(), &std::env::current_exe().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracked.exit_code().unwrap(), None);
         assert_eq!(child_process_birth_id(&child.0), Some(held.birth_id));
         let environment = held.stop_environment().unwrap();
         assert_eq!(
@@ -2467,5 +2302,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!held.is_alive().unwrap());
+        assert_eq!(tracked.exit_code().unwrap(), Some(0));
     }
 }

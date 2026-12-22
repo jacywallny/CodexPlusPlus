@@ -11,15 +11,16 @@
 //! 新增 Agent：在 `catalog_*.rs` 里写一条规格并登记到该文件的 `SPECS`；
 //! 写配置时供应商名统一用 [`PROVIDER_ID`]，地址用 [`Wiring`] 给的，不要硬编码端口。
 
-pub mod agy;
 pub mod catalog_apps;
 pub mod catalog_cli;
 pub mod catalog_core;
 pub mod catalog_tools;
+pub mod agy;
 pub mod connect;
+pub mod editor;
 pub mod env;
 pub mod files;
-mod jsonc_edit;
+pub(crate) mod jsonc_edit;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -54,10 +55,19 @@ pub struct ModelEntry {
     pub id: String,
     /// 当前显示名，模型组改名不改变请求 ID。
     pub display_name: String,
-    /// 上下文窗口（供应商池里写了的才有）。
+    /// 上下文窗口（共享供应商里写了的才有）。
     pub context_window: Option<u64>,
     /// 思考档位（由低到高，模型组取成员的并集）；没有资料时为空。
     pub reasoning_levels: Vec<String>,
+    /// 输入模态（与同一轮写入的网关目录 `input_modalities` 一致）；没有资料时为空。
+    pub input_modalities: Vec<String>,
+    /// 是否支持思考：与同一轮写入的网关目录 `supported_reasoning_levels` 是否非空一致。
+    pub supports_reasoning: bool,
+    /// 默认思考档位（与目录的 `default_reasoning_level` 一致，且已确认落在 `reasoning_levels` 里）。
+    /// 没有资料时为空，写入端不写默认档、交给上游。
+    pub default_reasoning_level: Option<String>,
+    /// 单次输出上限（目录里多家声明过的取最小值）；没有资料时为空，写入端按窗口推算。
+    pub max_output_tokens: Option<u64>,
 }
 
 /// 接入一个 Agent 时写配置需要的全部信息。
@@ -86,7 +96,7 @@ impl Wiring {
         self.models.iter().map(|model| model.id.as_str())
     }
 
-    /// 模型的上下文窗口（供应商池里写了的才有）。
+    /// 模型的上下文窗口（共享供应商里写了的才有）。
     pub fn window(&self, model: &str) -> Option<u64> {
         self.models
             .iter()
@@ -95,10 +105,68 @@ impl Wiring {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum PreferenceKind {
+    Text,
+    Bool,
+    PositiveNumber,
+    AutoUpdate,
+}
+
+/// 编辑器的字段白名单。section 为 None 时，字段位于草稿对应的根对象。
+#[derive(Clone, Copy)]
+pub enum Preferences {
+    ReadOnly,
+    Editable {
+        section: Option<&'static str>,
+        fields: &'static [(&'static str, PreferenceKind)],
+    },
+}
+
+impl Preferences {
+    const PI: Self = Self::Editable {
+        section: None,
+        fields: &[
+            ("theme", PreferenceKind::Text),
+            ("hideThinkingBlock", PreferenceKind::Bool),
+        ],
+    };
+    const OPENCODE: Self = Self::Editable {
+        section: None,
+        fields: &[("autoupdate", PreferenceKind::AutoUpdate)],
+    };
+    const GEMINI: Self = Self::Editable {
+        section: Some("ui"),
+        fields: &[
+            ("theme", PreferenceKind::Text),
+            ("hideBanner", PreferenceKind::Bool),
+        ],
+    };
+    // 仅在用户明确保存偏好时写入。接入模型不切换框架，不提供向远程主机传递端点的开关。
+    const VSCODE_CHAT: Self = Self::Editable {
+        section: None,
+        fields: &[
+            ("editor.fontSize", PreferenceKind::PositiveNumber),
+            ("editor.minimap.enabled", PreferenceKind::Bool),
+            ("chat.agentHost.byokModels.enabled", PreferenceKind::Bool),
+            ("chat.editor.codex.preferAgentHost", PreferenceKind::Bool),
+        ],
+    };
+    const VSCODE: Self = Self::Editable {
+        section: None,
+        fields: &[
+            ("editor.fontSize", PreferenceKind::PositiveNumber),
+            ("editor.minimap.enabled", PreferenceKind::Bool),
+        ],
+    };
+}
+
 /// 一个通用 Agent 的规格。
 pub struct AgentSpec {
     /// 网关路径与绑定的键：`/gw/<id>`，只用小写字母、数字和 `-`。
     pub id: &'static str,
+    /// 未确认可编辑的适配器必须显式登记为只读。
+    pub preferences: Preferences,
     pub name: &'static str,
     /// 探测版本用的命令（`<命令> --version`）；没有命令行的为空。
     pub binary: &'static str,
@@ -125,6 +193,7 @@ pub fn all() -> &'static [&'static AgentSpec] {
     ALL.get_or_init(|| {
         catalog_core::SPECS
             .iter()
+            .chain(std::iter::once(&agy::SPEC))
             .chain(catalog_cli::SPECS)
             .chain(catalog_tools::SPECS)
             .chain(catalog_apps::SPECS)

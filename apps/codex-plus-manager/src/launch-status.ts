@@ -1,7 +1,21 @@
 export type LaunchStatusSnapshot = {
   status: string;
   message: string;
+  phase?: string | null;
   started_at_ms: number;
+};
+
+export type LaunchRuntimeHealthSnapshot = {
+  codex_app?: { status?: string | null } | null;
+  debugger?: { status?: string | null } | null;
+  codex_unattached?: boolean;
+} | null;
+
+export type CodexExitNoticeKind = "none" | "unexpected_stop" | "updated_handover";
+
+export type CodexExitNoticeDecision = {
+  kind: CodexExitNoticeKind;
+  nextHandledTerminalKey: string | null;
 };
 
 export type LaunchStatusResolution = "pending" | "success" | "failed" | "stale";
@@ -9,33 +23,48 @@ export type LaunchStatusResolution = "pending" | "success" | "failed" | "stale";
 const SUCCESS_STATUSES = new Set(["running", "running_degraded"]);
 const FAILURE_STATUSES = new Set(["failed", "crashed", "stopped"]);
 
-// Windows 冷启动可能花几十秒同步历史。等待期间只读本次启动状态。
-const LAUNCH_STATUS_TIMEOUT_MS = 120_000;
-const LAUNCH_STATUS_INTERVAL_MS = 500;
+const UPDATED_HANDOVER_PHASE = "updated_handover";
 
-export async function pollLaunchCompletion<T extends LaunchStatusSnapshot>(
-  requestStartedAtMs: number,
-  readStatus: () => Promise<T | null>,
-  wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  now: () => number = () => performance.now(),
-): Promise<T | null> {
-  const deadline = now() + LAUNCH_STATUS_TIMEOUT_MS;
-  let readErrors = 0;
-  while (now() < deadline) {
-    let status: T | null = null;
-    try {
-      status = await readStatus();
-      readErrors = 0;
-    } catch {
-      // 短暂的文件占用可重试。连续读取失败时交回概览刷新，避免一直锁住按钮。
-      if (++readErrors >= 3) return null;
-    }
-    const resolution = resolveLaunchStatus(status, requestStartedAtMs);
-    if (resolution === "success" || resolution === "failed") return status;
-    const remainingMs = deadline - now();
-    if (remainingMs > 0) await wait(Math.min(LAUNCH_STATUS_INTERVAL_MS, remainingMs));
+function terminalEventKey(latest: LaunchStatusSnapshot): string {
+  return `${latest.started_at_ms}:${latest.status}:${latest.phase ?? ""}`;
+}
+
+export function classifyCodexExitNotice(
+  prevStatus: string | null,
+  latest: LaunchStatusSnapshot | null,
+  runtimeHealth: LaunchRuntimeHealthSnapshot,
+  handledTerminalKey: string | null,
+): CodexExitNoticeDecision {
+  const current = latest?.status;
+  if (!latest || !current || !FAILURE_STATUSES.has(current)) {
+    return { kind: "none", nextHandledTerminalKey: handledTerminalKey };
   }
-  return null;
+  const eventKey = terminalEventKey(latest);
+  // 首次水合、非从运行态切入、或该终态事件已被处理过，均不再重复弹窗（#3823）。
+  if (prevStatus !== "running" || eventKey === handledTerminalKey) {
+    return { kind: "none", nextHandledTerminalKey: eventKey };
+  }
+  // 用户在侧栏主动停止，不算意外退出。
+  if (latest.phase === "user_stopped") {
+    return { kind: "none", nextHandledTerminalKey: eventKey };
+  }
+  const liveCodexRunning = runtimeHealth?.codex_app?.status === "running";
+  const debuggerConnected = runtimeHealth?.debugger?.status === "connected";
+  // 启动器已确认自动更新换进程（退出码 0 + 新版本主进程接管），提示重启恢复增强而非报崩溃。
+  if (latest.phase === UPDATED_HANDOVER_PHASE) {
+    return {
+      kind: debuggerConnected ? "none" : "updated_handover",
+      nextHandledTerminalKey: eventKey,
+    };
+  }
+  // 即使持久化状态仍是旧周期的 stopped，只要实时检测到新 Codex 进程仍在运行，就不能误报意外停止。
+  if (liveCodexRunning) {
+    return {
+      kind: debuggerConnected ? "none" : "updated_handover",
+      nextHandledTerminalKey: eventKey,
+    };
+  }
+  return { kind: "unexpected_stop", nextHandledTerminalKey: eventKey };
 }
 
 export function launchCompletionNotice(status: LaunchStatusSnapshot | null, requestStartedAtMs: number) {
@@ -46,15 +75,17 @@ export function launchCompletionNotice(status: LaunchStatusSnapshot | null, requ
   if (resolution === "failed") {
     return { status: "failed", message: status?.message || "Codex 启动失败。" };
   }
-  return { status: "ok", message: status?.status === "running_degraded"
-    ? "Codex 已启动，增强功能仍在等待页面连接。" : "Codex 已成功启动。" };
+  if (status?.status === "running_degraded") {
+    return { status: "accepted", message: "Codex 已启动，增强功能仍在等待页面连接。" };
+  }
+  return { status: "ok", message: "Codex 已成功启动。" };
 }
 
 export function resolveLaunchStatus(
   status: LaunchStatusSnapshot | null,
   requestStartedAtMs: number,
 ): LaunchStatusResolution {
-  if (!status || !Number.isFinite(status.started_at_ms) || status.started_at_ms < requestStartedAtMs) return "stale";
+  if (!status || status.started_at_ms < requestStartedAtMs) return "stale";
   if (SUCCESS_STATUSES.has(status.status)) return "success";
   if (FAILURE_STATUSES.has(status.status)) return "failed";
   return "pending";

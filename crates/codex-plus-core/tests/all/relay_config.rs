@@ -890,9 +890,9 @@ args = ["--codex-plus-agent-mcp", "--port", "2222"]
     );
 }
 
-/// 普通用户 MCP 与供应商解耦，包括关闭一般非供应商设置保留时。
+/// #3016 默认行为不变：不开「切换时保留」时模板快照里的同 id 条目仍胜出。
 #[test]
-fn unpreserved_apply_keeps_global_mcp_entry() {
+fn unpreserved_apply_keeps_snapshot_mcp_entry() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
         temp.path().join("config.toml"),
@@ -915,10 +915,10 @@ command = "/opt/tools/old/bin"
     apply_relay_profile_with_preservation(temp.path(), &profile, "", 57321, false).unwrap();
     let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
 
-    assert!(updated.contains("/opt/tools/new/bin"), "{updated}");
+    assert!(updated.contains("/opt/tools/old/bin"), "{updated}");
     assert!(
-        !updated.contains("/opt/tools/old/bin"),
-        "未开保留时全局 MCP 仍不能被供应商覆盖：{updated}"
+        !updated.contains("/opt/tools/new/bin"),
+        "未开保留时模板仍胜出：{updated}"
     );
 }
 
@@ -963,7 +963,6 @@ fn apply_chat_protocol_relay_points_codex_to_local_responses_proxy() {
     assert!(!updated.contains("codex_plus_chat_base_url"));
 }
 
-#[test]
 /// 回归（issue #1604）：重启/注入路径写入聚合代理配置时，
 /// 必须保留 live auth.json 里已有的官方 OAuth token，不能整体覆盖。
 #[test]
@@ -1027,6 +1026,7 @@ fn apply_relay_config_with_session_provider_repairs_empty_auth_json() {
     );
 }
 
+#[test]
 fn openai_session_provider_rejects_chat_completions() {
     let temp = tempfile::tempdir().unwrap();
 
@@ -1918,6 +1918,45 @@ base_url = "https://open.bigmodel.cn/api/paas/v4"
     assert!(!live.contains("open.bigmodel.cn"));
 }
 
+/// 「不发送 output.encrypted_content」只在本地代理里执行（#3204）：打开后直连的 Responses 供应商
+/// 写进 config.toml 的地址必须是本地代理，否则开关不生效。关着时照旧直连上游。
+#[test]
+fn stripping_output_encrypted_content_routes_responses_profile_through_proxy() {
+    let live_config_with = |strip: bool| {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = RelayProfile {
+            id: "relay-strict".to_string(),
+            model: "strict-model".to_string(),
+            base_url: "https://strict.example.test/v1".to_string(),
+            upstream_base_url: "https://strict.example.test/v1".to_string(),
+            api_key: "sk-test-redacted".to_string(),
+            protocol: RelayProtocol::Responses,
+            relay_mode: RelayMode::PureApi,
+            strip_responses_output_encrypted_content: strip,
+            config_contents: r#"model = "strict-model"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "https://strict.example.test/v1"
+"#
+            .to_string(),
+            auth_contents: r#"{"OPENAI_API_KEY":"sk-test-redacted"}"#.to_string(),
+            ..RelayProfile::default()
+        };
+        apply_relay_profile_to_home_with_switch_rules_and_proxy_port(temp.path(), &profile, "", 61234)
+            .unwrap();
+        std::fs::read_to_string(temp.path().join("config.toml")).unwrap()
+    };
+
+    let proxied = live_config_with(true);
+    assert!(proxied.contains(r#"base_url = "http://127.0.0.1:61234/v1""#), "{proxied}");
+    let direct = live_config_with(false);
+    assert!(direct.contains(r#"base_url = "https://strict.example.test/v1""#), "{direct}");
+}
+
 #[test]
 fn official_mix_api_profile_does_not_generate_auth_api_key() {
     let mut profile = RelayProfile {
@@ -2510,7 +2549,6 @@ fn apply_relay_files_allows_empty_isolated_auth_json() {
     );
 }
 
-#[test]
 /// 回归（issue #1604）：低层 apply API 处理聚合 profile 时不能把 auth.json 写成空文件，
 /// 并且要保留 live 里已有的官方 OAuth token。
 #[test]
@@ -2601,6 +2639,7 @@ model_provider = "openai"
     );
 }
 
+#[test]
 fn lists_codex_context_entries_from_common_config() {
     let entries = list_context_entries_from_common_config(
         r#"[mcp_servers.context7]
@@ -5439,6 +5478,93 @@ experimental_bearer_token = "sk-official-mix"
     assert!(config.contains(r#"openai_base_url = "http://127.0.0.1:57321/v1""#));
 }
 
+/// 造一份 ChatGPT 登录：`subject` + `account` 决定是哪个账号，`generation` 是第几代 token。
+fn chatgpt_login(subject: &str, account: &str, generation: &str, last_refresh: &str) -> String {
+    let claims = serde_json::json!({
+        "iss": "https://auth.openai.com",
+        "sub": subject,
+        "https://api.openai.com/auth": { "chatgpt_account_id": account },
+    });
+    let id_token = format!(
+        "{}.{}.sig-{generation}",
+        base64_url_no_pad(r#"{"alg":"none"}"#),
+        base64_url_no_pad(&claims.to_string())
+    );
+    serde_json::json!({
+        "auth_mode": "chatgpt",
+        "last_refresh": last_refresh,
+        "tokens": {
+            "id_token": id_token,
+            "access_token": format!("access-{generation}"),
+            "refresh_token": format!("refresh-{generation}"),
+            "account_id": account,
+        }
+    })
+    .to_string()
+}
+
+/// 回归（#3129）：几个供应商各存着同一账号的旧登录快照。切过去时不能把快照里已经轮换掉的
+/// refresh token 写回 live，否则 Codex 重开就要求重新登录。
+#[test]
+fn switching_to_official_profile_keeps_newer_live_login_of_the_same_account() {
+    let profile_with = |auth_contents: String| RelayProfile {
+        id: "official-mix".to_string(),
+        relay_mode: RelayMode::Official,
+        official_mix_api_key: true,
+        hide_official_usage_alert: false,
+        config_contents: r#"model = "gpt-5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "https://relay.example/v1"
+experimental_bearer_token = "sk-official-mix"
+"#
+        .to_string(),
+        auth_contents,
+        ..RelayProfile::default()
+    };
+    let refresh_token_after = |live: Option<String>, snapshot: String| {
+        let temp = tempfile::tempdir().unwrap();
+        if let Some(live) = live {
+            std::fs::write(temp.path().join("auth.json"), live).unwrap();
+        }
+        apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile_with(snapshot), "").unwrap();
+        let auth: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(temp.path().join("auth.json")).unwrap()).unwrap();
+        assert!(auth.get("OPENAI_API_KEY").is_none(), "{auth}");
+        auth["tokens"]["refresh_token"].as_str().unwrap().to_string()
+    };
+    let stale_snapshot = || chatgpt_login("user-a", "acct-a", "old", "2026-10-26T08:00:00Z");
+
+    // 同一个账号：live 里是 Codex 刷新过的新一代，保留它。
+    let mut live: serde_json::Value =
+        serde_json::from_str(&chatgpt_login("user-a", "acct-a", "new", "2026-11-17T03:00:00Z")).unwrap();
+    live["OPENAI_API_KEY"] = serde_json::json!("sk-left-over");
+    assert_eq!(refresh_token_after(Some(live.to_string()), stale_snapshot()), "refresh-new");
+
+    // 同一个账号，但快照的刷新时间更晚（用户刚换上的）：用快照。
+    assert_eq!(
+        refresh_token_after(
+            Some(chatgpt_login("user-a", "acct-a", "new", "2026-10-01T00:00:00Z")),
+            stale_snapshot()
+        ),
+        "refresh-old"
+    );
+
+    // live 是另一个账号、同一用户的另一个工作区、或没有登录：以快照为准，和以前一样。
+    for live in [
+        Some(chatgpt_login("user-b", "acct-b", "new", "2026-11-17T03:00:00Z")),
+        Some(chatgpt_login("user-a", "acct-team", "new", "2026-11-17T03:00:00Z")),
+        Some(r#"{"OPENAI_API_KEY":"sk-pure-api"}"#.to_string()),
+        None,
+    ] {
+        assert_eq!(refresh_token_after(live, stale_snapshot()), "refresh-old");
+    }
+}
+
 #[test]
 fn uninstall_cleanup_restores_config_pointing_to_local_proxy() {
     // issue #406：卸载后本地代理已不存在，残留的 127.0.0.1:57321 让官方 Codex 一直 502。
@@ -5508,6 +5634,28 @@ fn uninstall_cleanup_without_config_is_noop() {
 }
 
 #[test]
+fn clear_relay_config_preserves_unrelated_custom_loopback_overrides() {
+    for url in [
+        "http://127.0.0.1:15721/v1",
+        "http://127.0.0.1:15721/gw/codex/v1",
+        "http://[::1]:15721/custom",
+        "https://localhost:15721/custom/backend-api",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("openai_base_url = '{url}'\nchatgpt_base_url = '{url}'\n"),
+        )
+        .unwrap();
+        clear_relay_config_to_home(home.path()).unwrap();
+        let config: toml::Value = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        assert_eq!(config.get("openai_base_url").and_then(toml::Value::as_str), Some(url));
+        assert_eq!(config.get("chatgpt_base_url").and_then(toml::Value::as_str), Some(url));
+    }
+}
+
+#[test]
 fn clear_relay_config_removes_only_managed_openai_base_url() {
     let managed = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -5538,6 +5686,30 @@ base_url = "https://relay.example/v1"
     clear_relay_config_to_home(custom.path()).unwrap();
     let config = std::fs::read_to_string(custom.path().join("config.toml")).unwrap();
     assert!(config.contains(r#"openai_base_url = "https://user-openai.example/v1""#));
+
+    let foreign_loopback = tempfile::tempdir().unwrap();
+    std::fs::write(
+        foreign_loopback.path().join("config.toml"),
+        r#"openai_base_url = "http://127.0.0.1:3425/backend-api/codex"
+chatgpt_base_url = "https://localhost:57322/backend-api/"
+model_provider = "custom"
+
+[model_providers.custom]
+base_url = "http://127.0.0.1:3425/v1"
+
+[model_providers.codex_plus_managed]
+name = "OpenAI"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:3425/backend-api/codex"
+"#,
+    )
+    .unwrap();
+    clear_relay_config_to_home(foreign_loopback.path()).unwrap();
+    let config = std::fs::read_to_string(foreign_loopback.path().join("config.toml")).unwrap();
+    assert!(!config.contains("openai_base_url"), "{config}");
+    assert!(!config.contains("chatgpt_base_url"), "{config}");
+    assert!(!config.contains("127.0.0.1:3425"), "{config}");
 }
 
 #[test]
@@ -6585,6 +6757,44 @@ base_url = "https://relay.example/v1"
 }
 
 #[test]
+fn managed_fast_catalog_honors_either_provider_opt_out_after_reapply() {
+    let _lock = crate::common::global_state_lock();
+    let home = tempfile::tempdir().unwrap();
+    let mut profile = RelayProfile {
+        id: "relay-fast".into(),
+        model: "gpt-5.5".into(),
+        model_list: "gpt-5.5[1M]".into(),
+        relay_mode: RelayMode::PureApi,
+        config_contents: r#"model = "gpt-5.5"
+model_provider = "custom"
+[model_providers.custom]
+name = "Fixture"
+base_url = "https://relay.example.test/v1"
+wire_api = "responses"
+requires_openai_auth = true
+"#.into(),
+        auth_contents: r#"{"OPENAI_API_KEY":"fixture-only"}"#.into(),
+        ..RelayProfile::default()
+    };
+    for (metadata, expected) in [
+        ("{}", true),
+        (r#"{"gpt-5.5":{"service_tiers":[]}}"#, false),
+        (r#"{"gpt-5.5":{"additional_speed_tiers":[]}}"#, false),
+        (r#"{"gpt-5.5":{"codex_plus_fast_support":"unsupported"}}"#, false),
+        ("{}", true),
+    ] {
+        profile.model_metadata = metadata.into();
+        apply_relay_profile_files_to_home_with_context(home.path(), &profile, "").unwrap();
+        let bytes = std::fs::read(home.path().join("model-catalogs/relay-fast.json")).unwrap();
+        let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let model = &catalog["models"][0];
+        assert_eq!(model["service_tiers"][0]["id"] == "priority", expected, "{metadata}");
+        assert_eq!(model["additional_speed_tiers"][0] == "fast", expected, "{metadata}");
+        assert_eq!(model["context_window"], 1_000_000);
+    }
+}
+
+#[test]
 fn apply_relay_profile_generates_gpt6_sol_luna_catalog_without_suffix() {
     let temp = tempfile::tempdir().unwrap();
     let profile = RelayProfile {
@@ -6708,7 +6918,7 @@ experimental_bearer_token = "sk-deepseek"
     .unwrap();
     let model = &catalog["models"][0];
     assert_eq!(model["slug"], "deepseek-v4-flash");
-    assert_eq!(model["shell_type"], "shell_command");
+    assert_eq!(model["shell_type"], "unified_exec");
     assert_eq!(model["apply_patch_tool_type"], "freeform");
     assert!(model["tool_mode"].is_null());
     assert_eq!(model["use_responses_lite"], false);
@@ -8179,6 +8389,65 @@ base_url = "https://api.agent.space/v1"
     }
 }
 
+/// #3878：Responses 供应商开启 `strip_responses_image_detail` 后，生成受管目录时应把
+/// `supports_image_detail_original` 置为 false（即使内置元数据或已保存覆写为 true），
+/// 避免 Codex 继续按原图细节发 `detail: "original"`；关闭开关后恢复。
+#[test]
+fn apply_strip_responses_image_detail_disables_image_detail_original_in_catalog() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = RelayProfile {
+        id: "opengateway-direct".to_string(),
+        name: "OpenGateway".to_string(),
+        model: "kimi-k2.5".to_string(),
+        upstream_base_url: "https://apis.opengateway.ai/v1".to_string(),
+        protocol: RelayProtocol::Responses,
+        relay_mode: RelayMode::PureApi,
+        strip_responses_image_detail: true,
+        model_metadata: serde_json::json!({
+            "kimi-k2.5": { "supports_image_detail_original": true }
+        })
+        .to_string(),
+        config_contents: r#"model = "kimi-k2.5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = false
+base_url = "https://apis.opengateway.ai/v1"
+"#
+        .to_string(),
+        model_list: "kimi-k2.5".to_string(),
+        ..RelayProfile::default()
+    };
+
+    apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
+    let catalog_path = temp
+        .path()
+        .join("model-catalogs")
+        .join("opengateway-direct.json");
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        assert_eq!(
+            model["supports_image_detail_original"], false,
+            "开启 strip_responses_image_detail 后应关闭 supports_image_detail_original: {model}"
+        );
+    }
+
+    // 关闭开关后恢复模板与用户覆写的 true。
+    let off = RelayProfile {
+        strip_responses_image_detail: false,
+        ..profile
+    };
+    apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        assert_eq!(model["supports_image_detail_original"], true, "{model}");
+    }
+}
+
 /// 其他 Responses 上游不受影响：没有窗口/元数据时仍保持「不落 catalog」。
 #[test]
 fn apply_other_responses_upstream_keeps_catalog_unmanaged() {
@@ -8306,12 +8575,10 @@ fn official_profile_window_without_model_list_keeps_builtin_models() {
 }
 
 #[test]
-fn unparsable_live_config_is_not_overwritten_by_provider_apply() {
-    // A provider snapshot cannot reconstruct MCP entries from invalid TOML.
+fn unparsable_live_config_does_not_block_switching_provider() {
+    // #2478/#2500：live config.toml 被改坏（这里表头缺右括号）时，切换供应商照常写出新配置。
     let temp = tempfile::tempdir().unwrap();
-    let invalid = "model = \"old\"\n[mcp_servers.a\ncommand = \"x\"\n";
-    let path = temp.path().join("config.toml");
-    std::fs::write(&path, invalid).unwrap();
+    std::fs::write(temp.path().join("config.toml"), "model = \"old\"\n[mcp_servers.a\ncommand = \"x\"\n").unwrap();
     let profile = RelayProfile {
         id: "relay-a".to_string(),
         name: "Relay A".to_string(),
@@ -8321,8 +8588,10 @@ fn unparsable_live_config_is_not_overwritten_by_provider_apply() {
         auth_contents: r#"{"OPENAI_API_KEY":"sk-new"}"#.to_string(),
         ..RelayProfile::default()
     };
-    assert!(apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").is_err());
-    assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
+    apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
+    let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+    assert!(config.contains("base_url = \"https://relay.example/v1\""), "{config}");
+    assert!(config.parse::<toml_edit::DocumentMut>().is_ok(), "写出的配置必须可解析：{config}");
 }
 
 fn responses_profile_with_model(model: &str) -> RelayProfile {
@@ -8572,6 +8841,103 @@ consolidation_model = "gpt-5.4"
     assert_eq!(doc["model"].as_str(), Some("glm-5.2"));
 }
 
+/// issue #3539：聚合配置记忆成员时写入托管 `[memories]`，清空或切走时只清托管项并保留用户自有键。
+#[test]
+fn aggregate_memory_member_syncs_and_cleans_managed_memories_without_touching_user_keys() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"gpt-5.4\"\n\n[memories]\nuse_memories = true\nextract_model = \"gpt-5.4-mini\"\n",
+    )
+    .unwrap();
+
+    let member = RelayProfile {
+        id: "mem-member".to_string(),
+        name: "MemMember".to_string(),
+        model: "deepseek-chat".to_string(),
+        base_url: "https://api.example.com/v1".to_string(),
+        api_key: "sk-mem".to_string(),
+        relay_mode: RelayMode::PureApi,
+        ..RelayProfile::default()
+    };
+    let aggregate_profile = RelayProfile {
+        id: "agg-mem".to_string(),
+        name: "AggMem".to_string(),
+        model: "gpt-5.4".to_string(),
+        relay_mode: RelayMode::Aggregate,
+        ..RelayProfile::default()
+    };
+    let settings = codex_plus_core::settings::BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: aggregate_profile.id.clone(),
+        active_aggregate_relay_id: aggregate_profile.id.clone(),
+        relay_profiles: vec![member.clone(), aggregate_profile.clone()],
+        aggregate_relay_profiles: vec![codex_plus_core::settings::AggregateRelayProfile {
+            id: aggregate_profile.id.clone(),
+            name: aggregate_profile.name.clone(),
+            model_aggregation_enabled: false,
+            members: vec![codex_plus_core::settings::AggregateRelayMember {
+                relay_id: member.id.clone(),
+                weight: 1,
+            }],
+            memory_relay_id: member.id.clone(),
+            memory_extract_model: "deepseek-chat".to_string(),
+            memory_consolidation_model: "deepseek-reasoner".to_string(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let store = codex_plus_core::settings::SettingsStore::default();
+    store.save(&settings).unwrap();
+
+    apply_relay_profile_to_home_with_switch_rules(&home, &aggregate_profile, "").unwrap();
+    let doc = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(
+        doc["memories"]["extract_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL)
+    );
+    assert_eq!(
+        doc["memories"]["consolidation_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL)
+    );
+    assert_eq!(doc["memories"]["use_memories"].as_bool(), Some(true));
+
+    // 清空记忆成员并重新应用：托管键被清理，用户自有键 `use_memories` 保留。
+    let mut settings = store.load().unwrap();
+    settings.aggregate_relay_profiles[0].memory_relay_id.clear();
+    store.save(&settings).unwrap();
+    apply_relay_profile_to_home_with_switch_rules(&home, &aggregate_profile, "").unwrap();
+    let doc = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert!(doc["memories"].get("extract_model").is_none());
+    assert!(doc["memories"].get("consolidation_model").is_none());
+    assert_eq!(doc["memories"]["use_memories"].as_bool(), Some(true));
+
+    // 再次开启记忆成员后切回直连供应商：托管键同样被清理，不污染直连配置。
+    let mut settings = store.load().unwrap();
+    settings.aggregate_relay_profiles[0].memory_relay_id = member.id.clone();
+    store.save(&settings).unwrap();
+    apply_relay_profile_to_home_with_switch_rules(&home, &aggregate_profile, "").unwrap();
+    apply_relay_profile_to_home_with_switch_rules(&home, &member, "").unwrap();
+    let doc = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert!(doc["memories"].get("extract_model").is_none());
+    assert!(doc["memories"].get("consolidation_model").is_none());
+    assert_eq!(doc["memories"]["use_memories"].as_bool(), Some(true));
+}
+
 #[test]
 fn provider_test_uses_the_profile_default_model() {
     // 旧配置里残留的测试模型不再生效：测的就是供应商实际使用的默认模型。
@@ -8709,7 +9075,11 @@ fn issue_2583_profile(mode: RelayMode, snapshot: &str) -> RelayProfile {
     }
 }
 
-fn issue_2583_assert_live_paths_win(home: &std::path::Path, config: &str) {
+fn issue_2583_assert_live_paths_win(
+    home: &std::path::Path,
+    config: &str,
+    live_mcp_entry_wins: bool,
+) {
     let p = |text: &str| issue_2583_paths(home, text);
     let value: toml::Value = config.parse().unwrap();
     let servers = &value["mcp_servers"];
@@ -8744,8 +9114,18 @@ fn issue_2583_assert_live_paths_win(home: &std::path::Path, config: &str) {
     let expected_notify =
         p(r"C:\Users\u\AppData\Local\OpenAI\Codex\runtimes\cua_node\1fb7137c46617d50\bin\codex-computer-use.exe");
     assert_eq!(notify, vec![expected_notify.as_str(), "turn-ended"]);
-    assert_eq!(servers["my_tool"]["command"].as_str(), Some("live-tool"));
-    assert!(servers["my_tool"].get("args").is_none());
+    // 用户自己的 MCP 条目：默认仍以快照为准，live 只补缺；
+    // 打开「切换时保留」后（#3016）以 live 为准。
+    if live_mcp_entry_wins {
+        assert_eq!(servers["my_tool"]["command"].as_str(), Some("live-tool"));
+        assert!(servers["my_tool"].get("args").is_none());
+    } else {
+        assert_eq!(servers["my_tool"]["command"].as_str(), Some("snapshot-tool"));
+        assert_eq!(
+            servers["my_tool"]["args"].as_array().unwrap()[0].as_str(),
+            Some("--from-snapshot")
+        );
+    }
 }
 
 #[test]
@@ -8759,7 +9139,7 @@ fn apply_pure_api_profile_keeps_live_codex_managed_mcp_paths() {
     apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    issue_2583_assert_live_paths_win(temp.path(), &config);
+    issue_2583_assert_live_paths_win(temp.path(), &config, false);
 }
 
 #[test]
@@ -8788,7 +9168,7 @@ fn apply_official_profile_keeps_live_codex_managed_mcp_paths() {
         Some(p(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1013.3656.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe").as_str())
     );
     assert!(!config.contains("78fb63cda1a9e2b2"), "{config}");
-    assert_eq!(servers["my_tool"]["command"].as_str(), Some("live-tool"));
+    assert_eq!(servers["my_tool"]["command"].as_str(), Some("snapshot-tool"));
 }
 
 #[test]
@@ -8810,7 +9190,7 @@ fn launcher_preservation_path_keeps_live_codex_managed_mcp_paths() {
     .unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    issue_2583_assert_live_paths_win(temp.path(), &config);
+    issue_2583_assert_live_paths_win(temp.path(), &config, true);
 }
 
 #[test]
@@ -9028,7 +9408,7 @@ fn stale_codex_managed_mcp_in_snapshot_is_not_written_back() {
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
     assert!(!config.contains("cua_repl"), "快照里的旧条目不应写回：\n{config}");
     assert!(!config.contains("stale-home"), "{config}");
-    assert!(!config.contains("snapshot-tool"), "供应商快照中的 MCP 不应写入全局：{config}");
+    assert!(config.contains("snapshot-tool"), "{config}");
 }
 
 #[test]
@@ -9081,7 +9461,11 @@ network_access = false
         .unwrap();
     let doc = out.parse::<toml_edit::DocumentMut>().unwrap();
     let work = &doc["permissions"]["work"];
-    assert_eq!(work["network_access"].as_bool(), Some(false), "模板已有的键以模板为准：\n{out}");
+    assert_eq!(
+        work["network_access"].as_bool(),
+        Some(true),
+        "同名权限档里用户在 live 修改过的键应优先于模板旧副本：\n{out}"
+    );
     assert_eq!(work["approval_policy"].as_str(), Some("on-request"), "缺的键从 live 补回：\n{out}");
     assert_eq!(
         work["filesystem"]["writable_roots"][0].as_str(),
@@ -9222,4 +9606,67 @@ fn normalize_config_text_still_merges_repeated_standard_tables_last_wins() {
             .map(|array| array.len()),
         Some(1)
     );
+}
+
+#[test]
+fn strip_common_config_removes_its_array_of_tables_entries() {
+    // 合并时 [[skills.config]] 按条目追加（#3125），剥离必须删掉同样的条目，
+    // 供应商自己的条目留下。
+    let common = "[[skills.config]]\npath = \"/skills/a/SKILL.md\"\nenabled = false\n";
+    let profile = "model = \"gpt-x\"\n\n[[skills.config]]\npath = \"/skills/own/SKILL.md\"\nenabled = false\n";
+    let merged = merge_common_config_into_config(profile, common).unwrap();
+    assert_eq!(merged.matches("[[skills.config]]").count(), 2, "{merged}");
+
+    // 之前切换累积下来的重复副本也一起清掉。
+    let polluted = format!("{merged}\n{common}");
+    for config in [merged.as_str(), polluted.as_str()] {
+        let stripped = strip_common_config_from_config(config, common).unwrap();
+        assert_eq!(
+            stripped.matches("[[skills.config]]").count(),
+            1,
+            "{stripped}"
+        );
+        assert!(stripped.contains("/skills/own/SKILL.md"), "{stripped}");
+        assert!(!stripped.contains("/skills/a/SKILL.md"), "{stripped}");
+    }
+}
+
+#[test]
+fn switching_providers_does_not_repeat_context_skill_config_entries() {
+    // 切换供应商 = 回填上一个供应商（剥掉上下文配置）再重新应用。通用/上下文配置里的
+    // [[skills.config]] 不能在快照里越积越多。
+    let temp = tempfile::tempdir().unwrap();
+    let mut profile = RelayProfile {
+        id: "custom".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        use_common_config: true,
+        config_contents: r#"model = "gpt-x"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "https://responses.example.test/v1"
+"#
+        .to_string(),
+        auth_contents: r#"{"OPENAI_API_KEY":"sk-test-redacted"}"#.to_string(),
+        ..RelayProfile::default()
+    };
+    let mut context =
+        String::from("[[skills.config]]\npath = \"/skills/a/SKILL.md\"\nenabled = false\n");
+
+    for _ in 0..3 {
+        apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, &context).unwrap();
+        let live = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+        assert_eq!(live.matches("[[skills.config]]").count(), 1, "{live}");
+        backfill_relay_profile_from_home_with_common(temp.path(), &mut profile, &mut context)
+            .unwrap();
+        assert!(
+            !profile.config_contents.contains("[[skills.config]]"),
+            "{}",
+            profile.config_contents
+        );
+    }
 }

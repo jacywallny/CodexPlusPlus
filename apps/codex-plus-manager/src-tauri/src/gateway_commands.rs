@@ -1,22 +1,26 @@
-//! 网关模式命令：Agent 接入开关、网关自己的供应商池与路由组、Key 健康状态。
+//! 网关模式命令：Agent 接入开关、网关自己的共享供应商与路由组、Key 健康状态。
 //!
-//! 网关模式与直连模式完全独立：供应商池、路由组只存在 `gateway.json`；
-//! 直连模式的 Codex / Claude / Grok 供应商只在「导入」时被读取并复制一份。
+//! 共享供应商、路由组只存在 `gateway.json`。能共享的 Codex 直连供应商默认就在共享供应商里，
+//! 只存引用、连接资料读取时现取（见 `codex_plus_core::gateway::codex_link`）；
+//! Claude / Grok 等其它来源只在「导入」时被读取并复制一份。
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use codex_plus_core::gateway::activity::{self, ActivitySnapshot};
-use codex_plus_core::gateway::apply::{self, ApplyContext, GroupInput, ProviderInput};
+use codex_plus_core::gateway::agents::editor::{self, ConfigSnapshot, ConfigView};
+use codex_plus_core::gateway::apply::{
+    self, ApplyContext, GroupInput, GroupSettingsInput, ProviderInput,
+};
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
 use codex_plus_core::gateway::store::{
-    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode, new_client_token,
+    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
+    MultiAgentRouting, new_client_token,
 };
 use codex_plus_core::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
 use codex_plus_core::tools::ToolId;
@@ -29,7 +33,6 @@ use crate::commands::{CommandResult, failed, ok, sync_resident_helper};
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPoolEntry {
     pub pool_owner: Option<&'static str>,
-    pub agy_direct_supported: bool,
     pub id: String,
     pub name: String,
     pub base_url: String,
@@ -60,8 +63,11 @@ pub struct GatewayPoolEntry {
     pub account: String,
     /// 订阅账号的套餐（如「ChatGPT Pro」「Copilot Pro+」）；普通供应商为空。
     pub plan: String,
+    pub subscription_until_ms: Option<u64>,
     /// 这个 ChatGPT 账号正借给 Codex 登录（Codex 以官方身份接入网关）。
     pub lent_to_codex: bool,
+    /// ChatGPT 账号手上的额度重置卡；只有订阅账号有，未查过时为 None。
+    pub reset_credits: Option<codex_plus_core::gateway::reset_credits::ResetCreditsView>,
     /// 网关供应商单独走的 HTTP 代理（空串表示不单独走代理）。
     pub proxy: String,
     /// 主动限速：每个 Key 每分钟最多请求数；None 表示不限。
@@ -72,12 +78,18 @@ pub struct GatewayPoolEntry {
     pub strip_image_generation_tool: bool,
     /// 转发前移除 Responses 图片 `detail`（#2870）。
     pub strip_responses_image_detail: bool,
-    pub image_compress: bool,
-    pub history_image_compress: bool,
+    /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
+    pub strip_responses_output_encrypted_content: bool,
+    /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
+    pub image_compress: codex_plus_core::settings::ImageCompression,
+    /// 上游 Zstd 请求体压缩（#3578）。
     pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）。
     pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
+    pub local_compaction_prompt_at_end: bool,
+    /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
     pub multi_agent: String,
     /// 上次检查时上游有、列表里没有的模型（界面提示新模型）。
     pub upstream_new: Vec<String>,
@@ -96,7 +108,21 @@ pub struct GatewayPoolEntry {
     /// new-api 访问令牌（打码，#2793）；没配置为空。令牌原文不传给界面。
     pub newapi_access: Option<apply::NewApiAccessView>,
     /// 自定义请求头（#3075）：敏感头只给打码后的样子；订阅账号、官方登录等不开放编辑的为空。
+    pub responses_files: bool,
+    pub responses_files_default: bool,
     pub custom_headers: Vec<codex_plus_core::gateway::provider_headers::ProviderHeaderView>,
+    /// 归哪个 Agent 的页面：`codex`（引用 Codex 直连供应商的）、`claude`（从 Claude 页添加或导入的），
+    /// 在「本地服务」页添加的为空。两边供应商页的「显示其他 Agent 的供应商」按它筛。
+    pub owner: Option<&'static str>,
+    /// 引用的 Codex 直连供应商 id：地址、Key、模型这些要在 Codex「连接与供应商」里改，这里只读。
+    pub linked_codex_relay: Option<String>,
+    /// 这家的全部 Key / 登录账号（打码），各自的设置和额度。
+    pub credentials: Vec<codex_plus_core::gateway::credentials::CredentialView>,
+    /// 标出计费探测所用的当前 Key，列表只展示对应的打码值。
+    pub active_key_id: String,
+    /// 这家实际用的分法；`rotation_set` 为 false 时是跟着全局的 Key 策略。
+    pub rotation: codex_plus_core::gateway::store::CredentialRotation,
+    pub rotation_set: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,8 +134,6 @@ pub struct GatewayAgentView {
     pub version: Option<String>,
     /// 开启网关时改写的配置文件，界面上展示给用户。
     pub config_path: String,
-    pub direct_pool_provider: Option<String>,
-    pub agy_direct_state: Option<String>,
     /// 通用 Agent：在 Agent 里怎么切模型、接入后要不要重启等提示。
     pub hint: String,
     pub enabled: bool,
@@ -119,7 +143,7 @@ pub struct GatewayAgentView {
     pub default_model: String,
     /// 当前默认选择在实际路由快照中的状态。
     pub default_selection_status: Option<&'static str>,
-    /// 网关默认模型的成员与可编辑供应商池不一致时，界面只显示模型 ID。
+    /// 网关默认模型的成员与可编辑共享供应商不一致时，界面只显示模型 ID。
     pub default_model_differs: bool,
     pub models: Vec<String>,
     /// 开着网关、但配置已被别的工具改掉（请求不再经过 Codex++）。
@@ -128,17 +152,29 @@ pub struct GatewayAgentView {
     pub diagnostics: Option<codex_plus_core::gateway::diagnostics::AgentDiagnostics>,
     /// Agent 自带的模型（用它自己的登录或 Key 直连厂商，不经 Codex++）；没有时为 None。
     pub own_models: Option<codex_plus_core::gateway::own_models::OwnModels>,
+    /// Claude Code 没接入、正直连共享供应商里的一家时，那一家的 id（Claude 页「直连」标「使用中」）。
+    pub direct_pool_provider: Option<String>,
+}
+
+/// 路由页上一个 Agent 的路由组（#2972）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGroupsView {
+    pub agent: String,
+    pub name: String,
+    /// 已接入本地服务（路由页上排在前面）。
+    pub connected: bool,
+    /// 单独配置过路由组；否则沿用共用的那份（第一次改时复制过来）。
+    pub customized: bool,
+    pub groups: Vec<GatewayGroup>,
+    /// 接收到的组 id → 源 Agent，专属组和旧版共用组没有此项。
+    pub shared_from: std::collections::BTreeMap<String, String>,
+    /// 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因（「未接入该 Agent」「供应商已关闭」等）。
+    /// 成员留在组里，只是不参与调用；供应商恢复后自动可用。
+    pub unavailable: std::collections::BTreeMap<String, String>,
 }
 
 /// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RouteView {
-    pub groups: Vec<GatewayGroup>,
-    pub auto_groups: Vec<AutoGroupView>,
-    pub auto_models: bool,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupView {
@@ -176,40 +212,52 @@ pub struct NativeAuthState {
     pub drift: Option<String>,
     /// 当前连接不能应用所选身份时，提示先处理连接而非反复重启。
     pub restart_blocked_reason: Option<String>,
+    /// 只回传能否原地修复，不把登录文件或令牌传给前端。
+    pub metadata_repair_available: bool,
+    /// 在用户按下「应用」时核验桌面登录仍然相同。
+    pub current_login_revision: Option<String>,
+    /// 选的是「本地账号」（API Key 解锁 ChatGPT 入口）。
+    pub local_login: bool,
+    /// 「本地账号」现在不能用的原因（官方登录供应商等），下拉里置灰并显示。
+    pub local_login_blocked_reason: Option<String>,
+    /// 选了「本地账号」但没开自动接管：从 Dock 直接打开的 Codex 没有本地后端，要提醒从 Codex++ 启动。
+    pub local_login_launch_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPayload {
-    /// 绑定与选项；供应商池单独放在 `pool`（不带 Key），这里的 `providers` 总是空的。
+    /// 绑定与选项；共享供应商单独放在 `pool`（不带 Key），这里的 `providers` 总是空的。
     pub gateway: GatewaySettings,
-    pub route_views: BTreeMap<String, RouteView>,
-    pub stream_health_routing_enabled: bool,
-    pub text_continuation_enabled: bool,
-    pub header_backup: codex_plus_core::settings::GatewayHeaderBackup,
-    pub replay_before_headers: bool,
-    pub stream_header_timeout_secs: Option<u64>,
-    pub stream_header_budget_secs: Option<u64>,
-    pub provider_stream_header_timeout_secs: BTreeMap<String, u64>,
     pub port: u16,
     pub helper_running: bool,
+    pub codex_proxy_pending: bool,
     /// Codex 旧版供应商配置总开关；网关接入 Codex 时也受此保护。
     pub relay_profiles_enabled: bool,
     pub pool: Vec<GatewayPoolEntry>,
+    /// 共用的那份路由组（还没单独配置的 Agent 沿用它）。
     pub groups: Vec<GatewayGroup>,
+    /// 各 Agent 自己的路由组（#2972）：已接入的在前。
+    pub agent_groups: Vec<AgentGroupsView>,
     /// 自动组：池里多家都有的模型各一个（含已隐藏的）。
     pub auto_groups: Vec<AutoGroupView>,
     pub agents: Vec<GatewayAgentView>,
     pub health: PoolSnapshot,
     /// 路由动态：各 Agent 最近一次请求怎么走的、计数、正在回答的上游。
     pub activity: ActivitySnapshot,
-    /// 各（供应商, 模型）最近的平均首包耗时，「路由」页、供应商池「按模型」和「速度优先」用。
+    /// 各（供应商, 模型）最近的平均首包耗时，「路由」页、共享供应商「按模型」和「速度优先」用。
     pub speeds: Vec<codex_plus_core::gateway::speed::SpeedView>,
-    /// 可复制进网关的直连模式供应商。
+    /// 能共享的直连模式供应商（都以引用的方式自动在共享供应商里）。
     pub codex_providers: Vec<GatewayPoolEntry>,
     /// 能在网关里登录的私有接口订阅（Cursor、Kiro 等）。
     pub subscriptions: Vec<codex_plus_core::gateway::subscriptions::SubscriptionView>,
     pub claude_providers: Vec<GatewaySourceEntry>,
+    /// CC Switch 里的 Claude / Claude Desktop 供应商（Anthropic 或 OpenAI Chat 格式），可以复制进网关。
+    pub cc_switch_claude: Vec<GatewaySourceEntry>,
+    /// ClaudeMom 的上游，可以复制进网关。
+    pub claude_mom_profiles: Vec<GatewaySourceEntry>,
+    /// Magpie 的供应商（三种协议都收），可以复制进网关。
+    pub magpie_providers: Vec<GatewaySourceEntry>,
     pub grok_profiles: Vec<GatewaySourceEntry>,
     /// OpenCode 自己保存的 OpenCode Go / Zen Key（不含 Key 本身）。
     pub opencode_keys: Vec<GatewaySourceEntry>,
@@ -221,17 +269,50 @@ pub struct GatewayPayload {
     pub image_options: Vec<codex_plus_core::gateway::images::ImageOption>,
     /// 生图选「自动」时先用的那一项。
     pub image_auto: Option<codex_plus_core::gateway::images::ImageOption>,
+    /// Codex WebSocket 连接的实际配置与就绪状态。
+    pub codex_websocket_status: codex_plus_core::gateway::diagnostics::CodexWebsocketStatus,
 }
 
 const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok];
 
+const INSTALLED_GENERIC_AGENTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+type InstalledAgents = Option<(std::time::Instant, Vec<&'static str>)>;
+static INSTALLED_AGENTS: Mutex<InstalledAgents> = Mutex::new(None);
+
+/// 接入页和工具管理共用一次安装探测。手动刷新后不能让先前的扫描覆盖新结果。
+pub(crate) fn cached_installed_generic_agents() -> Vec<&'static str> {
+    let mut cache = INSTALLED_AGENTS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((captured_at, ids)) = cache.as_ref()
+        && captured_at.elapsed() < INSTALLED_GENERIC_AGENTS_TTL
+    {
+        return ids.clone();
+    }
+    let env = codex_plus_core::gateway::agents::AgentEnv::current();
+    let ids: Vec<&'static str> = codex_plus_core::gateway::agents::all()
+        .iter()
+        .filter(|spec| codex_plus_core::gateway::agents::installed(spec, &env))
+        .map(|spec| spec.id)
+        .chain(
+            ["codex", "claude", "grok", "cursor", "windsurf"]
+                .into_iter()
+                .filter(|id| env.has_binary(id)),
+        )
+        .collect();
+    *cache = Some((std::time::Instant::now(), ids.clone()));
+    ids
+}
+
 /// 界面上列出的 Agent：三个内置的，加上本机装了（或已经接入过）的通用 Agent。
 fn listed_agents(gateway: &GatewaySettings) -> Vec<ToolId> {
-    let env = codex_plus_core::gateway::agents::AgentEnv::current();
+    let installed_ids = cached_installed_generic_agents();
     let mut agents = GATEWAY_AGENTS.to_vec();
     for spec in codex_plus_core::gateway::agents::all() {
-        let connected = gateway.bindings.get(spec.id).is_some_and(|binding| binding.enabled);
-        if spec.id == "agy" || connected || codex_plus_core::gateway::agents::installed(spec, &env) {
+        let connected = gateway
+            .bindings
+            .get(spec.id)
+            .is_some_and(|binding| binding.enabled);
+        if connected || installed_ids.contains(&spec.id) {
             agents.push(ToolId::Unknown(spec.id.to_string()));
         }
     }
@@ -250,7 +331,7 @@ fn context() -> ApplyContext {
 fn parse_agent(agent: &str) -> anyhow::Result<ToolId> {
     let agent = ToolId::parse(agent);
     if !GATEWAY_AGENTS.contains(&agent) && !codex_plus_core::gateway::agents::is_generic(&agent) {
-        anyhow::bail!("{} 不支持网关模式", agent.as_str());
+        anyhow::bail!("{} 不支持本地服务模式", agent.as_str());
     }
     Ok(agent)
 }
@@ -268,7 +349,6 @@ fn pool_entry(
 ) -> GatewayPoolEntry {
     GatewayPoolEntry {
         pool_owner: None,
-        agy_direct_supported: false,
         id: relay.id.clone(),
         name: relay.name.clone(),
         base_url: relay.base_url.trim().to_string(),
@@ -288,17 +368,20 @@ fn pool_entry(
         image_models: codex_plus_core::gateway::images::provider_image_models(relay),
         account: account_kind(relay),
         plan: codex_plus_core::gateway::accounts::account_plan(relay),
+        subscription_until_ms: codex_plus_core::gateway::accounts::subscription_until_ms(relay),
         lent_to_codex: codex_plus_core::official_login::is_lent_to_codex(relay),
+        reset_credits: codex_plus_core::gateway::reset_credits::cached(&relay.id),
         proxy: relay.gateway_proxy.clone().unwrap_or_default(),
         key_rpm: None,
         key_concurrency: None,
         strip_image_generation_tool: relay.strip_image_generation_tool,
         strip_responses_image_detail: relay.strip_responses_image_detail,
+        strip_responses_output_encrypted_content: relay.strip_responses_output_encrypted_content,
         image_compress: relay.image_compress,
-        history_image_compress: relay.history_image_compress,
         zstd_request_compression: relay.zstd_request_compression,
         compaction_model: relay.compaction_model.clone(),
         disable_tool_search: relay.disable_tool_search,
+        local_compaction_prompt_at_end: relay.local_compaction_prompt_at_end,
         multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
         upstream_gone: upstream.1,
@@ -308,7 +391,15 @@ fn pool_entry(
         subscription_block_reason: None,
         balance_api: codex_plus_core::gateway::balance::has_balance_api(relay),
         newapi_access: None,
+        responses_files: false,
+        responses_files_default: false,
         custom_headers: codex_plus_core::gateway::provider_headers::view(relay),
+        owner: None,
+        linked_codex_relay: None,
+        credentials: Vec::new(),
+        active_key_id: relay.active_api_key_id.clone(),
+        rotation: Default::default(),
+        rotation_set: false,
     }
 }
 
@@ -361,21 +452,64 @@ fn default_model_view(
     (model, status, differs)
 }
 
-fn route_auto_groups(gateway: &GatewaySettings) -> Vec<AutoGroupView> {
-    codex_plus_core::gateway::route::auto_groups(gateway)
-        .into_iter()
-        .map(|group| {
-            let key = group.name.to_ascii_lowercase();
-            AutoGroupView {
-                hidden: gateway
-                    .auto_groups
-                    .get(&key)
-                    .is_some_and(|settings| settings.hidden),
-                customized: gateway.auto_groups.contains_key(&key),
-                group,
+/// 路由页的 Agent 列表：已接入的在前，其余保持「Agent 接入」里的顺序；Claude Desktop 完整功能模式
+/// 的内部绑定不单列（它和 Claude Desktop 共用一份路由组）。成员的可用性按带拓展供应商的运行视图算。
+fn agent_group_views(
+    gateway: &GatewaySettings,
+    runtime: &GatewaySettings,
+    visible_agents: &[ToolId],
+) -> Vec<AgentGroupsView> {
+    // 即便通用客户端暂时卸载，也要能在路由页找到源组、取消对它的共享。
+    let mut agents = visible_agents.to_vec();
+    for (owner, groups) in &gateway.agent_groups {
+        for group in groups.iter().filter(|group| !group.shared_with.is_empty()) {
+            for id in std::iter::once(owner).chain(&group.shared_with) {
+                if let Ok(agent) = parse_agent(id) && !agents.contains(&agent) {
+                    agents.push(agent);
+                }
+            }
+        }
+    }
+    let mut views: Vec<AgentGroupsView> = agents
+        .iter()
+        .filter(|agent| codex_plus_core::gateway::store::group_owner(agent.as_str()) == agent.as_str())
+        .map(|agent| {
+            let scoped = runtime.for_agent(agent);
+            let binding = scoped.binding(agent).cloned().unwrap_or_default();
+            let groups = gateway.groups_for(agent.as_str()).into_owned();
+            let shared_from = gateway.incoming_groups(agent.as_str())
+                .filter(|(_, group)| groups.contains(group))
+                .map(|(source, group)| (group.id.clone(), source.to_string()))
+                .collect();
+            let mut unavailable = std::collections::BTreeMap::new();
+            for group in &groups {
+                let models = group
+                    .members
+                    .iter()
+                    .map(|member| member.model.as_str())
+                    .chain(std::iter::once(group.image_input_model.as_str()));
+                for model in models {
+                    if let Some(reason) =
+                        codex_plus_core::gateway::route::member_unavailable_reason(&scoped, &binding, model)
+                    {
+                        unavailable.insert(model.trim().to_string(), reason.to_string());
+                    }
+                }
+            }
+            AgentGroupsView {
+                agent: agent.as_str().to_string(),
+                name: codex_plus_core::tools::tool_display_name(agent).to_string(),
+                connected: gateway.binding(agent).is_some_and(|binding| binding.enabled),
+                customized: gateway.has_own_groups(agent.as_str()),
+                groups,
+                shared_from,
+                unavailable,
             }
         })
-        .collect()
+        .collect();
+    // 稳定排序：已接入的在前，其余次序不变。
+    views.sort_by_key(|view| !view.connected);
+    views
 }
 
 fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> GatewayPayload {
@@ -386,7 +520,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .iter()
         .map(|provider| GatewayPoolEntry {
             pool_owner: provider.pool_owner(),
-            agy_direct_supported: codex_plus_core::gateway::agents::agy::direct_supported(provider),
+            responses_files: provider.extra.get("responsesFiles").and_then(serde_json::Value::as_bool) == Some(true),
+            responses_files_default: provider.extra.contains_key("responsesFilesDefault"),
             keys: apply::provider_keys(&provider.relay),
             newapi_access: apply::provider_newapi_access(provider),
             subscription_policy: provider.subscription_policy.clone(),
@@ -396,6 +531,11 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             auto_compact: provider.auto_compact.clone(),
             key_rpm: provider.key_rpm,
             key_concurrency: provider.key_concurrency,
+            owner: codex_plus_core::gateway::codex_link::owner_of(provider),
+            linked_codex_relay: provider.linked_codex_relay.clone(),
+            credentials: codex_plus_core::gateway::credentials::views(provider),
+            rotation: codex_plus_core::gateway::credentials::rotation(provider, &gateway),
+            rotation_set: provider.credentials.rotation.is_some(),
             ..pool_entry(
                 &provider.relay,
                 provider.enabled,
@@ -431,29 +571,25 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         })
         .collect();
     let drift_ctx = ApplyContext::default_paths(port);
-    let helper_running = codex_plus_core::resident_helper::resident_helper_port().is_some();
+    let resident = codex_plus_core::resident_helper::resident_helper_port();
+    let helper_running = resident.is_some();
+    let codex_proxy_pending = codex_plus_core::launcher::required_fixed_helper_port(settings)
+        .is_some_and(|required| resident != Some(required));
     let activity = activity::snapshot();
-    let listed = listed_agents(&gateway);
-    let agents = listed
+    let visible_agents = listed_agents(&gateway);
+    let agents = visible_agents
         .iter()
         .map(|agent| {
             let binding = gateway.binding(agent);
             let enabled = binding.is_some_and(|binding| binding.enabled);
             let (default_model, default_selection_status, default_model_differs) = binding
-                .map(|binding| default_model_view(&gateway.scoped_to(agent), &runtime_gateway.scoped_to(agent), binding))
+                .map(|binding| default_model_view(&gateway.for_agent(agent), &runtime_gateway.for_agent(agent), binding))
                 .unwrap_or_default();
-            let agy = (agent.as_str() == "agy" && !enabled)
-                .then(|| codex_plus_core::gateway::agents::agy::direct_state(&drift_ctx));
             GatewayAgentView {
                 agent: agent.as_str().to_string(),
                 name: codex_plus_core::tools::tool_display_name(agent).to_string(),
                 version: agent_version(agent),
                 config_path: agent_config_path(agent),
-                agy_direct_state: agy.as_ref().map(|(state, _)| state.to_string()),
-                direct_pool_provider: agy.and_then(|(_, id)| id).or_else(|| {
-                    (*agent == ToolId::Claude && !enabled)
-                        .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx)).flatten()
-                }),
                 hint: codex_plus_core::gateway::agents::spec(agent.as_str())
                     .map(|spec| spec.hint.to_string())
                     .unwrap_or_default(),
@@ -469,7 +605,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                 default_model,
                 default_selection_status,
                 default_model_differs,
-                models: codex_plus_core::gateway::server::exposed_models(&gateway, agent),
+                // 与默认模型、独立 Claude 窗口和 /models 使用同一次运行时供应商合并。
+                models: codex_plus_core::gateway::server::exposed_models(&runtime_gateway, agent),
                 drift: binding
                     .filter(|binding| binding.enabled)
                     .and_then(|_| codex_plus_core::gateway::drift::check(&drift_ctx, agent))
@@ -482,13 +619,16 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                 diagnostics: Some(codex_plus_core::gateway::diagnostics::inspect(
                     &drift_ctx,
                     agent,
-                    &gateway,
+                    &runtime_gateway,
                     helper_running,
                     &activity,
                 )),
                 own_models: codex_plus_core::gateway::own_models::own_models(
                     &drift_ctx, agent, binding,
                 ),
+                direct_pool_provider: (*agent == ToolId::Claude && !enabled)
+                    .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx))
+                    .flatten(),
             }
         })
         .collect();
@@ -520,52 +660,47 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         })
         .unwrap_or_default();
     let groups = gateway.groups.clone();
-    let auto_groups = route_auto_groups(&gateway);
-    let route_views = listed.iter().map(|agent| {
-        let mut view = gateway.clone().with_routes(agent);
-        let excluded = view.binding(agent).map(|b| b.pool_exclude.clone()).unwrap_or_default();
-        for provider in &mut view.providers {
-            if !provider.gateway_access(agent.as_str()) || excluded.contains(&provider.relay.id) {
-                provider.enabled = false;
+    let agent_groups = agent_group_views(&gateway, &runtime_gateway, &visible_agents);
+    let auto_groups = codex_plus_core::gateway::route::auto_groups(&gateway)
+        .into_iter()
+        .map(|group| {
+            let key = group.name.to_ascii_lowercase();
+            AutoGroupView {
+                hidden: gateway
+                    .auto_groups
+                    .get(&key)
+                    .is_some_and(|settings| settings.hidden),
+                customized: gateway.auto_groups.contains_key(&key),
+                group,
             }
-        }
-        (agent.as_str().to_string(), RouteView {
-            auto_groups: route_auto_groups(&view),
-            groups: view.groups,
-            auto_models: view.auto_models,
         })
-    }).collect();
-    // 生图选项要在清掉供应商之前算。
+        .collect();
+    // 生图选项和 Codex WebSocket 状态都要在清掉供应商之前算。
     let image_options = codex_plus_core::gateway::images::options(&gateway);
     let image_auto = codex_plus_core::gateway::images::auto_choice(&gateway);
+    let codex_connected = gateway
+        .binding(&ToolId::Codex)
+        .is_some_and(|binding| binding.enabled);
+    let codex_websocket_status = codex_plus_core::gateway::diagnostics::codex_websocket_status(
+        &drift_ctx.codex_home,
+        settings,
+        &gateway,
+        codex_connected,
+    );
     let mut gateway = gateway;
     gateway.providers.clear();
-    gateway.agent_routes.clear();
     GatewayPayload {
-        route_views,
         image_options,
         image_auto,
+        codex_websocket_status,
         gateway,
-        stream_health_routing_enabled: settings.gateway_stream_health_routing_enabled,
-        text_continuation_enabled: settings.gateway_text_continuation_enabled,
-        header_backup: settings.gateway_header_backup.clone(),
-        replay_before_headers: settings.gateway_replay_before_headers,
-        stream_header_timeout_secs: settings
-            .upstream_stream_header_timeout_secs
-            .map(codex_plus_core::settings::clamp_upstream_header_timeout_secs),
-        stream_header_budget_secs: settings
-            .gateway_stream_header_budget_secs
-            .map(|value| value.clamp(1, codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS)),
-        provider_stream_header_timeout_secs: settings
-            .gateway_provider_stream_header_timeout_secs
-            .iter()
-            .map(|(id, value)| (id.clone(), (*value).clamp(1, codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS)))
-            .collect(),
         port,
         helper_running,
+        codex_proxy_pending,
         relay_profiles_enabled: settings.relay_profiles_enabled,
         pool,
         groups,
+        agent_groups,
         auto_groups,
         agents,
         health: key_pool::snapshot(std::time::Instant::now()),
@@ -574,6 +709,9 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         codex_providers,
         subscriptions: codex_plus_core::gateway::subscriptions::views(),
         claude_providers,
+        cc_switch_claude: source_entries(codex_plus_core::claude_provider_sources::cc_switch_entries()),
+        claude_mom_profiles: source_entries(codex_plus_core::claude_provider_sources::claude_mom_entries()),
+        magpie_providers: source_entries(codex_plus_core::magpie_import::entries()),
         grok_profiles,
         opencode_keys: codex_plus_core::gateway::opencode::load_stored_keys()
             .into_iter()
@@ -587,6 +725,51 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
     }
 }
 
+fn saved_native_accounts(
+    gateway: &GatewaySettings,
+    live: &str,
+    selected_ref: Option<&str>,
+) -> (Vec<NativeAuthAccount>, Option<String>, Option<String>) {
+    let mut accounts: Vec<NativeAuthAccount> = Vec::new();
+    let mut scopes = HashMap::<String, (usize, u8)>::new();
+    let mut matching = HashMap::new();
+    for provider in &gateway.providers {
+        let relay = &provider.relay;
+        let extra = relay.accounts.iter().filter(|entry| !entry.id.is_empty() && !entry.id.contains('~'));
+        let entries = std::iter::once((relay.id.clone(), &relay.name, &relay.auth_contents)).chain(extra.filter_map(|entry| {
+            let id = format!("{}~{}", relay.id, entry.id);
+            // 若旧数据中存在同名供应商，拒绝产生歧义选项。
+            gateway.provider(&id).is_none().then_some((id, &entry.name, &entry.auth_contents))
+        }));
+        for (id, name, auth) in entries {
+            if codex_plus_core::official_login::official_login_from_auth_contents(auth).is_none() { continue; }
+            let priority = if selected_ref == Some(id.as_str()) { 3 }
+                else if provider.source != "native:external" { 2 } else { 1 };
+            if !live.trim().is_empty() && codex_plus_core::native_auth::same_account(live, auth) {
+                matching.insert(id.clone(), priority);
+            }
+            let item = NativeAuthAccount {
+                id, name: name.clone(), email: String::new(),
+                workspace_id: codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(auth),
+                source: provider.source.clone(),
+            };
+            // 同一账号保留当前选择，其次是正式账号、最新备份。实际登录标签也必须指向去重后的那一行。
+            if let Some(scope) = codex_plus_core::native_auth::account_scope(auth) {
+                if let Some((slot, old)) = scopes.get_mut(&scope) {
+                    if priority >= *old { accounts[*slot] = item; *old = priority; }
+                    continue;
+                }
+                scopes.insert(scope, (accounts.len(), priority));
+            }
+            accounts.push(item);
+        }
+    }
+    let current = accounts.iter().filter_map(|item| matching.get(&item.id).map(|priority| (*priority, item)))
+        .max_by_key(|(priority, _)| *priority).map(|(_, item)| (item.id.clone(), item.name.clone()));
+    let (id, name) = current.unzip();
+    (accounts, id, name)
+}
+
 fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     let settings = SettingsStore::default().load()?;
     let home = codex_plus_core::relay_config::default_codex_home_dir();
@@ -597,57 +780,16 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     };
     let gateway = GatewayStore::default().load()?;
     let has_native_login = codex_plus_core::official_login::official_login_from_auth_contents(&live).is_some();
-    let mut accounts = Vec::new();
-    let mut actual_account_ref = None;
-    let mut actual_label = if has_native_login { "ChatGPT".to_string() } else { String::new() };
-    let selected_ref = codex_plus_core::native_auth::selection_account_ref(&settings);
-    let mut scopes = std::collections::HashMap::<String, (usize, u8)>::new();
-    for provider in &gateway.providers {
-        if codex_plus_core::official_login::official_login_from_auth_contents(
-            &provider.relay.auth_contents,
-        )
-        .is_none()
-        {
-            continue;
-        }
-        let account_id = codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(
-            &provider.relay.auth_contents,
-        );
-        let name = provider.relay.name.clone();
-        let is_selected = selected_ref == Some(provider.relay.id.as_str());
-        let priority = if is_selected { 3 } else if provider.source != "native:external" { 2 } else { 1 };
-        let mut slot = accounts.len();
-        if let Some(scope) = codex_plus_core::native_auth::account_scope(&provider.relay.auth_contents) {
-            let (index, previous) = scopes.entry(scope).or_insert((slot, priority));
-            if priority < *previous {
-                continue;
-            }
-            slot = *index;
-            *previous = priority;
-        }
-        let item = NativeAuthAccount {
-            id: provider.relay.id.clone(),
-            name,
-            email: String::new(),
-            workspace_id: account_id,
-            source: provider.source.clone(),
-        };
-        let replaced_actual = accounts.get(slot).is_some_and(|entry: &NativeAuthAccount|
-            Some(&entry.id) == actual_account_ref.as_ref());
-        if slot == accounts.len() {
-            accounts.push(item);
-        } else {
-            accounts[slot] = item;
-        }
-        let account = &accounts[slot];
-        if has_native_login
-            && codex_plus_core::native_auth::same_account(&live, &provider.relay.auth_contents)
-            && (actual_account_ref.is_none() || is_selected || replaced_actual)
-        {
-            actual_account_ref = Some(account.id.clone());
-            actual_label = account.name.clone();
-        }
-    }
+    let (accounts, actual_account_ref, name) = saved_native_accounts(
+        &gateway, &live, codex_plus_core::native_auth::selection_account_ref(&settings),
+    );
+    let live_local = serde_json::from_str::<serde_json::Value>(&live)
+        .ok()
+        .and_then(|auth| auth.get("tokens").cloned())
+        .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens));
+    let actual_label = name.unwrap_or_else(|| {
+        if has_native_login { "ChatGPT".into() } else if live_local { "虚拟账号".into() } else { String::new() }
+    });
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {
             Some("当前 auth 仍有登录凭据".to_string())
@@ -661,21 +803,21 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     };
     let managed = settings.active_relay_id == apply::CODEX_GATEWAY_RELAY_ID;
     let config = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
-    let live_official = codex_plus_core::relay_config::relay_session_provider_from_config(&config)
-        == codex_plus_core::settings::RelaySessionProvider::Openai;
-    let blocked_reason = if let Some(selection) = settings.native_auth_selection.as_ref() {
+    let live_official = if managed {
+        codex_plus_core::relay_config::relay_session_provider_from_config(&config)
+            == codex_plus_core::settings::RelaySessionProvider::Openai
+    } else {
+        codex_plus_core::native_auth::config_accepts_openai_login(&config)
+    };
+    let blocked_reason = if settings.chatgpt_compat_enabled {
+        None
+    } else if let Some(selection) = settings.native_auth_selection.as_ref() {
         let binding_enabled = gateway.binding(&ToolId::Codex).is_some_and(|binding| binding.enabled);
         let taken_over = codex_plus_core::gateway::drift::check(&context(), &ToolId::Codex).is_some();
         let wants_account = matches!(selection, codex_plus_core::settings::NativeAuthSelection::Account { .. });
-        let supports_native_login = if managed {
-            live_official
-        } else {
-            codex_plus_core::relay_config::active_direct_api_native_login(&home, &settings)
-                .unwrap_or(live_official)
-        };
         native_auth_restart_blocker(managed, binding_enabled, taken_over,
             wants_account && codex_plus_core::wsl_network::codex_runs_in_wsl(&home),
-            wants_account, supports_native_login)
+            wants_account, live_official)
     } else {
         None
     };
@@ -690,7 +832,24 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
             drift = Some("当前连接尚未切换到所选登录身份，请重新应用".to_string());
         }
     }
+    let local_login = settings.chatgpt_compat_enabled;
+    let local_login_blocked_reason = codex_plus_core::chatgpt_compat_apply::local_login_blocker(
+        &home,
+        codex_on_gateway(&settings, &gateway),
+    )?
+    .map(str::to_string);
+    let local_login_launch_hint = (local_login && !settings.codex_app_auto_takeover)
+        .then(|| LOCAL_LOGIN_LAUNCH_HINT.to_string());
+    let metadata_repair_available = drift.is_none() && blocked_reason.is_none()
+        && codex_plus_core::native_auth::can_repair_chatgpt_metadata(&settings, &live, actual_account_ref.as_deref());
+    let current_login_revision = if has_native_login && actual_account_ref.is_none() && !local_login {
+        codex_plus_core::native_auth::current_login_revision(&live)
+    } else {
+        None
+    };
     Ok(NativeAuthState {
+        current_login_revision,
+        metadata_repair_available,
         managed: settings.native_auth_selection.is_some(),
         selection: settings.native_auth_selection,
         actual_account_ref,
@@ -698,7 +857,21 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
         accounts,
         drift,
         restart_blocked_reason: blocked_reason.map(str::to_string),
+        local_login,
+        local_login_blocked_reason,
+        local_login_launch_hint,
     })
+}
+
+const LOCAL_LOGIN_LAUNCH_HINT: &str =
+    "虚拟账号要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」";
+
+fn codex_on_gateway(
+    settings: &codex_plus_core::settings::BackendSettings,
+    gateway: &GatewaySettings,
+) -> bool {
+    settings.active_relay_id == apply::CODEX_GATEWAY_RELAY_ID
+        && gateway.binding(&ToolId::Codex).is_some_and(|binding| binding.enabled)
 }
 
 fn native_auth_restart_blocker(
@@ -710,9 +883,9 @@ fn native_auth_restart_blocker(
     live_official: bool,
 ) -> Option<&'static str> {
     if managed && !binding_enabled {
-        Some("Codex 网关连接未启用；登录选择已保存，接入后再应用")
+        Some("Codex 本地服务连接未启用；登录选择已保存，接入后再应用")
     } else if managed && taken_over {
-        Some("Codex 配置已由其他工具接管；请先恢复网关连接")
+        Some("Codex 配置已由其他工具接管；请先恢复本地服务连接")
     } else if wsl_account {
         Some("WSL 连接不使用官方登录身份；当前选择无法在此连接生效")
     } else if wants_account != live_official && !managed {
@@ -720,6 +893,23 @@ fn native_auth_restart_blocker(
     } else {
         None
     }
+}
+
+/// 仅管理器主窗口可操作。本机授权独立于网关配置和可导入的设置。
+#[tauri::command]
+pub fn gateway_request_policy_mode(
+    window: tauri::WebviewWindow,
+    enabled: Option<bool>,
+    confirmed: Option<bool>,
+) -> Result<bool, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请在管理器主窗口设置网关拓展开发者模式".to_string());
+    }
+    if let Some(enabled) = enabled {
+        codex_plus_core::extension_gateway::set_request_policy_mode(enabled, confirmed == Some(true))
+            .map_err(|error| error.to_string())?;
+    }
+    codex_plus_core::extension_gateway::request_policy_mode().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -734,38 +924,106 @@ pub fn get_native_auth_state() -> CommandResult<NativeAuthState> {
             accounts: Vec::new(),
             drift: Some(error.to_string()),
             restart_blocked_reason: None,
+            metadata_repair_available: false,
+            current_login_revision: None,
+            local_login: false,
+            local_login_blocked_reason: None,
+            local_login_launch_hint: None,
         }),
     }
 }
 
 #[tauri::command]
+pub async fn repair_codex_login_metadata(
+    window: tauri::WebviewWindow, account_ref: String,
+) -> Result<(), String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请在管理器主窗口修复登录标记".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::native_auth::repair_selected_chatgpt_metadata(&account_ref)
+            .map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<NativeAuthState> {
+    let kind = if account_ref.is_some() { "account" } else { "none" };
+    set_codex_login_identity(kind.to_string(), account_ref)
+}
+
+/// 「Codex 登录身份」三选一：`account`（ChatGPT 账号）、`local`（本地账号，用 API Key 解锁
+/// ChatGPT 入口）、`none`（不登录）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
+/// 先还原假登录再写真账号，两边写 `auth.json` 不会互相覆盖。
+#[tauri::command]
+pub fn set_codex_login_identity(
+    kind: String,
+    account_ref: Option<String>,
+) -> CommandResult<NativeAuthState> {
     let result = (|| -> anyhow::Result<NativeAuthState> {
-        if let Some(account_ref) = account_ref.as_deref() {
-            let gateway = GatewayStore::default().load()?;
-            let provider = gateway
-                .provider(account_ref)
-                .context("所选 ChatGPT 账号不存在")?;
-            if codex_plus_core::official_login::official_login_from_auth_contents(
-                &provider.relay.auth_contents,
-            )
-            .is_none()
-            {
-                anyhow::bail!("所选供应商没有可用的 ChatGPT 登录凭据");
+        let home = codex_plus_core::relay_config::default_codex_home_dir();
+        let account_ref = match kind.as_str() {
+            "account" => {
+                let account_ref = account_ref.context("没有选 ChatGPT 账号")?;
+                let gateway = GatewayStore::default().load()?;
+                let credential = gateway
+                    .credential(&account_ref)
+                    .context("所选 ChatGPT 账号不存在")?;
+                if codex_plus_core::official_login::official_login_from_auth_contents(
+                    &credential.auth_contents,
+                )
+                .is_none()
+                {
+                    anyhow::bail!("所选供应商没有可用的 ChatGPT 登录凭据");
+                }
+                Some(account_ref)
             }
+            "local" => {
+                let settings = SettingsStore::default().load()?;
+                let gateway = GatewayStore::default().load()?;
+                if let Some(reason) = codex_plus_core::chatgpt_compat_apply::local_login_blocker(
+                    &home,
+                    codex_on_gateway(&settings, &gateway),
+                )? {
+                    anyhow::bail!(reason);
+                }
+                None
+            }
+            "current" => Some(account_ref.context("请刷新当前桌面登录")?),
+            "none" => None,
+            other => anyhow::bail!("未知的登录身份：{other}"),
+        };
+        let local = kind == "local";
+        if kind == "current" {
+            codex_plus_core::native_auth::select_current_native_login(
+                account_ref.as_deref().context("请刷新当前桌面登录")?,
+            )?;
+        } else {
+            // 先还原假登录：之后写原生登录时读到的是接入前的真实 auth.json。
+            codex_plus_core::chatgpt_compat_apply::release(&home)?;
+            let store = SettingsStore::default();
+            let mut settings = store.load()?;
+            if settings.chatgpt_compat_enabled != local {
+                settings.chatgpt_compat_enabled = local;
+                store.save(&settings)?;
+            }
+            codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())?;
         }
-        codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())?;
         notify_settings_changed();
         // 复用网关已有的官方会话身份转换，不能只写 auth 而继续留下 requires_openai_auth=false。
         if apply::sync_codex_identity_after_selection(&context()).is_err() {
             anyhow::bail!("登录选择已保存，但连接身份同步失败，请重新应用；尚未重启 Codex");
         }
+        // 本地账号现在就写进去（假登录 + 兼容服务地址），兼容服务随下次启动 Codex 起来。
+        if local {
+            codex_plus_core::chatgpt_compat_apply::reconcile(&home, true)?;
+        }
         notify_settings_changed();
         native_auth_state()
     })();
     match result {
-        Ok(state) => ok("原生登录选择已保存。", state),
-        Err(error) => failed(&format!("保存原生登录选择失败：{error}"),
+        Ok(state) => ok("登录身份已保存。", state),
+        Err(error) => failed(&format!("保存登录身份失败：{error}"),
             native_auth_state().unwrap_or(NativeAuthState {
                 managed: false,
                 selection: None,
@@ -774,6 +1032,11 @@ pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<Nat
                 accounts: Vec::new(),
                 drift: Some(error.to_string()),
                 restart_blocked_reason: None,
+                metadata_repair_available: false,
+                current_login_revision: None,
+                local_login: false,
+                local_login_blocked_reason: None,
+                local_login_launch_hint: None,
             })),
     }
 }
@@ -781,6 +1044,30 @@ pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<Nat
 #[cfg(test)]
 mod native_auth_restart_tests {
     use super::native_auth_restart_blocker;
+
+    #[test]
+    fn saved_native_accounts_include_secondary_logins_without_exposing_credentials() {
+        use codex_plus_core::gateway::store::{GatewayProvider, GatewaySettings};
+        use codex_plus_core::settings::{RelayProfile, RelayAccount};
+        let auth = |id: &str| serde_json::json!({"tokens":{
+            "account_id": id, "access_token":"fixture-secret", "refresh_token":"test-refresh",
+        }}).to_string();
+        let relay = RelayProfile {
+            id: "pool".into(), name: "First".into(), auth_contents: auth("first"),
+            accounts: vec![
+                RelayAccount { id:"second".into(), name:"Second".into(), auth_contents: auth("second") },
+                RelayAccount { id:"fake".into(), name:"Virtual".into(), auth_contents: auth("acc-local") },
+                RelayAccount { id:"bad".into(), name:"Broken".into(), auth_contents: "{}".into() },
+            ], ..Default::default()
+        };
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(relay, "login:chatgpt"));
+        let (accounts, selected, label) = super::saved_native_accounts(&gateway, &auth("second"), Some("pool~second"));
+        assert_eq!(accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["pool", "pool~second"]);
+        assert_eq!(selected.as_deref(), Some("pool~second"));
+        assert_eq!(label.as_deref(), Some("Second"));
+        assert!(!serde_json::to_string(&accounts).unwrap().contains("fixture-secret"));
+    }
 
     #[test]
     fn unavailable_connection_never_promises_that_a_restart_will_apply_the_login() {
@@ -818,6 +1105,18 @@ pub(crate) fn notify_settings_changed() {
     }
 }
 
+/// Codex 断开网关后若落到官方登录 / 内置 OpenAI 供应商，本地账号用不了：退回「不登录」，返回要追加的提示。
+fn codex_login_fallback_notice(agent: &str) -> &'static str {
+    if agent != "codex" {
+        return "";
+    }
+    let home = codex_plus_core::relay_config::default_codex_home_dir();
+    match codex_plus_core::chatgpt_compat_apply::fall_back_when_blocked(&home, &SettingsStore::default()) {
+        Ok(true) => codex_plus_core::chatgpt_compat_apply::FELL_BACK_NOTICE,
+        _ => "",
+    }
+}
+
 fn respond<T>(
     success: &str,
     failure: &str,
@@ -830,7 +1129,10 @@ fn respond<T>(
     }
 }
 
-/// 供应商池或路由组变了：开着的 Agent 重写配置，让它的模型列表跟上。重写失败只记日志。
+/// 共享供应商或路由组变了：开着的 Agent 重写配置，让它的模型列表跟上。重写失败只记日志。
+///
+/// 走合并版：模型多时单轮较慢，一次保存又会连带好几处触发，重叠的请求直接并进
+/// 正在跑的那一轮，不再各自占一个阻塞线程（#3599）。
 fn refresh_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     notify_settings_changed();
     if result.is_ok()
@@ -844,13 +1146,6 @@ fn refresh_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     result
 }
 
-fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
-    let saved = result?;
-    apply::refresh_enabled_coalesced_wait(&context())
-        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
-    Ok(saved)
-}
-
 async fn run_provider_save(
     save: impl FnOnce() -> CommandResult<Option<GatewayPayload>> + Send + 'static,
 ) -> CommandResult<Option<GatewayPayload>> {
@@ -860,14 +1155,115 @@ async fn run_provider_save(
     }
 }
 
+#[cfg(test)]
+mod provider_save_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_provider_save_leaves_runtime_responsive() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let mut save = std::pin::pin!(run_provider_save(move || {
+            started_tx.send(()).unwrap();
+            finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            ok("saved", None)
+        }));
+
+        tokio::select! {
+            result = &mut save => panic!("Save completed before the runtime released it: {}", result.status),
+            started = started_rx => started.unwrap(),
+        }
+        finish_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), save).await.unwrap();
+        assert_eq!(result.status, "ok");
+        assert_eq!(result.message, "saved");
+    }
+}
+
+/// Codex 直连供应商改了（保存设置后调用）：引用它们的共享供应商读取时就是现值，路由不用管；
+/// 开着的 Agent 配置里写着模型列表，在后台重写一遍，不拖慢保存。
+pub(crate) fn refresh_after_codex_profiles_changed() {
+    std::thread::spawn(|| {
+        if GatewayStore::default().load().is_ok_and(|gateway| gateway.any_enabled()) {
+            let _ = refresh_agents(Ok(()));
+        }
+    });
+}
+
+fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    let saved = result?;
+    apply::refresh_enabled_coalesced_wait(&context())
+        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
+    Ok(saved)
+}
+
+fn notify_codex_model_catalog_changed() {
+    tauri::async_runtime::spawn(async {
+        let instances = crate::commands::list_codex_multi_instances().await;
+        if instances.status != "ok" {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "gateway.catalog_notification_failed",
+                serde_json::json!({ "message": instances.message }),
+            );
+            return;
+        }
+        for instance in instances.payload.instances.into_iter().filter(|instance| instance.running) {
+            tauri::async_runtime::spawn(async move {
+                let port = instance.debug_port;
+                let notify = async {
+                    for target in codex_plus_core::cdp::list_targets(port).await? {
+                        if !matches!(codex_plus_core::cdp::extension_cdp_kind(&target), Some("main" | "quick-chat")) {
+                            continue;
+                        }
+                        let url = target.web_socket_debugger_url.as_deref().expect("injectable target");
+                        codex_plus_core::cdp::validate_cdp_websocket_url(url, port)?;
+                        codex_plus_core::bridge::evaluate_script(
+                            url,
+                            "void window.__codexPlusModelCatalogRuntime?.refresh?.()",
+                        ).await?;
+                    }
+                    anyhow::Ok(())
+                };
+                let result = tokio::time::timeout(Duration::from_secs(3), notify).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "gateway.catalog_notification_failed",
+                        serde_json::json!({ "debugPort": port, "message": format!("{result:?}") }),
+                    );
+                }
+            });
+        }
+    });
+}
+
 /// 界面每隔几秒轮询一次：读设置、gateway.json、检查各 Agent 配置漂移都是文件 IO，
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
-pub async fn load_gateway() -> CommandResult<Option<GatewayPayload>> {
-    refresh_quotas();
-    match tauri::async_runtime::spawn_blocking(load_gateway_blocking).await {
+pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<GatewayPayload>> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        if rescan_agents == Some(true) {
+            *INSTALLED_AGENTS.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        }
+        load_gateway_blocking()
+    }).await {
         Ok(result) => result,
         Err(error) => failed(&format!("读取网关状态失败：{error}"), None),
+    }
+}
+
+/// #3625：仅恢复已配置的监听。不能借「启动」重写第一个 Agent 的配置或重置令牌。
+#[tauri::command]
+pub async fn start_configured_helper() -> CommandResult<Option<GatewayPayload>> {
+    match tauri::async_runtime::spawn_blocking(|| {
+        if sync_resident_helper().is_some() {
+            ok("本地服务已启动。", current_payload())
+        } else {
+            failed("常驻代理暂未启动，请检查本地服务端口及占用情况。", current_payload())
+        }
+    }).await {
+        Ok(result) => result,
+        Err(error) => failed(&format!("启动本地服务失败：{error}"), None),
     }
 }
 
@@ -1040,12 +1436,31 @@ pub fn disable_gateway_binding_full_switch(
         );
         apply::disable_binding(&ctx, &settings, &agent)
     })();
+    let notice = if result.is_ok() { codex_login_fallback_notice(&agent) } else { "" };
     let name = codex_plus_core::tools::tool_display_name(&ToolId::parse(&agent));
     respond(
-        &format!("{name} 已断开并切回直连，新开的会话生效。"),
+        &format!("{name} 已断开并切回直连，新开的会话生效。{notice}"),
         "断开失败",
         result,
     )
+}
+
+/// Read AGY's native desktop account and model menu without touching the shared gateway pool.
+#[tauri::command]
+pub async fn agy_native_accounts(session: Option<String>, target: Option<String>)
+    -> Result<codex_plus_core::gateway::agents::agy::native::NativeStatus, String>
+{
+    codex_plus_core::gateway::agents::agy::native::accounts(
+        &context(), session.as_deref(), target.as_deref(),
+    ).await.map_err(|error| error.to_string())
+}
+
+/// Manage an explicitly requested AGY native login action.
+#[tauri::command]
+pub async fn agy_native_manage(action: String, id: Option<String>) -> Result<(), String> {
+    codex_plus_core::gateway::agents::agy::native::manage(
+        &context(), &action, id.as_deref(),
+    ).await.map_err(|error| error.to_string())
 }
 
 /// 开启或更新一个 Agent 的网关接入：改写它的配置指向网关，并确保常驻 helper 在跑。
@@ -1073,7 +1488,7 @@ pub fn save_gateway_binding(
     })();
     let name = codex_plus_core::tools::tool_display_name(&ToolId::parse(&agent));
     respond(
-        &format!("{name} 已接入 Codex++ 网关，新开的会话生效。"),
+        &format!("{name} 已接入 Codex++ 本地服务，新开的会话生效。"),
         "接入网关失败",
         result,
     )
@@ -1090,9 +1505,10 @@ pub fn disable_gateway_binding(
         let (ctx, settings) = validate_disconnect_preview(&agent, preview_token.as_deref())?;
         apply::disable_binding(&ctx, &settings, &agent)
     })();
+    let notice = if result.is_ok() { codex_login_fallback_notice(&agent) } else { "" };
     let name = codex_plus_core::tools::tool_display_name(&ToolId::parse(&agent));
     respond(
-        &format!("{name} 已断开并还原，新开的会话生效。"),
+        &format!("{name} 已断开并还原，新开的会话生效。{notice}"),
         "断开失败",
         result,
     )
@@ -1125,9 +1541,40 @@ pub fn use_gateway_own_model(
         };
         codex_plus_core::gateway::own_models::use_own_model(&ctx, &settings, &agent, &model)
     })();
+    let notice = if result.is_ok() { codex_login_fallback_notice(&agent) } else { "" };
     let name = codex_plus_core::tools::tool_display_name(&ToolId::parse(&agent));
     respond(
-        &format!("{name} 已改用自带的 {}，直连、不经 Codex++，新开的会话生效。", model.trim()),
+        &format!("{name} 已改用自带的 {}，直连、不经 Codex++，新开的会话生效。{notice}", model.trim()),
+        "切换失败",
+        result,
+    )
+}
+
+/// Claude 页的「直连」：Claude Code 直接连共享供应商里的一家（Anthropic 协议、用 Key 的），不经 Codex++。
+/// 接入着时和「断开并还原」一样要先拿断开预览的 token。
+#[tauri::command]
+pub fn use_claude_code_pool_provider(
+    id: String,
+    model: Option<String>,
+    preview_token: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| {
+        let agent = ToolId::Claude;
+        let settings = SettingsStore::default().load()?;
+        let connected = GatewayStore::default()
+            .load()?
+            .binding(&agent)
+            .is_some_and(|binding| binding.enabled);
+        let managed = claude::current_provider_id(&ClaudeContext::default_paths())? == GATEWAY_PROVIDER_ID;
+        let (ctx, settings) = if connected || managed || preview_token.is_some() {
+            validate_disconnect_preview(&agent, preview_token.as_deref())?
+        } else {
+            (context(), settings)
+        };
+        codex_plus_core::gateway::claude_direct::use_pool_provider(&ctx, &settings, &id, model.as_deref())
+    })();
+    respond(
+        "Claude Code 已改为直连这家供应商，不经 Codex++，新开的会话生效。",
         "切换失败",
         result,
     )
@@ -1158,11 +1605,12 @@ pub fn reset_gateway_model_selections(agent: String) -> CommandResult<Option<Gat
     respond("已清除历史模型选择。", "清除历史模型选择失败", refresh_agents(result))
 }
 
-/// 网关全局选项：Key 轮换方式、退出时恢复直连。
+/// 网关全局选项：Key 轮换方式、认证失败自动停用 Key、退出时恢复直连。
 #[tauri::command]
 pub fn save_gateway_options(
     key_rotation: String,
     restore_on_exit: bool,
+    disable_on_auth_error: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = (|| {
         let (gateway, ()) = GatewayStore::default().update(|gateway| {
@@ -1170,9 +1618,15 @@ pub fn save_gateway_options(
                 "roundRobin" => KeyRotationMode::RoundRobin,
                 _ => KeyRotationMode::Sticky,
             };
+            if let Some(enabled) = disable_on_auth_error {
+                gateway.key_policy.disable_on_auth_error = enabled;
+            }
             gateway.restore_on_exit = restore_on_exit;
             Ok(())
         })?;
+        if disable_on_auth_error == Some(false) {
+            codex_plus_core::gateway::key_pool::clear_auth_disabled();
+        }
         Ok(gateway)
     })();
     respond("网关选项已保存。", "保存网关选项失败", result)
@@ -1183,18 +1637,111 @@ pub fn save_gateway_options(
 #[tauri::command]
 pub fn save_gateway_subagent_model_policy(
     follow_request: bool,
+    prefer_parent_provider: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = GatewayStore::default().update(|gateway| {
         gateway.subagent_model_follow_request = follow_request;
+        if let Some(prefer) = prefer_parent_provider {
+            gateway.subagent_prefer_parent_provider = prefer;
+        }
         Ok(())
     });
     respond("子智能体模型策略已保存。", "保存子智能体模型策略失败", result)
 }
 
+#[tauri::command]
+pub fn save_gateway_multi_agent_routing(
+    routing: MultiAgentRouting,
+) -> CommandResult<Option<GatewayPayload>> {
+    let store = GatewayStore::default();
+    let result = store.load().map(|gateway| gateway.multi_agent_routing).and_then(
+        |previous| {
+            store
+                .update(|gateway| {
+                    routing.validate_for_codex(gateway)?;
+                    gateway.multi_agent_routing = routing.clone();
+                    Ok(())
+                })
+                .and_then(|saved| {
+                    let home = codex_plus_core::codex_home::default_codex_home_dir();
+                    let state_dir = codex_plus_core::paths::default_app_state_dir();
+                    if let Err(sync_error) =
+                        codex_plus_core::gateway::sync_agent_role_configs(&home, &state_dir, &routing)
+                    {
+                        let rollback = store.update(|gateway| {
+                            if gateway.multi_agent_routing != routing {
+                                anyhow::bail!("角色路由已被另一项设置更改，无法自动回滚");
+                            }
+                            gateway.multi_agent_routing = previous.clone();
+                            Ok(())
+                        });
+                        if let Err(rollback_error) = rollback {
+                            return Err(sync_error.context(format!(
+                                "角色文件同步失败，且 Gateway 回滚失败：{rollback_error:#}"
+                            )));
+                        }
+                        let recovery = codex_plus_core::gateway::sync_agent_role_configs(
+                            &home,
+                            &state_dir,
+                            &routing,
+                        )
+                        .and_then(|()| {
+                            codex_plus_core::gateway::sync_agent_role_configs(
+                                &home,
+                                &state_dir,
+                                &previous,
+                            )
+                        });
+                        if let Err(recovery_error) = recovery {
+                            return Err(sync_error.context(format!(
+                                "Gateway 设置已回滚，但角色文件恢复失败：{recovery_error:#}"
+                            )));
+                        }
+                        return Err(sync_error.context("Gateway 设置已回滚，角色文件没有应用"));
+                    }
+                    Ok(saved)
+                })
+        },
+    );
+    respond(
+        "多智能体角色模型路由已保存。",
+        "保存多智能体角色模型路由失败",
+        result,
+    )
+}
+
+#[tauri::command]
+pub async fn save_gateway_context_preset(preset: u64) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        if !matches!(preset, 0 | 240000 | 500000 | 1100000) {
+            return failed("无效的上下文档位", current_payload());
+        }
+        let result = GatewayStore::default().update(|gateway| {
+            let extra = &mut gateway.bindings.entry("codex".to_string()).or_default().extra;
+            if preset == 0 {
+                extra.remove("officialContextPreset");
+            } else {
+                extra.insert("officialContextPreset".into(), serde_json::json!(preset));
+            }
+            Ok(())
+        }).and_then(|_| apply::refresh_enabled_coalesced_wait(&context()));
+        respond("上下文档位已保存，重启 Codex 后生效。", "保存或刷新目录失败", result)
+    }).await
+}
+
+/// Codex 自动模型在官方订阅之间按 5h 重置时间调度；仅影响之后的请求。
+#[tauri::command]
+pub fn save_gateway_subscription_reset_priority(
+    enabled: bool,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().set_subscription_reset_priority(enabled);
+    respond("订阅排序已保存。", "保存订阅排序失败", result)
+}
+
 /// 「多家自动切换」开关：多家都有的模型额外列一份按顺序自动切换的入口。改完重写开着的 Agent 配置。
 #[tauri::command]
-pub fn save_gateway_auto_models(enabled: bool, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
-    let result = GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)).update_routes(|gateway| {
+pub fn save_gateway_auto_models(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
         gateway.auto_models = enabled;
         Ok(())
     });
@@ -1203,84 +1750,6 @@ pub fn save_gateway_auto_models(enabled: bool, agent: Option<String>) -> Command
         "保存网关选项失败",
         refresh_agents(result),
     )
-}
-
-#[tauri::command]
-pub fn save_gateway_stream_health_routing(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
-    let result = SettingsStore::default().update(serde_json::json!({
-        "gatewayStreamHealthRoutingEnabled": enabled,
-    }));
-    respond("自动组熔断已保存。", "保存自动组熔断失败", result)
-}
-
-#[tauri::command]
-pub fn save_gateway_text_continuation(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
-    let result =
-        SettingsStore::default().update(json!({"gatewayTextContinuationEnabled": enabled}));
-    respond("自动续写已保存。", "保存自动续写失败", result)
-}
-
-#[tauri::command]
-pub fn save_gateway_replay_before_headers(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
-    let result = SettingsStore::default().update(json!({"gatewayReplayBeforeHeaders": enabled}));
-    respond("断连重发设置已保存。", "保存断连重发设置失败", result)
-}
-
-#[tauri::command]
-pub fn save_gateway_header_backup(
-    backup: codex_plus_core::settings::GatewayHeaderBackup,
-) -> CommandResult<Option<GatewayPayload>> {
-    let result = (|| {
-        let gateway = GatewayStore::default().load()?.with_extension_providers();
-        if backup.enabled {
-            anyhow::ensure!(
-                codex_plus_core::gateway::header_backup::target_available(&gateway, &backup),
-                "请选择可用的备用供应商和聊天模型"
-            );
-        }
-        SettingsStore::default().update(json!({"gatewayHeaderBackup": backup}))
-    })();
-    respond("备用模型已保存。", "保存备用模型失败", result)
-}
-
-#[tauri::command]
-pub fn save_gateway_header_timeout(
-    scope: String,
-    provider_id: Option<String>,
-    seconds: Option<u64>,
-) -> CommandResult<Option<GatewayPayload>> {
-    let result = (|| {
-        let minimum = if scope == "default" { 120 } else { 1 };
-        anyhow::ensure!(
-            seconds.is_none_or(|seconds| (scope == "default" && seconds == 0)
-                || (minimum..=codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)),
-            "请输入 {minimum}–86400 秒，或留空恢复默认值"
-        );
-        let store = SettingsStore::default();
-        let patch = match scope.as_str() {
-            "default" => json!({"upstreamStreamHeaderTimeoutSecs": seconds}),
-            "budget" => json!({"gatewayStreamHeaderBudgetSecs": seconds}),
-            "provider" => {
-                let id = provider_id
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("请选择供应商"))?;
-                let settings = store.load()?;
-                let mut overrides = settings.gateway_provider_stream_header_timeout_secs;
-                if let Some(value) = seconds {
-                    overrides.insert(id, value);
-                } else {
-                    overrides.remove(&id);
-                }
-                json!({
-                    "revision": settings.settings_revision,
-                    "gatewayProviderStreamHeaderTimeoutSecs": overrides,
-                })
-            }
-            _ => anyhow::bail!("未知的响应头预算设置"),
-        };
-        store.update(patch)
-    })();
-    respond("响应头预算已保存。", "保存响应头预算失败", result)
 }
 
 /// [`scan_gateway_local_logins`] 的结果。要包一层：[`CommandResult`] 把 payload 用 `serde(flatten)`
@@ -1300,63 +1769,46 @@ pub fn save_gateway_local_login_discovery(enabled: bool) -> CommandResult<Option
     respond("网关选项已保存。", "保存网关选项失败", result)
 }
 
-/// 用户确认后直连单个 Gemini 供应商，或恢复 AGY 原生登录。
-#[tauri::command]
-pub fn select_agy_direct(id: Option<String>) -> CommandResult<Option<GatewayPayload>> {
-    respond("已保存直连配置。请重启 AGY，CLI 请新开进程。", "切换 AGY 失败",
-        codex_plus_core::gateway::agents::agy::select_direct(&context(), id.as_deref()))
-}
-
-#[tauri::command]
-pub async fn agy_native_accounts(session: Option<String>, target: Option<String>)
-    -> Result<codex_plus_core::gateway::agents::agy::native::NativeStatus, String>
-{
-    codex_plus_core::gateway::agents::agy::native::accounts(
-        &context(), session.as_deref(), target.as_deref(),
-    ).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn agy_native_manage(action: String, id: Option<String>) -> Result<(), String> {
-    codex_plus_core::gateway::agents::agy::native::manage(
-        &context(), &action, id.as_deref(),
-    ).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn agy_desktop(expected: Option<String>) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        tauri::async_runtime::spawn_blocking(move || {
-            codex_plus_core::gateway::agents::agy::desktop::desktop(expected.as_deref())
-                .map_err(|error| error.to_string())
-        }).await.map_err(|error| error.to_string())?
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = expected;
-        Err("当前只支持 Windows 桌面版".into())
-    }
-}
-
-/// 只更新本地网关的 AGY 标题规则，下一个请求直接读取，无需重写任何客户端配置。
-#[tauri::command]
-pub fn save_gateway_agy_local_title(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
-    let result = GatewayStore::default().update(|gateway| {
-        gateway.agy_local_title = enabled;
-        Ok(())
-    });
-    respond("网关选项已保存。", "保存网关选项失败", result)
-}
-
-/// 「Codex 用 WebSocket 连接」开关（默认关）：只改握手判断，已建立的 WS 连接用到断开为止。
+/// 「Codex 用 WebSocket 连接」开关（默认关）：保存后立即刷新已接入的 Agent 配置（保留用户显式 `false`）。
 #[tauri::command]
 pub fn save_gateway_responses_websocket(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default()
+        .update(|gateway| {
+            gateway.responses_websocket = enabled;
+            Ok(())
+        })
+        .and_then(|saved| {
+            if let Err(error) = apply::refresh_enabled_coalesced_wait(&context()) {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "gateway.refresh_agents_failed",
+                    serde_json::json!({ "message": format!("{error:#}") }),
+                );
+            }
+            Ok(saved)
+        });
+    respond("网关选项已保存。", "保存网关选项失败", result)
+}
+
+/// 一键把 `supports_websockets = true` 写入已接入网关的 Codex 托管 `[model_providers.custom]` 配置。
+#[tauri::command]
+pub fn sync_codex_websocket_config() -> CommandResult<Option<GatewayPayload>> {
+    let result = apply::force_enable_codex_websocket(&context());
+    respond(
+        "已同步 Codex WebSocket 配置，重启或新建 Codex 会话后生效。",
+        "同步 Codex WebSocket 配置失败",
+        result,
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_redaction(
+    redaction: codex_plus_core::gateway::redaction::RedactionSettings,
+) -> CommandResult<Option<GatewayPayload>> {
     let result = GatewayStore::default().update(|gateway| {
-        gateway.responses_websocket = enabled;
+        gateway.redaction = redaction;
         Ok(())
     });
-    respond("网关选项已保存。", "保存网关选项失败", result)
+    respond("脱敏设置已保存。", "保存脱敏设置失败", result)
 }
 
 /// 本机已登录、还没进池的订阅账号（供应商页提示导入）。开关关着时不扫描，返回空。
@@ -1566,13 +2018,10 @@ pub struct AutoGroupInput {
     settings: codex_plus_core::gateway::store::AutoGroupSettings,
     #[serde(default)]
     hidden: Option<bool>,
-    #[serde(default, rename = "preserveMembers", alias = "preserve_members")]
-    preserve_members: bool,
 }
 
 #[tauri::command]
 pub fn save_gateway_auto_group(
-    agent: Option<String>,
     model: String,
     settings: AutoGroupInput,
 ) -> CommandResult<Option<GatewayPayload>> {
@@ -1580,18 +2029,48 @@ pub fn save_gateway_auto_group(
         "自动组已保存。",
         "自动组更新未完全完成",
         refresh_group_agents(apply::save_auto_group_with_hidden(
-            &GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)),
+            &GatewayStore::default(),
             &model,
             settings.settings,
             settings.hidden,
-            settings.preserve_members,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_auto_group_settings(
+    model: String,
+    settings: apply::AutoGroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "自动组已保存。",
+        "自动组更新未完全完成",
+        refresh_group_agents(apply::save_auto_group_settings(
+            &GatewayStore::default(),
+            &model,
+            &settings,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_auto_group_members(
+    model: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_auto_group_members(
+            &GatewayStore::default(),
+            &model,
+            &models,
         )),
     )
 }
 
 #[tauri::command]
 pub fn set_gateway_auto_group_enabled(
-    agent: Option<String>,
     model: String,
     enabled: bool,
 ) -> CommandResult<Option<GatewayPayload>> {
@@ -1599,7 +2078,7 @@ pub fn set_gateway_auto_group_enabled(
         "自动组已保存。",
         "自动组更新未完全完成",
         refresh_group_agents(apply::set_auto_group_enabled(
-            &GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)),
+            &GatewayStore::default(),
             &model,
             enabled,
         )),
@@ -1626,30 +2105,69 @@ pub fn save_gateway_favorites(models: Vec<String>) -> CommandResult<Option<Gatew
     respond("收藏已保存。", "保存收藏失败", refresh_agents(result))
 }
 
-/// 用内置预设或手填的地址、Key 新建网关供应商。
+fn pool_owner_source(source: &str, pool_owner: Option<&str>) -> String {
+    match pool_owner.map(str::trim) {
+        Some("agy") if !source.starts_with("agy:") => format!("agy:{source}"),
+        Some("codex") if !source.starts_with("codex:") => format!("codex:{source}"),
+        _ => source.to_string(),
+    }
+}
+
+fn provider_matches_pool_owner(
+    provider: &codex_plus_core::gateway::store::GatewayProvider,
+    pool_owner: Option<&str>,
+) -> bool {
+    match pool_owner.map(str::trim) {
+        Some("agy") => provider.pool_owner() == Some("agy"),
+        Some("codex") => provider.pool_owner() != Some("agy"),
+        Some(_) => false,
+        None => provider.pool_owner() != Some("agy"),
+    }
+}
+
+fn ensure_provider_pool_owner(id: &str, pool_owner: Option<&str>) -> anyhow::Result<()> {
+    let gateway = GatewayStore::default().load()?;
+    let provider = gateway
+        .providers
+        .iter()
+        .find(|provider| provider.relay.id == id)
+        .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
+    anyhow::ensure!(
+        provider_matches_pool_owner(provider, pool_owner),
+        "供应商不属于当前账号池"
+    );
+    Ok(())
+}
+
+/// 用内置预设或手填的地址、Key 新建网关供应商。`owner` 是页面来源，`pool_owner` 是运行时池归属。
 #[tauri::command]
 pub async fn create_gateway_provider(
     input: ProviderInput,
     source: String,
     skip_agents: Option<Vec<String>>,
+    owner: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    run_provider_save(move || create_gateway_provider_blocking(input, source, skip_agents))
-        .await
+    run_provider_save(move || create_gateway_provider_blocking(input, source, skip_agents, owner, pool_owner)).await
 }
 
 fn create_gateway_provider_blocking(
     input: ProviderInput,
     source: String,
     skip_agents: Option<Vec<String>>,
+    owner: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let name = input.name.trim().to_string();
+    let source = pool_owner_source(&source, pool_owner.as_deref());
     respond(
         &format!("已添加「{name}」，接入的 Agent 现在能用它的模型了。"),
         "添加供应商失败",
-        refresh_added(apply::create_provider(
+        refresh_added(apply::create_provider_owned(
             &GatewayStore::default(),
             &input,
             &source,
+            owner.as_deref(),
             skip_agents.as_deref(),
         )),
     )
@@ -1681,7 +2199,7 @@ fn update_gateway_provider_blocking(
     respond("供应商已保存。", "保存供应商失败", result)
 }
 
-/// 给网关供应商再加一个 Key（#2782，在供应商池的详情里操作）。
+/// 给网关供应商再加一个 Key（#2782，在共享供应商的详情里操作）。
 #[tauri::command]
 pub fn add_gateway_provider_key(id: String, key: String) -> CommandResult<Option<GatewayPayload>> {
     respond(
@@ -1707,6 +2225,68 @@ pub fn replace_gateway_provider_key(
             &key_id,
             &key,
         )),
+    )
+}
+
+/// 从一家里移除一个登录账号（只剩一个时不能移除）。
+#[tauri::command]
+pub fn remove_gateway_provider_account(
+    id: String,
+    credential_id: String,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "账号已移除。",
+        "移除账号失败",
+        refresh_agents(codex_plus_core::gateway::credentials::remove_account(
+            &GatewayStore::default(),
+            &id,
+            &credential_id,
+        )),
+    )
+}
+
+/// 设这家的多个 Key / 账号怎么分请求；`rotation` 为空表示跟全局的 Key 策略。
+#[tauri::command]
+pub fn set_gateway_provider_rotation(
+    id: String,
+    rotation: Option<codex_plus_core::gateway::store::CredentialRotation>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "已保存。",
+        "保存失败",
+        codex_plus_core::gateway::credentials::set_rotation(&GatewayStore::default(), &id, rotation),
+    )
+}
+
+/// 设这家各个 Key / 账号的先后（弹窗里拖动排序）。
+#[tauri::command]
+pub fn set_gateway_credential_order(
+    id: String,
+    ids: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "已保存。",
+        "保存失败",
+        codex_plus_core::gateway::credentials::set_order(&GatewayStore::default(), &id, &ids),
+    )
+}
+
+/// 设一个 Key / 账号的单独设置：停用、权重、只给哪些模型、额度上限。
+#[tauri::command]
+pub fn set_gateway_credential_settings(
+    id: String,
+    credential_id: String,
+    settings: codex_plus_core::gateway::store::CredentialSettings,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "已保存。",
+        "保存失败",
+        codex_plus_core::gateway::credentials::set_credential_settings(
+            &GatewayStore::default(),
+            &id,
+            &credential_id,
+            settings,
+        ),
     )
 }
 
@@ -1740,7 +2320,7 @@ fn probe_slot() -> std::sync::MutexGuard<'static, Option<(u64, Box<dyn FnOnce() 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 测试供应商池里的一家供应商：发一条很短的请求（见 `gateway::probe`），不计入路由与统计。
+/// 测试共享供应商里的一家供应商：发一条很短的请求（见 `gateway::probe`），不计入路由与统计。
 /// `key_id` 给了就只用这个 Key（按标识选，完整 Key 不经过界面）；`model` 为空时用默认模型。
 /// 在后台任务里跑、最多 60 秒，可用 [`cancel_gateway_provider_test`] 取消。
 #[tauri::command]
@@ -1748,16 +2328,26 @@ pub async fn test_gateway_provider(
     id: String,
     model: Option<String>,
     key_id: Option<String>,
+    account_id: Option<String>,
+    audio: Option<bool>,
+    recover_rate_limit: Option<bool>,
 ) -> CommandResult<Option<codex_plus_core::gateway::probe::ProbeResult>> {
     let handle = tauri::async_runtime::spawn(async move {
         let settings = SettingsStore::default().load().unwrap_or_default();
         let gateway = GatewayStore::default().load()?;
-        codex_plus_core::gateway::probe::probe_provider(
+        use codex_plus_core::gateway::probe::{PROBE_TIMEOUT, ProbeOptions, probe_with_options};
+        probe_with_options(
             &settings,
             &gateway,
             &id,
             model.as_deref().unwrap_or_default(),
-            key_id.as_deref(),
+            ProbeOptions {
+                key_id: key_id.as_deref(),
+                account_id: account_id.as_deref(),
+                audio: audio.unwrap_or_default(),
+                recover_rate_limit: recover_rate_limit.unwrap_or_default(),
+            },
+            PROBE_TIMEOUT,
         )
         .await
     });
@@ -1806,6 +2396,7 @@ pub fn cancel_gateway_provider_test() -> CommandResult<()> {
     )
 }
 
+/// 进行中的推理档位验证：(序号, 中止函数)。同一时间只留一个，开始新的验证时中止上一个。
 static REASONING_PROBE_TASK: std::sync::Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>> =
     std::sync::Mutex::new(None);
 static REASONING_PROBE_SEQ: std::sync::atomic::AtomicU64 =
@@ -1882,7 +2473,7 @@ pub fn cancel_gateway_model_reasoning_probe() -> CommandResult<()> {
     )
 }
 
-/// 只改供应商的价格与独立代理（在供应商池的详情里编辑）。
+/// 只改供应商的价格与独立代理（在共享供应商的详情里编辑）。
 #[tauri::command]
 pub async fn save_gateway_provider_extras(
     id: String,
@@ -1916,7 +2507,7 @@ pub fn save_gateway_provider_limits(
     )
 }
 
-/// 改 new-api 供应商的访问令牌与用户 ID（#2793，在供应商池的详情里编辑）。
+/// 改 new-api 供应商的访问令牌与用户 ID（#2793，在共享供应商的详情里编辑）。
 /// `token` 留空沿用已保存的；`clear` 删掉令牌，之后不再查账户余额。令牌不写进返回的消息。
 #[tauri::command]
 pub fn save_gateway_provider_newapi_access(
@@ -1952,47 +2543,35 @@ pub async fn save_gateway_provider_windows(
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
 ) -> CommandResult<Option<GatewayPayload>> {
     run_provider_save(move || {
-        // 窗口与压缩阈值作为一项编辑提交，避免两个窗口同时保存时交叉写入。
-        static SAVE_WINDOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_WINDOWS.lock().unwrap_or_else(|error| error.into_inner());
-        let store = GatewayStore::default();
-        let result = apply::set_provider_windows(&store, &id, windows, fallback)
-            .and_then(|saved| match auto_compact {
-                // 旧界面不传压缩阈值：原样保留（#3100）。
-                Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
-                None => Ok(saved),
-            })
-            .and_then(|saved| {
-                apply::refresh_enabled(&context())
-                    .context("窗口已保存，但刷新 Agent 配置失败")?;
-                Ok(saved)
-            });
-        respond(
-            "上下文窗口已保存。",
-            "更新上下文窗口失败",
-            result,
-        )
+        save_gateway_provider_windows_blocking(id, windows, fallback, auto_compact)
     })
     .await
 }
 
-/// 用存下的凭据重新拉一个供应商的模型，和现有列表比较（不改列表，只记下差异供界面提示）。
-#[tauri::command]
-pub async fn check_gateway_provider_models(
+fn save_gateway_provider_windows_blocking(
     id: String,
-) -> CommandResult<Option<model_sync::ModelDiff>> {
-    match model_sync::check_provider(&GatewayStore::default(), &id).await {
-        Ok(diff) => ok(
-            &format!(
-                "上游有 {} 个模型：新增 {} 个，已下架 {} 个。",
-                diff.upstream.len(),
-                diff.added.len(),
-                diff.removed.len()
-            ),
-            Some(diff),
-        ),
-        Err(error) => failed(&format!("获取模型列表失败：{error:#}"), None),
-    }
+    windows: std::collections::BTreeMap<String, u64>,
+    fallback: Option<u64>,
+    auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let store = GatewayStore::default();
+    let result = apply::set_provider_windows(&store, &id, windows, fallback)
+        .and_then(|saved| match auto_compact {
+            // 旧界面不传压缩阈值：原样保留（#3100）。
+            Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
+            None => Ok(saved),
+        })
+        .and_then(|saved| {
+            apply::refresh_enabled_coalesced_wait(&context())
+                .context("窗口已保存，但刷新 Agent 配置失败")?;
+            notify_codex_model_catalog_changed();
+            Ok(saved)
+        });
+    respond(
+        "上下文窗口已保存。",
+        "更新上下文窗口失败",
+        result,
+    )
 }
 
 /// 供应商详情里「从上游同步」的第一步（#2785）：拉上游模型，返回和现有列表的差异供用户勾选，
@@ -2000,8 +2579,9 @@ pub async fn check_gateway_provider_models(
 #[tauri::command]
 pub async fn preview_gateway_provider_models_sync(
     id: String,
+    key_id: Option<String>,
 ) -> CommandResult<Option<model_sync::ModelSyncPreview>> {
-    match model_sync::preview_provider_models(&GatewayStore::default(), &id).await {
+    match model_sync::preview_provider_models_with_key(&GatewayStore::default(), &id, key_id.as_deref()).await {
         Ok(preview) => ok(
             &format!(
                 "上游有 {} 个模型：新增 {} 个，已下架 {} 个。",
@@ -2069,7 +2649,9 @@ pub async fn apply_gateway_provider_windows_sync(
     run_provider_save(move || {
         let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
             .and_then(|saved| {
-                apply::refresh_enabled(&context()).context("窗口已同步，但刷新 Agent 配置失败")?;
+                apply::refresh_enabled_coalesced_wait(&context())
+                    .context("窗口已同步，但刷新 Agent 配置失败")?;
+                notify_codex_model_catalog_changed();
                 Ok(saved)
             });
         let message = match &result {
@@ -2157,7 +2739,7 @@ fn refresh_added<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     refresh_agents(result)
 }
 
-/// 网页导入链接（`target=pool`）加进供应商池之后：重写开着的 Agent 配置，
+/// 网页导入链接（`target=pool`）加进共享供应商之后：重写开着的 Agent 配置，
 /// 并在后台从上游获取模型列表（导入链接不带模型），拿到后再补价格。
 pub(crate) fn after_url_pool_import(id: String) {
     let _ = refresh_added(Ok(()));
@@ -2215,25 +2797,6 @@ async fn prefetch_changed_quotas(before: &GatewaySettings) {
     }
 }
 
-/// 只读本地额度采样、请求日志和已有价目表。
-#[tauri::command]
-pub async fn load_gateway_quota_value(
-    id: String,
-) -> Result<codex_plus_core::gateway::quota_value::QuotaValueSummary, String> {
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let gateway = GatewayStore::default().load()?;
-        let provider = gateway
-            .provider(&id)
-            .ok_or_else(|| anyhow::anyhow!("missing provider"))?;
-        codex_plus_core::gateway::quota_value::compute_for_provider(provider)
-    })
-    .await;
-    match result {
-        Ok(Ok(summary)) => Ok(summary),
-        _ => Err("quota_value_unavailable".to_string()),
-    }
-}
-
 /// 手动刷新一个账号的额度。
 #[tauri::command]
 pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPayload>> {
@@ -2244,7 +2807,12 @@ pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPa
     let Some(relay) = relay else {
         return failed(&format!("供应商不存在：{id}"), current_payload());
     };
-    match codex_plus_core::gateway::quota::refresh(&relay).await {
+    // 一家登录了多个账号：其余账号一并查（各查各的，失败不影响第一个账号的结果）。
+    for view in relay.credential_views().iter().skip(1) {
+        let _ = codex_plus_core::gateway::quota::refresh(view).await;
+    }
+    let first = relay.account_view("").unwrap_or_else(|| relay.clone());
+    match codex_plus_core::gateway::quota::refresh(&first).await {
         Ok(Some(_)) => ok("额度已刷新。", current_payload()),
         Ok(None) => failed("这个供应商没有可查的额度。", current_payload()),
         Err(error) => failed(&format!("查询额度失败：{error:#}"), current_payload()),
@@ -2252,29 +2820,216 @@ pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPa
 }
 
 /// 后台任务：启动时补一次价格，之后每小时看一眼，超过一天没检查的供应商重新拉上游模型；
-/// 另外每 10 分钟查一遍订阅账号的额度。
+/// 上游声明的思考档位变了就重写开着的 Agent 的模型目录。另外每 10 分钟查一遍订阅账号的额度。
 pub fn start_model_watch() {
-    tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default()));
+    tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
+        std::thread::spawn(|| {
+            if GatewayStore::default().load().is_ok_and(|gateway| gateway.any_enabled()) {
+                let _ = refresh_agents(Ok(()));
+            }
+        });
+    }));
     tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
         GatewayStore::default(),
     ));
 }
 
-/// 从所属池永久删除独占记录。共享记录只能通过 set_gateway_pool_member 移出。
+/// 按 id 取共享供应商里的中转配置。
+fn pool_relay(id: &str) -> Option<codex_plus_core::settings::RelayProfile> {
+    GatewayStore::default()
+        .load()
+        .ok()
+        .and_then(|gateway| gateway.provider(id).map(|provider| provider.relay.clone()))
+}
+
+/// 刷新 ChatGPT 账号手上的额度重置卡。60 秒内查过就用缓存，避免展开详情时反复打上游。
 #[tauri::command]
-pub fn delete_gateway_provider(id: String, scope: String) -> CommandResult<Option<GatewayPayload>> {
-    let ctx = context();
-    let result = apply::delete_owned_provider(&ctx, &id, &scope).and_then(|relay| {
-        // 只在删除成功后吊销被删记录的令牌，拒绝删除不能影响账号。
-        if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
-            tauri::async_runtime::spawn(async move {
-                let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
-            });
+pub async fn refresh_gateway_reset_credits(id: String) -> CommandResult<Option<GatewayPayload>> {
+    let Some(relay) = pool_relay(&id) else {
+        return failed(&format!("供应商不存在：{id}"), current_payload());
+    };
+    match codex_plus_core::gateway::reset_credits::refresh_if_stale(&relay, 60_000).await {
+        Ok(Some(view)) => {
+            let message = match view.usable_count() {
+                Some(usable) => format!("重置卡已刷新：可用 {usable} 张。"),
+                None => "重置卡已刷新：可用张数未知。".to_string(),
+            };
+            ok(&message, current_payload())
         }
-        apply::refresh_enabled_for(&ctx, Some(&ToolId::parse(&scope)))
-            .context("供应商已删除，但当前 Agent 配置刷新失败")
+        Ok(None) => ok("重置卡已刷新。", current_payload()),
+        Err(error) => failed(&format!("查询重置卡失败：{error:#}"), current_payload()),
+    }
+}
+
+/// 使用重置卡的结果：在网关数据之外带上 `resetOutcome`，界面据此决定是否结束未确认操作。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetConsumePayload {
+    /// `reset` / `alreadyRedeemed` / `noCredit` / `nothingToReset` / `rejected` / `unknown`；
+    /// 没发出请求或结果未知（网络、5xx、认证失败）时为空。
+    reset_outcome: Option<&'static str>,
+    #[serde(flatten)]
+    payload: Option<GatewayPayload>,
+}
+
+fn reset_consume_result(
+    succeeded: bool,
+    message: &str,
+    outcome: Option<codex_plus_core::gateway::reset_credits::ConsumeOutcome>,
+) -> CommandResult<ResetConsumePayload> {
+    let payload = ResetConsumePayload {
+        reset_outcome: outcome.map(|outcome| outcome.as_str()),
+        payload: current_payload(),
+    };
+    if succeeded {
+        ok(message, payload)
+    } else {
+        failed(message, payload)
+    }
+}
+
+/// 用掉一张额度重置卡。
+///
+/// `requestId` 由界面持久保存；核心另按官方账号保存未确认操作，跨窗口也复用同一标识。
+#[tauri::command]
+pub async fn consume_gateway_reset_card(
+    id: String,
+    request_id: String,
+) -> CommandResult<ResetConsumePayload> {
+    use codex_plus_core::gateway::reset_credits::{self, ConsumeOutcome};
+    let Some(relay) = pool_relay(&id) else {
+        return reset_consume_result(false, &format!("供应商不存在：{id}"), None);
+    };
+    let outcome = match reset_credits::consume(&relay, &request_id).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return reset_consume_result(false, &format!("使用重置卡失败：{error:#}"), None);
+        }
+    };
+    match outcome {
+        ConsumeOutcome::Reset | ConsumeOutcome::AlreadyRedeemed => {
+            let (quota, cards) = tokio::join!(
+                codex_plus_core::gateway::quota::refresh_after_reset(&relay),
+                reset_credits::refresh_if_stale(&relay, 0),
+            );
+            let quota_fresh = matches!(quota, Ok(Some(_)));
+            let cards_fresh = matches!(cards, Ok(Some(_)));
+            let message = match (outcome == ConsumeOutcome::Reset, quota_fresh && cards_fresh) {
+                (true, true) => "已使用一张重置卡，额度已重置。额度与卡片读数已刷新。",
+                (true, false) => {
+                    "已使用一张重置卡，额度已重置。部分读数尚未刷新，请稍后手动刷新；无需再次使用。"
+                }
+                (false, true) => "这次重置此前已经生效，没有重复扣卡。额度与卡片读数已刷新。",
+                (false, false) => {
+                    "这次重置此前已经生效，没有重复扣卡。部分读数尚未刷新，请稍后手动刷新；无需再次使用。"
+                }
+            };
+            reset_consume_result(true, message, Some(outcome))
+        }
+        // 没扣卡的确定结果：顺手刷新卡片，让界面上的张数与服务端一致。
+        ConsumeOutcome::NoCredit | ConsumeOutcome::NothingToReset => {
+            let _ = reset_credits::refresh_if_stale(&relay, 0).await;
+            let message = if outcome == ConsumeOutcome::NoCredit {
+                "账号没有可用的重置卡，本次没有扣卡。"
+            } else {
+                "当前额度无需重置，本次没有扣卡。"
+            };
+            reset_consume_result(false, message, Some(outcome))
+        }
+        ConsumeOutcome::Rejected(status) => reset_consume_result(
+            false,
+            &format!("服务端拒绝了这次重置（HTTP {status}），没有扣卡，可以重新发起。"),
+            Some(outcome),
+        ),
+        ConsumeOutcome::Unknown => reset_consume_result(
+            false,
+            "重置结果未确认：请保留同一请求标识，先刷新额度再决定是否重试。",
+            Some(outcome),
+        ),
+    }
+}
+
+/// 放弃该账号上次未确认的重置操作（界面已让用户确认）。之后再使用会发起新的请求，
+/// 若上次其实已生效，可能再扣一张。
+#[tauri::command]
+pub async fn abandon_gateway_reset_operation(id: String) -> CommandResult<Option<GatewayPayload>> {
+    let Some(relay) = pool_relay(&id) else {
+        return failed(&format!("供应商不存在：{id}"), current_payload());
+    };
+    match codex_plus_core::gateway::reset_credits::abandon_pending(&relay).await {
+        Ok(true) => ok(
+            "已放弃上次未确认的重置操作，下次使用会发起新的请求。",
+            current_payload(),
+        ),
+        Ok(false) => ok("没有未确认的重置操作。", current_payload()),
+        Err(error) => failed(&format!("放弃重置操作失败：{error:#}"), current_payload()),
+    }
+}
+
+/// 删除网关供应商（直连模式的数据不受影响）。
+#[tauri::command]
+pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
+    // ChatGPT API 账号：删除时顺带让 OpenAI 吊销它的 refresh token（失败不影响删除）。
+    if let Some(relay) = GatewayStore::default()
+        .load()
+        .ok()
+        .and_then(|gateway| gateway.provider(&id).map(|provider| provider.relay.clone()))
+        .filter(|relay| {
+            codex_plus_core::gateway::accounts::relay_account_kind(relay).as_deref()
+                == Some("chatgpt-api")
+        })
+    {
+        tauri::async_runtime::spawn(async move {
+            let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
+        });
+    }
+    // 正借给 Codex 登录的账号：先从 Codex 收回，免得 Codex 留着一个网关已经不管的登录。
+    let store = GatewayStore::default();
+    if store.load().ok().and_then(|gateway| {
+        gateway
+            .provider(&id)
+            .map(|provider| codex_plus_core::official_login::is_lent_to_codex(&provider.relay))
+    }) == Some(true)
+    {
+        let _ = apply::return_lent_login(
+            &store,
+            &codex_plus_core::relay_config::default_codex_home_dir(),
+        );
+    }
+    respond(
+        "已删除。",
+        "删除供应商失败",
+        refresh_agents(apply::delete_provider(&GatewayStore::default(), &id)),
+    )
+}
+
+/// 开启文件上传只对单 Key 的 Responses API 供应商生效。原生无路由头上传需要单独确认唯一目标。
+#[tauri::command]
+pub fn set_gateway_responses_files(
+    id: String, enabled: bool, default_upload: Option<bool>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
+        let provider = gateway.providers.iter_mut().find(|p| p.relay.id == id)
+            .context("供应商不存在")?;
+        if enabled {
+            let relay = &provider.relay;
+            if relay.protocol != RelayProtocol::Responses || relay.api_key.trim().is_empty()
+                || relay.api_keys.len() > 1 || relay.no_auth || !relay.custom_headers.is_empty()
+                || codex_plus_core::gateway::accounts::relay_account_kind(relay).is_some()
+            {
+                anyhow::bail!("文件上传仅支持无自定义请求头的单 Key Responses 供应商");
+            }
+            provider.extra.insert("responsesFiles".into(), serde_json::Value::Bool(true));
+        } else {
+            provider.extra.remove("responsesFiles");
+            provider.extra.remove("responsesFilesDefault");
+        }
+        if enabled && let Some(selected) = default_upload {
+            codex_plus_core::gateway::set_default_upload_provider(gateway, &id, selected)?;
+        }
+        Ok(())
     });
-    respond("已删除。", "删除供应商失败", result)
+    respond("文件上传设置已保存。", "保存文件上传设置失败", result)
 }
 
 /// 打开或关掉池里的某个供应商。
@@ -2312,65 +3067,33 @@ pub fn set_gateway_pool_member(
         .iter()
         .map(|agent| parse_agent(agent))
         .collect::<anyhow::Result<Vec<_>>>()
-        .and_then(|agents| {
-            let result = apply::set_pool_member(&GatewayStore::default(), &agents, &id, used);
-            if let [target] = agents.as_slice()
-                && matches!(target.as_str(), "codex" | "agy")
-            {
-                let saved = result?;
-                apply::refresh_enabled_for(&context(), Some(target))
-                    .context("供应商池已保存，但当前 Agent 配置刷新失败")?;
-                return Ok(saved);
-            }
-            refresh_agents(result)
-        });
+        .and_then(|agents| apply::set_pool_member(&GatewayStore::default(), &agents, &id, used));
     respond(
         if used { "已打开，新开的会话就能用它的模型。" } else { "已关闭，不再用它的模型。" },
         "保存供应商开关失败",
-        result,
+        refresh_agents(result),
     )
 }
 
+/// 调整供应商顺序；指定池时只重排该池自己的条目。
 #[tauri::command]
-pub fn use_claude_code_pool_provider(
-    id: String,
-    model: Option<String>,
-    preview_token: Option<String>,
+pub fn reorder_gateway_providers(
+    ids: Vec<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let result = (|| {
-        let agent = ToolId::Claude;
-        let settings = SettingsStore::default().load()?;
-        let connected = GatewayStore::default()
-            .load()?
-            .binding(&agent)
-            .is_some_and(|binding| binding.enabled);
-        let managed = claude::current_provider_id(&ClaudeContext::default_paths())? == GATEWAY_PROVIDER_ID;
-        let (ctx, settings) = if connected || managed || preview_token.is_some() {
-            validate_disconnect_preview(&agent, preview_token.as_deref())?
-        } else {
-            (context(), settings)
-        };
-        codex_plus_core::gateway::claude_direct::use_pool_provider(&ctx, &settings, &id, model.as_deref())
-    })();
-    respond(
-        "Claude Code 已改为直连这家供应商，不经 Codex++，新开的会话生效。",
-        "切换失败",
-        result,
-    )
-}
-
-/// 调整供应商池顺序。
-#[tauri::command]
-pub fn reorder_gateway_providers(ids: Vec<String>) -> CommandResult<Option<GatewayPayload>> {
+    let result = match pool_owner.as_deref() {
+        Some(owner) => apply::reorder_providers_for_pool(&GatewayStore::default(), &ids, owner),
+        None => apply::reorder_providers(&GatewayStore::default(), &ids),
+    };
     respond(
         "已调整顺序。",
         "调整顺序失败",
-        refresh_agents(apply::reorder_providers(&GatewayStore::default(), &ids)),
+        refresh_agents(result),
     )
 }
 
 /// 把 OpenCode 里保存的 OpenCode Go / Zen Key 加进网关池，模型取目录里网关能用的。
-async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Result<String> {
+async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option<&str>, pool_owner: Option<&str>) -> anyhow::Result<String> {
     use codex_plus_core::gateway::opencode;
     let (entry, key) = opencode::load_stored_keys()
         .into_iter()
@@ -2383,7 +3106,6 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Re
         None => Vec::new(),
     };
     let input = ProviderInput {
-        agy_efforts: Default::default(),
         name: entry.name.clone(),
         base_url: base_url.to_string(),
         protocol: codex_plus_core::settings::RelayProtocol::ChatCompletions,
@@ -2396,18 +3118,21 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>) -> anyhow::Re
         strip_image_generation_tool: None,
         subscription_policy: None,
         strip_responses_image_detail: None,
+        strip_responses_output_encrypted_content: None,
         image_compress: None,
-        history_image_compress: None,
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
-    apply::create_provider(
+    let source = pool_owner_source(&format!("opencode:{id}"), pool_owner);
+    apply::create_provider_owned(
         &GatewayStore::default(),
         &input,
-        &format!("opencode:{id}"),
+        &source,
+        owner,
         skip_agents,
     )?;
     Ok(if models.is_empty() {
@@ -2427,33 +3152,60 @@ pub struct ImportItem {
     pub id: String,
 }
 
-/// 从直连模式（和 OpenCode）一次导入多个供应商。已在池里的跳过；聚合供应商搬成「成员进池 + 同名模型组」。
-/// 每项单独成败，结果汇总成一句话，没法照搬的地方附在后面。
+/// 从直连模式（和 OpenCode）一次导入多个供应商。已在池里的跳过；聚合供应商搬成「成员的引用 + 同名模型组」。
+/// Codex 直连供应商不用导：能共享的都以引用的方式自动在共享供应商里，传进来的算「已在池里」。
+/// 每项单独成败，结果汇总成一句话，没法照搬的地方附在后面。`owner` 同 [`create_gateway_provider`]。
 #[tauri::command]
 pub async fn import_gateway_providers(
     items: Vec<ImportItem>,
     skip_agents: Option<Vec<String>>,
+    owner: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     let skip = skip_agents.as_deref();
+    let pool_owner = pool_owner.as_deref();
     let mut added = 0usize;
     let mut skipped = 0usize;
     let mut groups: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    // Magpie 的供应商文件里没有模型列表：进池之后在后台从上游获取。
+    let mut fetch_models: Vec<String> = Vec::new();
+    // Magpie 的两种导入方式（当作一个上游 / 复制它的供应商）一次只能选一种：两种都勾了就一条 Magpie 的都不导。
+    let magpie_conflict = codex_plus_core::magpie_import::ensure_one_way(
+        items
+            .iter()
+            .filter(|item| item.source == "magpie")
+            .map(|item| item.id.as_str()),
+    )
+    .err();
+    if let Some(error) = &magpie_conflict {
+        failures.push(format!("{error:#}"));
+    }
     for item in &items {
+        if magpie_conflict.is_some() && item.source == "magpie" {
+            continue;
+        }
+        if pool_owner == Some("agy") && matches!(item.source.as_str(), "codex" | "aggregate") {
+            failures.push(format!("{} 来自 Codex 直连配置，不能直接归入 AGY 专属池。", item.id));
+            continue;
+        }
+        let expected_source = pool_owner_source(&format!("{}:{}", item.source, item.id), pool_owner);
         let already = GatewayStore::default().load().is_ok_and(|gateway| {
             gateway
                 .providers
                 .iter()
-                .any(|provider| provider.source == format!("{}:{}", item.source, item.id))
+                .any(|provider| provider.source == expected_source)
+                || (pool_owner.is_none() && item.source == "codex"
+                    && apply::imported_codex_provider(&gateway, &item.id).is_some())
         });
         if already {
             skipped += 1;
             continue;
         }
         let result: anyhow::Result<()> = match item.source.as_str() {
-            "opencode" => import_opencode(&item.id, skip).await.map(|_| added += 1),
+            "opencode" => import_opencode(&item.id, skip, owner.as_deref(), pool_owner).await.map(|_| added += 1),
             "aggregate" => (|| {
                 let settings = SettingsStore::default().load()?;
                 let outcome = apply::import_codex_aggregate(
@@ -2469,19 +3221,32 @@ pub async fn import_gateway_providers(
                     let name = GatewayStore::default()
                         .load()
                         .ok()
-                        .and_then(|gateway| gateway.group(&id).map(|group| group.name.clone()))
+                        .and_then(|gateway| gateway.groups_for(ToolId::Codex.as_str()).iter().find(|group| group.id == id).map(|group| group.name.clone()))
                         .unwrap_or(id);
                     groups.push(name);
                 }
                 Ok(())
             })(),
-            source => import_from_direct(source, &item.id, skip).map(|_| added += 1),
+            source => import_from_direct(source, &item.id, skip, owner.as_deref(), pool_owner).map(|id| {
+                added += 1;
+                if source == "magpie" {
+                    fetch_models.push(id);
+                }
+            }),
         };
         if let Err(error) = result {
             failures.push(format!("{error:#}"));
         }
     }
     let _ = refresh_added(Ok(()));
+    for id in fetch_models {
+        tauri::async_runtime::spawn(async move {
+            let result = model_sync::fetch_provider_models(&GatewayStore::default(), &id).await;
+            if refresh_agents(result).is_ok() {
+                autofill_prices(Some(id));
+            }
+        });
+    }
     prefetch_changed_quotas(&before).await;
     let mut message = format!("已导入 {added} 个供应商");
     if !groups.is_empty() {
@@ -2501,10 +3266,29 @@ pub async fn import_gateway_providers(
     }
 }
 
-/// 从直连模式复制一项进池：`codex` / `claude` / `grok`。
-fn import_from_direct(source: &str, id: &str, skip: Option<&[String]>) -> anyhow::Result<String> {
+fn source_entries(entries: Vec<codex_plus_core::claude_provider_sources::SourceEntry>) -> Vec<GatewaySourceEntry> {
+    entries.into_iter().map(|entry| GatewaySourceEntry { id: entry.id, name: entry.name }).collect()
+}
+
+/// 从直连模式复制一项进池：`claude` / `grok`，以及 CC Switch、ClaudeMom 里的 Claude 供应商、Magpie 的供应商。
+/// `codex` 不复制：能共享的已经以引用的方式在共享供应商里，返回它的 id；不能共享的说明原因。
+fn import_from_direct(
+    source: &str,
+    id: &str,
+    skip: Option<&[String]>,
+    owner: Option<&str>,
+    pool_owner: Option<&str>,
+) -> anyhow::Result<String> {
+    if source == "codex" {
+        let settings = SettingsStore::default().load()?;
+        apply::ensure_codex_linkable(&settings, id)?;
+        return apply::imported_codex_provider(&GatewayStore::default().load()?, id)
+            .ok_or_else(|| anyhow::anyhow!("共享供应商里还没有它，稍后再试"));
+    }
     let relay = match source {
-        "codex" => apply::copy_codex_provider(&SettingsStore::default().load()?, id)?,
+        "ccswitch" => codex_plus_core::claude_provider_sources::cc_switch_relay(id)?,
+        "claudemom" => codex_plus_core::claude_provider_sources::claude_mom_relay(id)?,
+        "magpie" => codex_plus_core::magpie_import::relay(id)?,
         "claude" => {
             let provider = claude::load(&ClaudeContext::default_paths())?
                 .providers
@@ -2516,10 +3300,12 @@ fn import_from_direct(source: &str, id: &str, skip: Option<&[String]>) -> anyhow
         "grok" => apply::copy_grok_profile(&SettingsStore::default().load()?, id)?,
         other => anyhow::bail!("不认识的导入来源：{other}"),
     };
-    let (_, id) = apply::add_provider(
+    let source = pool_owner_source(&format!("{source}:{id}"), pool_owner);
+    let (_, id) = apply::add_provider_owned(
         &GatewayStore::default(),
         relay,
-        &format!("{source}:{id}"),
+        &source,
+        owner,
         skip,
     )?;
     Ok(id)
@@ -2527,41 +3313,60 @@ fn import_from_direct(source: &str, id: &str, skip: Option<&[String]>) -> anyhow
 
 /// 新建或编辑网关路由组。
 #[tauri::command]
-pub fn save_gateway_group(agent: Option<String>, group: GroupInput,
-    displayed_members: Option<Vec<codex_plus_core::gateway::store::GroupMember>>,
-) -> CommandResult<Option<GatewayPayload>> {
-    let store = GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse));
-    let result = match (agent.as_ref(), displayed_members.as_deref()) {
-        (Some(_), Some(previous)) if !group.id.is_empty() => apply::save_visible_group(&store, &group, previous),
-        _ => apply::save_group(&store, &group),
-    };
+pub fn save_gateway_group(group: GroupInput, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(result),
+        refresh_group_agents(apply::save_group_for(&GatewayStore::default(), agent.as_deref(), &group)),
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_group_settings(
+    settings: GroupSettingsInput,
+    agent: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "模型组已保存。",
+        "模型组更新未完全完成",
+        refresh_group_agents(apply::save_group_settings_for(
+            &GatewayStore::default(),
+            agent.as_deref(),
+            &settings,
+        )),
     )
 }
 
 #[tauri::command]
 pub fn reorder_gateway_group_members(
-    agent: Option<String>,
     id: String,
-    order: Vec<String>,
+    models: Vec<String>,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
-        "模型组成员顺序已保存。",
-        "模型组成员排序未完成",
-        refresh_group_agents(apply::reorder_group_members(&GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)), &id, &order)),
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_group_members_for(
+            &GatewayStore::default(),
+            agent.as_deref(),
+            &id,
+            &models,
+        )),
     )
 }
 
 #[tauri::command]
-pub fn set_gateway_group_enabled(agent: Option<String>, id: String, enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+pub fn set_gateway_group_enabled(
+    id: String,
+    enabled: bool,
+    agent: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(apply::set_group_enabled(
-            &GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)),
+        refresh_group_agents(apply::set_group_enabled_for(
+            &GatewayStore::default(),
+            agent.as_deref(),
             &id,
             enabled,
         )),
@@ -2570,12 +3375,49 @@ pub fn set_gateway_group_enabled(agent: Option<String>, id: String, enabled: boo
 
 /// 删除网关路由组。
 #[tauri::command]
-pub fn delete_gateway_group(agent: Option<String>, id: String) -> CommandResult<Option<GatewayPayload>> {
+pub fn delete_gateway_group(id: String, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已删除。",
         "删除模型组失败",
-        refresh_agents(apply::delete_group(&GatewayStore::default().for_routes(agent.as_deref().map(ToolId::parse)), &id)),
+        refresh_agents(apply::delete_group_for(&GatewayStore::default(), agent.as_deref(), &id)),
     )
+}
+
+/// 返回模板编辑页的设置快照；有草稿时先校验语法，并在内存中清理旧调优值副本。
+#[tauri::command(async)]
+pub fn read_relay_common_config(draft: Option<String>) -> Result<BackendSettings, String> {
+    let draft = draft
+        .map(|draft| {
+            draft.parse::<toml_edit::DocumentMut>().map_err(|error| {
+                codex_plus_core::gateway::restore::toml_syntax_error("config.toml", &draft, error.span())
+                    .to_string()
+            })
+        })
+        .transpose()?;
+    let mut settings = SettingsStore::default()
+        .load()
+        .map_err(|error| format!("{error:#}"))?;
+    if let Some(draft) = draft {
+        codex_plus_core::session_tuning::forget_changed_template_copies(&mut settings, &draft);
+    }
+    Ok(settings)
+}
+
+/// 读取 Agent 配置编辑器的初始视图，不接入网关。
+#[tauri::command]
+pub fn read_agent_config(agent: String) -> Result<ConfigView, String> {
+    editor::config(&context(), &agent, None).map_err(|error| format!("{error:#}"))
+}
+
+/// 保存用户偏好；来源或可编辑内容与快照不一致时拒绝保存。
+#[tauri::command]
+pub fn save_agent_config(
+    agent: String,
+    original: ConfigSnapshot,
+    contents: String,
+) -> Result<ConfigView, String> {
+    editor::config(&context(), &agent, Some((&original, &contents)))
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// 在访达 / 资源管理器里显示网关改动的 Agent 配置文件。
@@ -2739,69 +3581,29 @@ mod tests {
     use super::parse_version;
 
     #[test]
-    fn login_guard_blocks_manager_delete_before_returning_a_lent_login() {
+    fn shared_group_view_reports_the_source_and_recipient_specific_exclusions() {
+        use codex_plus_core::gateway::store::GatewaySettings;
+        use codex_plus_core::tools::ToolId;
         use serde_json::json;
-        use std::fs;
 
-        // 单独进程验证管理器实际使用的默认路径、选号提交和删除命令，不修改测试宿主环境。
-        const CHILD: &str = "CODEX_PLUS_TEST_MANAGER_LOGIN_GUARD";
-        if std::env::var_os(CHILD).is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "gateway_commands::tests::login_guard_blocks_manager_delete_before_returning_a_lent_login", "--nocapture"])
-                .env(CHILD, root.path())
-                .env("HOME", root.path())
-                .env("USERPROFILE", root.path())
-                .env("CODEX_HOME", root.path().join("codex"))
-                .env("CODEX_PLUS_STATE_DIR", root.path().join("state"))
-                .output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert!(String::from_utf8_lossy(&output.stdout).contains("manager login guard checked"));
-            return;
-        }
-        let state = std::path::PathBuf::from(std::env::var_os("CODEX_PLUS_STATE_DIR").unwrap());
-        let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
-        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
-        assert_eq!(state, root.join("state"));
-        assert_eq!(home, root.join("codex"));
-        fs::create_dir(&state).unwrap();
-        fs::create_dir(&home).unwrap();
-        let auth = json!({
-            "auth_mode":"chatgpt", "codex_plus_gateway":true, "codex_plus_lent_to_codex":true,
-            "tokens":{"account_id":"fixture","access_token":"fixture-access","refresh_token":"fixture-refresh"}
-        }).to_string();
-        let paths = [
-            state.join("gateway.json"),
-            state.join("settings.json"),
-            home.join("auth.json"),
-            home.join("config.toml"),
-        ];
-        fs::write(&paths[0], json!({
-            "version":4, "localLoginDiscovery":false, "providers":[{
-                "enabled":false, "source":"login:chatgpt",
-                "relay":{"id":"saved","name":"Fixture","relayMode":"official","authContents":auth}
-            }]
-        }).to_string()).unwrap();
-        fs::write(&paths[3], "model_provider = \"openai\"\n").unwrap();
-        codex_plus_core::native_auth::set_native_auth_selection(Some("saved")).unwrap();
-        let login = super::native_auth_state().unwrap();
-        assert_eq!(login.actual_account_ref.as_deref(), Some("saved"));
-        assert!(login.drift.is_none());
-        let snapshot = || paths.each_ref().map(|path| fs::read(path).unwrap());
-        let before = snapshot();
-        for scope in ["", "all", "claude"] {
-            let denied = super::delete_gateway_provider("saved".into(), scope.into());
-            assert_eq!(denied.status, "failed");
-            assert!(denied.message.contains("所属的 Agent"));
-            assert_eq!(snapshot(), before);
-        }
-        let result = super::delete_gateway_provider("saved".into(), "codex".into());
-        assert_eq!(result.status, "failed");
-        assert!(result.message.contains("Codex 登录"));
-        assert_eq!(snapshot(), before);
-        codex_plus_core::native_auth::set_native_auth_selection(None).unwrap();
-        super::GatewayStore::default().check_provider_removal("saved").unwrap();
-        println!("manager login guard checked");
+        let gateway: GatewaySettings = serde_json::from_value(json!({
+            "providers": [{ "relay": { "id": "a", "name": "A", "modelList": "m" } }],
+            "bindings": { "claude": { "poolExclude": ["a"] } },
+            "agentGroups": { "codex": [{
+                "id": "team", "name": "Team", "sharedWith": ["claude"],
+                "members": [{ "model": "a/m" }], "imageInputModel": "a/*"
+            }] }
+        })).unwrap();
+        let views = super::agent_group_views(&gateway, &gateway, &[ToolId::Claude, ToolId::Grok]);
+        let claude = views.iter().find(|view| view.agent == "claude").unwrap();
+        assert!(!claude.customized);
+        assert_eq!(claude.shared_from["team"], "codex");
+        assert_eq!(claude.unavailable["a/m"], "未接入该 Agent");
+        assert_eq!(claude.unavailable["a/*"], "未接入该 Agent");
+        assert!(views.iter().find(|view| view.agent == "grok").unwrap().groups.is_empty());
+        let source = views.iter().find(|view| view.agent == "codex").unwrap();
+        assert!(source.shared_from.is_empty());
+        assert!(source.unavailable.is_empty());
     }
 
     #[test]
@@ -2859,6 +3661,14 @@ mod tests {
             "providers": [{ "id": "b", "baseUrl": "http://127.0.0.1:9000/v1", "models": ["fallback"] }]
         }).to_string()).unwrap();
         let added = disabled.clone().with_extension_providers_from(&manager);
+        let mut runtime = added.clone();
+        let agent = codex_plus_core::tools::ToolId::Unknown("vscode".into());
+        runtime.bindings.insert(agent.as_str().into(), AgentBinding {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(codex_plus_core::gateway::server::exposed_models(&runtime, &agent)
+            .iter().any(|model| model == "fallback"));
         assert_eq!(super::default_model_view(&disabled, &added, &binding), ("fallback".into(), Some("fallback"), true));
 
         let empty: AgentBinding = serde_json::from_value(json!({ "model": "" })).unwrap();
@@ -2965,45 +3775,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_group_mode_change_preserves_disabled_members_on_reload() {
-        use codex_plus_core::gateway::apply;
-        use codex_plus_core::gateway::store::{GatewayStore, GroupMode};
-        use serde_json::json;
-
-        let directory = tempfile::tempdir().unwrap();
-        let store = GatewayStore::at(directory.path().join("gateway.json"));
-        let model = "gpt-6.2-sol";
-        let old_gateway = serde_json::from_value(json!({
-            "autoGroups": {"gpt-6.2-sol": {"preserveMembers": true, "futureField": 3}}
-        })).unwrap();
-        store.save(&old_gateway).unwrap();
-        let save = |value| {
-            let input: super::AutoGroupInput = serde_json::from_value(value).unwrap();
-            apply::save_auto_group_with_hidden(
-                &store, model, input.settings, input.hidden, input.preserve_members,
-            ).unwrap();
-        };
-        save(json!({
-            "mode": "inOrder", "preserveMembers": true,
-            "members": [
-                {"model": "b/gpt-6.2-sol", "weight": 3, "disabled": true},
-                {"model": "a/gpt-6.2-sol", "weight": 2}
-            ]
-        }));
-        let members = store.load().unwrap().auto_groups[model].members.clone();
-        assert!(members[0].disabled);
-        save(json!({"mode": "fast", "sticky": "cache", "preserveMembers": true}));
-        let reloaded = store.load().unwrap();
-        assert_eq!(reloaded.auto_groups[model].mode, GroupMode::Fast);
-        assert_eq!(reloaded.auto_groups[model].members, members);
-        assert!(!reloaded.auto_groups[model].extra.contains_key("preserveMembers"));
-        assert_eq!(reloaded.auto_groups[model].extra["futureField"], 3);
-
-        save(json!({}));
-        assert!(!store.load().unwrap().auto_groups.contains_key(model));
-    }
-
-    #[test]
     fn cli_version_is_the_first_dotted_number() {
         assert_eq!(
             parse_version("2.1.310 (Claude Code)\n").as_deref(),
@@ -3070,28 +3841,118 @@ mod tests {
     }
 }
 
-/// 用量汇总。支持今天、昨天、近 7 天、近 30 天及全部。
+/// 用量汇总。`range`：`today` / `yesterday` / `7d` / `30d` / `all`。
+/// 用量页、托盘和 Agent 概览都会轮询：读用量文件放到阻塞线程池里，不卡界面线程。
 #[tauri::command]
-pub fn load_gateway_usage(
+pub async fn load_gateway_usage(
     range: String,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
-    use codex_plus_core::gateway::usage::{UsageStore, local_day};
-    let days = match range.as_str() {
-        "today" | "yesterday" => Some(1),
-        "7d" => Some(7),
-        "all" => None,
-        _ => Some(30),
-    };
+    tauri::async_runtime::spawn_blocking(move || load_gateway_usage_blocking(&range))
+        .await
+        .unwrap_or_else(|error| failed(&format!("读取用量失败：{error}"), None))
+}
+
+/// 读取本机 Codex 会话中的 Token 记录。使用与设置页相同的授权开关，并与网关请求账本分开统计。
+#[tauri::command]
+pub async fn load_local_usage_history(period: String) -> serde_json::Value {
+    if !matches!(period.as_str(), "today" | "week" | "month" | "all") {
+        return serde_json::json!({
+            "status":"unavailable",
+            "complete":false,
+            "message":"本机用量时间范围无效",
+        });
+    }
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_data::usage_history::query_history(
+            &home,
+            &serde_json::json!({"period":period,"includeActivity":false}),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| {
+        serde_json::json!({
+            "status":"unavailable",
+            "complete":false,
+            "message":format!("读取本机用量失败：{error}"),
+        })
+    })
+}
+
+/// 公开价格表内存缓存：只缓存成功读到的表（绝不缓存 `None`），轮询路径反复命中时不再每次
+/// 同步读盘反序列化数 MB JSON；预热完成后由预热方直接写入缓存，下一次轮询立即可用。
+fn public_catalog_cache(
+) -> &'static std::sync::Mutex<Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>> {
+    static CACHE: std::sync::Mutex<Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>> =
+        std::sync::Mutex::new(None);
+    &CACHE
+}
+
+fn usage_public_catalog() -> Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>> {
+    if let Ok(guard) = public_catalog_cache().lock() {
+        if let Some(catalog) = guard.as_ref() {
+            return Some(catalog.clone());
+        }
+    }
+    // 内存缓存缺失：读一次本地缓存文件并写入内存缓存（只读盘不联网）。
+    let catalog = codex_plus_core::model_pricing::cached_catalog().map(std::sync::Arc::new);
+    if let Some(catalog) = catalog.as_ref() {
+        if let Ok(mut guard) = public_catalog_cache().lock() {
+            *guard = Some(catalog.clone());
+        }
+    }
+    catalog
+}
+
+/// 缓存缺失时后台拉一次价格表：成功后直接写入内存缓存，本次不带兜底费用，下次轮询就有了。
+/// 冷却期内不重复触发，避免断网时每次轮询都拉起一次最长 60 秒的下载。
+fn warm_public_catalog() {
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_WARM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+    if let Ok(mut last) = LAST_WARM.lock() {
+        if last.is_some_and(|at| at.elapsed() < COOLDOWN) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Ok((catalog, _)) = codex_plus_core::model_pricing::load_catalog(false).await {
+            if let Ok(mut guard) = public_catalog_cache().lock() {
+                *guard = Some(std::sync::Arc::new(catalog));
+            }
+        }
+        WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+fn load_gateway_usage_blocking(
+    range: &str,
+) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
+    use codex_plus_core::gateway::usage::{UsageStore, local_day, usage_range};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
         .unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default();
-    let today = local_day(now);
-    let end_day = if range == "yesterday" {
-        codex_plus_core::gateway::usage::shift_day(&today, -1)
-    } else { today };
-    match UsageStore::default().summary(&end_day, days, &gateway) {
+    let store = UsageStore::default();
+    // 公开价格表（models.dev）兜底（#3464）：单次读用量文件，窗口内真的遇到「已删除且无价格存档」
+    // 的供应商行才读价格表缓存（阻塞线程、只读盘不联网）；缓存缺失时只后台预热一次（带冷却），
+    // 绝不在轮询路径等待网络。
+    let (end_day, days) = usage_range(&local_day(now), range);
+    let result = store.summary_with_fallback(&end_day, days, &gateway, || {
+        match usage_public_catalog() {
+            Some(catalog) => Some(catalog),
+            None => {
+                warm_public_catalog();
+                None
+            }
+        }
+    });
+    match result {
         Ok(summary) => ok("用量已加载。", Some(summary)),
         Err(error) => failed(&format!("读取用量失败：{error:#}"), None),
     }
@@ -3196,7 +4057,16 @@ pub struct DeletedSession {
 
 /// 删除 Claude Code（含 Claude Desktop 里的）/ Grok 的一个本地会话：移进废纸篓，可以找回。Codex 的会话走 `delete_local_session`。
 #[tauri::command]
-pub fn delete_agent_session(agent: String, id: String) -> CommandResult<DeletedSession> {
+pub async fn delete_agent_session(agent: String, id: String) -> CommandResult<DeletedSession> {
+    // 移动文件、检查 Desktop 进程都是阻塞操作，放到后台线程。
+    tauri::async_runtime::spawn_blocking(move || delete_agent_session_blocking(agent, id))
+        .await
+        .unwrap_or_else(|error| {
+            failed(&format!("删除失败：{error}"), DeletedSession::default())
+        })
+}
+
+fn delete_agent_session_blocking(agent: String, id: String) -> CommandResult<DeletedSession> {
     use codex_plus_core::gateway::sessions;
     let trash = sessions::default_trash_dir();
     let desktop = agent == "claude" && id.starts_with("local_");
@@ -3450,14 +4320,37 @@ mod login_tests {
         clear_login_url();
         assert!(LAST_LOGIN_URL.lock().unwrap().is_none());
     }
+
+    #[test]
+    fn agy_login_owner_is_persisted_and_relogin_stays_in_its_pool() {
+        use codex_plus_core::gateway::store::GatewayProvider;
+        use codex_plus_core::settings::{RelayProfile, RelayProtocol};
+
+        let agy_source = pool_owner_source("login:chatgpt", Some("agy"));
+        assert_eq!(agy_source, "agy:login:chatgpt");
+        let agy = GatewayProvider::new(
+            RelayProfile { protocol: RelayProtocol::Responses, ..Default::default() },
+            &agy_source,
+        );
+        let codex = GatewayProvider::new(
+            RelayProfile { protocol: RelayProtocol::Responses, ..Default::default() },
+            "login:chatgpt",
+        );
+
+        assert!(provider_matches_pool_owner(&agy, Some("agy")));
+        assert!(!provider_matches_pool_owner(&codex, Some("agy")));
+        assert!(provider_matches_pool_owner(&codex, None));
+        assert!(!provider_matches_pool_owner(&agy, None));
+    }
 }
 
-/// 在网关里登录 ChatGPT 订阅：浏览器登录后加进网关的供应商池。同一个账号再登录只更新 token。
+/// 在网关里登录 ChatGPT 订阅：浏览器登录后加进网关的共享供应商。同一个账号再登录只更新 token。
 /// 与 Codex 自己的登录是两次独立的登录，互不影响。
 #[tauri::command]
 pub async fn login_gateway_chatgpt(
     skip_agents: Option<Vec<String>>,
-    agy_pool: Option<bool>,
+    provider_id: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -3465,6 +4358,12 @@ pub async fn login_gateway_chatgpt(
     let outcome = cancellable_login(async move {
         let account = accounts::chatgpt_login(open_in_browser).await?;
         let store = GatewayStore::default();
+        // 在一家里点「添加账号」：账号加进这一家，不新建。
+        if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
+            ensure_provider_pool_owner(&provider_id, pool_owner.as_deref())?;
+            let relay = accounts::chatgpt_relay(&account, &[]);
+            return codex_plus_core::gateway::credentials::add_account(&store, &provider_id, &relay);
+        }
         // 同一个人的同一个账号已经登录过：只换 token。工作区成员共用账号 id，还要比用户；
         // 带锁读改写，只动这一个供应商。
         let (_, updated) = store.update(|gateway| {
@@ -3472,13 +4371,8 @@ pub async fn login_gateway_chatgpt(
                 .providers
                 .iter_mut()
                 .find(|provider| {
-                    (provider.pool_owner() == Some("agy")) == agy_pool.unwrap_or(false)
-                    && provider.source != "native:external"
-                    && !codex_plus_core::official_login::is_native_owned_login(&provider.relay)
-                    && accounts::same_chatgpt_login(
-                        &provider.relay.auth_contents,
-                        &account.auth_contents,
-                    )
+                    provider_matches_pool_owner(provider, pool_owner.as_deref())
+                        && accounts::refreshes_chatgpt_login(provider, &account.auth_contents)
                 })
                 .map(|provider| {
                     provider.relay.auth_contents = account.auth_contents.clone();
@@ -3495,8 +4389,8 @@ pub async fn login_gateway_chatgpt(
             .unwrap_or_default();
         relay = accounts::chatgpt_relay(&account, &models);
         let name = relay.name.clone();
-        let source = if agy_pool.unwrap_or(false) { "agy:login:chatgpt" } else { "login:chatgpt" };
-        apply::add_provider(&store, relay, source, skip_agents.as_deref())?;
+        let source = pool_owner_source("login:chatgpt", pool_owner.as_deref());
+        apply::add_provider_owned(&store, relay, &source, None, skip_agents.as_deref())?;
         Ok(if models.is_empty() {
             format!("已添加「{name}」。没读到模型列表，请在供应商里编辑补上。")
         } else {
@@ -3507,16 +4401,144 @@ pub async fn login_gateway_chatgpt(
     login_response(outcome, &before).await
 }
 
+/// 通过直接粘贴 `auth.json` 内容把 ChatGPT 订阅账号导入到供应商池（#2757、#1478）。
+#[tauri::command]
+pub async fn import_gateway_chatgpt_auth_json(
+    auth_json: String,
+    skip_agents: Option<Vec<String>>,
+    provider_id: Option<String>,
+    pool_owner: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let before = GatewayStore::default().load().unwrap_or_default();
+    use codex_plus_core::gateway::accounts;
+    let outcome: anyhow::Result<String> = async move {
+        let account = accounts::account_from_auth_json(&auth_json)?;
+        let store = GatewayStore::default();
+        if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
+            ensure_provider_pool_owner(&provider_id, pool_owner.as_deref())?;
+            let relay = accounts::chatgpt_relay(&account, &[]);
+            return codex_plus_core::gateway::credentials::add_account(&store, &provider_id, &relay);
+        }
+        let (_, updated) = store.update(|gateway| {
+            Ok(gateway
+                .providers
+                .iter_mut()
+                .find(|provider| {
+                    provider_matches_pool_owner(provider, pool_owner.as_deref())
+                        && accounts::refreshes_chatgpt_login(provider, &account.auth_contents)
+                })
+                .map(|provider| {
+                    provider.relay.auth_contents = account.auth_contents.clone();
+                    provider.relay.name.clone()
+                }))
+        })?;
+        if let Some(name) = updated {
+            return Ok(format!("已更新「{name}」的登录。"));
+        }
+        let mut relay = accounts::chatgpt_relay(&account, &[]);
+        let models = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay)
+            .await
+            .map(|(models, _)| models)
+            .unwrap_or_default();
+        relay = accounts::chatgpt_relay(&account, &models);
+        let name = relay.name.clone();
+        let source = pool_owner_source("import:auth_json", pool_owner.as_deref());
+        apply::add_provider_owned(&store, relay, &source, None, skip_agents.as_deref())?;
+        Ok(if models.is_empty() {
+            format!("已导入「{name}」。没读到模型列表，请在供应商里编辑补上。")
+        } else {
+            format!("已导入「{name}」，{} 个模型。", models.len())
+        })
+    }
+    .await;
+    login_response(LoginOutcome::Done(outcome), &before).await
+}
+
+/// 将共享供应商池中的 Responses / Chat 供应商复制为独立的 Codex 直连配置（#3377）。
+/// 复制后的直连配置标记 `direct_only = true`，不回流进共享池，两边独立编辑与删除。
+#[tauri::command]
+pub async fn copy_gateway_provider_to_direct(
+    id: String,
+) -> CommandResult<Option<serde_json::Value>> {
+    use codex_plus_core::settings::{RelayMode, RelayProtocol};
+    let result: anyhow::Result<serde_json::Value> = (|| {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .providers
+            .iter()
+            .find(|item| item.relay.id == id)
+            .ok_or_else(|| anyhow::anyhow!("找不到共享供应商 {id}"))?;
+        if provider.linked_codex_relay.is_some() {
+            anyhow::bail!("该供应商已在直连列表中");
+        }
+        if codex_plus_core::gateway::accounts::relay_account_kind(&provider.relay).is_some() {
+            anyhow::bail!("订阅账号请直接在直连列表使用，无需复制");
+        }
+        if !matches!(
+            provider.relay.protocol,
+            RelayProtocol::Responses | RelayProtocol::ChatCompletions
+        ) {
+            anyhow::bail!("当前协议仅支持在聚合模式使用");
+        }
+        let settings_store = SettingsStore::default();
+        let mut settings = settings_store.load()?;
+        let base_id = format!("direct-{}", provider.relay.id);
+        let mut next_id = base_id.clone();
+        let mut suffix = 2usize;
+        while settings.relay_profiles.iter().any(|item| item.id == next_id) {
+            next_id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        let mut direct = provider.relay.clone();
+        direct.id = next_id.clone();
+        direct.relay_mode = RelayMode::PureApi;
+        direct.direct_only = true;
+        direct.accounts.clear();
+        direct.account_id.clear();
+        let name = direct.name.clone();
+        settings.relay_profiles.push(direct);
+        settings_store.save(&settings)?;
+        Ok(serde_json::json!({
+            "profileId": next_id,
+            "name": name,
+        }))
+    })();
+    match result {
+        Ok(payload) => {
+            let name = payload["name"].as_str().unwrap_or("");
+            CommandResult {
+                status: "ok".to_string(),
+                message: format!("已将「{name}」复制到直连列表（与共享供应商互相独立）。"),
+                payload: Some(payload),
+            }
+        }
+        Err(error) => CommandResult {
+            status: "failed".to_string(),
+            message: error.to_string(),
+            payload: None,
+        },
+    }
+}
+
 /// 账号类供应商（Copilot / SuperGrok）加进网关池；同一个账号（按 `identity_field`）已存在时只换凭据。
 fn add_account_provider(
     relay: codex_plus_core::settings::RelayProfile,
     kind: &str,
     identity_field: &str,
     skip_agents: Option<&[String]>,
-    agy_pool: Option<bool>,
+    provider_id: Option<&str>,
+    pool_owner: Option<&str>,
 ) -> anyhow::Result<String> {
-    let agy = kind == "sub:antigravity" || agy_pool.unwrap_or(false);
     use codex_plus_core::gateway::accounts::ACCOUNT_KIND_FIELD;
+    // 在一家里点「添加账号」：账号加进这一家，不新建。
+    if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
+        ensure_provider_pool_owner(provider_id, pool_owner)?;
+        return codex_plus_core::gateway::credentials::add_account(
+            &GatewayStore::default(),
+            provider_id,
+            &relay,
+        );
+    }
     let identity = |contents: &str| {
         serde_json::from_str::<serde_json::Value>(contents)
             .ok()
@@ -3539,7 +4561,7 @@ fn add_account_provider(
                 .providers
                 .iter_mut()
                 .find(|provider| {
-                    (provider.pool_owner() == Some("agy")) == agy
+                    provider_matches_pool_owner(provider, pool_owner)
                         && identity(&provider.relay.auth_contents).as_deref() == Some(id.as_str())
                 })
                 .map(|provider| {
@@ -3560,8 +4582,14 @@ fn add_account_provider(
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
-    let prefix = if agy && kind != "sub:antigravity" { "agy:" } else { "" };
-    apply::add_provider(&store, relay, &format!("{prefix}login:{kind}"), skip_agents)?;
+    let plan = codex_plus_core::gateway::accounts::account_plan(&relay);
+    let source = pool_owner_source(&format!("login:{kind}"), pool_owner);
+    apply::add_provider_owned(&store, relay, &source, None, skip_agents)?;
+    if kind == "copilot" && count == 0 && plan == "Copilot Student" {
+        return Ok(format!(
+            "已添加「{name}」（Copilot Student），0 个可选模型：GitHub 限制该套餐仅使用 Copilot Fusion 自动路由，当前暂未适配手动选择独立模型。"
+        ));
+    }
     Ok(format!("已添加「{name}」，{count} 个模型。"))
 }
 
@@ -3584,12 +4612,20 @@ pub async fn start_gateway_copilot_login()
 pub async fn finish_gateway_copilot_login(
     code: codex_plus_core::gateway::accounts::DeviceCode,
     skip_agents: Option<Vec<String>>,
-    agy_pool: Option<bool>,
+    provider_id: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     let outcome = cancellable_login(async move {
         let relay = codex_plus_core::gateway::accounts::copilot_finish(&code).await?;
-        add_account_provider(relay, "copilot", "login", skip_agents.as_deref(), agy_pool)
+        add_account_provider(
+            relay,
+            "copilot",
+            "login",
+            skip_agents.as_deref(),
+            provider_id.as_deref(),
+            pool_owner.as_deref(),
+        )
     })
     .await;
     login_response(outcome, &before).await
@@ -3599,7 +4635,8 @@ pub async fn finish_gateway_copilot_login(
 #[tauri::command]
 pub async fn login_gateway_grok(
     skip_agents: Option<Vec<String>>,
-    agy_pool: Option<bool>,
+    provider_id: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -3613,7 +4650,8 @@ pub async fn login_gateway_grok(
             "grok",
             "email",
             skip_agents.as_deref(),
-            agy_pool,
+            provider_id.as_deref(),
+            pool_owner.as_deref(),
         )
     })
     .await;
@@ -3625,7 +4663,8 @@ pub async fn login_gateway_grok(
 #[tauri::command]
 pub async fn login_gateway_chatgpt_api(
     skip_agents: Option<Vec<String>>,
-    agy_pool: Option<bool>,
+    provider_id: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -3644,7 +4683,8 @@ pub async fn login_gateway_chatgpt_api(
             "chatgpt-api",
             "subject",
             skip_agents.as_deref(),
-            agy_pool,
+            provider_id.as_deref(),
+            pool_owner.as_deref(),
         )
     })
     .await;
@@ -3706,7 +4746,8 @@ pub async fn finish_gateway_subscription_login(
     kind: String,
     start: codex_plus_core::gateway::subscriptions::LoginStart,
     skip_agents: Option<Vec<String>>,
-    agy_pool: Option<bool>,
+    provider_id: Option<String>,
+    pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::subscriptions;
@@ -3724,7 +4765,8 @@ pub async fn finish_gateway_subscription_login(
             &format!("{}{}", subscriptions::KIND_PREFIX, item.id()),
             "account",
             skip_agents.as_deref(),
-            agy_pool,
+            provider_id.as_deref(),
+            pool_owner.as_deref(),
         )
     })
     .await;
@@ -3760,6 +4802,8 @@ pub fn start_from_saved_state_in_background() {
 pub fn start_from_saved_state() {
     // Codex 在 WSL 里运行时（仅 Windows）定期核对网关的 WSL 网卡地址：WSL 往往比 Codex++ 晚启动（#2773）。
     codex_plus_core::wsl_network::start_codex_gateway_wsl_watch();
+    // 「工作位置：WSL」配置同步（#3235，仅 Windows、默认关闭）：开着时把 Windows 侧配置的变化带到 WSL 侧。
+    codex_plus_core::wsl_sync::start_codex_wsl_sync_watch();
     let Ok(gateway) = GatewayStore::default().load() else {
         return;
     };
@@ -3770,8 +4814,9 @@ pub fn start_from_saved_state() {
         return;
     };
     let ctx = ApplyContext::default_paths(port);
-    let result = if gateway.restore_on_exit || gateway.restored_at_exit {
-        apply::reapply_enabled(&ctx)
+    // 启动默认不改写 Agent 配置：仅在上次退出/更新前实际还原过直连时接回，其余情况只在端口变化时更新。
+    let result = if gateway.restored_at_exit {
+        apply::reapply_enabled_after_restore(&ctx)
     } else {
         apply::reapply_if_port_changed(&ctx)
     }
@@ -3784,7 +4829,7 @@ pub fn start_from_saved_state() {
     }
 }
 
-/// 管理器退出时：用户要求的话（默认开）把走网关的 Agent 恢复成直连。
+/// 管理器退出时：用户要求的话（默认关）把走网关的 Agent 恢复成直连。
 pub fn restore_for_exit() {
     let settings = SettingsStore::default().load().unwrap_or_default();
     if let Err(error) = apply::restore_all_for_exit(&context(), &settings, false) {
@@ -3919,21 +4964,59 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     }
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
-            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway())),
+            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway(None))),
+            "probe_provider_row_billing" => {
+                let id: String = arg(&args, "id")?;
+                let direct: bool = arg(&args, "direct")?;
+                let mut value = if direct {
+                    let profile = SettingsStore::default().load().ok()
+                        .and_then(|settings| settings.relay_profiles.into_iter().find(|profile| profile.id == id))
+                        .ok_or_else(|| "供应商不存在".to_string())?;
+                    to_value(tauri::async_runtime::block_on(crate::commands::probe_relay_billing(profile)))
+                } else {
+                    to_value(tauri::async_runtime::block_on(probe_gateway_provider_billing(id)))
+                };
+                if let Some(fields) = value.as_object_mut() {
+                    fields.retain(|key, _| matches!(key.as_str(), "status" | "platform" | "rate" | "usage" | "outcome"));
+                }
+                value
+            }
+            "load_gateway_balances" => {
+                let mut value = to_value(tauri::async_runtime::block_on(load_gateway_balances()));
+                if let Some(balances) = value.get_mut("balances").and_then(serde_json::Value::as_array_mut) {
+                    for balance in balances {
+                        if let Some(fields) = balance.as_object_mut() {
+                            fields.retain(|key, _| matches!(key.as_str(), "providerId" | "amount" | "currency"));
+                        }
+                    }
+                }
+                value
+            }
+            "refresh_gateway_reset_credits" => {
+                let value = to_value(tauri::async_runtime::block_on(
+                    refresh_gateway_reset_credits(arg(&args, "id")?),
+                ));
+                serde_json::json!({ "status": value["status"] })
+            }
             "create_gateway_provider" => to_value(create_gateway_provider_blocking(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
                 arg(&args, "skipAgents")?,
+                arg(&args, "owner")?,
+                arg(&args, "poolOwner")?,
             )),
             "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
+            "save_gateway_provider_windows" => to_value(save_gateway_provider_windows_blocking(
+                arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
+            )),
+            "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
             }
             "reset_gateway_key_health" => {
                 to_value(reset_gateway_key_health(arg(&args, "relayId")?))
             }
-            "set_gateway_pool_member" => to_value(set_gateway_pool_member(arg(&args, "agents")?, arg(&args, "id")?, arg(&args, "used")?)),
-            "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?)),
+            "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?, arg(&args, "poolOwner")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),
             "replace_gateway_provider_key" => to_value(replace_gateway_provider_key(
                 arg(&args, "id")?,
@@ -3943,10 +5026,40 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "delete_gateway_provider_key" => {
                 to_value(delete_gateway_provider_key(arg(&args, "id")?, arg(&args, "keyId")?))
             }
+            "set_gateway_provider_rotation" => to_value(set_gateway_provider_rotation(
+                arg(&args, "id")?,
+                arg(&args, "rotation")?,
+            )),
+            "set_gateway_credential_settings" => to_value(set_gateway_credential_settings(
+                arg(&args, "id")?,
+                arg(&args, "credentialId")?,
+                arg(&args, "settings")?,
+            )),
+            "remove_gateway_provider_account" => to_value(remove_gateway_provider_account(
+                arg(&args, "id")?,
+                arg(&args, "credentialId")?,
+            )),
+            "login_gateway_chatgpt" => to_value(tauri::async_runtime::block_on(login_gateway_chatgpt(
+                None,
+                arg(&args, "providerId")?,
+                arg(&args, "poolOwner")?,
+            ))),
+            "login_gateway_chatgpt_api" => to_value(tauri::async_runtime::block_on(
+                login_gateway_chatgpt_api(None, arg(&args, "providerId")?, arg(&args, "poolOwner")?),
+            )),
+            "login_gateway_grok" => to_value(tauri::async_runtime::block_on(login_gateway_grok(
+                None,
+                arg(&args, "providerId")?,
+                arg(&args, "poolOwner")?,
+            ))),
+            "cancel_gateway_login" => to_value(cancel_gateway_login()),
             "test_gateway_provider" => to_value(tauri::async_runtime::block_on(test_gateway_provider(
                 arg(&args, "id")?,
                 arg(&args, "model")?,
                 arg(&args, "keyId")?,
+                arg(&args, "accountId")?,
+                arg(&args, "audio")?,
+                None, // 远程与拓展调用仍为只读探测。
             ))),
             "cancel_gateway_provider_test" => to_value(cancel_gateway_provider_test()),
             "fetch_provider_models" => to_value(tauri::async_runtime::block_on(crate::provider_lookup_commands::fetch_provider_models(
@@ -3954,6 +5067,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "protocol")?,
                 arg::<Option<String>>(&args, "apiKey")?.unwrap_or_default(),
                 arg(&args, "providerId")?,
+                None,
                 arg(&args, "customHeaders")?,
             ))),
             "save_gateway_binding" => to_value(save_gateway_binding(
@@ -3969,8 +5083,54 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "agent")?,
                 arg(&args, "previewToken")?,
             )),
+            "set_gateway_pool_member" => to_value(set_gateway_pool_member(
+                arg(&args, "agents")?,
+                arg(&args, "id")?,
+                arg(&args, "used")?,
+            )),
+            "get_native_auth_state" => to_value(get_native_auth_state()),
+            "set_codex_login_identity" => to_value(set_codex_login_identity(
+                arg(&args, "kind")?,
+                arg(&args, "accountRef")?,
+            )),
             other => return Err(format!("不支持的网关命令 {other}")),
         })
     };
     run().unwrap_or_else(|message| serde_json::json!({ "status": "failed", "message": message }))
+}
+
+#[tauri::command]
+pub async fn load_gateway_quota_history(
+    id: String,
+) -> Result<Vec<codex_plus_core::gateway::quota_history::QuotaObservation>, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .provider(&id)
+            .ok_or_else(|| anyhow::anyhow!("missing provider"))?;
+        codex_plus_core::gateway::quota_history::for_relay(&provider.relay)
+    })
+    .await;
+    match result {
+        Ok(Ok(points)) => Ok(points),
+        _ => Err("quota_history_unavailable".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn load_gateway_quota_value(
+    id: String,
+) -> Result<codex_plus_core::gateway::quota_value::QuotaValueSummary, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .provider(&id)
+            .ok_or_else(|| anyhow::anyhow!("missing provider"))?;
+        codex_plus_core::gateway::quota_value::compute_for_provider(provider)
+    })
+    .await;
+    match result {
+        Ok(Ok(summary)) => Ok(summary),
+        _ => Err("quota_value_unavailable".to_string()),
+    }
 }

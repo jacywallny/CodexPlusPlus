@@ -99,7 +99,7 @@ fn media_part(part: &Value) -> anyhow::Result<Option<Value>> {
             json!({ "type": "input_text", "text": String::from_utf8_lossy(&bytes) })
         } else {
             bail!(
-                "暂不支持 {mime} 类型的 inlineData：网关的 Responses 管道只能转发图片、PDF 与文本"
+                "暂不支持 {mime} 类型的 inlineData：本地服务的 Responses 管道只能转发图片、PDF 与文本"
             )
         }));
     }
@@ -422,7 +422,7 @@ fn reasoning_effort(thinking: &Value) -> Option<String> {
     {
         let level = level.trim().to_ascii_lowercase();
         return Some(match level.as_str() {
-            "minimal" | "low" | "medium" | "high" | "xhigh" => level,
+            "minimal" | "low" | "medium" | "high" => level,
             _ => "medium".to_string(),
         });
     }
@@ -507,12 +507,15 @@ pub fn gemini_to_responses(model: &str, request: &Value, stream: bool) -> anyhow
     if let Some(count) = field(&config, "candidateCount", "candidate_count").and_then(Value::as_u64)
         && count > 1
     {
-        bail!("网关不支持 candidateCount>1（一次生成多个候选），请改为 1");
+        bail!("本地服务不支持 candidateCount>1（一次生成多个候选），请改为 1");
     }
     if let Some(max_tokens) =
         field(&config, "maxOutputTokens", "max_output_tokens").and_then(Value::as_u64)
     {
-        body.insert("max_output_tokens".to_string(), json!(max_tokens));
+        body.insert(
+            "max_output_tokens".to_string(),
+            json!(super::responses_max_output_tokens(max_tokens)),
+        );
     }
     for (camel, snake, key) in [
         ("temperature", "temperature", "temperature"),
@@ -667,7 +670,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snake["instructions"], "sys");
-        assert_eq!(snake["max_output_tokens"], 9);
+        // Responses 要求 max_output_tokens >= 16，小于下限的抬到 16
+        assert_eq!(snake["max_output_tokens"], 16);
         assert_eq!(snake["stream"], false);
     }
 

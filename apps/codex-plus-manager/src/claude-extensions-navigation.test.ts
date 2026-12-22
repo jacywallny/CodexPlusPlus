@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
-import { agentVisible, providersHidden, singleAgent } from "./agent-focus-model.ts";
 import { pageVisibleForTool } from "./page-groups.ts";
 import {
+  claudeParts,
   extensionEnabledForHost,
   extensionHostForTool,
   extensionsForHost,
@@ -13,8 +13,10 @@ import {
   type ExtensionHost,
 } from "./extension-host-model.ts";
 import { defaultMarketSort, parseMarketTime, sortMarketScripts } from "./script-market-model.ts";
+import { installedExtensions, extensionImages } from "./extension-ecosystem-model.ts";
+import { readAppSource } from "./app-source.test-helper.ts";
 
-const text = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const text = readAppSource();
 const app = ts.createSourceFile("App.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 
 function declaration(name: string): ts.VariableDeclaration {
@@ -36,13 +38,14 @@ function functionSource(name: string) {
     (statement): statement is ts.FunctionDeclaration => ts.isFunctionDeclaration(statement) && statement.name?.text === name,
   );
   assert.ok(node, name);
-  return node.getText(app);
+  // 拆分后跨文件用到的函数带 `export`，这里只把它们放进 vm 里当普通函数用。
+  return node.getText(app).replace(/^export /, "");
 }
 
 const navigationNames = [
   "routes", "routeTool", "globalNavigationRoutes", "gatewayNavigationRoutes", "managementNavigationRoutes",
-  "navAliasRoute", "toolNavigationRoutes", "multiAgentRoutes", "providerRoutes", "routeVisible", "visibleRoutes",
-  "settingsModeRoutes", "customizeRoutes",
+  "navAliasRoute",
+  "settingsModeRoutes", "localServiceRoutes", "customizeRoutes",
 ];
 const navigationSource = navigationNames.map((name) => `const ${declaration(name).getText(app)};`).join("\n");
 const icons = [...text.matchAll(/icon: (\w+)/g)].map((match) => match[1]);
@@ -54,7 +57,7 @@ type Element = { type: string | ((...args: any[]) => any); props: Record<string,
 function elements(node: any): Element[] {
   if (!node || typeof node !== "object") return [];
   if (Array.isArray(node)) return node.flatMap(elements);
-  return [node, ...elements(node.props?.children)];
+  return [node, ...elements(node.props?.children), ...elements(node.props?.primary), ...elements(node.props?.coverBadge)];
 }
 
 function elementText(node: any): string {
@@ -71,26 +74,34 @@ function harness() {
     t: (value: string) => value,
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
     agentName: (value: string) => value,
-    singleAgent, providersHidden, pageVisibleForTool,
+    pageVisibleForTool,
     useGatewayPayload: () => null,
+    useClaudeEnhance: () => null,
     useState: () => [[], () => {}],
-    loadCollapsedGroups: () => [],
+    useEffect: () => {},
+    // 选中色块只在真实 DOM 里起作用，这里不渲染。
+    useRef: () => ({ current: null }),
+    useSideIndicator: () => {},
+    loadCachedGatewayInUse: () => false,
+    storeCachedGatewayInUse: () => {},
     getLanguage: () => "zh",
     paletteShortcut: "Ctrl+K",
     APP_LOGO_URL: "logo.png",
     managerNavPages: () => [],
+    // 侧栏模块级的平台判断（Computer Use 只在 macOS 进侧栏）。
+    computerUseSupported: true,
   });
   vm.runInContext(transpile(`const Fragment = "Fragment";\nconst navigationSections = [];\nconst agentTabGroups = () => [];\n${navigationSource}\n${functionSource("AppSidebar")}
     globalThis.sidebar = AppSidebar;
     globalThis.routes = routes;
-    globalThis.codexLaunchVisible = (route, activeTool, extensionHost = "codex") => ${declaration("onCodexPage").initializer!.getText(app)};`), context);
+    globalThis.codexLaunchVisible = (route, activeTool) => ${declaration("onCodexPage").initializer!.getText(app)};`), context);
   return {
     context,
     routes: context.routes as Array<{ id: string; tool?: string; tools?: string[] }>,
     navigations,
-    sidebar: (activeTool: string, focus: "all" | "enhance" | "codex" = "all", route = "overview") => context.sidebar({
+    sidebar: (activeTool: string) => context.sidebar({
       tools: [{ id: activeTool, name: activeTool, switchable: true, relayCount: 0 }],
-      activeTool, focus, soloAgent: singleAgent(focus), route, theme: "light", version: "test",
+      activeTool, route: "relay", theme: "light", version: "test",
       codexRun: { running: true, busy: false, unavailableReason: null, onStart: () => {}, onStop: () => {} },
       claudeRun: { running: false, busy: false, unavailableReason: null, onStart: () => {}, onStop: () => {} },
       onNavigate: (route: string) => navigations.push(route),
@@ -98,33 +109,30 @@ function harness() {
   };
 }
 
-test("网关总览独立导航，与本地服务分别选中，遵循增强模式可见性", () => {
+test("万物皆拓展按 Agent 拆成两页：Codex 的 userScripts、Claude Desktop 的 claudeExtensions", () => {
   const h = harness();
-  for (const route of ["hub", "gateway"]) {
-    const items = elements(h.sidebar("codex", "all", route));
-    for (const [key, target] of [["hub", "hub"], ["localService", "gateway"]]) {
-      const item = items.find((node) => node.props["data-nav"] === key);
-      assert.ok(item);
-      assert.equal(item.props["aria-current"], route === target ? "page" : undefined);
-      item.props.onClick();
-      assert.equal(h.navigations.at(-1), target);
-    }
-  }
-  assert.ok(!elements(h.sidebar("codex", "enhance")).some((node) => node.props["data-nav"] === "hub"));
+  const codex = h.routes.find((route) => route.id === "userScripts");
+  const claude = h.routes.find((route) => route.id === "claudeExtensions");
+  assert.ok(codex && claude);
+  assert.equal(codex.tool, "codex");
+  assert.equal(claude.tool, "claude-desktop");
+  assert.equal(codex.tools, undefined, "不再是几个 Agent 共用的一页");
+  assert.deepEqual(Array.from(h.routes).filter((route) => route.tools).map((route) => route.id), []);
+  assert.equal(pageVisibleForTool(codex, "codex"), true);
+  assert.equal(pageVisibleForTool(codex, "claude-desktop"), false);
+  assert.equal(pageVisibleForTool(claude, "claude-desktop"), true);
+  for (const tool of ["codex", "claude", "grok"]) assert.equal(pageVisibleForTool(claude, tool), false, `${tool} 下没有 Claude Desktop 的拓展页`);
 });
 
-test("Codex 和 Claude Desktop 分别打开自己的拓展页", () => {
-  const h = harness();
-  for (const [id, owner] of [["userScripts", "codex"], ["claudeExtensions", "claude-desktop"]]) {
-    const page = h.routes.find((route) => route.id === id);
-    assert.ok(page);
-    for (const agent of ["codex", "claude", "claude-desktop", "grok"]) {
-      assert.equal(pageVisibleForTool(page, agent), agent === owner);
-    }
+test("侧栏没有单独的万物皆拓展入口，各 Agent 在自己的页签里", () => {
+  for (const activeTool of ["codex", "claude", "claude-desktop"]) {
+    const h = harness();
+    assert.equal(elements(h.sidebar(activeTool)).some((node) => node.props["data-nav"] === "extensions"), false, activeTool);
   }
-  const entries = elements(h.sidebar("codex"));
-  assert.ok(entries.some((node) => node.props["data-nav"] === "localService"));
-  assert.ok(!entries.some((node) => node.props["data-nav"] === "extensions"));
+  // 从首页、引导、Codex 插件页跳过去时切到它所属的 Agent；switchTool 落页时不再按旧 Agent 判断，免得来回切。
+  const navigate = declaration("navigate").getText(app);
+  assert.match(navigate, /const extensionsOwner = next === "userScripts" \? "codex" : next === "claudeExtensions" \? "claude-desktop" : null;/);
+  assert.match(navigate, /if \(extensionsOwner && !fromSwitch && activeTool !== extensionsOwner\) \{\s*await switchTool\(extensionsOwner, next\);/);
 });
 
 test("只有显式 tools 限定的入口按宿主过滤，其余全局管理保持原行为", () => {
@@ -139,25 +147,22 @@ test("只有显式 tools 限定的入口按宿主过滤，其余全局管理保�
   }
 });
 
-test("Codex 的共享拓展页仍有重启按钮，Claude 下不显示 Codex 重启", () => {
+test("Codex 的拓展页有重启按钮，Claude Desktop 的拓展页没有", () => {
   const { context } = harness();
-  // 拓展页的重启按钮看页内选的宿主，不看侧栏当前的 Agent。
-  assert.equal(context.codexLaunchVisible("userScripts", "codex", "codex"), true);
-  assert.equal(context.codexLaunchVisible("userScripts", "codex", "claude"), false);
-  assert.equal(context.codexLaunchVisible("userScripts", "claude", "codex"), true);
+  assert.equal(context.codexLaunchVisible("userScripts", "codex"), true);
+  assert.equal(context.codexLaunchVisible("claudeExtensions", "claude-desktop"), false);
   assert.equal(context.codexLaunchVisible("enhance", "codex"), true);
-  assert.equal(context.codexLaunchVisible("overview", "codex"), true);
-  assert.equal(context.codexLaunchVisible("overview", "grok"), false);
+  assert.equal(context.codexLaunchVisible("relay", "codex"), true);
   assert.equal(context.codexLaunchVisible("claude", "claude"), false);
   assert.match(text, /onRestart: \(\) => void actions\.restart\(\)/);
 });
 
-test("tools 限定的页面随侧栏 Agent 过滤，万物皆拓展除外", () => {
+test("tools 限定的页面随侧栏 Agent 过滤", () => {
   const switchTool = declaration("switchTool").getText(app);
   assert.match(switchTool, /if \(!pageVisibleForTool\(currentRoute, toolId\)\)/);
-  assert.match(switchTool, /if \(destination\) await navigate\(destination\);\s*else if \(globalNavigationRoutes\.includes\(route\)\) await navigate\("overview"\)/);
-  assert.match(text, /if \(currentRoute\?\.tools && currentRoute\.id !== "userScripts" && !pageVisibleForTool\(currentRoute, activeTool\)\) void navigate\(agentHomeRoute\[activeTool\] \?\? "overview"\)/);
-  assert.match(declaration("routeCommand").getText(app), /if \(item\.tools && routeId !== "userScripts" && !pageVisibleForTool\(item, activeTool\)\) return null/);
+  assert.match(switchTool, /if \(destination\) await navigate\(destination, \{ fromSwitch: true \}\);\s*else if \(globalNavigationRoutes\.includes\(route\)\) await navigate\(agentEntryRoute\(toolId\), \{ fromSwitch: true \}\)/);
+  assert.match(text, /if \(currentRoute\?\.tools && !pageVisibleForTool\(currentRoute, activeTool\)\) void navigate\(agentHomeRoute\[activeTool\] \?\? "relay"\)/);
+  assert.match(declaration("routeCommand").getText(app), /if \(item\.tools && !pageVisibleForTool\(item, activeTool\)\) return null/);
 });
 
 test("只有明确声明 Claude 适配的拓展才显示 Claude Code 宿主标签", () => {
@@ -174,7 +179,8 @@ function extensionHarness() {
   let cursor = 0;
   const calls: Array<[string, ...unknown[]]> = [];
   const context = vm.createContext({
-    ...Object.fromEntries([...icons, ...componentNames].map((name) => [name, name])),
+    ...Object.fromEntries([...icons, ...componentNames, "ClaudePageExtensions"].map((name) => [name, name])),
+    useClaudeEnhance: () => null,
     React: {
       Fragment: "Fragment",
       createElement: (type: Element["type"], props: object | null, ...children: unknown[]) => ({ type, props: { ...props, children } }),
@@ -192,10 +198,10 @@ function extensionHarness() {
       }];
     },
     useMemo: (compute: () => unknown) => compute(),
-    // 打开页面时市场还没读过就自动读一次：记下调用，渲染时不执行副作用。
     useEffect: () => undefined,
-    agentVisible, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost,
-    defaultMarketSort, parseMarketTime, sortMarketScripts,
+    claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost,
+    defaultMarketSort, parseMarketTime, sortMarketScripts, installedExtensions, extensionImages,
+    githubAvatar: (repo: string) => repo,
     formatMarketUpdatedAt: (value: string) => value,
   });
   vm.runInContext(transpile(`const ${declaration("extensionCapabilities").getText(app)};\n${source}`), context);
@@ -229,7 +235,7 @@ function extensionScreenProps(h: ReturnType<typeof extensionHarness>, host: Exte
     host,
     onHostChange: (next: ExtensionHost) => h.calls.push(["host", next]),
     onOpenClaude: () => h.calls.push(["openClaude"]),
-    onOpenBuiltins: () => h.calls.push(["openBuiltins"]),
+    onOpenRescue: () => h.calls.push(["openRescue"]),
     actions: h.actions,
     settings: {
       user_scripts: {
@@ -247,75 +253,69 @@ function extensionScreenProps(h: ReturnType<typeof extensionHarness>, host: Exte
     market: {
       market: {
         scripts: [{ id: "market-codex", name: "Codex script", tags: [], installed: false }],
-        packages: [{ id: "curated-codex" }],
+        packages: [{ id: "curated-codex", repo: "owner/curated-codex" }],
       },
     },
   };
 }
 
-test("页内宿主切换绑定共享路由并传递当前宿主", () => {
-  // 宿主由所选 Agent 页面确定。
-  assert.match(text, /<UserScriptsScreen host=\{route === "claudeExtensions" \? "claude" : "codex"\}/);
-  assert.doesNotMatch(text, /switchTool\(host, "userScripts"\)/);
+test("两页各固定一个宿主，页内不再显示宿主切换", () => {
+  assert.match(text, /\{route === "userScripts" \? <UserScriptsScreen host="codex" /);
+  assert.match(text, /\{route === "claudeExtensions" \? <UserScriptsScreen host="claude" /);
+  assert.doesNotMatch(text, /onHostChange=\{setExtensionHost\}|extensionHost/);
   for (const host of ["codex", "claude"] as const) {
     const h = extensionHarness();
-    const props = extensionScreenProps(h, host);
+    const { onHostChange: _unused, ...props } = extensionScreenProps(h, host);
     const hero = elements(h.render("UserScriptsScreen", props)).find((node) => node.type === h.context.ExtensionsHero);
     assert.ok(hero);
     assert.equal(hero.props.host, host);
-    assert.equal(hero.props.onHostChange, props.onHostChange);
-    const controls = elements(h.render("ExtensionsHero", hero.props)).filter((node) => node.type === "button");
-    const codex = controls.find((node) => elementText(node).trim() === "Codex");
-    const claude = controls.find((node) => elementText(node).trim() === "Claude");
-    assert.ok(codex);
-    assert.ok(claude);
-    const selected = (node: Element) => node.props["aria-pressed"] ?? node.props["aria-selected"];
-    assert.equal(selected(codex), host === "codex");
-    assert.equal(selected(claude), host === "claude");
-    (host === "codex" ? claude : codex).props.onClick();
-    assert.deepEqual(h.calls, [["host", host === "codex" ? "claude" : "codex"]]);
+    const controls = elements(h.render("ExtensionsHero", hero.props)).filter((node) => node.type === "button" && /^(Codex|Claude)$/.test(elementText(node).trim()));
+    assert.deepEqual(controls, [], "没有 Codex / Claude 切换");
   }
-});
-
-test("拓展页宿主切换遵守只管理 Codex 模式（只有一个宿主时不显示切换），其余模式保留双宿主", () => {
-  const invocation = text.split("\n").find((line) => line.includes("<UserScriptsScreen"));
-  assert.ok(invocation);
-  assert.match(invocation, /\bfocus=\{agentFocus\}/);
-  for (const focus of ["codex", "enhance", "all", null] as const) {
-    const h = extensionHarness();
-    const props = { ...extensionScreenProps(h, "codex"), focus };
-    const hero = elements(h.render("UserScriptsScreen", props)).find((node) => node.type === h.context.ExtensionsHero);
-    assert.ok(hero);
-    assert.equal(hero.props.focus, focus);
-    const controls = elements(h.render("ExtensionsHero", hero.props)).filter((node) => node.type === "button");
-    assert.equal(controls.some((node) => elementText(node).trim() === "Codex"), focus !== "codex");
-    const claude = controls.find((node) => elementText(node).trim() === "Claude");
-    assert.equal(Boolean(claude), focus !== "codex", String(focus));
-    if (claude) {
-      claude.props.onClick();
-      assert.deepEqual(h.calls, [["host", "claude"]]);
-    } else {
-      assert.deepEqual(h.calls, []);
-    }
-  }
+  // 还传 onHostChange 的话照旧显示切换（拓展页面自己用得到时）。
+  const h = extensionHarness();
+  const props = extensionScreenProps(h, "codex");
+  const hero = elements(h.render("UserScriptsScreen", props)).find((node) => node.type === h.context.ExtensionsHero)!;
+  const claude = elements(h.render("ExtensionsHero", hero.props)).find((node) => node.type === "button" && elementText(node).trim() === "Claude");
+  assert.ok(claude);
+  claude.props.onClick();
+  assert.deepEqual(h.calls, [["host", "claude"]]);
 });
 
 test("Claude 页只显示已声明适配的本地包，并按 Claude 开关排序", () => {
   const h = extensionHarness();
-  const nodes = elements(h.render("UserScriptsScreen", extensionScreenProps(h, "claude")));
+  const props = extensionScreenProps(h, "claude");
+  // Claude 下「已安装」里两类一起列：页面扩展目录里的（页面扩展组件自己画，胶囊那排也由它出），
+  // 下面接着是 Codex++ 拓展目录里适配 Claude 的拓展包。
+  let nodes = elements(h.render("UserScriptsScreen", props));
+  const page = nodes.find((node) => node.type === "ClaudePageExtensions");
+  assert.ok(page);
+  assert.equal(page.props.pane, "installed");
+  assert.equal(page.props.packageCount, 2, "算进「已安装」的计数里");
+  assert.equal(nodes.some((node) => node.type === "CxFilters"), false, "不再有第二排胶囊");
   const rows = nodes.filter((node) => node.type === h.context.ScriptRow);
   assert.deepEqual(rows.map((node) => node.props.script.key), ["user:claude-on", "user:claude-off"]);
-  assert.ok(rows.every((node) => node.props.host === "claude" && node.props.globalEnabled === true));
-  // 「已启用」「未启用」两节按 Claude 开关分组，数量就是原来摘要里的「已启用 N 个」。
+  assert.ok(rows.every((node) => node.props.host === "claude" && node.props.globalEnabled === true && node.props.pageStatus === null));
+  // 按 Claude 开关分两节。
   const sections = nodes.filter((node) => node.type === "CxSection").map((node) => [node.props.title, node.props.count]);
-  assert.deepEqual(sections, [["已启用", 1], ["未启用", 1]]);
-  for (const component of ["ExtensionCreatorCard", "CuratedPackagesSection", "CommunityExtensionsPanel", "MyPublishedPanel", "DshPluginsPanel", "BuiltinExtensionsSummary", "CxFilters"]) {
+  assert.deepEqual(sections, [["Codex++ 拓展包", 1], ["Codex++ 拓展包 · 未启用", 1]]);
+  // Claude 页面回报过加载结果后，对应的那一行带上它。
+  page.props.onPageStatus({ "user:claude-on": { status: "loaded", error: "", unsupported: [], loadedAt: "" } });
+  const reported = elements(h.render("UserScriptsScreen", props)).filter((node) => node.type === h.context.ScriptRow);
+  assert.deepEqual(reported.map((node) => node.props.pageStatus?.status ?? null), ["loaded", null]);
+  // 切到扩展市场时不列已安装的。
+  page.props.onPaneChange("market");
+  const market = elements(h.render("UserScriptsScreen", props));
+  assert.equal(market.find((node) => node.type === "ClaudePageExtensions")?.props.pane, "market", "胶囊那排还在");
+  assert.equal(market.some((node) => node.type === h.context.ScriptRow), false);
+  for (const component of ["ExtensionCreatorCard", "CuratedPackagesSection", "CommunityExtensionsPanel", "MyPublishedPanel", "DshPluginsPanel", "BuiltinExtensionsSummary"]) {
     assert.equal(nodes.some((node) => node.type === component), false, component);
   }
   assert.equal(nodes.some((node) => node.type === "MenuItem" && elementText(node) === "下次启动跳过拓展"), false);
   assert.equal(nodes.some((node) => node.props.role === "tab"), false);
   assert.equal(nodes.some((node) => node.type === "button" && elementText(node).includes("热重载拓展")), false);
-  const open = nodes.find((node) => node.type === "button" && elementText(node).includes("Claude 补丁版"));
+  // 生效方式没读到时按完整功能模式，按钮去 Desktop 增强页；补丁副本时叫「Claude 补丁版」。
+  const open = nodes.find((node) => node.type === "button" && elementText(node).includes("Desktop 增强"));
   assert.ok(open);
   open.props.onClick();
   assert.deepEqual(h.calls, [["openClaude"]]);
@@ -325,18 +325,20 @@ test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力�
   const h = extensionHarness();
   let props = extensionScreenProps(h, "codex");
   let nodes = elements(h.render("UserScriptsScreen", props));
-  assert.ok(nodes.some((node) => node.type === "CuratedPackagesSection"));
+  const merged = nodes.find((node) => node.type === "CommunityExtensionsPanel")!.props.merged;
+  assert.equal(merged({}).type, "CuratedPackagesSection");
   assert.ok(nodes.some((node) => node.type === "ExtensionCreatorCard"));
   // 「下次启动跳过拓展」收进三点菜单，仍然读写同一个设置。
   const skip = nodes.find((node) => node.type === "MenuItem" && elementText(node) === "下次启动跳过拓展");
   assert.ok(skip);
   assert.equal(skip.props.checked, true);
   assert.ok(nodes.some((node) => node.type === "button" && elementText(node).includes("热重载拓展")));
-  // 来源筛选是一排胶囊（精选 / 社区 / 本地 / 我发布的 / dsh 插件）。
+  // 来源筛选是一排胶囊（市场 / 本地 / 我发布的 / dsh 插件），精选与社区合在「市场」。
   const filters = nodes.find((node) => node.type === "CxFilters");
   assert.ok(filters);
-  assert.deepEqual(Array.from(filters.props.items, (item: { id: string }) => item.id), ["market", "community", "local", "mine", "dsh"]);
+  assert.deepEqual(Array.from(filters.props.items, (item: { id: string }) => item.id), ["market", "local", "mine", "dsh"]);
   assert.equal(filters.props.value, "market");
+  assert.ok(nodes.some((node) => node.type === "CommunityExtensionsPanel"));
   filters.props.onChange("local");
   nodes = elements(h.render("UserScriptsScreen", props));
   assert.deepEqual(nodes.filter((node) => node.type === h.context.ScriptRow).map((node) => node.props.script.key), [
@@ -346,7 +348,7 @@ test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力�
   h.render("UserScriptsScreen", props);
   nodes = elements(h.render("UserScriptsScreen", { ...props, host: "codex" }));
   assert.ok(nodes.some((node) => node.type === "BuiltinExtensionsSummary"));
-  assert.equal(nodes.some((node) => node.type === "CuratedPackagesSection"), false, "返回 Codex 保留原先本地页签");
+  assert.equal(nodes.some((node) => node.type === "CommunityExtensionsPanel"), false, "返回 Codex 保留原先本地页签");
 });
 
 test("总开关读取和写入当前宿主，不复用另一个宿主的设置", () => {
@@ -393,6 +395,32 @@ test("Claude 行不显示 Codex 加载失败，单项开关带 Claude 宿主", (
   state = nodes.find((node) => node.props.className === "user-script-state-label");
   assert.equal(state?.props["data-state"], "globalOff");
   assert.doesNotMatch(String(state?.props.title), /Codex/);
+});
+
+test("Claude 行按页面部分显示：刷新后生效、已加载、加载失败带原因", () => {
+  const h = extensionHarness();
+  const withPage = (mods: boolean) => {
+    const base = extensionScript("user:page", false, true);
+    const page = { scripts: ["page.js"], styles: [], methods: [] };
+    return { ...base, status: "failed", error: "CODEX_ONLY_ERROR", package: { ...base.package, claudeDesktop: mods ? { buttons: [{ id: "count" }], page } : { page } } };
+  };
+  const stateOf = (props: Record<string, unknown>) =>
+    elements(h.render("ScriptRow", { host: "claude", globalEnabled: true, actions: h.actions, ...props }))
+      .find((node) => node.props.className === "user-script-state-label");
+  // 页面还没回报过：页面部分刷新就生效；同时有 Code 会话那部分时说清楚两头各怎么生效。
+  let state = stateOf({ script: withPage(false) });
+  assert.deepEqual([state?.props["data-state"], elementText(state!)], ["notLoaded", "刷新后生效"]);
+  assert.doesNotMatch(String(state?.props.title), /重新启动|CODEX_ONLY_ERROR/);
+  state = stateOf({ script: withPage(true) });
+  assert.match(String(state?.props.title), /刷新 Claude 页面后生效.*重新启动 Claude 后加载/);
+  // 页面回报的结果：用的是 Claude 页面里的报错，不是 Codex 的。
+  const status = (extra: object) => ({ status: "loaded", error: "", unsupported: [], loadedAt: "", ...extra });
+  state = stateOf({ script: withPage(false), pageStatus: status({}) });
+  assert.equal(state, undefined, "成功加载时只显示状态点，不覆盖来源徽标");
+  state = stateOf({ script: withPage(false), pageStatus: status({ status: "failed", error: "CLAUDE_PAGE_ERROR" }) });
+  assert.equal(state?.props["data-state"], "failed");
+  assert.match(String(state?.props.title), /CLAUDE_PAGE_ERROR/);
+  assert.doesNotMatch(String(state?.props.title), /CODEX_ONLY_ERROR/);
 });
 
 test("Codex 行保留加载失败详情和自己的单项开关", () => {
@@ -492,18 +520,18 @@ test("Codex 保存动作默认省略 host 参数并保留热重载", async () =>
     await row.context.setUserScriptEnabled("user:both", false, host);
     assert.deepEqual(row.requests, [{ command: "set_user_script_enabled", payload: { key: "user:both", enabled: false } }]);
     assert.ok(row.events.includes("reload"));
-    assert.ok(row.events.includes("refresh"));
+    assert.ok(!row.events.includes("refresh"));
     assert.equal(row.state.form, row.draft);
     assert.equal(row.memo.status, row.originalMemo);
   }
 });
 
-test("Codex 单项开关在热重载待确认时不立即覆盖运行状态", async () => {
+test("Codex 单项开关直接采用热重载结果，不重复扫描或覆盖待确认状态", async () => {
   for (const reloadStatus of ["ok", "failed", "warning"]) {
     const h = extensionActionHarness(extensionActionResult(false), reloadStatus);
     await h.context.setUserScriptEnabled("user:both", false, "codex");
     assert.ok(h.events.includes("reload"));
-    assert.equal(h.events.includes("refresh"), reloadStatus !== "warning");
+    assert.ok(!h.events.includes("refresh"));
   }
 });
 
@@ -608,6 +636,8 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
     claudeAppComputerUse: true,
     claudeAppBashTimeout: 900000,
     claudeDesktopLocal: { enabled: true, model: "claude-test", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
+    // Claude 自动接管的开关由 set_claude_auto_takeover 单独写入。
+    claudeAppAutoTakeover: true,
     // #2937：记下使用模式也由后端单独写入，表单要跟上，否则下一次整份保存会写回旧值。
     managerAgentFocus: "enhance",
     nativeAuthSelection: { mode: "account", accountRef: "fixture-b" },
@@ -623,6 +653,7 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
     claudeAppComputerUse: false,
     claudeAppBashTimeout: 60000,
     claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: false, computerUse: false, backgroundMode: false },
+    claudeAppAutoTakeover: false,
     managerAgentFocus: "",
     nativeAuthSelection: { mode: "account", accountRef: "fixture-a" },
     theme: "unsaved-theme",
@@ -668,4 +699,67 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
   assert.deepEqual(draft, originalDraft);
   cleanup();
   assert.equal(listeners.size, 0);
+});
+
+test("「刷新列表」强制重新下载市场清单，其余刷新走缓存", async () => {
+  const h = extensionHarness();
+  const nodes = elements(h.render("UserScriptsScreen", extensionScreenProps(h, "codex")));
+  const refresh = nodes.find((node) => node.type === "MenuItem" && elementText(node) === "刷新列表");
+  assert.ok(refresh);
+  refresh.props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.calls, [["refreshScriptMarket", false, true], ["refreshUserScriptInventory"]]);
+  // 后端：force 省略时为 false（用缓存）。
+  const commands = readFileSync(new URL("../src-tauri/src/commands.rs", import.meta.url), "utf8");
+  assert.match(commands, /pub async fn refresh_script_market\(force: Option<bool>\)[^{]*\{\s*match script_market::cached_market_manifest\(force\.unwrap_or\(false\)\)/);
+  assert.match(text, /call<ScriptMarketResult>\("refresh_script_market", \{ force \}\)/);
+});
+
+test("市场页签切回时复用已有清单并静默检查更新，重复点当前页签不刷新", () => {
+  const h = extensionHarness();
+  const props = extensionScreenProps(h, "codex");
+  const render = () => elements(h.render("UserScriptsScreen", props));
+  render().find((node) => node.type === "CxFilters")!.props.onChange("local");
+  render().find((node) => node.type === "CxFilters")!.props.onChange("market");
+  const nodes = render();
+  const market = nodes.find((node) => node.type === "CommunityExtensionsPanel")!;
+  assert.equal(market.props.merged({}).props.packages[0], props.market.market.packages[0]);
+  nodes.find((node) => node.type === "CxFilters")!.props.onChange("market");
+  assert.deepEqual(h.calls, [["refreshScriptMarket", true]]);
+});
+
+test("社区列表重进合并请求，强制刷新后不接受迟到的旧数据，内容未变不重建", async () => {
+  const source = readFileSync(new URL("./CommunityExtensionsPanel.tsx", import.meta.url), "utf8");
+  const file = ts.createSourceFile("CommunityExtensionsPanel.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const panel = file.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === "CommunityExtensionsPanel")!;
+  const declarations = [...file.statements, ...panel.body!.statements].filter(ts.isVariableStatement)
+    .filter((s) => ["cachedListing", "pendingListing", "listingRevision", "load"].includes(s.declarationList.declarations[0].name.getText(file)));
+  const requests: Array<(value: object) => void> = [];
+  const updates: object[] = [];
+  const loading: boolean[] = [];
+  const context = vm.createContext({
+    request: () => new Promise<object>((resolve) => requests.push(resolve)),
+    useCallback: (f: unknown) => f,
+    setListing: (value: object) => updates.push(value),
+    setLoading: (value: boolean) => loading.push(value),
+    setError: (error: string) => assert.equal(error, ""),
+    errorText: String,
+  });
+  const load = vm.runInContext(transpile(`${declarations.map((s) => s.getText(file)).join("\n")}\nload;`), context);
+  const old = load(false);
+  const same = load(false);
+  assert.equal(requests.length, 1);
+  const forced = load(true);
+  const fresh = { enabled: true, entries: [{ repo: "alice/board" }] };
+  requests[1](fresh);
+  await forced;
+  requests[0]({ enabled: true, entries: [] });
+  await Promise.all([old, same]);
+  assert.deepEqual(updates, [fresh]);
+  loading.length = 0;
+  const returning = load(false);
+  assert.deepEqual(loading, [], "已有清单时不显示阻塞加载态");
+  requests[2](structuredClone(fresh));
+  await returning;
+  assert.deepEqual(updates, [fresh]);
 });

@@ -318,6 +318,7 @@ fn convert_assistant_message(content: &Value, input: &mut Vec<Value>) {
                 flush_assistant_text(&mut parts, input);
                 let arguments = block
                     .get("input")
+                    .filter(|value| !value.is_null())
                     .map(Value::to_string)
                     .unwrap_or_else(|| "{}".to_string());
                 input.push(json!({
@@ -343,7 +344,11 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
                 // 服务端搜索：映射成 Responses 原生 web_search；Chat 上游会在代理里被剔除。
                 return Some(json!({ "type": "web_search" }));
             }
-            let name = tool.get("name").and_then(Value::as_str)?;
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
             if kind != "custom" && tool.get("input_schema").is_none() {
                 // 其它 Anthropic 服务端工具（bash_*/text_editor_* 等）没有 schema，上游无法执行。
                 return None;
@@ -353,6 +358,7 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
                 "name": name,
                 "parameters": tool
                     .get("input_schema")
+                    .filter(|value| !value.is_null())
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
                 "strict": false
@@ -427,7 +433,10 @@ pub fn anthropic_to_responses(request: &Value) -> anyhow::Result<Value> {
         }
     }
     if let Some(max_tokens) = object.get("max_tokens").and_then(Value::as_u64) {
-        body.insert("max_output_tokens".to_string(), json!(max_tokens));
+        body.insert(
+            "max_output_tokens".to_string(),
+            json!(super::responses_max_output_tokens(max_tokens)),
+        );
     }
     let effort = reasoning_effort(request);
     if let Some(effort) = effort {
@@ -591,6 +600,18 @@ mod tests {
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(body["max_output_tokens"], 32000);
+    }
+
+    #[test]
+    fn probe_max_tokens_one_is_raised_to_responses_minimum() {
+        // Claude Code 切换模型时的探活请求带 max_tokens: 1，Copilot 等 /responses 上游要求 >= 16
+        let body = anthropic_to_responses(&json!({
+            "model": "copilot/gpt",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .unwrap();
+        assert_eq!(body["max_output_tokens"], 16);
     }
 
     #[test]

@@ -42,7 +42,7 @@ export function reasoningStatusLabel(status: string): string {
     case "effective":
       return "生效";
     case "accepted":
-      return "接受，未观察到思考";
+      return "接受但未生效";
     case "rejected":
       return "拒收";
     default:
@@ -58,16 +58,18 @@ export function reasoningLevelDetail(probe: ReasoningLevelProbe): ProbeHint {
       ? { text: "请求没有发出去", args: [] }
       : { text: "上游返回 HTTP {0}", args: [String(probe.httpStatus)] };
   }
-  if (probe.reasoningTokens !== null) {
-    return probe.reasoningTokens > 0
-      ? { text: "思考 {0} tokens", args: [String(probe.reasoningTokens)] }
-      : { text: "上游没有报思考 token", args: [] };
+  if (probe.reasoningTokens !== null && probe.reasoningTokens > 0) {
+    return { text: "思考 {0} tokens", args: [String(probe.reasoningTokens)] };
   }
-  if (!probe.sawReasoning) return { text: "没有观察到思考", args: [] };
-  // 没有 token 计数的上游（Anthropic 等）只能给思考文本长度。
-  return probe.reasoningChars > 0
-    ? { text: "观察到思考（{0} 字符）", args: [String(probe.reasoningChars)] }
-    : { text: "观察到思考", args: [] };
+  if (probe.sawReasoning) {
+    // 没有有效 token 计数的上游（Anthropic 或显式报 0 但实际有思考内容）给思考文本长度。
+    return probe.reasoningChars > 0
+      ? { text: "观察到思考（{0} 字符）", args: [String(probe.reasoningChars)] }
+      : { text: "观察到思考", args: [] };
+  }
+  return probe.reasoningTokens !== null
+    ? { text: "上游没有报思考 token", args: [] }
+    : { text: "没有观察到思考", args: [] };
 }
 
 /** 验证后能保留的档位：拒收的去掉，其余保持原有顺序。 */
@@ -88,12 +90,12 @@ export function rejectedLevels(report: ReasoningProbeReport): string[] {
 export function reasoningVerdictHint(report: ReasoningProbeReport): ProbeHint | null {
   if (report.verdict === "uniform") {
     return {
-      text: "本轮各档位的思考信号一致。可以检查供应商的思考参数与档位映射。",
+      text: "各档位的思考信号一致，上游可能忽略了档位差异；建议对照官方文档确认。",
       args: [],
     };
   }
   if (report.verdict === "differentiated") {
-    return { text: "本轮观察到各档位的思考信号不同。", args: [] };
+    return { text: "各档位的思考信号不同，说明上游确实区分了这些档位。", args: [] };
   }
   return null;
 }

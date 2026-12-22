@@ -36,6 +36,61 @@ pub fn dictation_local_model_status() -> Value {
     codex_plus_core::dictation::local_model_status()
 }
 
+/// 听写当前用着（或配好了 Key 的）远程服务：换成本地 SenseVoice 会覆盖它的地址和模型，要先问用户。
+fn dictation_has_remote_setup(dictation: &codex_plus_core::settings::DictationSettings) -> bool {
+    dictation.provider != codex_plus_core::settings::DictationProvider::SenseVoice
+        && (dictation.enabled
+            || !dictation.api_key.trim().is_empty()
+            || !dictation.api_key_env.trim().is_empty())
+}
+
+/// 在 Claude Desktop 页面内启用共享的离线语音服务；只更新听写字段，不覆盖其它设置。
+/// 已在用远程语音服务时不直接覆盖：返回 `needsReplaceConfirm`，用户确认后带 `replaceRemote` 再调。
+#[tauri::command]
+pub fn enable_local_sensevoice_for_claude(replace_remote: Option<bool>) -> CommandResult<Value> {
+    match SettingsStore::default().load() {
+        Ok(settings) if !settings.enhancements_enabled => {
+            return failed(
+                "请先在 Codex++ 设置中启用增强总开关，再准备共享语音服务。",
+                json!({}),
+            );
+        }
+        Ok(settings)
+            if dictation_has_remote_setup(&settings.dictation) && replace_remote != Some(true) =>
+        {
+            return failed(
+                "语音识别当前用的是远程服务，换成本地 SenseVoice 会替换它的地址和模型。",
+                json!({ "needsReplaceConfirm": true, "model": settings.dictation.model }),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => return failed(&format!("读取 Codex++ 设置失败：{error}"), json!({})),
+    }
+    match SettingsStore::default().update(json!({
+        "dictation": {
+            "enabled": true,
+            "provider": "sensevoice",
+            "baseUrl": "local://sensevoice",
+            "model": "SenseVoiceSmall (INT8)",
+        }
+    })) {
+        Ok(settings) => {
+            codex_plus_core::settings::notify_external_settings_change();
+            sync_resident_helper();
+            ok(
+                "已启用本地 SenseVoice 语音服务。",
+                json!({
+                    "enabled": settings.dictation.enabled,
+                    "provider": settings.dictation.provider,
+                    "baseUrl": settings.dictation.base_url,
+                    "model": settings.dictation.model,
+                }),
+            )
+        }
+        Err(error) => failed(&format!("启用本地 SenseVoice 失败：{error}"), json!({})),
+    }
+}
+
 /// 只注册为管理器命令，不开放给用户脚本或公开 HTTP 路由。
 #[tauri::command]
 pub async fn download_dictation_local_model() -> CommandResult<Value> {
@@ -279,6 +334,162 @@ pub async fn claude_localization_set_bash_timeout(
     }
 }
 
+/// Claude 增强的轻量状态：生效方式和两种方式共用的设置。不探测副本和进程，切页面时随便读。
+fn claude_enhance_payload() -> anyhow::Result<Value> {
+    let settings = codex_plus_core::settings::SettingsStore::default().load()?;
+    Ok(json!({
+        "delivery": codex_plus_core::claude_localization::enhance_delivery(&settings),
+        "bashTimeout": settings.claude_app_bash_timeout,
+        "claudeExtensions": settings.claude_app_extensions,
+    }))
+}
+
+fn claude_enhance_result(message: &str, result: anyhow::Result<Value>) -> CommandResult<Value> {
+    match result {
+        Ok(payload) => ok(message, payload),
+        Err(error) => failed(&format!("{error:#}"), json!({})),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_enhance_status() -> CommandResult<Value> {
+    claude_enhance_result("Claude 增强状态已读取。", claude_enhance_payload())
+}
+
+#[tauri::command]
+pub async fn claude_enhance_set_delivery(mode: String) -> CommandResult<Value> {
+    let result = codex_plus_core::claude_localization::set_enhance_delivery(&mode)
+        .and_then(|_| claude_enhance_payload());
+    claude_enhance_result("生效方式已保存。", result)
+}
+
+/// 只存设置、不探测副本：完整功能模式页改 Bash 时限用（副本页仍走 claude_localization_set_bash_timeout）。
+#[tauri::command]
+pub async fn claude_enhance_set_bash_timeout(
+    mut timeout: codex_plus_core::settings::ClaudeBashTimeoutSettings,
+) -> CommandResult<Value> {
+    let result = (|| {
+        timeout.normalize();
+        let store = codex_plus_core::settings::SettingsStore::default();
+        let mut settings = store.load()?;
+        settings.claude_app_bash_timeout = timeout;
+        store.save(&settings)?;
+        claude_enhance_payload()
+    })();
+    claude_enhance_result("Bash 时间限制已保存，重新启动 Claude 后生效。", result)
+}
+
+/// 读一次列表（claude-local 顺带重写完整功能模式的注入计划），再把补丁副本那份也换成新的。
+fn page_extensions_payload() -> Value {
+    let extensions = codex_plus_core::claude_local_backend::page_extensions();
+    codex_plus_core::claude_localization::refresh_page_injection();
+    // pageStatus：Claude 页面回报的各拓展加载结果，按脚本 key；「万物皆拓展」里 Codex++ 拓展目录的那几行也用它。
+    json!({ "extensions": extensions, "pageStatus": codex_plus_core::claude_local_backend::page_status() })
+}
+
+#[tauri::command]
+pub async fn claude_page_extensions() -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(page_extensions_payload).await {
+        Ok(payload) => ok("页面扩展已读取。", payload),
+        Err(error) => failed(&format!("读取页面扩展失败：{error}"), json!({})),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_page_extension_enable(id: String, enabled: bool) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::claude_local_backend::set_page_extension_enabled(&id, enabled)
+    })
+    .await
+    {
+        Ok(Ok(list)) => {
+            codex_plus_core::claude_localization::refresh_page_injection();
+            ok(
+                if enabled { "扩展已启用，刷新 Claude 页面后生效。" } else { "扩展已停用，刷新 Claude 页面后生效。" },
+                json!({ "extensions": list, "pageStatus": codex_plus_core::claude_local_backend::page_status() }),
+            )
+        }
+        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
+        Err(error) => failed(&format!("设置扩展失败：{error}"), page_extensions_payload()),
+    }
+}
+
+/// 新装的扩展默认启用；更新（同 id 换版本）保留原来的开关。
+fn enable_new_install(imported: &codex_plus_core::claude_local_backend::PageExtensionImported) -> anyhow::Result<String> {
+    let manifest = &imported.manifest;
+    match &imported.replaced {
+        Some(old) => Ok(format!("「{}」已从 {old} 更新到 {}。", manifest.name, manifest.version)),
+        None => {
+            codex_plus_core::claude_local_backend::set_page_extension_enabled(&manifest.id, true)?;
+            Ok(format!("「{}」已安装并启用，刷新 Claude 页面后生效。", manifest.name))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn claude_page_extension_import(path: String) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let imported = codex_plus_core::claude_local_backend::import_page_extension(std::path::Path::new(&path))?;
+        enable_new_install(&imported)
+    })
+    .await
+    {
+        Ok(Ok(message)) => ok(&message, page_extensions_payload()),
+        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
+        Err(error) => failed(&format!("导入扩展失败：{error}"), page_extensions_payload()),
+    }
+}
+
+/// 保存一个装在 Claude 页面扩展目录里的拓展包（codexpp.json）的配置。
+#[tauri::command]
+pub async fn claude_page_extension_config(id: String, values: serde_json::Map<String, Value>) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || codex_plus_core::claude_local_backend::set_page_extension_config(&id, &values)).await {
+        Ok(Ok(_)) => ok("设置已保存，刷新 Claude 页面后生效。", page_extensions_payload()),
+        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
+        Err(error) => failed(&format!("保存设置失败：{error}"), page_extensions_payload()),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_page_extension_remove(id: String) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || codex_plus_core::claude_local_backend::remove_page_extension(&id)).await {
+        Ok(Ok(name)) => ok(&format!("「{name}」已删除。"), page_extensions_payload()),
+        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
+        Err(error) => failed(&format!("删除扩展失败：{error}"), page_extensions_payload()),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_page_extension_open_folder() -> CommandResult<Value> {
+    match codex_plus_core::claude_local_backend::open_page_extension_folder() {
+        Ok(()) => ok("已打开扩展文件夹。", json!({})),
+        Err(error) => failed(&format!("{error:#}"), json!({})),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_page_extension_market() -> CommandResult<Value> {
+    match codex_plus_core::claude_page_market::fetch().await {
+        Ok(entries) => ok("扩展市场已读取。", json!({ "entries": entries })),
+        Err(error) => failed(&format!("{error:#}"), json!({ "entries": [] })),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_page_extension_install(
+    entry: codex_plus_core::claude_page_market::MarketEntry,
+) -> CommandResult<Value> {
+    let result = async {
+        let imported = codex_plus_core::claude_page_market::install(&entry).await?;
+        tauri::async_runtime::spawn_blocking(move || enable_new_install(&imported)).await?
+    }
+    .await;
+    match result {
+        Ok(message) => ok(&message, page_extensions_payload()),
+        Err(error) => failed(&format!("{error:#}"), page_extensions_payload()),
+    }
+}
+
 #[tauri::command]
 pub async fn scan_agent_cache() -> CommandResult<Value> {
     let result = tauri::async_runtime::spawn_blocking(|| -> anyhow::Result<Value> {
@@ -368,28 +579,9 @@ pub struct OverviewPayload {
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingsPayload {
     pub revision: String,
-    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     pub settings_path: String,
     pub user_scripts: Value,
-}
-
-fn serialize_manager_settings<S: serde::Serializer>(
-    settings: &BackendSettings,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct View<'a> {
-        #[serde(flatten)]
-        settings: &'a BackendSettings,
-        local_proxy_by_profile: std::collections::BTreeMap<&'a str, bool>,
-    }
-    View {
-        settings,
-        local_proxy_by_profile: codex_plus_core::provider_page::local_proxy_by_profile(settings),
-    }
-    .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,22 +610,12 @@ struct WeixinRuntime {
     finished: tokio::sync::watch::Receiver<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamSkinImagePayload {
-    pub path: String,
-    pub content_type: String,
-    pub size_bytes: u64,
-}
-
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DreamSkinRuntimeRequest {
     pub debug_port: u16,
     #[serde(default = "default_dream_skin_helper_port")]
     pub helper_port: u16,
-    #[serde(default)]
-    pub screenshot_path: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -485,6 +667,44 @@ pub struct CcsProvidersPayload {
     pub configured_db_path: String,
     pub fallback_reason: Option<String>,
     pub providers: Vec<codex_plus_core::ccs_import::CcsProviderImport>,
+    /// 已经导入过的条目（`sourceId`），导入对话框里标「已导入」、默认不勾。
+    pub imported: Vec<String>,
+}
+
+/// 「从第三方导入」里 Magpie 的一条供应商。不带 Key：列表只用来勾选，导入时后端再读一次。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagpieProviderEntry {
+    pub source_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub protocol: codex_plus_core::settings::RelayProtocol,
+    /// 在 Magpie 里关掉了。
+    pub disabled: bool,
+    pub has_key: bool,
+    pub imported: bool,
+}
+
+/// 「把 Magpie 当作一个上游」那一条：指向 Magpie 本地网关的地址。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagpieGatewayEntry {
+    pub source_id: String,
+    pub base_url: String,
+    pub imported: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagpieProvidersPayload {
+    /// 实际读的 `providers.json`。
+    pub path: String,
+    /// 这个文件在不在（不在就是没装 Magpie，或还没在里面加过供应商）。
+    pub found: bool,
+    /// 可以复制过来的各家供应商。
+    pub providers: Vec<MagpieProviderEntry>,
+    /// 把 Magpie 本身当作一个上游；没装 Magpie 时没有。
+    pub gateway: Option<MagpieGatewayEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -737,7 +957,6 @@ pub struct RelayFilesPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelaySwitchPayload {
-    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     pub relay: RelayPayload,
     pub settings_path: String,
@@ -757,7 +976,6 @@ pub struct LiveConflictPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsBackfillPayload {
-    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     /// 回填因实时 endpoint 被外部改过而停下（#2666）；随后的切换会弹窗处理，前端不必再提示一次。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -767,7 +985,6 @@ pub struct SettingsBackfillPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextEntriesPayload {
-    #[serde(serialize_with = "serialize_manager_settings")]
     pub settings: BackendSettings,
     pub entries: codex_plus_core::relay_config::CodexContextEntries,
 }
@@ -965,6 +1182,8 @@ pub struct CodexMultiInstance {
     #[serde(default)]
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<codex_plus_core::multi_worker::CodexInstanceIdentity>,
     pub profile_id: String,
     pub profile_name: String,
@@ -1029,12 +1248,24 @@ pub struct CodexMultiInstanceRequest {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RestoreCodexWindowRequest {
+    pub instance_id: String,
+    pub is_main: bool,
+    pub generation: u64,
+    pub started_at_ms: u64,
+    pub debug_port: u16,
+    pub window_id: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogRequest {
     #[serde(default = "default_log_lines")]
     pub lines: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LogsPayload {
     pub path: String,
     pub text: String,
@@ -1082,10 +1313,13 @@ pub struct ScriptMarketPayload {
     pub user_scripts: Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsPayload {
     pub skills: Vec<codex_plus_core::skills::SkillEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scoped_id: Option<String>,
+    pub overview_only: bool,
     pub inventory_ok: bool,
     pub repos: Vec<codex_plus_core::skills::SkillRepo>,
     pub repository_skills: Vec<codex_plus_core::skills::SkillEntry>,
@@ -1096,6 +1330,7 @@ pub struct SkillsPayload {
     pub repo_errors: Vec<String>,
     pub skills_dir: String,
     pub codex_skills_dir: String,
+    pub shared_skills_dir: Option<PathBuf>,
     /// Codex 之外各 Agent 的 skills 目录（Agent id → 目录），前端用来标列头的提示。
     pub agent_skills_dirs: std::collections::BTreeMap<String, String>,
 }
@@ -1137,7 +1372,7 @@ pub struct ToolsPayload {
 #[tauri::command]
 pub fn list_tools() -> CommandResult<ToolsPayload> {
     let settings = SettingsStore::default().load().unwrap_or_default();
-    let mut tools: Vec<ToolEntry> = codex_plus_core::tools::tool_specs()
+    let tools = codex_plus_core::tools::tool_specs()
         .into_iter()
         .map(|spec| {
             let (active_relay_name, relay_count) = tool_provider_summary(&settings, &spec.id);
@@ -1153,20 +1388,6 @@ pub fn list_tools() -> CommandResult<ToolsPayload> {
         })
         .collect();
 
-    // 与 Claude 入口并列，供应商数据仍归本地网关。显示入口本身不会改 AGY 配置。
-    if let Some(spec) = codex_plus_core::gateway::agents::spec("agy") {
-        let env = codex_plus_core::gateway::agents::AgentEnv::current();
-        let gateway = codex_plus_core::gateway::store::GatewayStore::default().load().unwrap_or_default();
-        tools.push(ToolEntry {
-            id: spec.id.to_owned(),
-            name: "Antigravity".to_owned(),
-            home_dir: (spec.config_path)(&env).display().to_string(),
-            switchable: true,
-            active: settings.active_tool.as_str() == spec.id,
-            active_relay_name: None,
-            relay_count: gateway.providers.iter().filter(|p| p.gateway_access(spec.id)).count(),
-        });
-    }
     let payload = ToolsPayload {
         tools,
         active_tool: settings.active_tool.as_str().to_string(),
@@ -1224,6 +1445,13 @@ pub fn startup_options() -> CommandResult<StartupPayload> {
 #[tauri::command]
 pub fn consume_pending_manager_navigation()
 -> Result<Option<codex_plus_core::manager_navigation::ManagerNavigationIntent>, String> {
+    // 轻量模式可能要重建 WebView，保留意图直到主窗口拿到它。
+    if crate::PENDING_CODEX_WINDOWS.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Ok(Some(codex_plus_core::manager_navigation::ManagerNavigationIntent {
+            page: "multiLaunch".into(),
+            section: None,
+        }));
+    }
     codex_plus_core::manager_navigation::consume_pending_manager_navigation()
         .map_err(|error| error.to_string())
 }
@@ -1253,15 +1481,6 @@ pub async fn codex_app_running() -> Option<bool> {
     })
     .await
     .ok()
-}
-
-/// 启动和重启的短间隔轮询只读状态文件，避免重复探测进程、快捷方式和端口。
-#[tauri::command]
-pub async fn load_latest_launch_status() -> Result<Option<LaunchStatus>, String> {
-    tauri::async_runtime::spawn_blocking(|| StatusStore::default().load_latest())
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1531,9 +1750,20 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             json!({ "profileId": profile_id, "codexHome": codex_home.to_string_lossy() }),
         );
     }
-    if let Err(error) = seed_multi_instance_onboarding_state(&codex_home) {
+    if let Err(error) = seed_multi_instance_onboarding_state(&codex_home)
+        .and_then(|_| seed_multi_instance_permission_selection(&codex_home, &default_home))
+    {
         return failed(
             &format!("写入多开实例首次启动状态失败：{error}"),
+            json!({ "profileId": profile_id, "codexHome": codex_home.to_string_lossy() }),
+        );
+    }
+    // 生成配置会重写 config.toml，按实例选项把「关闭 Windows 沙箱」再写回去（#3259）。
+    if load_multi_instance_options(&root).disable_windows_sandbox
+        && let Err(error) = write_multi_instance_sandbox_features(&codex_home, true)
+    {
+        return failed(
+            &format!("写入多开实例的沙箱设置失败：{error}"),
             json!({ "profileId": profile_id, "codexHome": codex_home.to_string_lossy() }),
         );
     }
@@ -1689,8 +1919,9 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             );
         }
     };
-    let shared_config_home = directories::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".config"))
+    let shared_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| codex_plus_core::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
     let ((requests, worker_output), (worker_input, replies)) =
         match std::io::pipe().and_then(|requests| Ok((requests, std::io::pipe()?))) {
@@ -1750,6 +1981,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     let instance = CodexMultiInstance {
         instance_id: instance_id.clone(),
         generation,
+        window_id: None,
         identity: None,
         profile_id: profile_id.clone(),
         profile_name: profile.name.clone(),
@@ -1822,11 +2054,15 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
     let _operation = multi_instance_mutation_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    collect_codex_multi_instances()
+}
+
+fn collect_codex_multi_instances() -> CommandResult<CodexMultiInstancesPayload> {
     let mut instances = Vec::new();
     if let Ok(settings) = SettingsStore::default().load()
         && let Ok(Some(latest)) = StatusStore::default().load_latest()
+        && let Some(debug_port) = latest.debug_port
     {
-        let debug_port = latest.debug_port.unwrap_or(default_debug_port());
         // 主实例同样以端口为准：`find_codex_processes_for_debug_port` 在 Windows 上
         // 不区分端口，用它会让主实例行在任何 Codex 进程存在时都显示运行中。
         let running = codex_plus_core::cdp::endpoint_available(debug_port);
@@ -1838,6 +2074,7 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
             instances.push(CodexMultiInstance {
                 instance_id: "main".to_string(),
                 generation: 0,
+                window_id: None,
                 identity: None,
                 profile_id: settings.active_relay_id.clone(),
                 profile_name: profile
@@ -1881,6 +2118,18 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
             instances.push(current);
         }
     }
+    #[cfg(windows)]
+    {
+        // 主实例的状态文件可能已过时。端口现归已验证的 worker 时不得重复显示为主窗口。
+        if instances.first().is_some_and(|main| main.is_main && instances.iter().any(|worker| {
+            !worker.is_main && worker.running && worker.debug_port == main.debug_port
+        })) {
+            instances.remove(0);
+        }
+        for instance in &mut instances {
+            instance.window_id = capture_instance_window(instance).map(|window| window.key());
+        }
+    }
     instances.sort_by(|left, right| {
         left.is_main
             .cmp(&right.is_main)
@@ -1891,6 +2140,72 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
         "Codex 运行实例已加载。",
         CodexMultiInstancesPayload { instances },
     )
+}
+
+#[cfg(windows)]
+fn capture_instance_window(
+    instance: &CodexMultiInstance,
+) -> Option<codex_plus_core::multi_worker::CodexWindow> {
+    if !instance.running || (!instance.is_main && instance.identity.is_none()) {
+        return None;
+    }
+    codex_plus_core::multi_worker::CodexWindow::capture(
+        instance.debug_port,
+        instance.app_path.as_deref().map(Path::new),
+        instance.identity.as_ref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn requested_codex_window<'a>(
+    instances: &'a [CodexMultiInstance],
+    request: &RestoreCodexWindowRequest,
+) -> Option<&'a CodexMultiInstance> {
+    let mut candidates = instances.iter().filter(|instance| {
+        instance.running && (instance.debug_port == request.debug_port
+            || instance.instance_id == request.instance_id)
+    });
+    let current = candidates.next()?;
+    (candidates.next().is_none()
+        && !request.window_id.is_empty()
+        && current.instance_id == request.instance_id
+        && current.is_main == request.is_main
+        && current.is_main == (request.instance_id == "main")
+        && current.generation == request.generation
+        && current.started_at_ms == request.started_at_ms
+        && current.debug_port == request.debug_port
+        && current.window_id.as_deref() == Some(request.window_id.as_str()))
+        .then_some(current)
+}
+
+#[tauri::command]
+pub async fn restore_codex_multi_instance(
+    request: RestoreCodexWindowRequest,
+) -> CommandResult<Value> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _operation = multi_instance_mutation_lock()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let snapshot = collect_codex_multi_instances().payload;
+            let window = requested_codex_window(&snapshot.instances, &request)
+                .and_then(capture_instance_window)
+                .filter(|window| window.key() == request.window_id);
+            match window {
+                None => failed("窗口已变化或已退出，请刷新后重试。", json!({})),
+                Some(window) if window.restore() => ok("已恢复 Codex 窗口。", json!({})),
+                Some(_) => failed("未能激活窗口，请查看任务栏或刷新实例列表。", json!({})),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| failed("未能激活窗口，请查看任务栏或刷新实例列表。", json!({})));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = request;
+        failed("当前系统不支持恢复窗口。", json!({}))
+    }
 }
 
 #[tauri::command]
@@ -2718,6 +3033,11 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         // 多开实例自带 --user-data-dir，与主实例的单实例锁无关，绝不结束主 Codex。
         replace_blocking_main_instance: false,
     };
+    // 多开进程不执行管理器 setup；授权变更后也应立即接续采集，不等首次历史查询。
+    codex_plus_core::settings::set_external_settings_change_listener(
+        codex_plus_launcher::sync_usage_history_capture,
+    );
+    crate::register_extension_market_routes();
     let receipt = match crate::remote_control_worker::register_routes()
         .and_then(|()| codex_plus_launcher::start_with_receipt(launch_options))
     {
@@ -3140,7 +3460,7 @@ fn multi_instance_user_data_roots_with(
 }
 
 fn legacy_multi_instance_user_data_dir(slug: &str) -> PathBuf {
-    directories::BaseDirs::new()
+    codex_plus_core::user_dirs::BaseDirs::new()
         .map(|dirs| {
             dirs.data_local_dir()
                 .join("CodexPlusPlus")
@@ -3272,6 +3592,206 @@ fn seed_multi_instance_onboarding_state(home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 输入框权限控件记住的选择（「完全访问权限」「帮我批准」等）存在
+/// `.codex-global-state.json` 的 `electron-owner-atoms:<登录身份>` 里。新建的多开实例没有这份记录，
+/// Codex 就退回自己的默认值，和主窗口不一致（#3259）。实例还没有自己的选择时，沿用主实例的。
+const MULTI_INSTANCE_PERMISSION_ATOMS: [&str; 2] = [
+    "permission-selection-by-host-id:",
+    "preferred-non-full-access-agent-mode-by-host-id",
+];
+
+fn is_permission_selection_atom(key: &str) -> bool {
+    MULTI_INSTANCE_PERMISSION_ATOMS
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+fn seed_multi_instance_permission_selection(home: &Path, default_home: &Path) -> anyhow::Result<()> {
+    let Ok(main_bytes) = std::fs::read(default_home.join(".codex-global-state.json")) else {
+        return Ok(());
+    };
+    let Ok(Value::Object(main)) = serde_json::from_slice::<Value>(&main_bytes) else {
+        return Ok(());
+    };
+    // 主实例每个登录身份下的权限选择。
+    let mut by_owner: Vec<(String, serde_json::Map<String, Value>)> = main
+        .iter()
+        .filter(|(key, _)| key.starts_with("electron-owner-atoms:"))
+        .filter_map(|(key, atoms)| {
+            let picked: serde_json::Map<String, Value> = atoms
+                .as_object()?
+                .iter()
+                .filter(|(atom, _)| is_permission_selection_atom(atom))
+                .map(|(atom, value)| (atom.clone(), value.clone()))
+                .collect();
+            (!picked.is_empty()).then(|| (key.clone(), picked))
+        })
+        .collect();
+    if by_owner.is_empty() {
+        return Ok(());
+    }
+    // 纯 API 实例是未登录身份：主实例只在登录账号下选过时，也拿那份给未登录身份用。
+    let signed_out = "electron-owner-atoms:signed-out".to_string();
+    if !by_owner.iter().any(|(owner, _)| *owner == signed_out) {
+        let fallback = by_owner[0].1.clone();
+        by_owner.push((signed_out, fallback));
+    }
+
+    let path = home.join(".codex-global-state.json");
+    let mut state = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let root = state
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!(".codex-global-state.json 不是 JSON 对象"))?;
+    let mut changed = false;
+    for (owner, picked) in by_owner {
+        let atoms = root.entry(owner).or_insert_with(|| json!({}));
+        let Some(atoms) = atoms.as_object_mut() else {
+            continue;
+        };
+        // 实例里已经选过（哪怕只选过其中一项）就以实例自己的为准。
+        if atoms.keys().any(|atom| is_permission_selection_atom(atom)) {
+            continue;
+        }
+        atoms.extend(picked);
+        changed = true;
+    }
+    if changed {
+        codex_plus_core::settings::atomic_write(&path, &serde_json::to_vec_pretty(&state)?)?;
+    }
+    Ok(())
+}
+
+/// 多开实例自己的选项，存在实例目录里，跨重启保留。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMultiInstanceOptions {
+    #[serde(default)]
+    pub instance_id: String,
+    /// 关掉 Codex 的 Windows 沙箱（#3259）：`[windows] sandbox` 只能选实现、没有「关闭」，
+    /// 实测有效的是这两个 feature 开关，重启实例后生效（#3144）。
+    #[serde(default)]
+    pub disable_windows_sandbox: bool,
+}
+
+const WINDOWS_SANDBOX_FEATURES: [&str; 2] = ["experimental_windows_sandbox", "windows_sandbox_service"];
+
+fn multi_instance_options_path(root: &Path) -> PathBuf {
+    root.join("options.json")
+}
+
+fn load_multi_instance_options(root: &Path) -> CodexMultiInstanceOptions {
+    std::fs::read(multi_instance_options_path(root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// 关：`[features]` 里两项写成 false。开：只去掉值为 false 的这两项（交还给 Codex 默认）。
+fn write_multi_instance_sandbox_features(codex_home: &Path, disable: bool) -> anyhow::Result<()> {
+    let config_path = codex_home.join("config.toml");
+    let contents = match std::fs::read_to_string(&config_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !disable => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut doc = contents.parse::<toml_edit::DocumentMut>()?;
+    let mut changed = false;
+    if disable {
+        if !doc.contains_key("features") {
+            doc["features"] = toml_edit::table();
+        }
+        let features = doc["features"]
+            .as_table_like_mut()
+            .ok_or_else(|| anyhow::anyhow!("config.toml 里的 features 不是表"))?;
+        for key in WINDOWS_SANDBOX_FEATURES {
+            if features.get(key).and_then(toml_edit::Item::as_bool) != Some(false) {
+                features.insert(key, toml_edit::value(false));
+                changed = true;
+            }
+        }
+    } else if let Some(features) = doc.get_mut("features").and_then(toml_edit::Item::as_table_like_mut) {
+        for key in WINDOWS_SANDBOX_FEATURES {
+            if features.get(key).and_then(toml_edit::Item::as_bool) == Some(false) {
+                features.remove(key);
+                changed = true;
+            }
+        }
+        if changed && features.is_empty() {
+            doc.remove("features");
+        }
+    }
+    if changed {
+        codex_plus_core::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_codex_multi_instance_options() -> CommandResult<Value> {
+    let base = codex_plus_core::paths::default_app_state_dir().join("codex-multi");
+    let options: Vec<CodexMultiInstanceOptions> = std::fs::read_dir(&base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| load_multi_instance_options(&entry.path()))
+        .filter(|options| !options.instance_id.is_empty())
+        .collect();
+    ok("已读取多开实例选项。", json!({ "options": options }))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMultiInstanceSandboxRequest {
+    pub instance_id: String,
+    pub disabled: bool,
+}
+
+#[tauri::command]
+pub fn set_codex_multi_instance_windows_sandbox(
+    request: CodexMultiInstanceSandboxRequest,
+) -> CommandResult<Value> {
+    let instance_id = request.instance_id.trim().to_string();
+    if instance_id.is_empty() || instance_id == "main" {
+        return failed("只能给多开实例设置。", json!({ "instanceId": instance_id }));
+    }
+    let _operation = multi_instance_mutation_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = multi_instance_root(&multi_instance_slug(&instance_id));
+    let options = CodexMultiInstanceOptions {
+        instance_id: instance_id.clone(),
+        disable_windows_sandbox: request.disabled,
+    };
+    let result = std::fs::create_dir_all(&root)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            codex_plus_core::settings::atomic_write(
+                &multi_instance_options_path(&root),
+                &serde_json::to_vec_pretty(&options)?,
+            )
+        })
+        // 实例已经建过就立刻改它的 config.toml；没建过的等第一次启动时写。
+        .and_then(|_| write_multi_instance_sandbox_features(&root.join("codex-home"), request.disabled));
+    if let Err(error) = result {
+        return failed(&format!("保存多开实例的沙箱设置失败：{error}"), json!({ "instanceId": instance_id }));
+    }
+    let running = load_multi_instance_manifest(&root)
+        .ok()
+        .is_some_and(|instance| multi_instance_is_running(&instance));
+    let message = match (request.disabled, running) {
+        (true, true) => "已关闭这个实例的 Windows 沙箱，重启该实例后生效。",
+        (true, false) => "已关闭这个实例的 Windows 沙箱，下次启动时生效。",
+        (false, true) => "已恢复这个实例的 Windows 沙箱，重启该实例后生效。",
+        (false, false) => "已恢复这个实例的 Windows 沙箱，下次启动时生效。",
+    };
+    ok(message, json!({ "options": options, "running": running }))
+}
+
 fn remove_invalid_multi_instance_mcp_servers(home: &Path) -> anyhow::Result<()> {
     let config_path = home.join("config.toml");
     let contents = std::fs::read_to_string(&config_path)?;
@@ -3380,7 +3900,26 @@ pub fn run_auto_takeover_launch(request: LaunchRequest) -> Result<(), String> {
     codex_plus_launcher::start(launch_options).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+pub fn weixin_connect_check_import_directory(
+    work_dir: String,
+    allow_from: String,
+    allow_outbound_attachments: bool,
+) -> Result<(), String> {
+    let path = Path::new(work_dir.trim());
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("该工作目录不存在或无法访问，请选择其他目录。".into());
+    }
+    codex_plus_core::connect::outbound::validate_settings(
+        allow_outbound_attachments,
+        &allow_from,
+        &work_dir,
+    )
+    .map_err(|error| error.to_string())
+}
+
+// 界面会轮询 / 聚焦时读：不占主线程。
+#[tauri::command(async)]
 pub fn load_auto_takeover_state() -> CommandResult<crate::auto_takeover::AutoTakeoverPayload> {
     ok("自动接管状态已加载。", crate::auto_takeover::payload())
 }
@@ -3403,6 +3942,54 @@ pub fn pause_auto_takeover_for_instance() -> CommandResult<crate::auto_takeover:
         ),
         Err(message) => failed(&message, crate::auto_takeover::payload()),
     }
+}
+
+type ClaudeAutoTakeoverResult = CommandResult<crate::claude_auto_takeover::ClaudeAutoTakeoverPayload>;
+
+/// Claude 自动接管的几个命令都要探测进程（pgrep / ps），放到阻塞线程里跑，不占主线程。
+async fn claude_auto_takeover_command(
+    success: &'static str,
+    action: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> ClaudeAutoTakeoverResult {
+    let result = tauri::async_runtime::spawn_blocking(action)
+        .await
+        .unwrap_or_else(|error| Err(format!("Claude 自动接管操作失败：{error}")));
+    let payload = tauri::async_runtime::spawn_blocking(crate::claude_auto_takeover::payload)
+        .await
+        .unwrap_or_else(|_| crate::claude_auto_takeover::payload());
+    match result {
+        Ok(()) => ok(success, payload),
+        Err(message) => failed(&message, payload),
+    }
+}
+
+#[tauri::command]
+pub async fn load_claude_auto_takeover_state() -> ClaudeAutoTakeoverResult {
+    claude_auto_takeover_command("Claude 自动接管状态已加载。", || Ok(())).await
+}
+
+/// 开关单独写 settings.json（前端随后广播设置已变，App 只合并这个键），保存后立刻生效。
+#[tauri::command]
+pub async fn set_claude_auto_takeover(enabled: bool) -> ClaudeAutoTakeoverResult {
+    claude_auto_takeover_command(
+        if enabled { "Claude 自动接管已开启。" } else { "Claude 自动接管已关闭。" },
+        move || crate::claude_auto_takeover::set_enabled(enabled),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn take_over_claude_now() -> ClaudeAutoTakeoverResult {
+    claude_auto_takeover_command("已发起接管。", crate::claude_auto_takeover::take_over_now).await
+}
+
+#[tauri::command]
+pub async fn pause_claude_auto_takeover_for_instance() -> ClaudeAutoTakeoverResult {
+    claude_auto_takeover_command(
+        "本次不再自动接管，重开 Claude 后恢复。",
+        crate::claude_auto_takeover::pause_until_next_instance,
+    )
+    .await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3442,7 +4029,8 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
     // 早先用 `find_codex_processes_for_debug_port`，但它在非 macOS 上返回全部
     // Codex 进程：Windows 上只要有多开实例在跑，就会把「主 Codex 没开」误判成
     // 「已运行」，进而走进重启分支去停进程。
-    let app_running = codex_plus_core::cdp::endpoint_available(request.debug_port);
+    let app_running =
+        codex_plus_core::cdp::endpoint_available(running_debug_port(request.debug_port));
     if restart_disposition(request.sync_active_relay, app_running, cfg!(windows))
         == RestartDisposition::LaunchOnly
     {
@@ -3483,14 +4071,17 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
     // 先记录停止阶段，让界面在等待期间显示进度（issue #2403）。
     // 该状态带的是当前时间戳，早于后面返回给前端的 launch_started_at_ms，
     // 因此等待完成度判定时会被视作 stale，不会误报成最终结果。
-    let _ = StatusStore::default().save_latest(&requested_launch_status_with_phase(
+    let store = StatusStore::default();
+    let previous_status = store.load_latest().ok().flatten();
+    let stopping = requested_launch_status_with_phase(
         &request,
         "stopping",
         "正在停止 Codex 并清理后台服务…",
         current_timestamp_ms(),
         "restart_stopping",
         10,
-    ));
+    );
+    let _ = store.save_latest(&stopping);
     let native_browser_shutdown = match stop_codex_plus_for_restart(
         || stop_main_codex_process(&request).map(|_| ()),
         codex_plus_launcher::stop,
@@ -3499,14 +4090,12 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Ok(shutdown) => shutdown,
         Err(error) => {
             let message = restart_stop_failure_message(&error);
-            if matches!(error, RestartStopError::Runtime(_)) {
-                let _ = save_requested_launch_status(
-                    &request,
-                    "failed",
-                    &message,
-                    current_timestamp_ms(),
-                );
-            }
+            recover_stopping_status(
+                &store,
+                &stopping,
+                previous_status.filter(|_| matches!(error, RestartStopError::Codex(_))),
+                &message,
+            );
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.restart_stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
@@ -3528,8 +4117,10 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         );
     }
     if let Err(error) = prepare_fixed_helper_port_for_restart(settings.as_ref()) {
+        let message = format!("重启 Codex 失败：{error:#}");
+        recover_stopping_status(&store, &stopping, None, &message);
         return failed(
-            &format!("重启 Codex 失败：{error:#}"),
+            &message,
             json!({"debugPort": request.debug_port, "helperPort": request.helper_port}),
         );
     }
@@ -3550,8 +4141,10 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         "Codex++ launcher is starting",
         launch_started_at_ms,
     ) {
+        let message = format!("记录重启状态失败，未执行重启：{error}");
+        recover_stopping_status(&store, &stopping, None, &message);
         return failed(
-            &format!("记录重启状态失败，未执行重启：{error}"),
+            &message,
             json!({
                 "debugPort": request.debug_port,
                 "helperPort": request.helper_port,
@@ -3648,10 +4241,10 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
         );
     }
     #[cfg(not(windows))]
-    let was_running = codex_plus_core::cdp::endpoint_available(request.debug_port)
-        || main_codex_running_without_debug_port();
+    let debug_port = running_debug_port(request.debug_port);
     #[cfg(not(windows))]
-    let debug_port = request.debug_port;
+    let was_running = codex_plus_core::cdp::endpoint_available(debug_port)
+        || main_codex_running_without_debug_port();
     #[cfg(target_os = "macos")]
     codex_plus_core::watcher::stop_main_codex_processes_and_wait(debug_port);
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -3665,6 +4258,32 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
     anyhow::ensure!(!main_codex_running_without_debug_port(), "Codex 进程尚未退出");
     #[cfg(not(windows))]
     Ok(usize::from(was_running))
+}
+
+/// 主 Codex 实际在用的调试端口。
+///
+/// 首选端口被别的程序占着时，启动器会给 Codex 换一个空闲端口（见
+/// `ports::select_packaged_codex_debug_port`）。这时按表单里的端口探测，会把正在运行的 Codex
+/// 当成「没开」：「重启」只启动不停止、复用旧会话，「停止」直接报没有在运行（#3191）。
+/// 本进程拉起的会话还活着时，以它的端口为准。
+fn running_debug_port(requested: u16) -> u16 {
+    let session = codex_plus_launcher::session_snapshot();
+    resolve_running_debug_port(
+        requested,
+        session.owned.then_some(session.debug_port).flatten(),
+        codex_plus_core::cdp::endpoint_available,
+    )
+}
+
+fn resolve_running_debug_port(
+    requested: u16,
+    owned: Option<u16>,
+    endpoint_available: impl Fn(u16) -> bool,
+) -> u16 {
+    match owned {
+        Some(port) if port != requested && endpoint_available(port) => port,
+        _ => requested,
+    }
 }
 
 /// 主 Codex 开着却没带调试端口：从 Dock / Finder 等外部启动，调试端口探测不到它。
@@ -3706,7 +4325,7 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         }),
     );
     if !cfg!(windows)
-        && !codex_plus_core::cdp::endpoint_available(request.debug_port)
+        && !codex_plus_core::cdp::endpoint_available(running_debug_port(request.debug_port))
         && !main_codex_running_without_debug_port()
     {
         return ok("Codex 没有在运行。", json!({}));
@@ -3719,15 +4338,17 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Err(message) => return failed(&message, json!({})),
     };
     // 停止失败时要放回原状态，否则界面一直停在「正在停止」（#3160）。
-    let previous_status = StatusStore::default().load_latest().ok().flatten();
-    let _ = StatusStore::default().save_latest(&requested_launch_status_with_phase(
+    let store = StatusStore::default();
+    let previous_status = store.load_latest().ok().flatten();
+    let stopping = requested_launch_status_with_phase(
         &request,
         "stopping",
         "正在停止 Codex 并清理后台服务…",
         current_timestamp_ms(),
         "user_stopping",
         10,
-    ));
+    );
+    let _ = store.save_latest(&stopping);
     let mut stopped_count = None;
     match stop_codex_plus_for_restart(
         || {
@@ -3761,12 +4382,37 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
                 "manager.stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
             );
-            if let Some(previous) = previous_status.filter(|status| status.status != "stopping") {
-                let _ = StatusStore::default().save_latest(&previous);
-            }
+            recover_stopping_status(
+                &store,
+                &stopping,
+                previous_status.filter(|_| matches!(error, RestartStopError::Codex(_))),
+                &message,
+            );
             failed(&message, json!({}))
         }
     }
+}
+
+// 仅回滚本次停止的中间态，保留 launcher 已写入的新状态。主进程已停止后不能恢复旧的 running。
+fn recover_stopping_status(
+    store: &StatusStore,
+    stopping: &LaunchStatus,
+    previous: Option<LaunchStatus>,
+    message: &str,
+) {
+    if store.load_latest().ok().flatten().as_ref() != Some(stopping) {
+        return;
+    }
+    let recovered = previous
+        .filter(|status| !matches!(status.status.as_str(), "starting" | "stopping"))
+        .unwrap_or_else(|| LaunchStatus {
+            status: "failed".to_string(),
+            message: message.to_string(),
+            phase: None,
+            progress: None,
+            ..stopping.clone()
+        });
+    let _ = store.save_latest(&recovered);
 }
 
 fn stop_failure_message(error: &RestartStopError) -> String {
@@ -3867,6 +4513,7 @@ pub fn sync_resident_helper() -> Option<u16> {
         && !claude_local_needs_helper
         && !codex_plus_core::relay_config::live_config_uses_managed_protocol_proxy_in_home(&home)
     {
+        codex_plus_core::resident_helper::cancel_pending_handover();
         return None;
     }
     let port = codex_plus_core::protocol_proxy::protocol_proxy_port();
@@ -3875,7 +4522,7 @@ pub fn sync_resident_helper() -> Option<u16> {
             settings.helper_max_request_body_bytes(),
         );
     }
-    match codex_plus_core::resident_helper::ensure_resident_helper(port) {
+    match codex_plus_core::resident_helper::ensure_resident_helper_with_handover(port) {
         Ok(()) => {
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.resident_helper.ready",
@@ -4074,7 +4721,12 @@ fn sync_active_relay_to_home(
     if relay.relay_mode == codex_plus_core::settings::RelayMode::Official
         && !relay.official_mix_api_key
     {
-        return codex_plus_core::relay_config::sync_official_profile_on_restart(home, &relay);
+        let auth_contents =
+            (!relay.auth_contents.trim().is_empty()).then_some(relay.auth_contents.as_str());
+        return codex_plus_core::relay_config::clear_relay_config_to_home_with_auth(
+            home,
+            auth_contents,
+        );
     }
     if relay_has_complete_files(&relay) {
         return apply_relay_profile_honoring_preservation(home, &relay, settings);
@@ -4340,23 +4992,20 @@ pub fn resume_existing_codex_background(app: tauri::AppHandle, start_if_missing:
         };
         match codex_plus_launcher::resume_if_running(options.clone()) {
             Ok(true) => {}
-            Ok(false) if start_if_missing => match codex_plus_launcher::start(options) {
-                Err(error) if error.is::<codex_plus_launcher::LaunchInjectionCancelled>() => {}
-                Err(error) => {
+            Ok(false) if start_if_missing => {
+                if let Err(error) = codex_plus_launcher::start(options) {
                     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                         "manager.autostart_codex_failed",
                         json!({ "message": error.to_string() }),
                     );
-                }
-                Ok(()) => {
+                } else {
                     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                         "manager.autostart_codex_started",
                         json!({}),
                     );
                 }
-            },
+            }
             Ok(false) => {}
-            Err(error) if error.is::<codex_plus_launcher::LaunchInjectionCancelled>() => {}
             Err(error) => {
                 let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                     "manager.resume_existing_failed",
@@ -4619,7 +5268,8 @@ pub async fn weixin_connect_projects(
         .map_err(|error| format!("读取微信连接项目失败：{error:#}"))
 }
 
-#[tauri::command]
+// 界面会轮询 / 聚焦时读：不占主线程。
+#[tauri::command(async)]
 pub fn weixin_connect_status() -> CommandResult<codex_plus_core::connect::WeixinConnectStatus> {
     let status = weixin_status()
         .lock()
@@ -4883,6 +5533,11 @@ fn spawn_weixin_connect(
     drop(runtime);
     let status = weixin_status();
     if let Ok(mut current) = status.lock() {
+        if !current.account_id.is_empty() && current.account_id != config.account_id {
+            current.processed_messages = 0;
+            current.failed_messages = 0;
+            current.recent_failures.clear();
+        }
         current.state = "starting".to_string();
         current.message = "正在启动微信连接...".to_string();
         current.account_id = config.account_id.clone();
@@ -4977,7 +5632,8 @@ pub async fn native_browser_status() -> NativeBrowserDiagnostics {
     }
 }
 
-#[tauri::command]
+// 界面会轮询 / 聚焦时读：不占主线程。
+#[tauri::command(async)]
 pub fn load_settings() -> CommandResult<SettingsPayload> {
     let Ok(_guard) = relay_switch_mutex().lock() else {
         return failed(
@@ -5148,6 +5804,19 @@ fn save_settings_inner(
         &settings,
     ) {
         Ok(_) => {
+            // 能共享的 Codex 直连供应商改了：共享供应商里引用它们的连接资料读取时就是现值，
+            // 开着的 Agent 配置里写着的模型列表在后台重写一遍。
+            let shared = |settings: &BackendSettings| {
+                settings
+                    .relay_profiles
+                    .iter()
+                    .filter(|relay| codex_plus_core::gateway::codex_link::linkable(relay))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if shared(&previous) != shared(&settings) {
+                crate::gateway_commands::refresh_after_codex_profiles_changed();
+            }
             codex_plus_launcher::sync_usage_history_capture();
             if let Ok(runtime) = weixin_runtime().lock()
                 && let Some(runtime) = runtime.as_ref()
@@ -5165,6 +5834,7 @@ fn save_settings_inner(
             }
             // 自动接管是常驻行为，保存后立刻生效，不必重启管理器。
             crate::auto_takeover::apply_enabled(settings.codex_app_auto_takeover);
+            crate::claude_auto_takeover::apply_enabled(settings.claude_app_auto_takeover);
             // 请求体上限是运行期策略：保存后立刻让正在运行的本地代理按新上限收请求，
             // 不必重启 Codex++/Codex。等待下一次 helper 启动的路径也会读到同一设置。
             codex_plus_core::launcher::set_http_body_limit_bytes(
@@ -5182,86 +5852,6 @@ fn save_settings_inner(
                 fallback_settings_payload(),
             )
         }
-    }
-}
-
-#[tauri::command]
-pub fn import_dream_skin_image(path: String) -> CommandResult<DreamSkinImagePayload> {
-    let source = PathBuf::from(path.trim());
-    let state_dir = codex_plus_core::paths::default_app_state_dir();
-    let store = SettingsStore::default();
-    let previous = store.load().unwrap_or_default();
-    let previous_path = PathBuf::from(previous.codex_app_dream_skin_image_path.trim());
-    let previous_backup = managed_dream_skin_image_backup(&previous_path, &state_dir).ok();
-
-    let imported = match codex_plus_core::dream_skin::import_dream_skin_image(&source, &state_dir) {
-        Ok(path) => path,
-        Err(error) => {
-            return failed(
-                &format!("导入皮肤图片失败：{error}"),
-                empty_dream_skin_image_payload(),
-            );
-        }
-    };
-    if let Err(error) = store.update(json!({
-        "codexAppDreamSkinImagePath": imported.to_string_lossy()
-    })) {
-        let _ = codex_plus_core::dream_skin::clear_managed_dream_skin_image(&state_dir);
-        if let Some(backup) = previous_backup {
-            let _ = restore_managed_dream_skin_image_backup(backup);
-        }
-        return failed(
-            &format!("保存皮肤图片设置失败：{error}"),
-            empty_dream_skin_image_payload(),
-        );
-    }
-
-    let size_bytes = fs::metadata(&imported)
-        .map(|metadata| metadata.len())
-        .unwrap_or_default();
-    ok(
-        "皮肤图片已导入。",
-        DreamSkinImagePayload {
-            path: imported.to_string_lossy().to_string(),
-            content_type: dream_skin_content_type(&imported).to_string(),
-            size_bytes,
-        },
-    )
-}
-
-#[tauri::command]
-pub fn reset_dream_skin_image() -> CommandResult<DreamSkinImagePayload> {
-    let state_dir = codex_plus_core::paths::default_app_state_dir();
-    let store = SettingsStore::default();
-    let previous = store.load().unwrap_or_default();
-    if let Err(error) = store.update(json!({ "codexAppDreamSkinImagePath": "" })) {
-        return failed(
-            &format!("恢复默认皮肤图片失败：{error}"),
-            empty_dream_skin_image_payload(),
-        );
-    }
-    if let Err(error) = codex_plus_core::dream_skin::clear_managed_dream_skin_image(&state_dir) {
-        let _ = store.update(json!({
-            "codexAppDreamSkinImagePath": previous.codex_app_dream_skin_image_path
-        }));
-        return failed(
-            &format!("清理自定义皮肤图片失败：{error}"),
-            empty_dream_skin_image_payload(),
-        );
-    }
-    ok("已恢复目标项目默认图片。", empty_dream_skin_image_payload())
-}
-
-#[tauri::command]
-pub fn list_dream_skin_themes()
--> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match current_dream_skin_library(&settings) {
-        Ok(library) => ok("Dream Skin 主题库已加载。", library),
-        Err(error) => failed(
-            &format!("读取 Dream Skin 主题库失败：{error}"),
-            empty_dream_skin_library(&settings),
-        ),
     }
 }
 
@@ -5328,7 +5918,8 @@ pub async fn install_dream_skin_community_theme(
     }
 }
 
-#[tauri::command]
+// 界面会轮询 / 聚焦时读：不占主线程。
+#[tauri::command(async)]
 pub fn load_pending_dream_skin_community() -> CommandResult<PendingDreamSkinCommunityPayload> {
     match codex_plus_core::dream_skin_community::load_pending_community_link() {
         Ok(version_id) => ok(
@@ -5485,22 +6076,6 @@ pub async fn install_dream_skin_market_theme(id: String) -> CommandResult<DreamS
 }
 
 #[tauri::command]
-pub fn load_dream_skin_theme(
-    id: String,
-) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeDraft> {
-    match codex_plus_core::dream_skin_library::load_stored_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
-        id.trim(),
-    ) {
-        Ok(draft) => ok("Dream Skin 主题已加载。", draft),
-        Err(error) => failed(
-            &format!("加载 Dream Skin 主题失败：{error}"),
-            builtin_dream_skin_draft(),
-        ),
-    }
-}
-
-#[tauri::command]
 pub fn create_dream_skin_theme(
     path: String,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeDraft> {
@@ -5521,18 +6096,16 @@ pub fn create_dream_skin_theme(
 pub fn save_dream_skin_theme(
     draft: codex_plus_core::dream_skin_library::DreamSkinThemeDraft,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::dream_skin_library::save_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::save_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
         &draft,
+        draft.builtin,
     ) {
-        Ok(_) => match current_dream_skin_library(&settings) {
-            Ok(library) => ok("Dream Skin 主题已保存。", library),
-            Err(error) => failed(
-                &format!("主题已保存，但刷新主题库失败：{error}"),
-                empty_dream_skin_library(&settings),
-            ),
-        },
+        Ok(outcome) => ok("Dream Skin 主题已保存。", outcome.library),
         Err(error) => failed(
             &format!("保存 Dream Skin 主题失败：{error}"),
             current_dream_skin_library(&settings)
@@ -5546,19 +6119,16 @@ pub fn rename_dream_skin_theme(
     id: String,
     name: String,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::dream_skin_library::rename_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::rename_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
         id.trim(),
         name.trim(),
     ) {
-        Ok(_) => match current_dream_skin_library(&settings) {
-            Ok(library) => ok("Dream Skin 主题已重命名。", library),
-            Err(error) => failed(
-                &format!("主题已重命名，但刷新主题库失败：{error}"),
-                empty_dream_skin_library(&settings),
-            ),
-        },
+        Ok(outcome) => ok("Dream Skin 主题已重命名。", outcome.library),
         Err(error) => failed(
             &format!("重命名 Dream Skin 主题失败：{error}"),
             current_dream_skin_library(&settings)
@@ -5571,21 +6141,33 @@ pub fn rename_dream_skin_theme(
 pub fn delete_dream_skin_theme(
     id: String,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::dream_skin_library::delete_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::delete_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
         id.trim(),
-        Some(settings.codex_app_dream_skin_theme_config.id.as_str()),
     ) {
-        Ok(()) => match current_dream_skin_library(&settings) {
-            Ok(library) => ok("Dream Skin 主题已删除。", library),
-            Err(error) => failed(
-                &format!("主题已删除，但刷新主题库失败：{error}"),
-                empty_dream_skin_library(&settings),
-            ),
-        },
+        Ok(library) => ok("Dream Skin 主题已删除。", library),
         Err(error) => failed(
             &format!("删除 Dream Skin 主题失败：{error}"),
+            current_dream_skin_library(&settings)
+                .unwrap_or_else(|_| empty_dream_skin_library(&settings)),
+        ),
+    }
+}
+
+pub fn restore_builtin_dream_skin_theme(
+) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::restore_builtin_dream_skin_theme(&state_dir, &store)
+    {
+        Ok(library) => ok("内置主题已恢复。", library),
+        Err(error) => failed(
+            &format!("恢复内置主题失败：{error}"),
             current_dream_skin_library(&settings)
                 .unwrap_or_else(|_| empty_dream_skin_library(&settings)),
         ),
@@ -5704,51 +6286,6 @@ pub async fn dream_skin_status(
 }
 
 #[tauri::command]
-pub async fn apply_dream_skin(
-    request: DreamSkinRuntimeRequest,
-) -> CommandResult<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus> {
-    let store = SettingsStore::default();
-    let settings = match store.update(json!({ "codexAppDreamSkinPaused": false })) {
-        Ok(settings) => settings,
-        Err(error) => {
-            return failed(
-                &format!("更新 Dream Skin 状态失败：{error}"),
-                codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(
-                    true, false,
-                ),
-            );
-        }
-    };
-    if !settings.enhancements_enabled || !settings.codex_app_dream_skin_enabled {
-        return failed(
-            "请先启用 Codex增强和 Dream Skin。",
-            codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
-        );
-    }
-    if let Err(error) = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
-        true,
-        &settings.codex_app_dream_skin_theme_config,
-    ) {
-        return failed(
-            &format!("同步 Dream Skin 基础主题失败：{error}"),
-            codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
-        );
-    }
-    match codex_plus_core::dream_skin_runtime::apply_dream_skin_live(
-        request.debug_port,
-        request.helper_port,
-    )
-    .await
-    {
-        Ok(status) => ok("Dream Skin 已应用。", status),
-        Err(error) => failed(
-            &format!("实时应用失败，下次启动会继续应用：{error}"),
-            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(true, false),
-        ),
-    }
-}
-
-#[tauri::command]
 pub async fn restore_dream_skin(
     request: DreamSkinRuntimeRequest,
 ) -> CommandResult<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus> {
@@ -5779,67 +6316,6 @@ pub async fn restore_dream_skin(
         Err(error) => ok(
             &format!("外观配置已恢复，重启 Codex 后完整生效；当前无法清理实时皮肤：{error}"),
             status,
-        ),
-    }
-}
-
-#[tauri::command]
-pub fn reset_dream_skin_theme() -> CommandResult<SettingsPayload> {
-    let store = SettingsStore::default();
-    let previous = store.load().unwrap_or_default();
-    let theme = serde_json::to_value(codex_plus_core::settings::DreamSkinThemeConfig::default())
-        .unwrap_or_else(|_| json!({}));
-    if let Err(error) = store.update(json!({
-        "codexAppDreamSkinThemeConfig": theme,
-        "codexAppDreamSkinImagePath": ""
-    })) {
-        return failed(
-            &format!("恢复默认 Dream Skin 主题失败：{error}"),
-            fallback_settings_payload(),
-        );
-    }
-    if let Err(error) = codex_plus_core::dream_skin::clear_managed_dream_skin_image(
-        &codex_plus_core::paths::default_app_state_dir(),
-    ) {
-        let previous_theme = serde_json::to_value(&previous.codex_app_dream_skin_theme_config)
-            .unwrap_or_else(|_| json!({}));
-        let _ = store.update(json!({
-            "codexAppDreamSkinThemeConfig": previous_theme,
-            "codexAppDreamSkinImagePath": previous.codex_app_dream_skin_image_path
-        }));
-        return failed(
-            &format!("清理自定义 Dream Skin 图片失败：{error}"),
-            fallback_settings_payload(),
-        );
-    }
-    settings_payload("已恢复目标项目默认主题。", "恢复后重新读取设置失败")
-}
-
-#[tauri::command]
-pub async fn verify_dream_skin(
-    request: DreamSkinRuntimeRequest,
-) -> CommandResult<codex_plus_core::dream_skin_runtime::DreamSkinVerification> {
-    let screenshot = request
-        .screenshot_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(Path::new);
-    match codex_plus_core::dream_skin_runtime::verify_dream_skin(request.debug_port, screenshot)
-        .await
-    {
-        Ok(result) if result.pass => ok("Dream Skin 实机验证通过。", result),
-        Ok(result) => failed("Dream Skin 实机验证未通过。", result),
-        Err(error) => failed(
-            &format!("Dream Skin 实机验证失败：{error}"),
-            codex_plus_core::dream_skin_runtime::DreamSkinVerification {
-                state: codex_plus_core::dream_skin_runtime::DreamSkinState::NotRunning,
-                pass: false,
-                version: None,
-                checks: Vec::new(),
-                screenshot_path: None,
-                raw: json!({}),
-            },
         ),
     }
 }
@@ -5912,6 +6388,7 @@ fn empty_dream_skin_library(
             image_path: settings.codex_app_dream_skin_image_path.clone(),
             builtin: false,
         },
+        builtin_hidden: settings.codex_app_dream_skin_builtin_hidden,
     }
 }
 
@@ -5924,14 +6401,6 @@ async fn failed_dream_skin_activation_payload(
             .unwrap_or_else(|_| empty_dream_skin_library(settings)),
         runtime: codex_plus_core::dream_skin_runtime::dream_skin_status(debug_port).await,
         saved_for_next_launch: false,
-    }
-}
-
-fn empty_dream_skin_image_payload() -> DreamSkinImagePayload {
-    DreamSkinImagePayload {
-        path: String::new(),
-        content_type: String::new(),
-        size_bytes: 0,
     }
 }
 
@@ -5954,22 +6423,6 @@ fn restore_managed_dream_skin_image_backup(
     codex_plus_core::settings::atomic_write(&backup.path, &backup.bytes)
 }
 
-fn dream_skin_content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("bmp") => "image/bmp",
-        _ => "application/octet-stream",
-    }
-}
-
 #[tauri::command]
 pub fn load_ccs_providers() -> CommandResult<CcsProvidersPayload> {
     let settings = SettingsStore::default().load().unwrap_or_default();
@@ -5980,6 +6433,7 @@ pub fn load_ccs_providers() -> CommandResult<CcsProvidersPayload> {
                 source.providers.len()
             ),
             CcsProvidersPayload {
+                imported: codex_plus_core::ccs_import::imported_source_ids(&settings, &source),
                 db_path: source.db_path.to_string_lossy().to_string(),
                 configured_db_path: source.configured_db_path,
                 fallback_reason: source.fallback_reason,
@@ -5995,14 +6449,17 @@ pub fn load_ccs_providers() -> CommandResult<CcsProvidersPayload> {
                 configured_db_path: settings.ccs_db_path,
                 fallback_reason: None,
                 providers: Vec::new(),
+                imported: Vec::new(),
             },
         ),
     }
 }
 
+/// `only` 是导入对话框里勾选的条目（`sourceId`）；不传就是全部（旧行为）。
 #[tauri::command]
 pub fn import_ccs_providers(
     bindings: Option<std::collections::BTreeMap<String, String>>,
+    only: Option<Vec<String>>,
 ) -> CommandResult<SettingsPayload> {
     let store = SettingsStore::default();
     let mut settings = match store.load() {
@@ -6014,7 +6471,7 @@ pub fn import_ccs_providers(
             );
         }
     };
-    let source =
+    let mut source =
         match codex_plus_core::ccs_import::resolve_codex_provider_source(&settings.ccs_db_path) {
             Ok(source) => source,
             Err(error) => {
@@ -6024,6 +6481,9 @@ pub fn import_ccs_providers(
                 );
             }
         };
+    if let Some(only) = &only {
+        source.providers.retain(|provider| only.contains(&provider.source_id));
+    }
     let (imported, linked) = match codex_plus_core::ccs_import::import_providers_with_origins(
         &mut settings,
         &source,
@@ -6052,7 +6512,92 @@ pub fn import_ccs_providers(
     }
 }
 
+/// 「从第三方导入」的 Magpie 一栏：列出它的供应商（不含 Key），标出已经导入过的。只读 Magpie 的文件。
+#[tauri::command(async)]
+pub fn load_magpie_providers() -> CommandResult<MagpieProvidersPayload> {
+    let path = codex_plus_core::magpie_import::default_providers_path();
+    let settings = SettingsStore::default().load().unwrap_or_default();
+    let imported = codex_plus_core::magpie_import::imported_ids(&settings, &path);
+    let gateway = codex_plus_core::magpie_import::gateway_provider().map(|gateway| MagpieGatewayEntry {
+        imported: imported.contains(&gateway.id),
+        source_id: gateway.id,
+        base_url: gateway.base_url,
+    });
+    let payload = |providers| MagpieProvidersPayload {
+        path: path.to_string_lossy().to_string(),
+        found: path.is_file(),
+        providers,
+        gateway: gateway.clone(),
+    };
+    match codex_plus_core::magpie_import::list_providers_at(&path) {
+        Ok(providers) => {
+            let entries: Vec<MagpieProviderEntry> = providers
+                .into_iter()
+                .map(|provider| MagpieProviderEntry {
+                    imported: imported.contains(&provider.id),
+                    source_id: provider.id,
+                    name: provider.name,
+                    base_url: provider.base_url,
+                    protocol: provider.protocol,
+                    disabled: provider.disabled,
+                    has_key: !provider.api_key.is_empty(),
+                })
+                .collect();
+            ok(
+                &format!("已读取 Magpie 的供应商：{} 个。", entries.len()),
+                payload(entries),
+            )
+        }
+        Err(error) => failed(&format!("读取 Magpie 的供应商失败：{error:#}"), payload(Vec::new())),
+    }
+}
+
+/// 把勾选的 Magpie 条目导入成直连供应商：各家供应商是复制，`@gateway` 是把 Magpie 本身当作一个上游。
+/// 已导入过的跳过，已有配置不覆盖。
 #[tauri::command]
+pub fn import_magpie_providers(ids: Vec<String>) -> CommandResult<SettingsPayload> {
+    let store = SettingsStore::default();
+    let mut settings = match store.load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            return failed(
+                &format!("读取设置失败：{error}"),
+                fallback_settings_payload(),
+            );
+        }
+    };
+    let path = codex_plus_core::magpie_import::default_providers_path();
+    let (imported, skipped) =
+        match codex_plus_core::magpie_import::import_into_settings(&mut settings, &path, &ids) {
+            Ok(counts) => counts,
+            Err(error) => {
+                return failed(
+                    &format!("导入 Magpie 失败：{error:#}"),
+                    fallback_settings_payload(),
+                );
+            }
+        };
+    if imported == 0 {
+        return settings_payload("勾选的供应商都已导入，保留已有配置。", "设置读取失败");
+    }
+    match store.save(&settings) {
+        Ok(()) => settings_payload(
+            &if skipped > 0 {
+                format!("已从 Magpie 导入 {imported} 个供应商，{skipped} 个之前导入过；已有配置未覆盖。")
+            } else {
+                format!("已从 Magpie 导入 {imported} 个供应商。")
+            },
+            "导入后读取设置失败",
+        ),
+        Err(error) => failed(
+            &format!("保存 Magpie 供应商失败：{error}"),
+            fallback_settings_payload(),
+        ),
+    }
+}
+
+// 界面会轮询 / 聚焦时读：不占主线程。
+#[tauri::command(async)]
 pub fn load_pending_provider_import() -> CommandResult<PendingProviderImportPayload> {
     match codex_plus_core::provider_import::load_pending_provider_import_with_fingerprint() {
         Ok(pending) => ok(
@@ -6076,9 +6621,9 @@ pub fn confirm_pending_provider_import(fingerprint: String) -> CommandResult<Set
             let message = match (confirmed.to_pool, result.imported) {
                 (true, true) => {
                     crate::gateway_commands::after_url_pool_import(result.profile_id.clone());
-                    format!("已加入网关供应商池：{}，正在从上游获取模型。", result.profile_name)
+                    format!("已加入网关共享供应商：{}，正在从上游获取模型。", result.profile_name)
                 }
-                (true, false) => format!("供应商池里已有相同地址和 Key 的供应商：{}。", result.profile_name),
+                (true, false) => format!("共享供应商里已有相同地址和 Key 的供应商：{}。", result.profile_name),
                 (false, true) => format!("已导入供应商配置：{}。", result.profile_name),
                 (false, false) => format!("供应商配置已存在：{}。", result.profile_name),
             };
@@ -7894,9 +8439,11 @@ pub async fn load_ads() -> CommandResult<AdsPayload> {
     }
 }
 
+/// 读拓展市场清单。`force` 省略或为 false 时用内存缓存（进页面、装完拓展后刷新都走这条），
+/// 只有用户点「刷新列表」才传 true 重新下载。
 #[tauri::command]
-pub async fn refresh_script_market() -> CommandResult<ScriptMarketPayload> {
-    match script_market::cached_market_manifest(true).await {
+pub async fn refresh_script_market(force: Option<bool>) -> CommandResult<ScriptMarketPayload> {
+    match script_market::cached_market_manifest(force.unwrap_or(false)).await {
         Ok(manifest) => ok(
             "脚本市场已刷新。",
             script_market_payload_from_manifest(&manifest, "ok", "脚本市场已刷新。"),
@@ -7978,21 +8525,60 @@ pub fn plugin_market_install_status(source: String, id: String) -> Value {
     }
 }
 
+// 主实例在前，多开沿用现有进程身份校验。没有本管理器的启动记录时不猜测默认端口。
+pub(crate) async fn user_script_debug_ports() -> anyhow::Result<Vec<u16>> {
+    let listed = list_codex_multi_instances().await;
+    anyhow::ensure!(listed.status == "ok", "{}", listed.message);
+    Ok(listed.payload.instances.into_iter()
+        .filter(|instance| instance.running)
+        .map(|instance| instance.debug_port)
+        .collect())
+}
+
+// 刷新和热重载都按脚本 key 合并。整页刷新只返回磁盘清单，不能覆盖其他页面已确认的状态。
+fn merge_script_report(current: &mut Value, incoming: Value) {
+    let priority = |script: &Value| match script["status"].as_str() {
+        Some("failed") => 4,
+        Some("unknown") => 3,
+        Some("loaded") => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+    if priority(&incoming) > priority(current) {
+        *current = incoming;
+    } else if current["status"] == "failed" && incoming["status"] == "failed" {
+        let previous = current["error"].as_str().unwrap_or_default();
+        let error = incoming["error"].as_str().unwrap_or_default();
+        if !error.is_empty() && !previous.split("\n\n").any(|part| part == error) {
+            current["error"] = json!(if previous.is_empty() {
+                error.to_owned()
+            } else {
+                format!("{previous}\n\n{error}")
+            });
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn refresh_user_script_inventory() -> CommandResult<SettingsPayload> {
-    let debug_port = StatusStore::default()
-        .load_latest()
-        .ok()
-        .flatten()
-        .and_then(|status| status.debug_port)
-        .unwrap_or_else(default_debug_port);
+    let ports = match user_script_debug_ports().await {
+        Ok(ports) => ports,
+        Err(error) => return failed(&error.to_string(), fallback_settings_payload()),
+    };
     let manager = default_user_script_manager();
-    let (user_scripts, message) = match codex_plus_core::user_scripts::live_runtime_status(
-        debug_port,
-    )
-    .await
-    {
-        Ok(runtime_status) => (
+    // 装了新拓展、手改了清单之后界面都会重读一次清单：顺带把 Claude 页面的注入计划换成新的。
+    let _ = tauri::async_runtime::spawn_blocking(codex_plus_core::claude_localization::refresh_page_injection).await;
+    let mut runtime = None;
+    for port in ports {
+        if let Ok(Value::Object(status)) = codex_plus_core::user_scripts::live_runtime_status(port).await {
+            let scripts = runtime.get_or_insert_with(|| json!({}));
+            for (key, report) in status {
+                merge_script_report(&mut scripts[&key], report);
+            }
+        }
+    }
+    let (user_scripts, message) = match runtime {
+        Some(runtime_status) => (
             manager
                 .inventory_with_runtime_status(Some(&runtime_status))
                 .unwrap_or_else(
@@ -8000,77 +8586,116 @@ pub async fn refresh_user_script_inventory() -> CommandResult<SettingsPayload> {
                 ),
             "已同步 Codex 用户脚本运行状态。",
         ),
-        Err(_) => (
+        None => (
             manager.inventory().unwrap_or_else(
                 |error| json!({ "enabled": true, "scripts": [], "error": error.to_string() }),
             ),
             "Codex 未运行或暂不可连接，已显示本地脚本状态。",
         ),
     };
-    ok(
-        message,
-        SettingsPayload {
-            revision: SettingsStore::default().revision().unwrap_or_default(),
-            settings: SettingsStore::default().load().unwrap_or_default(),
-            settings_path: codex_plus_core::paths::default_settings_path()
-                .to_string_lossy()
-                .to_string(),
-            user_scripts,
-        },
-    )
+    ok(message, settings_with_user_scripts(user_scripts))
+}
+
+// 连接异常不能提前终止后续实例的重载，也不能丢失已返回的脚本错误或整页刷新请求。
+fn summarize_user_script_reload(
+    results: Vec<(u16, anyhow::Result<Value>)>,
+    fallback: impl FnOnce() -> Value,
+) -> CommandResult<Value> {
+    if results.is_empty() {
+        return failed("用户脚本热重载失败：Codex 未运行或暂不可连接", fallback());
+    }
+    let multiple = results.len() > 1;
+    let mut inventory = None;
+    let mut scripts = Vec::new();
+    let mut indices = BTreeMap::new();
+    let mut messages = Vec::new();
+    let mut page_reload = false;
+    let mut timed_out = false;
+    let mut hard_error = false;
+    for (port, result) in results {
+        match result {
+            Ok(mut value) => {
+                page_reload |= value["reload_mode"] == "page";
+                if let Value::Array(rows) = value["scripts"].take() {
+                    for row in rows {
+                        let key = row["key"].as_str().unwrap_or_default();
+                        let index = *indices.entry(key.to_owned()).or_insert_with(|| {
+                            scripts.push(Value::Null);
+                            scripts.len() - 1
+                        });
+                        merge_script_report(&mut scripts[index], row);
+                    }
+                }
+                inventory.get_or_insert(value);
+            }
+            Err(error) => {
+                let detail = if error.is::<codex_plus_core::user_scripts::ReloadOutcomeUnknown>() {
+                    timed_out = true;
+                    error.to_string()
+                } else {
+                    hard_error = true;
+                    format!("用户脚本热重载失败：{error}")
+                };
+                messages.push(if multiple { format!("Codex ({port})：{detail}") } else { detail });
+            }
+        }
+    }
+    let script_failed = scripts.iter().any(|script| script["status"] == "failed");
+    let mut payload = if let Some(mut value) = inventory {
+        if timed_out || hard_error {
+            for script in &mut scripts {
+                if script["status"] != "failed" && script["status"] != "disabled" {
+                    script["status"] = json!("unknown");
+                }
+            }
+        }
+        value["scripts"] = Value::Array(scripts);
+        value
+    } else {
+        let mut value = fallback();
+        if timed_out {
+            codex_plus_core::user_scripts::mark_inventory_runtime_unknown(&mut value);
+        }
+        value
+    };
+    if script_failed {
+        messages.push("部分脚本执行失败，请查看本地脚本状态。".to_owned());
+    }
+    if page_reload {
+        payload["reload_mode"] = json!("page");
+        messages.push("已请求刷新 Codex 页面以安全重载旧脚本。".to_owned());
+    }
+    if messages.is_empty() {
+        return ok("用户脚本已热重载。", payload);
+    }
+    let status = if hard_error || script_failed {
+        "failed"
+    } else if timed_out {
+        "warning"
+    } else {
+        "ok"
+    };
+    CommandResult { status: status.to_owned(), message: messages.join("\n"), payload }
 }
 
 #[tauri::command]
 pub async fn reload_user_scripts() -> CommandResult<SettingsPayload> {
-    let debug_port = StatusStore::default()
-        .load_latest()
-        .ok()
-        .flatten()
-        .and_then(|status| status.debug_port)
-        .unwrap_or_else(default_debug_port);
     let manager = default_user_script_manager();
     // 手动改过拓展文件后热重载：顺带让 Codex 钩子条目与拓展声明一致。
     codex_plus_core::extension_hooks::sync_default(&manager);
-    match codex_plus_core::user_scripts::reload_live_scripts(debug_port, &manager).await {
-        Ok(user_scripts) => {
-            let page_reload = user_scripts["reload_mode"] == "page";
-            let script_failed = user_scripts["scripts"]
-                .as_array()
-                .is_some_and(|scripts| scripts.iter().any(|script| script["status"] == "failed"));
-            let payload = SettingsPayload {
-                revision: SettingsStore::default().revision().unwrap_or_default(),
-                settings: SettingsStore::default().load().unwrap_or_default(),
-                settings_path: codex_plus_core::paths::default_settings_path()
-                    .to_string_lossy()
-                    .to_string(),
-                user_scripts,
-            };
-            if script_failed {
-                failed("部分脚本执行失败，请查看本地脚本状态。", payload)
-            } else {
-                ok(
-                    if page_reload {
-                        "已请求刷新 Codex 页面以安全重载旧脚本。"
-                    } else {
-                        "用户脚本已热重载。"
-                    },
-                    payload,
-                )
-            }
-        }
-        Err(error) if error.is::<codex_plus_core::user_scripts::ReloadOutcomeUnknown>() => {
-            let mut payload = fallback_settings_payload();
-            codex_plus_core::user_scripts::mark_inventory_runtime_unknown(&mut payload.user_scripts);
-            CommandResult {
-                status: "warning".to_string(),
-                message: error.to_string(),
-                payload,
-            }
-        }
-        Err(error) => failed(
-            &format!("用户脚本热重载失败：{error}"),
-            fallback_settings_payload(),
-        ),
+    let ports = match user_script_debug_ports().await {
+        Ok(ports) => ports,
+        Err(error) => return failed(&format!("用户脚本热重载失败：{error}"), fallback_settings_payload()),
+    };
+    let mut results = Vec::new();
+    for port in ports {
+        results.push((port, codex_plus_core::user_scripts::reload_live_scripts(port, &manager).await));
+    }
+    let result = summarize_user_script_reload(results, user_script_inventory);
+    CommandResult {
+        status: result.status,
+        message: result.message,
+        payload: settings_with_user_scripts(result.payload),
     }
 }
 
@@ -8133,12 +8758,14 @@ pub fn set_user_scripts_enabled(enabled: bool, host: Option<String>) -> CommandR
     if !claude {
         codex_plus_core::extension_hooks::sync_default(&manager);
     }
+    // Claude 页面里的拓展脚本跟着两个总开关走：重新生成注入计划，刷新 Claude 页面就按新的来。
+    codex_plus_core::claude_localization::refresh_page_injection();
     match result {
         Ok(_) => settings_payload(
             if claude && enabled {
-                "Claude Desktop 拓展已开启，重新启动补丁版 Claude 后加载。"
+                "Claude Desktop 拓展已开启：页面里的脚本刷新 Claude 页面后生效，Code 会话里的按钮和工具重新启动 Claude 后加载。"
             } else if claude {
-                "Claude Desktop 拓展已关闭。"
+                "Claude Desktop 拓展已关闭，刷新 Claude 页面后生效。"
             } else if enabled {
                 "本地拓展整体已开启。"
             } else {
@@ -8153,7 +8780,8 @@ pub fn set_user_scripts_enabled(enabled: bool, host: Option<String>) -> CommandR
     }
 }
 
-/// 记下管理器的使用模式（#2902）：页面本地存储之外再存进设置文件，本地存储丢了也能补回。
+/// 记下管理器的启动引导已经出现过（#2902）：页面本地存储之外再在设置文件里留个记号，本地存储丢了也不会重复弹。
+/// 这个字段原来记的是使用模式（已取消，所有功能始终显示），所以取值还是那三个模式名，前端现在只写 "all"、只看非空。
 #[tauri::command]
 pub fn set_manager_agent_focus(mode: String) -> CommandResult<SettingsPayload> {
     let mode = mode.trim();
@@ -8235,7 +8863,7 @@ pub async fn extension_manager_data(key: String, name: String, params: Option<Va
                         _ => public::gateway_quota(&gateway, gateway::quota::get),
                     })
                 }
-                "installedSkills" => Ok(public::installed_skills(&default_skills_manager().try_local_inventory()?)),
+                "installedSkills" => Ok(public::installed_skills(&default_skills_manager()?.try_local_inventory()?)),
                 "installedPlugins" => codex_plus_core::plugin_market::installed_summary(&codex_plus_core::codex_home::default_codex_home_dir()),
                 "agentCollaboration" => {
                     let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
@@ -8266,13 +8894,23 @@ pub async fn extension_manager_backend_call(key: String, method: String, params:
 }
 
 /// 保存拓展包的配置（清单 config 里声明的项）。页面侧要热重载后才读到新值，由前端随后触发。
+/// `merge`：只覆盖给出的项、其余已存的值保留。拓展自己的面板调 `codexPlusManager.config.set(values)` 时用，
+/// 它常常只传改动的那一项；设置表单提交的是整份，照旧整份替换。
 #[tauri::command]
-pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>) -> CommandResult<SettingsPayload> {
+pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>, merge: Option<bool>) -> CommandResult<SettingsPayload> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return failed("拓展 key 不能为空。", fallback_settings_payload());
     }
-    match default_user_script_manager().set_extension_config(trimmed, &values) {
+    let manager = default_user_script_manager();
+    let saved = if merge.unwrap_or(false) {
+        manager.update_extension_config(trimmed, &values)
+    } else {
+        manager.set_extension_config(trimmed, &values)
+    };
+    // 配置也给 Claude 页面里的拓展脚本和它的后台用：注入计划跟着换。
+    codex_plus_core::claude_localization::refresh_page_injection();
+    match saved {
         Ok(_) => settings_payload("拓展配置已保存。", "拓展配置保存失败"),
         Err(error) => failed(&format!("拓展配置保存失败：{error:#}"), fallback_settings_payload()),
     }
@@ -8281,16 +8919,19 @@ pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>)
 /// 保存配置后先试着在 Codex 页面里原地生效（拓展用 ctx.onConfigUpdate 接住时不必热重载）。返回 "applied" 或 "reload"。
 #[tauri::command]
 pub async fn update_extension_config_live(key: String) -> Result<String, String> {
-    let debug_port = StatusStore::default()
-        .load_latest()
-        .ok()
-        .flatten()
-        .and_then(|status| status.debug_port)
-        .unwrap_or_else(default_debug_port);
+    let ports = user_script_debug_ports().await.map_err(|error| error.to_string())?;
     let manager = default_user_script_manager();
-    Ok(codex_plus_core::user_scripts::update_live_config(debug_port, &manager, key.trim())
-        .await
-        .unwrap_or_else(|_| "reload".to_string()))
+    if ports.is_empty() {
+        return Ok("reload".to_string());
+    }
+    for port in ports {
+        let result = codex_plus_core::user_scripts::update_live_config(port, &manager, key.trim())
+            .await.map_err(|error| error.to_string())?;
+        if result != "applied" {
+            return Ok("reload".to_string());
+        }
+    }
+    Ok("applied".to_string())
 }
 
 #[tauri::command]
@@ -8313,12 +8954,13 @@ pub fn set_user_script_enabled(key: String, enabled: bool, host: Option<String>)
     if !claude {
         codex_plus_core::extension_hooks::sync_default(&manager);
     }
+    codex_plus_core::claude_localization::refresh_page_injection();
     match result {
         Ok(_) => settings_payload(
             if claude && enabled {
-                "Claude Desktop 拓展已启用，重新启动补丁版 Claude 后加载。"
+                "Claude Desktop 拓展已启用：页面里的脚本刷新 Claude 页面后生效，Code 会话里的按钮和工具重新启动 Claude 后加载。"
             } else if claude {
-                "Claude Desktop 拓展已停用。"
+                "Claude Desktop 拓展已停用，刷新 Claude 页面后生效。"
             } else if enabled {
                 "脚本已启用。"
             } else {
@@ -8342,6 +8984,7 @@ pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
     let manager = default_user_script_manager();
     let result = manager.delete_user_script(trimmed);
     codex_plus_core::extension_hooks::sync_default(&manager);
+    codex_plus_core::claude_localization::refresh_page_injection();
     match result {
         Ok(_) => settings_payload("脚本已删除。", "脚本删除失败"),
         Err(error) => failed(
@@ -8351,12 +8994,21 @@ pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
     }
 }
 
-/// 拉取所有启用仓库的 skill 清单，合并本地安装/启用状态后返回。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogPayload {
+    pub catalog: Vec<codex_plus_core::skills::RemoteSkill>,
+    pub repos: Vec<codex_plus_core::skills::SkillRepo>,
+    pub repo_errors: Vec<String>,
+    pub repo_counts: std::collections::BTreeMap<String, usize>,
+}
+
+/// 发现只发布仓库快照，不重新扫描本地安装和备份，也不携带可能过期的开关状态。
 ///
 /// 单个仓库失败（限流、网络、仓库删了）不影响其它仓库，错误单独收集回前端。
 #[tauri::command]
-pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, String> {
-    let manager = default_skills_manager();
+pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillCatalogPayload>, String> {
+    let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let repos = manager.list_repos();
     let mut repo_errors = Vec::new();
 
@@ -8407,7 +9059,18 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, Str
         format!("Skills 列表已刷新，{} 个仓库拉取失败。", repo_errors.len())
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = skills_payload(&manager, &all_cached_repo_skills(), repo_errors);
+        let repos = manager.list_repos();
+        let cache = repo_skill_cache().lock().expect("Skill 仓库缓存锁异常");
+        let mut catalog = Vec::new();
+        let mut repo_counts = std::collections::BTreeMap::new();
+        for repo in &repos {
+            let key = repo.key();
+            if let Some(skills) = cache.entries.get(&key) {
+                repo_counts.insert(key, skills.len());
+                catalog.extend(skills.values().cloned());
+            }
+        }
+        let payload = SkillCatalogPayload { catalog, repos, repo_errors, repo_counts };
         if payload.repo_errors.is_empty() {
             ok(&message, payload)
         } else {
@@ -8418,22 +9081,32 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, Str
 
 /// 只读本地状态，不联网。切到 Skills 页时先用它把已装的列出来。
 #[tauri::command]
-pub async fn list_installed_skills() -> Result<CommandResult<SkillsPayload>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let manager = default_skills_manager();
-        let payload = current_skills_payload(&manager);
-        if payload.inventory_ok {
+pub async fn list_installed_skills(
+    initial_only: Option<bool>,
+    id: Option<String>,
+    include_backups: Option<bool>,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
+        let payload = if let Some(id) = id.as_deref() {
+            collect_skills_payload(&manager, Some(&all_cached_repo_skills()), Vec::new(), Some(id), include_backups == Some(true))
+        } else if initial_only == Some(true) {
+            skills_payload(&manager, None, Vec::new())
+        } else {
+            current_skills_payload(&manager)
+        };
+        Ok(if payload.inventory_ok {
             ok("已加载本地 Skills。", payload)
         } else {
-            failed("读取本地 Skills 失败。", payload)
-        }
-    }).await.map_err(|error| format!("读取本地 Skills 失败：{error}"))
+            failed(&format!("读取本地 Skills 失败：{}", payload.repo_errors.join("；")), payload)
+        })
+    }).await.map_err(|error| format!("读取本地 Skills 失败：{error}"))?
 }
 
 #[tauri::command]
 pub async fn list_skill_file_times(id: String, root_kind: String, backup_id: Option<String>) -> Result<Vec<codex_plus_core::skills::SkillFileTime>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        default_skills_manager().skill_file_times(&id, &root_kind, backup_id.as_deref())
+        default_skills_manager().and_then(|manager| manager.skill_file_times(&id, &root_kind, backup_id.as_deref()))
             .map_err(|error| format!("读取 Skill 文件时间失败：{error:#}"))
     }).await.map_err(|error| format!("读取 Skill 文件时间失败：{error}"))?
 }
@@ -8460,10 +9133,16 @@ pub async fn find_skill_repository_matches(
     repo_key: String,
     id: Option<String>,
     local_path: Option<String>,
+    just_saved: Option<bool>,
 ) -> CommandResult<codex_plus_core::skills::SkillRepositoryMatchPreview> {
-    let manager = default_skills_manager();
     let result = async {
-        let skills = resolve_skill_repo_for_operation(&manager, &repo_key).await?;
+        let manager = default_skills_manager()?;
+        // 新增仓库时已验证并发布过完整目录。只在这一次预览复用，提交关联仍重新验证。
+        let skills = if just_saved == Some(true) {
+            repo_skill_cache_snapshot(&repo_key).skills.into_values().collect()
+        } else {
+            resolve_skill_repo_for_operation(&manager, &repo_key).await?
+        };
         let repo = manager.list_repos().into_iter().find(|repo| repo.key() == repo_key)
             .ok_or_else(|| anyhow::anyhow!("仓库已不存在"))?;
         tauri::async_runtime::spawn_blocking(move || {
@@ -8498,7 +9177,7 @@ pub struct SkillRepositoryApplyPayload {
 pub async fn apply_skill_repository_matches(
     selections: Vec<codex_plus_core::skills::SkillRepositoryMatchSelection>,
 ) -> Result<CommandResult<SkillRepositoryApplyPayload>, String> {
-    let manager = default_skills_manager();
+    let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let keys: std::collections::BTreeSet<_> = selections.iter()
         .map(|selection| selection.repo_key.clone()).collect();
     let mut remote = Vec::new();
@@ -8548,11 +9227,10 @@ pub struct SkillSourceEvidencePayload {
 #[tauri::command]
 pub async fn discover_skill_source_evidence(id: String, local_path: Option<String>) -> Result<CommandResult<SkillSourceEvidencePayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
-        let evidence = match local_path.as_deref() {
+        let evidence = default_skills_manager().and_then(|manager| match local_path.as_deref() {
             Some(path) => manager.discover_skill_source_evidence_for_instance(id.trim(), std::path::Path::new(path)),
             None => manager.discover_skill_source_evidence(id.trim()),
-        };
+        });
         match evidence {
             Ok(evidence) => ok("已检查本地来源线索。", SkillSourceEvidencePayload { evidence }),
             Err(error) => failed(
@@ -8566,7 +9244,7 @@ pub async fn discover_skill_source_evidence(id: String, local_path: Option<Strin
 #[tauri::command]
 pub async fn preview_skill_duplicates() -> Result<CommandResult<codex_plus_core::skills::SkillDuplicatePreview>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        match default_skills_manager().preview_skill_duplicates() {
+        match default_skills_manager().and_then(|manager| manager.preview_skill_duplicates()) {
             Ok(preview) => ok("重复副本已检查。", preview),
             Err(error) => failed(
                 &format!("检查重复副本失败：{error:#}"),
@@ -8582,7 +9260,10 @@ pub async fn preview_skill_duplicates() -> Result<CommandResult<codex_plus_core:
 #[tauri::command]
 pub async fn archive_skill_duplicate(preview_id: String, id: String, kind: Option<String>) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         let result = match kind.as_deref() {
             None | Some("shared") => manager.archive_skill_duplicate(&preview_id, &id),
             Some("source") => manager.archive_skill_managed_source(&preview_id, &id),
@@ -8601,34 +9282,33 @@ pub async fn preview_skill_in_place_update(
     repo_key: String,
     local_path: Option<String>,
 ) -> CommandResult<codex_plus_core::skills::SkillInPlaceUpdatePreview> {
-    let manager = default_skills_manager();
     let result = async {
-        let inventory = manager.try_local_inventory()?;
-        let repo_path = if let Some(path) = local_path.as_deref() {
-            let path = std::path::Path::new(path);
-            inventory.iter().filter(|skill| skill.id == id).find_map(|skill| {
-                skill.locations.iter()
-                    .find(|location| location.original_path.as_deref() == Some(path) && location.repo_key == repo_key)
-                    .map(|location| location.repo_path.clone())
-                    .or_else(|| (skill.original_dir.as_deref() == Some(path) && skill.repo_key == repo_key)
-                        .then(|| skill.repo_path.clone()))
-            })
-        } else {
-            inventory.iter().find(|skill| skill.id == id && skill.repo_key == repo_key)
-                .map(|skill| skill.repo_path.clone())
-        }.ok_or_else(|| anyhow::anyhow!("未找到指定位置已关联的 Skill"))?;
-        let remote = resolve_skill_repo_for_operation(&manager, &repo_key).await?
-            .into_iter().find(|skill| skill.repo_path == repo_path)
-            .ok_or_else(|| anyhow::anyhow!("仓库中已找不到该 Skill 路径"))?;
-        let repo = manager.list_repos().into_iter().find(|repo| repo.key() == repo_key)
-            .ok_or_else(|| anyhow::anyhow!("仓库已不存在"))?;
-        let zip = codex_plus_core::skills::download_repo_zip(&repo).await?;
-        match local_path.as_deref() {
-            Some(path) => manager.preview_skill_in_place_update_for_instance(
-                &id, std::path::Path::new(path), remote, zip,
-            ),
-            None => manager.preview_skill_in_place_update(&id, remote, zip),
-        }
+        let (manager, id, local_path, repo_path, guard, snapshot) = tauri::async_runtime::spawn_blocking(move || {
+            let manager = default_skills_manager()?;
+            let local_path = local_path.map(PathBuf::from);
+            let repo_path = manager.in_place_update_repo_path(&id, local_path.as_deref(), &repo_key)?;
+            let _coordination = skills_repo_coordination();
+            let guard = manager.capture_repo_guard(&repo_key)?;
+            let normalized = codex_plus_core::skills::normalize_repo(guard.repo.clone())?;
+            anyhow::ensure!(normalized.key() == repo_key, "仓库配置已变化，请先重新检查仓库");
+            Ok::<_, anyhow::Error>((manager, id, local_path, repo_path, guard, repo_skill_cache_snapshot(&repo_key)))
+        }).await??;
+        // 预览本就需要压缩包；直接从同一份内容读取目录与版本，避免先查整棵树、再抓取逐个清单。
+        let zip = codex_plus_core::skills::download_repo_zip(&guard.repo).await?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let skills = codex_plus_core::skills::parse_skills_from_zip(&guard.repo, &zip, &snapshot.skills)?;
+            {
+                let _coordination = skills_repo_coordination();
+                anyhow::ensure!(manager.repo_guard_is_current(&guard)?, "仓库在检查期间已改变，请重试");
+                store_repo_skills_if_current(&guard.repo.key(), &skills, &snapshot);
+            }
+            let remote = skills.into_iter().find(|skill| skill.repo_path == repo_path)
+                .ok_or_else(|| anyhow::anyhow!("仓库中已找不到该 Skill 路径"))?;
+            match local_path {
+                Some(path) => manager.preview_skill_in_place_update_for_instance(&id, &path, remote, zip),
+                None => manager.preview_skill_in_place_update(&id, remote, zip),
+            }
+        }).await?
     }.await;
     match result {
         Ok(preview) => ok("请检查原目录及更新版本。", preview),
@@ -8645,30 +9325,51 @@ pub fn discard_skill_in_place_update_preview(preview_id: String) {
 }
 
 #[tauri::command]
-pub async fn execute_skill_in_place_update(preview_id: String) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+pub async fn execute_skill_in_place_update(
+    preview_id: String,
+    allow_local_changes: Option<bool>,
+    scoped: Option<bool>,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    static EXECUTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let (manager, revision) = tauri::async_runtime::spawn_blocking(skill_update_manager)
+        .await.map_err(|error| format!("初始化 Skill 管理器失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+    let mut scoped_id = None;
     let result = async {
-        let expected = manager.in_place_update_preview_remote(&preview_id)?;
+        let permit = EXECUTING.try_acquire().map_err(|_| anyhow::anyhow!("已有 4 个更新在执行，请稍后重试"))?;
+        let worker = manager.clone();
+        let (expected, update) = tauri::async_runtime::spawn_blocking(move ||
+            worker.take_in_place_update_preview(&preview_id)
+        ).await??;
+        if scoped == Some(true) { scoped_id = Some(update.local_id().to_owned()); }
         let observed = resolve_skill_repo_for_operation(&manager, &expected.repo_key).await?
             .into_iter().find(|skill| skill.repo_path == expected.repo_path)
             .ok_or_else(|| anyhow::anyhow!("预览后仓库中已找不到该 Skill，请重新预览"))?;
         let worker = manager.clone();
-        tauri::async_runtime::spawn_blocking(move ||
-            worker.execute_skill_in_place_update(&preview_id, &observed)
-        ).await.map_err(|error| anyhow::anyhow!("原位更新任务失败：{error}"))??;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            with_current_skill_paths(&worker, revision, |current| {
+                current.execute_claimed_skill_update(update, &observed, allow_local_changes == Some(true))
+            })
+        }).await.map_err(|error| anyhow::anyhow!("原位更新任务失败：{error}"))??;
         Ok::<_, anyhow::Error>(())
     }.await;
-    match result {
-        Ok(()) => ok("Skill 已原位更新，原版本已备份。", current_skills_payload(&manager)),
-        Err(error) => failed(&format!("原位更新失败：{error:#}"), current_skills_payload(&manager)),
-    }
+    let payload = tauri::async_runtime::spawn_blocking(move || refreshed_skill_write_payload(scoped_id.as_deref()))
+        .await.map_err(|error| format!("读取更新后的 Skill 列表失败：{error}"))??;
+    Ok(match result {
+        Ok(()) => ok("Skill 已原位更新，原版本已备份。", payload),
+        Err(error) => failed(&format!("原位更新失败：{error:#}"), payload),
+    })
 }
 
 /// 导入 cc-switch 已安装的 Skills。cc-switch 的 Skill 文件位于
 /// `%USERPROFILE%/.cc-switch/skills/<id>/SKILL.md`，不在其 SQLite 数据库中。
 #[tauri::command]
 pub fn import_ccs_skills() -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let root = codex_plus_core::ccs_import::default_ccs_skills_dir();
     let Ok(dir) = std::fs::read_dir(&root) else {
         return failed(
@@ -8718,13 +9419,16 @@ pub async fn import_local_skills(path: String) -> CommandResult<SkillsPayload> {
         .unwrap_or_else(|error| {
             failed(
                 &format!("本地导入 Skill 失败：{error}"),
-                current_skills_payload(&default_skills_manager()),
+                SkillsPayload::default(),
             )
         })
 }
 
 fn import_local_skills_blocking(path: &str) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let dir = std::path::PathBuf::from(path.trim());
     let candidates = match codex_plus_core::skills::local_skill_import_candidates(&dir) {
         Ok(candidates) => candidates,
@@ -8770,7 +9474,7 @@ pub async fn export_skill_bundle(
 ) -> CommandResult<codex_plus_core::skills::SkillBundleExport> {
     tauri::async_runtime::spawn_blocking(move || {
         let destination = std::path::PathBuf::from(path.trim());
-        match default_skills_manager().export_skill_bundle(&skills, &groups, &destination) {
+        match default_skills_manager().and_then(|manager| manager.export_skill_bundle(&skills, &groups, &destination)) {
             Ok(outcome) if outcome.errors.is_empty() => ok(
                 &format!("已导出 {} 个 Skill：{}", outcome.exported.len(), destination.display()),
                 outcome,
@@ -8791,7 +9495,7 @@ pub async fn export_skill_bundle(
     .unwrap_or_else(|error| failed(&format!("导出 Skill 迁移包失败：{error}"), Default::default()))
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillBundleImportPayload {
     #[serde(flatten)]
@@ -8803,7 +9507,10 @@ pub struct SkillBundleImportPayload {
 #[tauri::command]
 pub async fn import_skill_bundle(path: String) -> CommandResult<SkillBundleImportPayload> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillBundleImportPayload::default()),
+        };
         let result = manager.import_skill_bundle(std::path::Path::new(path.trim()));
         let skills = current_skills_payload(&manager);
         match result {
@@ -8830,22 +9537,19 @@ pub async fn import_skill_bundle(path: String) -> CommandResult<SkillBundleImpor
     .unwrap_or_else(|error| {
         failed(
             &format!("导入 Skill 迁移包失败：{error}"),
-            SkillBundleImportPayload {
-                skills: current_skills_payload(&default_skills_manager()),
-                bundle: Default::default(),
-            },
+            SkillBundleImportPayload::default(),
         )
     })
 }
 
 #[tauri::command]
-pub async fn install_skill(repo_key: String, id: String) -> CommandResult<SkillsPayload> {
-    install_or_update_skill(&repo_key, &id, "Skill 已安装。", "安装 Skill 失败", true).await
+pub async fn install_skill(repo_key: String, id: String, scoped: Option<bool>) -> Result<CommandResult<SkillsPayload>, String> {
+    install_or_update_skill(repo_key, id, "Skill 已安装。", "安装 Skill 失败", true, scoped == Some(true)).await
 }
 
 #[tauri::command]
-pub async fn update_skill(repo_key: String, id: String) -> CommandResult<SkillsPayload> {
-    install_or_update_skill(&repo_key, &id, "Skill 已更新。", "更新 Skill 失败", false).await
+pub async fn update_skill(repo_key: String, id: String, scoped: Option<bool>) -> Result<CommandResult<SkillsPayload>, String> {
+    install_or_update_skill(repo_key, id, "Skill 已更新。", "更新 Skill 失败", false, scoped == Some(true)).await
 }
 
 fn skill_install_failure_message(failure_prefix: &str, error: &anyhow::Error) -> String {
@@ -8853,83 +9557,50 @@ fn skill_install_failure_message(failure_prefix: &str, error: &anyhow::Error) ->
 }
 
 async fn install_or_update_skill(
-    repo_key: &str,
-    id: &str,
+    repo_key: String,
+    id: String,
     success_message: &str,
     failure_prefix: &str,
     install_only: bool,
-) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
-    if codex_plus_core::skills::parse_repo_key(repo_key).is_none() {
-        return failed(
-            &format!("{failure_prefix}：仓库标识无法解析（{repo_key}）。"),
-            current_skills_payload(&manager),
-        );
-    }
-
-    let check_manager = manager.clone();
-    let check_id = id.to_string();
-    let check_repo_key = repo_key.to_string();
-    let guard = match tauri::async_runtime::spawn_blocking(move || {
-        check_manager.capture_download_guard(&check_id, &check_repo_key, install_only)
-    })
-    .await
-    {
-        Ok(Ok(guard)) => guard,
-        Ok(Err(error)) => {
-            return failed(
-                &skill_install_failure_message(failure_prefix, &error),
-                current_skills_payload(&manager),
-            );
-        }
-        Err(error) => {
-            return failed(
-                &format!("{failure_prefix}：检查安装状态失败：{error}"),
-                current_skills_payload(&manager),
-            );
-        }
-    };
-    let cache_snapshot = repo_skill_cache_snapshot(repo_key);
-    let zip = match codex_plus_core::skills::download_repo_zip(&guard.repo).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return failed(
-                &skill_install_failure_message(failure_prefix, &error),
-                current_skills_payload(&manager),
-            );
-        }
-    };
-
-    let worker_manager = manager.clone();
-    let success_message = success_message.to_string();
-    let failure_prefix = failure_prefix.to_string();
-    let join_failure_prefix = failure_prefix.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        match worker_manager.install_downloaded_zip(&zip, &guard) {
-            Ok(skill) => {
-                // 只发布已读取目标；不能用部分结果清空同仓库的其他 Skill。
-                store_installed_skill_if_current(&skill, &cache_snapshot);
-                ok(&success_message, current_skills_payload(&worker_manager))
-            }
-            Err(error) => failed(
-                &skill_install_failure_message(&failure_prefix, &error),
-                current_skills_payload(&worker_manager),
-            ),
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
-        failed(
-            &format!("{join_failure_prefix}：处理仓库压缩包失败：{error}"),
-            current_skills_payload(&manager),
-        )
+    scoped: bool,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    let (manager, revision) = tauri::async_runtime::spawn_blocking(skill_update_manager)
+        .await.map_err(|error| format!("初始化 Skill 管理器失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+    let result = async {
+        anyhow::ensure!(codex_plus_core::skills::parse_repo_key(&repo_key).is_some(), "仓库标识无法解析（{repo_key}）。");
+        let worker = manager.clone();
+        let check_id = id.clone();
+        let (guard, cache_snapshot) = tauri::async_runtime::spawn_blocking(move || {
+            let guard = worker.capture_download_guard(&check_id, &repo_key, install_only)?;
+            Ok::<_, anyhow::Error>((guard, repo_skill_cache_snapshot(&repo_key)))
+        }).await??;
+        let zip = codex_plus_core::skills::download_repo_zip(&guard.repo).await?;
+        let worker = manager.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let skill = with_current_skill_paths(&worker, revision, |current| {
+                current.install_downloaded_zip(&zip, &guard)
+            })?;
+            // 只发布已读取目标；不能用部分结果清空同仓库的其他 Skill。
+            store_installed_skill_if_current(&skill, &cache_snapshot);
+            Ok::<_, anyhow::Error>(())
+        }).await?
+    }.await;
+    let payload = tauri::async_runtime::spawn_blocking(move || refreshed_skill_write_payload(scoped.then_some(id.as_str())))
+        .await.map_err(|error| format!("读取操作后的 Skill 列表失败：{error}"))??;
+    Ok(match result {
+        Ok(()) => ok(success_message, payload),
+        Err(error) => failed(&skill_install_failure_message(failure_prefix, &error), payload),
     })
 }
 
 #[tauri::command]
 pub async fn set_skill_enabled(id: String, enabled: bool) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         match manager.set_enabled(id.trim(), enabled) {
             Ok(()) => ok(
                 if enabled {
@@ -8949,7 +9620,10 @@ pub async fn set_skill_enabled(id: String, enabled: bool) -> Result<CommandResul
 
 #[tauri::command]
 pub fn uninstall_skill(id: String) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     match manager.uninstall(id.trim()) {
         Ok(_) => ok(
             "Skill 已卸载，源目录已备份，可随时恢复。",
@@ -8964,13 +9638,17 @@ pub fn uninstall_skill(id: String) -> CommandResult<SkillsPayload> {
 
 #[tauri::command]
 pub async fn list_skill_versions(id: String) -> Result<Vec<codex_plus_core::skills::LocalSkillVersion>, String> {
-    tauri::async_runtime::spawn_blocking(move || default_skills_manager().local_versions(&id).map_err(|e| format!("{e:#}")))
+    tauri::async_runtime::spawn_blocking(move || default_skills_manager().and_then(|manager| manager.local_versions(&id)).map_err(|e| format!("{e:#}")))
         .await.map_err(|e| e.to_string())?
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SkillVersionAction {
+    Backup { id: String, root: String, revision: String },
+    RestoreTo { backup: String, root: String, revision: Option<String> },
+    Unify { id: String, root: String, revisions: BTreeMap<String, String> },
+    Separate { id: String, revisions: BTreeMap<String, String> },
     Archive { id: String, root: String, revision: String },
     Enable { id: String, root: String, revision: String, agent: String },
     Reconcile { id: String, root: String, revisions: BTreeMap<String, String> },
@@ -8982,8 +9660,26 @@ pub enum SkillVersionAction {
 #[tauri::command]
 pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let _paths = match codex_plus_core::management_agents::lock_paths() {
+            Ok(lock) => lock,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
+        let message = match &action {
+            SkillVersionAction::Backup { .. } => "已创建 Skill 备份。",
+            SkillVersionAction::RestoreTo { .. } => "已恢复到所选位置，备份仍保留。",
+            SkillVersionAction::Unify { .. } => "已同步各位置的内容和更新来源。",
+            SkillVersionAction::Separate { .. } => "各安装位置已独立管理。",
+            _ => "Skill 版本操作已完成。",
+        };
         let result = match action {
+            SkillVersionAction::Backup { id, root, revision } => manager.backup_local_version(&id, &root, &revision),
+            SkillVersionAction::RestoreTo { backup, root, revision } => manager.restore_skill_backup_to(&backup, &root, revision.as_deref()),
+            SkillVersionAction::Unify { id, root, revisions } => manager.unify_local_versions(&id, &root, revisions),
+            SkillVersionAction::Separate { id, revisions } => manager.separate_local_versions(&id, revisions),
             SkillVersionAction::Archive { id, root, revision } => manager.archive_local_version(&id, &root, &revision),
             SkillVersionAction::Enable { id, root, revision, agent } => manager.enable_local_version(&id, &root, &revision, &agent),
             SkillVersionAction::Reconcile { id, root, revisions } => manager.reconcile_managed_versions(&id, &root, revisions),
@@ -8992,14 +9688,21 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
             SkillVersionAction::Export { backup, directory } => manager.export_skill_backup(&backup, &directory),
         };
         let payload = current_skills_payload(&manager);
-        match result { Ok(()) => ok("Skill 版本操作已完成。", payload), Err(e) => failed(&format!("Skill 版本操作失败：{e:#}"), payload) }
+        match result { Ok(()) => ok(message, payload), Err(e) => failed(&format!("Skill 版本操作失败：{e:#}"), payload) }
     }).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn restore_skill_backup(backup_id: String) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let _paths = match codex_plus_core::management_agents::lock_paths() {
+            Ok(lock) => lock,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         match manager.restore_backup(backup_id.trim()) {
             Ok(_) => ok("Skill 已从备份恢复。", current_skills_payload(&manager)),
             Err(error) => failed(
@@ -9013,7 +9716,14 @@ pub async fn restore_skill_backup(backup_id: String) -> Result<CommandResult<Ski
 #[tauri::command]
 pub async fn delete_skill_backup(backup_id: String, missing_only: Option<bool>) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let _paths = match codex_plus_core::management_agents::lock_paths() {
+            Ok(lock) => lock,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         let missing_only = missing_only.unwrap_or(false);
         let result = if missing_only {
             manager.delete_missing_backup(backup_id.trim())
@@ -9038,7 +9748,10 @@ pub async fn upsert_skill_repo(
     repo: codex_plus_core::skills::SkillRepo,
     previous_key: Option<String>,
 ) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let repo_key = repo.key();
     let (repo_guard, snapshot) = {
         let _coordination = skills_repo_coordination();
@@ -9126,7 +9839,10 @@ pub struct SkillRepositoryPayload {
 pub async fn inspect_skill_repo(
     repo: codex_plus_core::skills::SkillRepo,
 ) -> CommandResult<SkillRepositoryPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillRepositoryPayload { repo, skills: Vec::new(), skill_count: 0 }),
+    };
     let (guard, snapshot) = {
         let _coordination = skills_repo_coordination();
         (manager.capture_repo_guard(&repo.key()).ok(), repo_skill_cache_snapshot(&repo.key()))
@@ -9155,17 +9871,12 @@ pub async fn inspect_skill_repo(
                     store_repo_skills_if_current(&resolved.key(), &skills, &snapshot);
                 }
             }
+            let repository_skills = skill_catalog_entries(&skills, &entries);
             ok(
                 &format!("已解析仓库，发现 {count} 个 Skill。"),
                 SkillRepositoryPayload {
                     repo: resolved,
-                    skills: entries.into_iter()
-                        .filter(|s| {
-                            skills
-                                .iter()
-                                .any(|r| r.id == s.id && r.repo_key == s.repo_key)
-                        })
-                        .collect(),
+                    skills: repository_skills,
                     skill_count: count,
                 },
             )
@@ -9183,7 +9894,10 @@ pub async fn inspect_skill_repo(
 
 #[tauri::command]
 pub fn delete_skill_repo(key: String) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let _coordination = skills_repo_coordination();
     match manager.delete_repo(key.trim()) {
         Ok(_) => {
@@ -9197,32 +9911,77 @@ pub fn delete_skill_repo(key: String) -> CommandResult<SkillsPayload> {
     }
 }
 
+// 本地目录可保留安装前的名字，仓库与子目录才是发现列表中的稳定身份。
+fn skill_catalog_entries(
+    remote: &[codex_plus_core::skills::RemoteSkill],
+    entries: &[codex_plus_core::skills::SkillEntry],
+) -> Vec<codex_plus_core::skills::SkillEntry> {
+    use codex_plus_core::skills::SkillEntry;
+    let mut installed = std::collections::HashMap::new();
+    for entry in entries.iter().filter(|s| s.installed && !s.bundled) {
+        // 多副本可能只有具体安装位置绑定了仓库。展示分组不能当成安装来源。
+        for location in &entry.locations {
+            if !location.repo_key.is_empty() && !location.repo_path.is_empty() {
+                installed.entry((&location.repo_key, &location.repo_path)).or_insert(entry);
+            }
+        }
+        if !entry.repo_key.is_empty() && !entry.repo_path.is_empty() {
+            installed.insert((&entry.repo_key, &entry.repo_path), entry);
+        }
+    }
+    remote.iter().map(|item| {
+        let mut entry = match installed.get(&(&item.repo_key, &item.repo_path)) {
+            Some(local) => (*local).clone(),
+            None => SkillEntry {
+                id: item.id.clone(),
+                instance_key: item.id.clone(),
+                remote_hash: item.content_hash.clone(),
+                ..Default::default()
+            },
+        };
+        entry.name.clone_from(&item.name);
+        entry.description.clone_from(&item.description);
+        entry.repo_key.clone_from(&item.repo_key);
+        entry.repo_path.clone_from(&item.repo_path);
+        entry.display_group_repo_key = None;
+        entry
+    }).collect()
+}
+
 fn skills_payload(
     manager: &codex_plus_core::skills::SkillsManager,
-    remote: &[codex_plus_core::skills::RemoteSkill],
+    catalog: Option<&[codex_plus_core::skills::RemoteSkill]>,
+    repo_errors: Vec<String>,
+) -> SkillsPayload {
+    collect_skills_payload(manager, catalog, repo_errors, None, catalog.is_some())
+}
+
+fn collect_skills_payload(
+    manager: &codex_plus_core::skills::SkillsManager,
+    catalog: Option<&[codex_plus_core::skills::RemoteSkill]>,
     mut repo_errors: Vec<String>,
+    scoped_id: Option<&str>,
+    include_backups: bool,
 ) -> SkillsPayload {
     let repos = manager.list_repos();
-    let all_remote = all_cached_repo_skills();
-    let remote: Vec<_> = remote
-        .iter()
-        .filter(|skill| {
-            repos
-                .iter()
-                .any(|repo| repo.enabled && repo.key() == skill.repo_key)
-        })
-        .cloned()
-        .collect();
+    // 首屏不触碰持久化发现缓存。完整读取时两个视图使用同一份仓库快照。
+    let all_remote = catalog.unwrap_or_default();
+    let enabled = repos.iter().filter(|repo| repo.enabled).map(|repo| repo.key())
+        .collect::<std::collections::HashSet<_>>();
+    let filtered;
+    let remote = if all_remote.iter().all(|skill| enabled.contains(&skill.repo_key)) {
+        all_remote
+    } else {
+        filtered = all_remote.iter().filter(|skill| enabled.contains(&skill.repo_key)).cloned().collect::<Vec<_>>();
+        &filtered
+    };
     let mut reused_inventory = None;
-    let repository_skills = if all_remote.is_empty() {
+    let repository_skills = if scoped_id.is_some() || all_remote.is_empty() {
         Vec::new()
     } else {
-        match manager.try_merge_entries(&all_remote) {
+        match manager.try_merge_entries(all_remote) {
             Ok(entries) => {
-                let identities = all_remote.iter().map(|r| (r.id.as_str(), r.repo_key.as_str())).collect::<std::collections::HashSet<_>>();
-                let repository = entries.iter()
-                    .filter(|skill| identities.contains(&(skill.id.as_str(), skill.repo_key.as_str())))
-                    .cloned().collect();
+                let repository = skill_catalog_entries(all_remote, &entries);
                 if remote == all_remote {
                     reused_inventory = Some(Ok(entries));
                 }
@@ -9238,10 +9997,9 @@ fn skills_payload(
             }
         }
     };
-    let repo_counts = repo_skill_cache()
-        .lock()
-        .ok()
-        .map(|cache| {
+    let repo_counts = catalog.filter(|_| scoped_id.is_none())
+        .map(|_| {
+            let cache = repo_skill_cache().lock().expect("Skill 仓库缓存锁异常");
             repos
                 .iter()
                 .filter_map(|repo| {
@@ -9254,10 +10012,14 @@ fn skills_payload(
         })
         .unwrap_or_default();
     let skills = reused_inventory.unwrap_or_else(|| {
-        if remote.is_empty() {
+        if let Some(id) = scoped_id {
+            manager.try_installed_skill(id, remote)
+        } else if catalog.is_none() {
+            manager.try_local_overview()
+        } else if remote.is_empty() {
             manager.try_local_inventory()
         } else {
-            manager.try_merge_entries(&remote)
+            manager.try_merge_entries(remote)
         }
     });
     let inventory_ok = skills.is_ok();
@@ -9271,8 +10033,8 @@ fn skills_payload(
             Vec::new()
         }
     };
-    let backups = manager.try_list_backups();
-    let backups_ok = backups.is_ok();
+    let backups = if include_backups { manager.try_list_backups_for(scoped_id) } else { Ok(Vec::new()) };
+    let backups_ok = include_backups && backups.is_ok();
     let backups = match backups {
         Ok(backups) => backups,
         Err(error) => {
@@ -9281,6 +10043,8 @@ fn skills_payload(
         }
     };
     SkillsPayload {
+        overview_only: catalog.is_none(),
+        scoped_id: scoped_id.map(str::to_owned),
         skills,
         inventory_ok,
         repos,
@@ -9291,6 +10055,7 @@ fn skills_payload(
         repo_errors,
         skills_dir: manager.source_dir().to_string_lossy().to_string(),
         codex_skills_dir: manager.linked_dir().to_string_lossy().to_string(),
+        shared_skills_dir: manager.shared_skills_dir().map(Path::to_path_buf),
         agent_skills_dirs: manager
             .agent_dirs()
             .iter()
@@ -9300,51 +10065,103 @@ fn skills_payload(
 }
 
 fn current_skills_payload(manager: &codex_plus_core::skills::SkillsManager) -> SkillsPayload {
-    skills_payload(manager, &all_cached_repo_skills(), Vec::new())
+    skill_write_payload(manager, None)
 }
 
-pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager {
+fn skill_write_payload(manager: &codex_plus_core::skills::SkillsManager, scoped_id: Option<&str>) -> SkillsPayload {
+    collect_skills_payload(manager, Some(&all_cached_repo_skills()), Vec::new(), scoped_id, true)
+}
+
+fn refreshed_skill_write_payload(scoped_id: Option<&str>) -> Result<SkillsPayload, String> {
+    let _paths = codex_plus_core::management_agents::lock_paths().map_err(|error| error.to_string())?;
+    let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
+    Ok(skill_write_payload(&manager, scoped_id))
+}
+
+fn skill_update_manager() -> anyhow::Result<(codex_plus_core::skills::SkillsManager, u64)> {
+    let revision = codex_plus_core::management_agents::lock_paths()?;
+    Ok((default_skills_manager()?, *revision))
+}
+
+fn check_skill_update_paths(
+    previous: &codex_plus_core::skills::SkillsManager,
+    revision: u64,
+    current: &codex_plus_core::skills::SkillsManager,
+    current_revision: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(revision == current_revision && previous.agent_dirs() == current.agent_dirs()
+        && previous.shared_skills_dir() == current.shared_skills_dir()
+        && previous.linked_dir() == current.linked_dir() && previous.source_dir() == current.source_dir(),
+        "Agent 路径在更新期间已改变，请刷新后重试");
+    Ok(())
+}
+
+// 网络请求期间不持锁。提交前重新解析全部路径，直至文件事务结束都禁止改绑。
+fn with_current_skill_paths<T>(
+    previous: &codex_plus_core::skills::SkillsManager,
+    revision: u64,
+    commit: impl FnOnce(&codex_plus_core::skills::SkillsManager) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let current_revision = codex_plus_core::management_agents::lock_paths()?;
+    let current = default_skills_manager()?;
+    check_skill_update_paths(previous, revision, &current, *current_revision)?;
+    commit(&current)
+}
+
+pub(crate) fn default_skills_manager() -> anyhow::Result<codex_plus_core::skills::SkillsManager> {
+    skills_manager_for_target(None)
+}
+
+fn skills_manager_for_target(target: Option<(&str, Option<&str>)>) -> anyhow::Result<codex_plus_core::skills::SkillsManager> {
+    let catalog = codex_plus_core::management_agents::list()?;
+    if let Some(error) = catalog.iter().find(|a| a.id == "codex").and_then(|a| a.skills_error.as_ref()) {
+        anyhow::bail!("Codex Skills：{error}");
+    }
+    if let Some((id, expected)) = target {
+        let agent = catalog.iter().find(|a| a.id == id).ok_or_else(|| anyhow::anyhow!("未知 Agent"))?;
+        if let Some(error) = &agent.skills_error { anyhow::bail!("{error}"); }
+        if agent.custom_skills || expected.is_some() {
+            anyhow::ensure!(expected.is_some() && agent.skills.as_deref() == expected.map(Path::new),
+                "Agent 的 Skills 目录已改变或未确认，请刷新后重试");
+        }
+    }
+    let agent_dirs = catalog.into_iter()
+        .filter(|agent| agent.id != "codex" && agent.skills_error.is_none())
+        .filter_map(|agent| agent.skills.map(|dir| (agent.id.to_string(), dir)))
+        .collect();
     let manager = codex_plus_core::skills::SkillsManager::new(
         codex_plus_core::paths::default_skills_source_dir(),
         codex_plus_core::paths::default_skill_backups_dir(),
         codex_plus_core::paths::default_skills_state_path(),
         codex_plus_core::codex_home::default_codex_home_dir(),
     )
-    // Claude Code 与 Grok 都按 `<dir>/<id>/SKILL.md` 读 Skill，可以同一份源软链过去。
-    .with_agent_dirs(vec![
-        (
-            "claude".to_string(),
-            codex_plus_core::tools::default_claude_home_dir().join("skills"),
-        ),
-        (
-            "grok".to_string(),
-            codex_plus_core::grok_config::default_grok_home_dir().join("skills"),
-        ),
-    ]);
-    let shared = std::env::var_os("CODEX_PLUS_SHARED_SKILLS_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".agents").join("skills")));
-    match shared {
+    // 多个 Agent 均按 `<dir>/<id>/SKILL.md` 读 Skill，同一份源软链过去。
+    .with_agent_dirs(agent_dirs);
+    Ok(match codex_plus_core::management_agents::shared_skills_dir() {
         Some(path) => manager.with_shared_skills_dir(path),
         None => manager,
-    }
+    })
 }
 
-/// 把 Skill 启用到 / 停用于某个 Agent（codex / claude / grok）。
+/// 把 Skill 启用到 / 停用于已登记 Skills 目录的 Agent。
 #[tauri::command]
 pub async fn set_skill_enabled_for(
     agent: String,
     id: String,
     enabled: bool,
     include_inventory: Option<bool>,
+    expected_skills_dir: Option<String>,
 ) -> Result<CommandResult<Option<SkillsPayload>>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
-        let name = match agent.as_str() {
-            "claude" => "Claude Code",
-            "grok" => "Grok",
-            _ => "Codex",
+        let _paths = match codex_plus_core::management_agents::lock_paths() {
+            Ok(lock) => lock,
+            Err(error) => return failed(&format!("{error:#}"), None),
         };
+        let manager = match skills_manager_for_target(Some((agent.trim(), expected_skills_dir.as_deref()))) {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), None),
+        };
+        let name = codex_plus_core::gateway::agents::spec(&agent).map(|spec| spec.name).unwrap_or(&agent);
         let result = manager.set_enabled_for(agent.trim(), id.trim(), enabled);
         let payload = include_inventory.unwrap_or(true).then(|| current_skills_payload(&manager));
         match result {
@@ -9583,9 +10400,31 @@ pub fn skip_update_version(version: String) -> CommandResult<SettingsPayload> {
     }
 }
 
+fn configured_update_channel() -> codex_plus_core::update::UpdateChannel {
+    SettingsStore::default()
+        .load()
+        .map(|settings| codex_plus_core::update::UpdateChannel::parse(&settings.update_channel))
+        .unwrap_or_default()
+}
+
+fn configured_update_download_options() -> codex_plus_core::update::UpdateDownloadOptions {
+    let download_mirror = SettingsStore::default()
+        .load()
+        .ok()
+        .map(|settings| settings.update_download_mirror.trim().to_string())
+        .filter(|value| !value.is_empty());
+    codex_plus_core::update::UpdateDownloadOptions { download_mirror }
+}
+
 #[tauri::command]
 pub async fn check_update() -> CommandResult<Value> {
-    match codex_plus_core::update::check_for_update(codex_plus_core::version::VERSION).await {
+    let channel = configured_update_channel();
+    match codex_plus_core::update::check_for_update_with_channel(
+        codex_plus_core::version::VERSION,
+        channel,
+    )
+    .await
+    {
         Ok(update) => {
             let status = if update.update_available {
                 "ok"
@@ -9595,7 +10434,11 @@ pub async fn check_update() -> CommandResult<Value> {
             CommandResult {
                 status: status.to_string(),
                 message: if update.update_available {
-                    "发现可用更新。".to_string()
+                    if update.prerelease {
+                        "发现可用预发布更新（Beta）。".to_string()
+                    } else {
+                        "发现可用更新。".to_string()
+                    }
                 } else {
                     "当前已是最新版本。".to_string()
                 },
@@ -9605,6 +10448,10 @@ pub async fn check_update() -> CommandResult<Value> {
                     "releaseSummary": update.release_summary,
                     "assetName": update.asset_name,
                     "assetUrl": update.asset_url,
+                    "assetSha256": update.asset_sha256,
+                    "checksumsUrl": update.checksums_url,
+                    "prerelease": update.prerelease,
+                    "channel": update.channel,
                     "updateAvailable": update.update_available,
                     // 安装包是否已经在后台下好：界面据此显示「安装」而不是「下载并安装」。
                     "downloaded": update.update_available && update_already_downloaded(&update),
@@ -9620,6 +10467,10 @@ pub async fn check_update() -> CommandResult<Value> {
                 "releaseSummary": "",
                 "assetName": Value::Null,
                 "assetUrl": Value::Null,
+                "assetSha256": Value::Null,
+                "checksumsUrl": Value::Null,
+                "prerelease": false,
+                "channel": channel.as_str(),
                 "updateAvailable": false,
                 "progress": 0
             }),
@@ -9638,6 +10489,9 @@ fn update_already_downloaded(update: &codex_plus_core::update::UpdateCheck) -> b
         body: String::new(),
         asset_name: update.asset_name.clone(),
         asset_url: update.asset_url.clone(),
+        asset_sha256: update.asset_sha256.clone(),
+        checksums_url: update.checksums_url.clone(),
+        prerelease: update.prerelease,
     };
     codex_plus_core::update::downloaded_installer(&release, &update_download_dir()).is_some()
 }
@@ -9656,13 +10510,19 @@ pub async fn download_update(
         );
     };
     let emitter = app.clone();
-    match codex_plus_core::update::download_update_with_progress(&release, &update_download_dir(), move |progress| {
-        let _ = emitter.emit("update-download-progress", progress);
-    })
+    let options = configured_update_download_options();
+    match codex_plus_core::update::download_update_with_options(
+        &release,
+        &update_download_dir(),
+        &options,
+        move |progress| {
+            let _ = emitter.emit("update-download-progress", progress);
+        },
+    )
     .await
     {
         Ok(path) => ok(
-            &format!("新版本 {} 已下载，点「安装」即可更新。", release.version),
+            &format!("新版本 {} 已下载并完成校验，点「安装」即可更新。", release.version),
             json!({
                 "downloaded": true,
                 "latestVersion": release.version,
@@ -9739,9 +10599,11 @@ where
         );
     };
     let download_dir = update_download_dir();
-    match codex_plus_core::update::perform_update_with_progress(
+    let options = configured_update_download_options();
+    match codex_plus_core::update::perform_update_with_options(
         &release,
         &download_dir,
+        &options,
         &mut on_progress,
     )
     .await
@@ -9844,14 +10706,91 @@ pub fn load_relay_proxy(profile_id: String) -> CommandResult<Value> {
     )
 }
 
+/// 仅允许管理器主窗口控制 SSH。此命令不注册到注入、脚本或远程控制路由。
+#[tauri::command]
+pub async fn ssh_provider_session(
+    window: tauri::WebviewWindow,
+    action: String,
+    destination: Option<String>,
+    port: Option<u16>,
+) -> Result<codex_plus_core::ssh_provider::Status, String> {
+    if window.label() != "main" {
+        return Err("请从管理器主窗口操作".into());
+    }
+    codex_plus_core::ssh_provider::control(&action, destination.as_deref().unwrap_or_default(), port)
+        .await.map_err(str::to_string)
+}
+
+/// 仅供管理器的自管模式使用。与手动切换共用锁，确认时重读设置与文件。
+#[tauri::command]
+pub async fn release_codex_model_catalog(
+    window: tauri::WebviewWindow,
+    revision: Option<String>,
+) -> CommandResult<Value> {
+    if window.label() != "main" {
+        return failed("请从管理器主窗口操作", json!({}));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let run = || -> anyhow::Result<_> {
+            let _guard = relay_switch_mutex().lock()
+                .map_err(|_| anyhow::anyhow!("供应商切换锁已损坏，请重启管理器后再试。"))?;
+            let settings = SettingsStore::default().load()
+                .map_err(|_| anyhow::anyhow!("无法读取供应商配置。"))?;
+            codex_plus_core::relay_config::release_managed_catalog_in_home(
+                &codex_plus_core::relay_config::default_codex_home_dir(),
+                &settings,
+                revision.as_deref(),
+            )
+        };
+        match run() {
+            Ok(None) if revision.is_some() => failed("配置或目录已变更，请重新预览。", json!({})),
+            Ok(preview) => ok("", json!({ "preview": preview })),
+            Err(error) => failed(&error.to_string(), json!({})),
+        }
+    }).await.unwrap_or_else(|_| failed("无法检查 Codex 配置文件。", json!({})))
+}
+
+/// 一次读出多个供应商的独立代理（「Codex 连接 → 高级」里的供应商列表用），不再每个供应商单独请求一次。
+#[tauri::command]
+pub fn load_relay_proxies(profile_ids: Vec<String>) -> CommandResult<Value> {
+    let proxies: serde_json::Map<String, Value> = profile_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            (
+                id.to_string(),
+                json!({
+                    "proxyUrl": codex_plus_core::relay_proxy::proxy_for_profile(id).unwrap_or_default(),
+                    "configured": codex_plus_core::relay_proxy::configured_proxy_for_profile(id).is_some()
+                }),
+            )
+        })
+        .collect();
+    ok("供应商代理已读取。", json!({ "proxies": proxies }))
+}
+
+// 下面两个读请求日志的命令都被页面定时轮询：放到阻塞线程池里做，读文件、查会话库期间不卡界面线程。
 /// 实时请求流：托盘「流量」页签和总览拓扑图的光点动画每秒轮询它。
 /// 只读日志末尾和进行中的请求，不补会话标题和费用，保持轻量。
 #[tauri::command]
-pub fn load_request_flow(limit: Option<usize>) -> CommandResult<Value> {
+pub async fn load_request_flow(limit: Option<usize>, include_thread_titles: Option<bool>) -> CommandResult<Value> {
     let limit = limit.unwrap_or(30).clamp(1, 200);
-    match codex_plus_core::request_log::read_recent_request_logs(limit) {
-        Ok(entries) => ok(
-            &format!("已读取 {} 条请求。", entries.len()),
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let entries = codex_plus_core::request_log::read_recent_request_logs(limit)?;
+        let count = entries.len();
+        let entries = if include_thread_titles.unwrap_or(false) {
+            json!(decorate_request_log_entries(&entries))
+        } else {
+            json!(entries)
+        };
+        Ok::<_, std::io::Error>((count, entries))
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+    match result {
+        Ok((count, entries)) => ok(
+            &format!("已读取 {count} 条请求。"),
             json!({ "entries": entries }),
         ),
         Err(error) => failed(
@@ -9861,13 +10800,10 @@ pub fn load_request_flow(limit: Option<usize>) -> CommandResult<Value> {
     }
 }
 
+/// 读请求日志。带上次返回的 `cursor` 时只读之后新写入的记录（自动刷新用），
+/// 返回 `incremental: true`，前端把新记录并进已有列表；游标对不上（清空、裁剪过）时照常整页返回。
 #[tauri::command]
-pub fn set_transport_preview(enabled: bool) -> bool {
-    codex_plus_core::request_log::transport_preview(Some(enabled)).0 > 0
-}
-
-#[tauri::command]
-pub fn load_request_logs(
+pub async fn load_request_logs(
     limit: Option<usize>,
     since_ms: Option<u64>,
     until_ms: Option<u64>,
@@ -9875,68 +10811,66 @@ pub fn load_request_logs(
     relay_id: Option<String>,
     relay_unknown: Option<bool>,
     model: Option<String>,
+    cursor: Option<codex_plus_core::request_log::RequestLogCursor>,
+) -> CommandResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        load_request_logs_blocking(
+            limit, (since_ms, until_ms), agent, relay_id, relay_unknown, model, cursor,
+        )
+    })
+    .await
+    .unwrap_or_else(|error| {
+        failed(
+            &format!("读取请求日志失败：{error}"),
+            json!({ "entries": [] }),
+        )
+    })
+}
+
+fn load_request_logs_blocking(
+    limit: Option<usize>,
+    (since_ms, until_ms): (Option<u64>, Option<u64>),
+    agent: Option<String>,
+    relay_id: Option<String>,
+    relay_unknown: Option<bool>,
+    model: Option<String>,
+    cursor: Option<codex_plus_core::request_log::RequestLogCursor>,
 ) -> CommandResult<Value> {
     let limit = limit.unwrap_or(200).clamp(1, 1000);
     let present = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let filter = codex_plus_core::request_log::RequestLogFilter {
-        since_ms, until_ms,
+        since_ms,
+        until_ms,
         agent: present(agent),
         relay_id: present(relay_id),
         relay_unknown: relay_unknown.unwrap_or(false),
         model: present(model),
     };
+    if let Some(cursor) = cursor {
+        match codex_plus_core::request_log::read_request_logs_after(&filter, &cursor) {
+            Ok(Some(delta)) => {
+                let entries = decorate_request_log_entries(&delta.entries);
+                return ok(
+                    &format!("已读取 {} 条新请求日志。", entries.len()),
+                    json!({ "entries": entries, "incremental": true, "cursor": delta.cursor }),
+                );
+            }
+            // 游标失效：落到下面整页重读。
+            Ok(None) => {}
+            Err(error) => {
+                return failed(
+                    &format!("读取请求日志失败：{error}"),
+                    json!({ "entries": [] }),
+                );
+            }
+        }
+    }
     match codex_plus_core::request_log::read_request_log_page(limit, &filter) {
         Ok(page) => {
-            let entries = page.entries;
-            let (preview_remaining_ms, previews) = codex_plus_core::request_log::transport_preview(None);
-            // 费用按供应商里现在填的价格估算，和用量统计一致。
-            let gateway = codex_plus_core::gateway::store::GatewayStore::default()
-                .load()
-                .unwrap_or_default();
-            // 会话标题来自 Codex 本地会话库，只用于展示；查不到时前端退回短 id。
-            let thread_ids: Vec<String> = entries
-                .iter()
-                .filter_map(|entry| entry.thread_id.clone())
-                .collect();
-            let titles = if thread_ids.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-                let db_paths =
-                    codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
-                codex_plus_data::local_session_titles(&db_paths, &thread_ids)
-            };
-            let entries: Vec<Value> = entries
-                .iter()
-                .map(|entry| {
-                    let mut value = serde_json::to_value(entry).unwrap_or_else(|_| json!({}));
-                    if let Some(shape) = previews.get(&entry.id) {
-                        value["wirePreview"] = shape.clone();
-                    }
-                    if entry.state.as_deref() == Some("running")
-                        && let Some(pending) = codex_plus_core::request_log::live_cancellation_pending(&entry.id)
-                    {
-                        value["cancellationPending"] = json!(pending);
-                    }
-                    if let Some(title) = entry
-                        .thread_id
-                        .as_ref()
-                        .and_then(|thread_id| titles.get(thread_id))
-                        && let Some(object) = value.as_object_mut()
-                    {
-                        object.insert("threadTitle".to_string(), json!(title));
-                    }
-                    if let Some(cost) = codex_plus_core::gateway::usage::entry_cost(entry, &gateway)
-                        && let Some(object) = value.as_object_mut()
-                    {
-                        object.insert("cost".to_string(), json!(cost));
-                    }
-                    value
-                })
-                .collect();
+            let entries = decorate_request_log_entries(&page.entries);
             ok(
                 &format!("已读取 {} 条请求日志。", entries.len()),
-                json!({ "entries": entries, "previewEnabled": preview_remaining_ms > 0, "previewRemainingMs": preview_remaining_ms, "more": page.more, "oldestMs": page.oldest_ms }),
+                json!({ "entries": entries, "more": page.more, "oldestMs": page.oldest_ms, "cursor": page.cursor }),
             )
         }
         Err(error) => failed(
@@ -9946,21 +10880,124 @@ pub fn load_request_logs(
     }
 }
 
-#[tauri::command]
-pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
-    if codex_plus_core::request_log::cancel_live_request(&id) {
-        ok("已请求取消。", json!({}))
-    } else {
-        failed("这条请求已结束或无法取消。", json!({}))
+/// 给请求日志补上展示用的会话标题和估算费用；没有记录时不读网关配置、不开会话库。
+fn decorate_request_log_entries(
+    entries: &[codex_plus_core::request_log::RequestLogEntry],
+) -> Vec<Value> {
+    if entries.is_empty() {
+        return Vec::new();
     }
+    // 费用按供应商里现在填的价格估算，和用量统计一致。
+    let gateway = codex_plus_core::gateway::store::GatewayStore::default()
+        .load()
+        .unwrap_or_default();
+    // 会话标题来自 Codex 本地会话库，只用于展示；查不到时前端退回短 id。
+    let thread_ids: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.thread_id.clone())
+        .collect();
+    let titles = if thread_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
+        codex_plus_data::local_session_titles(&db_paths, &thread_ids)
+    };
+    let captured_ids = codex_plus_core::gateway::capture::captured_ids();
+    entries
+        .iter()
+        .map(|entry| {
+            let mut value = serde_json::to_value(entry).unwrap_or_else(|_| json!({}));
+            if let Some(title) = entry
+                .thread_id
+                .as_ref()
+                .and_then(|thread_id| titles.get(thread_id))
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("threadTitle".to_string(), json!(title));
+            }
+            if let Some(cost) = codex_plus_core::gateway::usage::entry_cost(entry, &gateway)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("cost".to_string(), json!(cost));
+            }
+            if captured_ids.contains(&entry.id)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("hasCapture".to_string(), json!(true));
+            }
+            value
+        })
+        .collect()
 }
 
 #[tauri::command]
 pub fn clear_request_logs() -> CommandResult<Value> {
-    codex_plus_core::request_log::transport_preview(Some(false));
+    codex_plus_core::gateway::capture::clear();
     match codex_plus_core::request_log::clear_request_logs() {
         Ok(()) => ok("请求日志已清空。", json!({})),
         Err(error) => failed(&format!("清空请求日志失败：{error}"), json!({})),
+    }
+}
+
+/// 在文件管理器里显示日志文件（#3567）：`request` 是请求日志，`diagnostic` 是诊断日志（codex-plus.log）。
+/// 报问题时要附日志片段，用户常常不知道文件在哪。
+#[tauri::command]
+pub fn reveal_log_file(kind: String) -> CommandResult<Value> {
+    let path = match kind.as_str() {
+        "request" => codex_plus_core::request_log::request_log_path(),
+        "diagnostic" => codex_plus_core::diagnostic_log::diagnostic_log_path(),
+        _ => return failed("未知的日志类型。", json!({ "kind": kind })),
+    };
+    let result = (|| -> anyhow::Result<()> {
+        // 文件还没写过时打开所在目录。
+        let target = if path.exists() {
+            path.clone()
+        } else {
+            path.parent()
+                .filter(|dir| dir.exists())
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| anyhow::anyhow!("{} 还不存在", path.display()))?
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = std::process::Command::new("open");
+            if target.is_file() {
+                command.arg("-R");
+            }
+            command.arg(&target).status()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let native: std::path::PathBuf = target.components().collect();
+            use std::os::windows::process::CommandExt;
+            let mut command = std::process::Command::new("explorer");
+            command.creation_flags(codex_plus_core::windows_create_no_window());
+            if native.is_file() {
+                command.arg("/select,");
+            }
+            command.arg(native).status()?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let dir = if target.is_file() { target.parent().unwrap_or(&target) } else { &target };
+            std::process::Command::new("xdg-open").arg(dir).status()?;
+        }
+        Ok(())
+    })();
+    let payload = json!({ "kind": kind, "path": path.display().to_string() });
+    match result {
+        Ok(()) => ok("已在文件管理器中显示。", payload),
+        Err(error) => failed(&format!("打开日志位置失败：{error}"), payload),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
+    if codex_plus_core::request_log::cancel_live_request(&id) {
+        ok("已发送取消信号，正在中断上游请求。", json!({ "id": id, "cancelled": true }))
+    } else {
+        failed("该请求已结束或不存在。", json!({ "id": id, "cancelled": false }))
     }
 }
 
@@ -10102,8 +11139,27 @@ pub async fn clear_logs() -> CommandResult<LogsPayload> {
 }
 
 #[tauri::command]
-pub async fn copy_diagnostics() -> CommandResult<DiagnosticsPayload> {
-    match tauri::async_runtime::spawn_blocking(diagnostics_report).await {
+pub async fn copy_diagnostics(
+    include_windows_crashes: Option<bool>,
+    include_layout: Option<bool>,
+) -> CommandResult<DiagnosticsPayload> {
+    let layout = if include_layout == Some(true) {
+        Some(crate::layout_snapshot::collect().await)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let crashes = if include_windows_crashes == Some(true) {
+        Some(crate::windows_crash_summary::collect().await)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let crashes = {
+        let _ = include_windows_crashes;
+        None
+    };
+    match tauri::async_runtime::spawn_blocking(move || diagnostics_report(crashes, layout)).await {
         Ok(report) => ok("诊断报告已生成。", DiagnosticsPayload { report }),
         Err(error) => failed(
             &format!("生成诊断报告失败：{error}"),
@@ -10551,7 +11607,7 @@ pub fn switch_relay_profile(
         &settings.active_relay_id,
     ) {
         return failed(
-            "Codex 正由 Codex++ 网关接管：先在「供应商配置」顶部或「Agent 接入」里点「断开并还原」，再切换供应商。",
+            "Codex 正由 Codex++ 本地服务接管：先在「供应商配置」顶部或「Agent 接入」里点「断开并还原」，再切换供应商。",
             relay_switch_payload(
                 store.load().unwrap_or_default(),
                 codex_plus_core::relay_config::relay_status_from_home(&home),
@@ -10586,7 +11642,7 @@ pub fn switch_relay_profile(
                     "liveBackupPath": outcome.live_backup_path.as_ref()
                 }),
             );
-            // 在 Codex 供应商页切到别的供应商等于断开网关，切回「Codex++ 网关」等于重新接入。
+            // 在 Codex 供应商页切到别的供应商等于断开网关，切回「Codex++ 本地服务」等于重新接入。
             let binding_update = codex_plus_core::gateway::apply::note_codex_switched(
                 &codex_plus_core::gateway::store::GatewayStore::default(),
                 &result.settings.active_relay_id,
@@ -10630,9 +11686,20 @@ pub fn switch_relay_profile(
                 }
                 (None, None) => "供应商已切换。".to_string(),
             };
+            // 切到官方登录 / 内置 OpenAI 供应商后本地账号用不了：退回「不登录」并说一声。
+            let (message, settings) = match codex_plus_core::chatgpt_compat_apply::fall_back_when_blocked(&home, &store) {
+                Ok(true) => {
+                    crate::gateway_commands::notify_settings_changed();
+                    (
+                        format!("{message}{}", codex_plus_core::chatgpt_compat_apply::FELL_BACK_NOTICE),
+                        store.load().unwrap_or(result.settings),
+                    )
+                }
+                _ => (message, result.settings),
+            };
             ok(
                 &message,
-                relay_switch_payload(result.settings, status, result.backup_path),
+                relay_switch_payload(settings, status, result.backup_path),
             )
         }
         Err(error) => {
@@ -10857,9 +11924,7 @@ pub fn backfill_relay_profile_from_live(
             )
         }
         Err(error) => {
-            let live_conflict = error
-                .chain()
-                .any(|cause| cause.is::<codex_plus_core::relay_config::LiveEndpointChanged>());
+            let live_conflict = codex_plus_core::relay_config::is_live_endpoint_conflict(&error);
             log_manager_event(
                 "manager.backfill_relay_profile_from_live.failed",
                 json!({
@@ -10904,70 +11969,6 @@ pub fn list_context_entries(
 }
 
 #[tauri::command]
-pub async fn inspect_effective_mcp(cwd: Option<String>) -> CommandResult<Value> {
-    let home = codex_plus_core::relay_config::default_codex_home_dir();
-    let settings = match codex_plus_core::settings::SettingsStore::default().load() {
-        Ok(settings) => settings,
-        Err(_) => return failed("无法读取当前供应商设置", json!({})),
-    };
-    let provider = settings.active_relay_profile();
-    let cwd = match cwd.as_deref() {
-        Some("") => None,
-        Some(path) => Some(PathBuf::from(path)),
-        None => codex_plus_core::codex_app_state::single_active_workspace_root(&home),
-    };
-    match codex_plus_core::project_mcp::inspect(
-        &home,
-        cwd,
-        &provider.config_contents,
-    )
-    .await
-    {
-        Ok(report) => ok("已读取 Codex 生效 MCP", json!({ "report": report })),
-        Err(error) => failed(&error.to_string(), json!({})),
-    }
-}
-
-#[tauri::command]
-pub async fn change_codex_mcp_scope(
-    request: codex_plus_core::project_mcp::McpScopeChange,
-    settings_revision: String,
-) -> CommandResult<Value> {
-    use codex_plus_core::{project_mcp, settings::SettingsStore};
-
-    let home = codex_plus_core::relay_config::default_codex_home_dir();
-    let store = SettingsStore::default();
-    let Ok(settings) = store.load() else {
-        return failed("无法读取当前供应商设置", json!({}));
-    };
-    let provider = settings.active_relay_profile();
-    let report = match project_mcp::inspect(&home, request.cwd.clone(), &provider.config_contents).await {
-        Ok(report) => report,
-        Err(error) => return failed(&error.to_string(), json!({})),
-    };
-    let destination = match request.destination.as_ref() {
-        Some(selection) if request.cwd.as_ref() == Some(&selection.cwd) => Some(report.clone()),
-        Some(selection) => match project_mcp::inspect(&home, Some(selection.cwd.clone()), &provider.config_contents).await {
-            Ok(report) => Some(report),
-            Err(error) => return failed(&error.to_string(), json!({})),
-        },
-        None => None,
-    };
-    let Ok(_guard) = relay_switch_mutex().lock() else {
-        return failed("无法获取配置写入锁", json!({}));
-    };
-    if !store.load().is_ok_and(|latest| latest.settings_revision == settings_revision) {
-        return failed("管理器设置已更改，请重载后重试", json!({}));
-    }
-    match project_mcp::change_scope(&home, &store, &request, &report, destination.as_ref()) {
-        Ok((common, revision)) => ok("已保存 MCP 配置", json!({
-            "relayContextConfigContents": common, "settingsRevision": revision,
-        })),
-        Err(error) => failed(&format!("{error:#}"), json!({})),
-    }
-}
-
-#[tauri::command]
 pub fn read_live_context_entries() -> CommandResult<LiveContextEntriesPayload> {
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");
@@ -10986,9 +11987,33 @@ pub fn read_live_context_entries() -> CommandResult<LiveContextEntriesPayload> {
     }
 }
 
+/// 纯文本换算，但设置可能很大，放到后台线程，不占主线程。
 #[tauri::command]
-pub fn upsert_context_entry(request: ContextEntryRequest) -> CommandResult<ContextEntriesPayload> {
+pub async fn upsert_context_entry(
+    request: ContextEntryRequest,
+) -> CommandResult<ContextEntriesPayload> {
+    let fallback = request.settings.clone();
+    tauri::async_runtime::spawn_blocking(move || upsert_context_entry_blocking(request))
+        .await
+        .unwrap_or_else(|error| {
+            failed(
+                &format!("保存MCP&插件后台任务失败：{error}"),
+                ContextEntriesPayload {
+                    settings: fallback,
+                    entries: empty_context_entries(),
+                },
+            )
+        })
+}
+
+fn upsert_context_entry_blocking(
+    request: ContextEntryRequest,
+) -> CommandResult<ContextEntriesPayload> {
     let mut settings = request.settings;
+    if request.kind == "mcp" && !matches!(codex_plus_core::agent_mcp::is_sse(&request.toml_body), Ok(false)) {
+        return failed("Codex 无法无损写入 SSE 或无法解析的服务，未修改配置。",
+            ContextEntriesPayload { settings, entries: empty_context_entries() });
+    }
     match codex_plus_core::relay_config::upsert_context_entry_in_common_config(
         &settings.relay_context_config_contents,
         &request.kind,
@@ -11164,13 +12189,36 @@ pub fn import_mcp_servers_json(request: McpImportRequest) -> CommandResult<Conte
     result
 }
 
+/// 读写 live config.toml 并先做备份，放到后台线程执行。
 #[tauri::command]
-pub fn sync_live_context_entries(
+pub async fn sync_live_context_entries(
     request: ContextSettingsRequest,
 ) -> CommandResult<LiveContextEntriesPayload> {
-    let Ok(_guard) = relay_switch_mutex().lock() else {
-        return failed("无法获取配置写入锁", LiveContextEntriesPayload { entries: empty_context_entries() });
-    };
+    tauri::async_runtime::spawn_blocking(move || sync_live_context_entries_blocking(request))
+        .await
+        .unwrap_or_else(|error| {
+            failed(
+                &format!("同步 live MCP&插件后台任务失败：{error}"),
+                LiveContextEntriesPayload {
+                    entries: empty_context_entries(),
+                },
+            )
+        })
+}
+
+fn check_codex_mcp_path() -> anyhow::Result<()> {
+    let codex = codex_plus_core::management_agents::list()?.into_iter()
+        .find(|agent| agent.id == "codex").ok_or_else(|| anyhow::anyhow!("缺少 Codex 路径"))?;
+    if let Some(error) = codex.mcp_error { anyhow::bail!("Codex MCP：{error}"); }
+    Ok(())
+}
+
+fn sync_live_context_entries_blocking(
+    request: ContextSettingsRequest,
+) -> CommandResult<LiveContextEntriesPayload> {
+    if let Err(error) = check_codex_mcp_path() {
+        return failed(&format!("{error:#}"), LiveContextEntriesPayload { entries: empty_context_entries() });
+    }
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");
     let current_config = match read_optional_text_file(&config_path) {
@@ -11218,12 +12266,6 @@ pub fn sync_live_context_entries(
             );
         }
     }
-    if updated_config == current_config {
-        return match codex_plus_core::relay_config::list_context_entries_from_common_config(&current_config) {
-            Ok(entries) => ok("live MCP&插件无需更新。", LiveContextEntriesPayload { entries }),
-            Err(_) => failed("无法读取 live MCP&插件", LiveContextEntriesPayload { entries: empty_context_entries() }),
-        };
-    }
     // 覆盖前给现有 live 文件留一份备份，出问题可手工恢复。
     if let Err(error) = codex_plus_core::relay_config::create_live_backup(
         &home,
@@ -11238,12 +12280,6 @@ pub fn sync_live_context_entries(
             LiveContextEntriesPayload {
                 entries: empty_context_entries(),
             },
-        );
-    }
-    if !read_optional_text_file(&config_path).is_ok_and(|current| current == current_config) {
-        return failed(
-            "全局 config.toml 已变化，请刷新后再保存。",
-            LiveContextEntriesPayload { entries: empty_context_entries() },
         );
     }
     // 必须原子替换：`fs::write` 先截断再写，Codex 若在这一瞬间读 config.toml
@@ -11269,6 +12305,101 @@ pub fn sync_live_context_entries(
                 entries: empty_context_entries(),
             },
         ),
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyContextEntryRequest {
+    pub settings: BackendSettings,
+    pub kind: String,
+    pub id: String,
+    /// 新的表体；为 None 表示删除这一条。
+    #[serde(default)]
+    pub toml_body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedContextEntryPayload {
+    /// 保存后的设置；改动没能写进设置时为 None。
+    pub saved: Option<SettingsPayload>,
+    /// 同步后 live config.toml 里的条目；没同步成功时为 None。
+    pub live_entries: Option<codex_plus_core::relay_config::CodexContextEntries>,
+}
+
+/// MCP 页的一次开关 / 编辑 / 删除：改公共配置 → 保存设置 → 同步到 live config.toml，
+/// 一次往返在后台线程里做完（原来前端要串行调三个命令）。
+#[tauri::command]
+pub async fn apply_context_entry(
+    request: ApplyContextEntryRequest,
+) -> CommandResult<AppliedContextEntryPayload> {
+    tauri::async_runtime::spawn_blocking(move || apply_context_entry_blocking(request))
+        .await
+        .unwrap_or_else(|error| {
+            failed(
+                &format!("保存MCP&插件后台任务失败：{error}"),
+                AppliedContextEntryPayload {
+                    saved: None,
+                    live_entries: None,
+                },
+            )
+        })
+}
+
+fn apply_context_entry_blocking(
+    request: ApplyContextEntryRequest,
+) -> CommandResult<AppliedContextEntryPayload> {
+    if let Err(error) = check_codex_mcp_path() {
+        return failed(&format!("{error:#}"), AppliedContextEntryPayload { saved: None, live_entries: None });
+    }
+    let changed = match request.toml_body {
+        Some(toml_body) => upsert_context_entry_blocking(ContextEntryRequest {
+            settings: request.settings,
+            kind: request.kind,
+            id: request.id,
+            toml_body,
+        }),
+        None => delete_context_entry(ContextDeleteRequest {
+            settings: request.settings,
+            kind: request.kind,
+            id: request.id,
+        }),
+    };
+    if changed.status != "ok" {
+        return failed(
+            &changed.message,
+            AppliedContextEntryPayload {
+                saved: None,
+                live_entries: None,
+            },
+        );
+    }
+    let saved = save_settings(changed.payload.settings, None);
+    if saved.status != "ok" {
+        return failed(
+            &saved.message,
+            AppliedContextEntryPayload {
+                saved: Some(saved.payload),
+                live_entries: None,
+            },
+        );
+    }
+    let synced = sync_live_context_entries_blocking(ContextSettingsRequest {
+        settings: saved.payload.settings.clone(),
+    });
+    let synced_ok = synced.status == "ok";
+    CommandResult {
+        status: synced.status,
+        message: if synced_ok {
+            "MCP&插件已保存并同步。".to_string()
+        } else {
+            synced.message
+        },
+        payload: AppliedContextEntryPayload {
+            saved: Some(saved.payload),
+            live_entries: synced_ok.then_some(synced.payload.entries),
+        },
     }
 }
 
@@ -11562,10 +12693,10 @@ pub async fn diagnose_relay_profile(profile: RelayProfile) -> CommandResult<Prov
             match profile.protocol {
                 codex_plus_core::settings::RelayProtocol::Responses => "Responses API",
                 codex_plus_core::settings::RelayProtocol::ChatCompletions => "Chat Completions",
-                codex_plus_core::settings::RelayProtocol::GeminiNative => "Gemini",
                 codex_plus_core::settings::RelayProtocol::AnthropicMessages => {
                     "Anthropic Messages"
                 }
+                codex_plus_core::settings::RelayProtocol::Gemini => "Google Gemini",
             }
         ),
     });
@@ -12345,13 +13476,17 @@ fn settings_payload_value() -> Result<SettingsPayload, (anyhow::Error, SettingsP
 }
 
 fn fallback_settings_payload() -> SettingsPayload {
+    settings_with_user_scripts(user_script_inventory())
+}
+
+fn settings_with_user_scripts(user_scripts: Value) -> SettingsPayload {
     SettingsPayload {
         revision: SettingsStore::default().revision().unwrap_or_default(),
         settings: SettingsStore::default().load().unwrap_or_default(),
         settings_path: codex_plus_core::paths::default_settings_path()
             .to_string_lossy()
             .to_string(),
-        user_scripts: user_script_inventory(),
+        user_scripts,
     }
 }
 
@@ -12458,7 +13593,7 @@ pub(crate) fn default_user_script_manager() -> UserScriptManager {
     codex_plus_core::user_scripts::default_user_script_manager()
 }
 
-fn diagnostics_report() -> String {
+fn diagnostics_report(windows_crashes: Option<Value>, layout: Option<Value>) -> String {
     let (codex_app_path, entrypoints, latest_launch, runtime_health) = load_overview_payload();
     let overview = ok(
         "概览已加载。",
@@ -12486,7 +13621,7 @@ fn diagnostics_report() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    serde_json::to_string_pretty(&json!({
+    let mut report = json!({
         "generatedAtMs": generated_at_ms,
         "version": codex_plus_core::version::VERSION,
         "overview": overview.payload,
@@ -12502,8 +13637,15 @@ fn diagnostics_report() -> String {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH
         }
-    }))
-    .unwrap_or_else(|error| format!("诊断报告序列化失败：{error}"))
+    });
+    if let Some(summary) = windows_crashes {
+        report["windowsCrashes"] = summary;
+    }
+    if let Some(snapshot) = layout {
+        report["codexLayout"] = snapshot;
+    }
+    serde_json::to_string_pretty(&report)
+        .unwrap_or_else(|error| format!("诊断报告序列化失败：{error}"))
 }
 
 fn load_overview_payload() -> (
@@ -12753,12 +13895,91 @@ fn default_helper_port() -> u16 {
     57321
 }
 
+/// 查询主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml）状态（#3448）。
+#[tauri::command]
+pub fn get_full_access_lock_status() -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+    let path = codex_plus_core::requirements_lock::default_requirements_path();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+    CommandResult {
+        status: "ok".to_string(),
+        message: "已读取权限锁定状态".to_string(),
+        payload: status,
+    }
+}
+
+/// 开启或关闭主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml，#3448）。
+#[tauri::command]
+pub fn set_full_access_lock(
+    enabled: bool,
+) -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+    let path = codex_plus_core::requirements_lock::default_requirements_path();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    let result = if enabled {
+        codex_plus_core::requirements_lock::enable_at(&path, &state_dir)
+    } else {
+        codex_plus_core::requirements_lock::disable_at(&path, &state_dir)
+    };
+    match result {
+        Ok(status) => CommandResult {
+            status: "ok".to_string(),
+            message: if enabled {
+                "已写入机器级 requirements.toml 锁定完全访问权限，重启 Codex 后生效。"
+            } else {
+                "已解除完全访问权限锁定并还原策略文件，重启 Codex 后生效。"
+            }
+            .to_string(),
+            payload: status,
+        },
+        Err(error) => {
+            let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+            CommandResult {
+                status: "failed".to_string(),
+                message: error.to_string(),
+                payload: status,
+            }
+        }
+    }
+}
+
 fn default_log_lines() -> usize {
     200
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weixin_import_directory_checks_local_path_and_outbound_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_string_lossy().into_owned();
+        let check = super::weixin_connect_check_import_directory;
+        assert!(check(path.clone(), String::new(), false).is_ok());
+        assert!(check(root.path().join("missing").to_string_lossy().into_owned(), String::new(), false)
+            .unwrap_err().contains("不存在或无法访问"));
+        assert!(check(path, "*".into(), true).unwrap_err().contains("允许的微信用户 ID"));
+    }
+
+    #[test]
+    fn claude_sensevoice_entry_asks_before_replacing_a_remote_dictation_setup() {
+        use codex_plus_core::settings::{DictationProvider, DictationSettings};
+        // 默认（没开、没 Key）：没有可丢的配置，直接换。
+        let mut dictation = DictationSettings::default();
+        assert!(!super::dictation_has_remote_setup(&dictation));
+        // 开着远程服务，或填过 Key / Key 环境变量：先问。
+        dictation.enabled = true;
+        assert!(super::dictation_has_remote_setup(&dictation));
+        dictation.enabled = false;
+        dictation.api_key = "sk-test".into();
+        assert!(super::dictation_has_remote_setup(&dictation));
+        dictation.api_key.clear();
+        dictation.api_key_env = "GROQ_API_KEY".into();
+        assert!(super::dictation_has_remote_setup(&dictation));
+        // 已经是 SenseVoice：重新校验不用问。
+        dictation.enabled = true;
+        dictation.provider = DictationProvider::SenseVoice;
+        assert!(!super::dictation_has_remote_setup(&dictation));
+    }
+
     #[test]
     fn multi_instance_user_data_respects_explicit_electron_root() {
         let temp = tempfile::tempdir().unwrap();
@@ -12823,7 +14044,7 @@ mod tests {
 
     #[test]
     fn multi_instance_user_data_without_override_keeps_default_layout() {
-        let expected = directories::BaseDirs::new()
+        let expected = codex_plus_core::user_dirs::BaseDirs::new()
             .map(|dirs| {
                 dirs.data_local_dir()
                     .join("CodexPlusPlus")
@@ -12851,6 +14072,102 @@ mod tests {
 
     use super::*;
 
+    fn reload_in_both_orders(
+        results: impl Fn() -> Vec<(u16, anyhow::Result<Value>)>,
+        check: impl Fn(CommandResult<Value>),
+    ) {
+        for reverse in [false, true] {
+            let mut instances = results();
+            if reverse {
+                instances.reverse();
+            }
+            check(summarize_user_script_reload(instances, || {
+                json!({"scripts": [{"key": "a", "status": "not_loaded"}]})
+            }));
+        }
+    }
+
+    #[test]
+    fn user_script_reload_keeps_failures_by_key_in_either_instance_order() {
+        let loaded = json!({"reload_mode": "scripts", "scripts": [
+            {"key": "a", "status": "loaded"}, {"key": "b", "status": "loaded"}
+        ]});
+        let failed = json!({"reload_mode": "scripts", "scripts": [
+            {"key": "b", "status": "failed", "error": "boom"}, {"key": "a", "status": "loaded"}
+        ]});
+        reload_in_both_orders(
+            || vec![(9222, Ok(loaded.clone())), (9223, Ok(failed.clone()))],
+            |result| {
+                assert_eq!(result.status, "failed");
+                assert!(result.message.contains("部分脚本执行失败"));
+                let rows = result.payload["scripts"].as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().any(|row| row["key"] == "a" && row["status"] == "loaded"));
+                assert!(rows.iter().any(|row| row["key"] == "b" && row["status"] == "failed" && row["error"] == "boom"));
+            },
+        );
+    }
+
+    #[test]
+    fn user_script_reload_reports_page_refresh_in_either_instance_order() {
+        let loaded = json!({"reload_mode": "scripts", "scripts": [{"key": "a", "status": "loaded"}]});
+        let page = json!({"reload_mode": "page", "scripts": [{"key": "a", "status": "not_loaded"}]});
+        reload_in_both_orders(
+            || vec![(9222, Ok(loaded.clone())), (9223, Ok(page.clone()))],
+            |result| {
+                assert_eq!(result.status, "ok");
+                assert!(result.message.contains("已请求刷新"));
+                assert_eq!(result.payload["reload_mode"], "page");
+                assert_eq!(result.payload["scripts"][0]["status"], "loaded");
+            },
+        );
+    }
+
+    #[test]
+    fn user_script_reload_preserves_errors_and_page_requests_despite_timeouts() {
+        use codex_plus_core::user_scripts::ReloadOutcomeUnknown;
+        let page = json!({"reload_mode": "page", "scripts": [{"key": "a", "status": "not_loaded"}]});
+        reload_in_both_orders(
+            || vec![(9222, Ok(page.clone())), (9223, Err(ReloadOutcomeUnknown.into()))],
+            |result| {
+                assert_eq!(result.status, "warning");
+                assert!(result.message.contains("超时") && result.message.contains("已请求刷新"));
+                assert_eq!(result.payload["scripts"][0]["status"], "unknown");
+            },
+        );
+        reload_in_both_orders(
+            || vec![
+                (9222, Err(ReloadOutcomeUnknown.into())),
+                (9223, Err(anyhow::anyhow!("offline"))),
+                (9224, Ok(page.clone())),
+                (9225, Ok(json!({"reload_mode": "scripts", "scripts": [
+                    {"key": "a", "status": "failed", "error": "boom"}
+                ]}))),
+            ],
+            |result| {
+                assert_eq!(result.status, "failed");
+                for detail in ["超时", "offline", "已请求刷新", "部分脚本执行失败"] {
+                    assert!(result.message.contains(detail), "{}", result.message);
+                }
+                assert_eq!(result.payload["reload_mode"], "page");
+                assert_eq!(result.payload["scripts"][0]["status"], "failed");
+                assert_eq!(result.payload["scripts"][0]["error"], "boom");
+            },
+        );
+    }
+
+    #[test]
+    fn user_script_reload_preserves_timeout_fallback_and_no_instance_failure() {
+        let fallback = || json!({"scripts": [{"key": "a", "status": "not_loaded"}]});
+        let timeout = codex_plus_core::user_scripts::ReloadOutcomeUnknown;
+        let result = summarize_user_script_reload(vec![(9222, Err(timeout.into()))], fallback);
+        assert_eq!(result.status, "warning");
+        assert_eq!(result.payload["scripts"][0]["status"], "unknown");
+        let result = summarize_user_script_reload(Vec::new(), fallback);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.payload, fallback());
+    }
+
     #[test]
     fn multi_instance_commands_reject_main_with_the_real_controls() {
         let stop = stop_codex_multi_instance_blocking(" main ");
@@ -12861,6 +14178,21 @@ mod tests {
         let restart = restart_codex_multi_instance_blocking("main");
         assert_eq!(restart.status, "failed");
         assert_eq!(restart.message, "主 Codex 请使用顶部的「重启 Codex」。");
+    }
+
+    #[test]
+    fn skill_update_rejects_changed_paths_and_rebinding_to_the_same_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = codex_plus_core::skills::SkillsManager::new(
+            temp.path().join("source"), temp.path().join("backups"),
+            temp.path().join("state.json"), temp.path().join("home"),
+        );
+        let a = base.clone().with_agent_dirs(vec![("pencil".into(), temp.path().join("a/skills"))]);
+        let b = base.clone().with_agent_dirs(vec![("pencil".into(), temp.path().join("b/skills"))]);
+        assert!(check_skill_update_paths(&a, 3, &a, 3).is_ok());
+        assert!(check_skill_update_paths(&a, 3, &a, 5).is_err());
+        assert!(check_skill_update_paths(&a, 3, &b, 3).is_err());
+        assert!(check_skill_update_paths(&a, 3, &base, 3).is_err());
     }
 
     #[test]
@@ -12952,6 +14284,118 @@ mod tests {
     }
 
     #[test]
+    fn skills_payload_first_paint_only_lists_local_installations() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude = temp.path().join("claude");
+        let manager = codex_plus_core::skills::SkillsManager::new(
+            temp.path().join("skills"),
+            temp.path().join("backups"),
+            temp.path().join("skills.json"),
+            temp.path().join("home"),
+        ).with_agent_dirs(vec![("claude".into(), claude.clone())]);
+        let repo = codex_plus_core::skills::parse_repo_key("acme/kit@main").unwrap();
+        manager.upsert_repo(repo.clone()).unwrap();
+        let local = manager.linked_dir().join("local-only");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("SKILL.md"), "---\nname: local-only\n---\n").unwrap();
+        let other = claude.join("local-only");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("SKILL.md"), "---\nname: local-only\n---\nedit").unwrap();
+        let first = skills_payload(&manager, None, Vec::new());
+        assert!(first.inventory_ok && first.overview_only && !first.backups_ok);
+        assert!(first.backups.is_empty());
+        assert!(first.skills[0].enabled);
+        let verified = skills_payload(&manager, Some(&[]), Vec::new());
+        assert!(!verified.overview_only && verified.backups_ok);
+        assert_eq!(first.skills[0].agents, ["codex", "claude"]);
+        assert!(first.skills[0].conflict_kind.is_none());
+        assert_eq!(verified.skills.len(), 2);
+        assert!(verified.skills.iter().all(|s| s.conflict_kind.as_deref() == Some("different-copies")));
+        assert!(first.repo_counts.is_empty() && first.repository_skills.is_empty());
+        assert!(first.repos.iter().any(|item| item.key() == repo.key()));
+        assert_eq!(first.skills.len(), 1);
+        assert!(first.skills[0].installed);
+        assert_eq!(first.skills[0].id, "local-only");
+    }
+
+    #[test]
+    fn scoped_skills_payload_matches_local_id_and_includes_only_requested_backups_after_writes() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manager = codex_plus_core::skills::SkillsManager::new(
+            root.join("skills"), root.join("backups"), root.join("skills.json"), root.join("home"),
+        );
+        let repo = codex_plus_core::skills::parse_repo_key("acme/kit@main").unwrap();
+        let remote = vec![codex_plus_core::skills::RemoteSkill {
+            id: "remote-id".into(), name: "alpha".into(), description: String::new(),
+            repo_key: repo.key(), repo_path: "nested/alpha".into(), content_hash: "new".into(),
+        }];
+        let state = serde_json::json!({
+            "repos": [repo],
+            "installed": {"local-id": {"id":"local-id","repoKey":"acme/kit@main","repoPath":"nested/alpha","contentHash":"old"}}
+        });
+        fs::write(root.join("skills.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        for dir in ["home/skills/other", "backups/local-id-123", "backups/other-124"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("SKILL.md"), "content").unwrap();
+        }
+        let read = collect_skills_payload(&manager, Some(&remote), Vec::new(), Some("local-id"), false);
+        assert!(read.inventory_ok && !read.overview_only && !read.backups_ok);
+        assert!(read.backups.is_empty() && read.repository_skills.is_empty() && read.repo_counts.is_empty());
+        assert_eq!(read.skills.len(), 1);
+        assert_eq!(read.skills[0].id, "local-id");
+        assert!(read.skills[0].update_available);
+        assert_eq!(serde_json::to_value(&read).unwrap()["scopedId"], "local-id");
+        let write = collect_skills_payload(&manager, Some(&remote), Vec::new(), Some("local-id"), true);
+        assert!(write.backups_ok);
+        assert_eq!(write.backups.len(), 1);
+        assert_eq!(write.backups[0].id, "local-id-123");
+        assert_eq!(write.skills, read.skills);
+        let full = skills_payload(&manager, Some(&remote), Vec::new());
+        assert_eq!(full.backups.len(), 2);
+        assert_eq!(full.repository_skills, read.skills);
+        assert!(serde_json::to_value(&full).unwrap().get("scopedId").is_none());
+    }
+
+    #[test]
+    fn cached_skill_catalog_preserves_a_location_binding_across_independent_installs() {
+        use codex_plus_core::skills::{parse_repo_key, RemoteSkill, SkillsManager};
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manager = SkillsManager::new(
+            root.join("skills"), root.join("backups"), root.join("skills.json"), root.join("home"),
+        ).with_agent_dirs(vec![("claude".into(), root.join("claude"))]);
+        let repo = parse_repo_key("acme/kit@main").unwrap();
+        let original = manager.linked_dir().join("alpha");
+        for (dir, version) in [(&original, "2"), (&root.join("claude/alpha"), "1")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("---\nname: alpha\n---\n{version}")).unwrap();
+        }
+        let state = serde_json::json!({
+            "repos": [repo],
+            "installed": {"alpha": {"id":"alpha","repoKey":repo.key(),"repoPath":"nested/alpha",
+                "originalDir": original, "installChannel":"local","updateOwner":"in_place","contentHash":"old"}}
+        });
+        fs::write(root.join("skills.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        let remote = ["alpha", "other"].map(|id| RemoteSkill {
+            id: id.into(), name: id.into(), description: "published".into(),
+            repo_key: repo.key(), repo_path: format!("nested/{id}"), content_hash: "new".into(),
+        });
+        let full = skills_payload(&manager, Some(&remote), Vec::new());
+        assert!(full.inventory_ok);
+        assert_eq!(full.skills.iter().filter(|s| s.id == "alpha").count(), 2);
+        assert_eq!(full.repository_skills.len(), 2);
+        let first = &full.repository_skills[0];
+        assert_eq!(first.repo_key, repo.key());
+        assert_eq!(first.description, "published");
+        assert!(first.installed && first.locations[0].update_available);
+        assert_eq!(first.agents, ["codex"]);
+        assert!(!full.repository_skills[1].installed);
+    }
+
+    #[test]
     fn skills_payload_hides_disabled_repository_catalog() {
         let temp = tempfile::tempdir().unwrap();
         let manager = codex_plus_core::skills::SkillsManager::new(
@@ -12971,13 +14415,13 @@ mod tests {
         }];
         manager.upsert_repo(repo.clone()).unwrap();
         assert_eq!(
-            skills_payload(&manager, &remote, Vec::new()).skills.len(),
+            skills_payload(&manager, Some(&remote), Vec::new()).skills.len(),
             1
         );
         repo.enabled = false;
         manager.upsert_repo(repo).unwrap();
         assert!(
-            skills_payload(&manager, &remote, Vec::new())
+            skills_payload(&manager, Some(&remote), Vec::new())
                 .skills
                 .is_empty()
         );
@@ -12993,13 +14437,13 @@ mod tests {
             &state_path,
             temp.path().join("home"),
         );
-        let partial = skills_payload(&manager, &[], vec!["仓库读取失败".into()]);
+        let partial = skills_payload(&manager, Some(&[]), vec!["仓库读取失败".into()]);
         assert!(partial.inventory_ok);
         assert!(partial.backups_ok);
         assert!(partial.skills.is_empty());
 
         std::fs::write(state_path, "{invalid").unwrap();
-        let failed = skills_payload(&manager, &[], Vec::new());
+        let failed = skills_payload(&manager, None, Vec::new());
         assert!(!failed.inventory_ok);
         assert!(!failed.backups_ok);
         assert!(!failed.repo_errors.is_empty());
@@ -13014,7 +14458,7 @@ mod tests {
             temp.path().join("skills.json"),
             temp.path().join("home"),
         );
-        let full = serde_json::to_value(ok("done", Some(skills_payload(&manager, &[], Vec::new())))).unwrap();
+        let full = serde_json::to_value(ok("done", Some(skills_payload(&manager, Some(&[]), Vec::new())))).unwrap();
         assert_eq!(full["status"], "ok");
         assert!(full["skills"].is_array());
         assert_eq!(full["inventoryOk"], true);
@@ -13145,6 +14589,37 @@ mod tests {
     }
 
     /// 进度百分比必须收敛到 0~100，越界值不能写进状态文件。
+    #[test]
+    fn stop_failure_restores_previous_status_or_clears_stopping_without_overwriting_newer_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StatusStore::new(temp.path().join("latest-status.json"));
+        let request = launch_request(false);
+        let running = requested_launch_status(&request, "running", "ready", 1);
+        for phase in ["restart_stopping", "user_stopping"] {
+            let stopping = requested_launch_status_with_phase(
+                &request, "stopping", "stopping", 2, phase, 10,
+            );
+            store.save_latest(&stopping).unwrap();
+            recover_stopping_status(&store, &stopping, Some(running.clone()), "stop failed");
+            assert_eq!(store.load_latest().unwrap().unwrap(), running);
+            for previous in [None, Some(stopping.clone())] {
+                store.save_latest(&stopping).unwrap();
+                recover_stopping_status(&store, &stopping, previous, "stop failed");
+                let saved = store.load_latest().unwrap().unwrap();
+                assert_eq!(saved.status, "failed");
+                assert_eq!(saved.message, "stop failed");
+                assert_eq!((saved.phase, saved.progress), (None, None));
+            }
+            let newer = LaunchStatus {
+                started_at_ms: 3,
+                ..stopping.clone()
+            };
+            store.save_latest(&newer).unwrap();
+            recover_stopping_status(&store, &stopping, Some(running.clone()), "stop failed");
+            assert_eq!(store.load_latest().unwrap().unwrap(), newer);
+        }
+    }
+
     #[test]
     fn stopping_status_clamps_progress() {
         let request = launch_request(false);
@@ -13600,6 +15075,17 @@ base_url = "https://example.invalid/v1"
         }
     }
 
+    /// #3191：首选端口被别的程序占着、Codex 实际跑在备用端口时，重启和停止要认备用端口。
+    #[test]
+    fn running_port_follows_the_owned_session_when_it_moved_off_the_requested_port() {
+        let alive = |port: u16| port == 51234;
+        assert_eq!(resolve_running_debug_port(9229, Some(51234), alive), 51234);
+        // 本进程没有会话、会话就在首选端口、或会话端口已经不通：都按首选端口。
+        assert_eq!(resolve_running_debug_port(9229, None, alive), 9229);
+        assert_eq!(resolve_running_debug_port(9229, Some(9229), alive), 9229);
+        assert_eq!(resolve_running_debug_port(9229, Some(40000), alive), 9229);
+    }
+
     #[test]
     fn restart_and_launch_share_a_single_flight_guard() {
         let first = try_acquire_launch_guard().unwrap();
@@ -13737,21 +15223,6 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
-    fn dream_skin_image_payload_does_not_expose_image_bytes() {
-        let payload = DreamSkinImagePayload {
-            path: "managed/current.png".to_string(),
-            content_type: "image/png".to_string(),
-            size_bytes: 42,
-        };
-
-        let value = serde_json::to_value(payload).unwrap();
-
-        assert!(value.get("bytes").is_none());
-        assert_eq!(value["contentType"], "image/png");
-        assert_eq!(value["sizeBytes"], 42);
-    }
-
-    #[test]
     fn dream_skin_theme_library_payload_does_not_expose_image_bytes() {
         let settings = BackendSettings::default();
         let library = empty_dream_skin_library(&settings);
@@ -13779,57 +15250,46 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
-    fn dream_skin_commands_are_registered_with_tauri() {
+    fn manager_registers_only_the_dream_skin_commands_it_still_calls() {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
 
         for command in [
-            "commands::dream_skin_status",
-            "commands::import_dream_skin_image",
-            "commands::reset_dream_skin_theme",
-            "commands::apply_dream_skin",
-            "commands::restore_dream_skin",
-            "commands::verify_dream_skin",
-            "commands::list_dream_skin_themes",
-            "commands::refresh_dream_skin_market",
-            "commands::install_dream_skin_market_theme",
-            "commands::load_dream_skin_theme",
-            "commands::create_dream_skin_theme",
-            "commands::save_dream_skin_theme",
-            "commands::rename_dream_skin_theme",
-            "commands::delete_dream_skin_theme",
-            "commands::activate_dream_skin_theme",
+            "commands::restore_dream_skin,",
+            "commands::load_pending_dream_skin_community,",
+            "commands::confirm_pending_dream_skin_community,",
+            "commands::dismiss_pending_dream_skin_community,",
+            "dream_skin_bridge::activate_installed_dream_skin_theme,",
         ] {
             assert!(source.contains(command), "missing Tauri command {command}");
+        }
+        // 皮肤的编辑、市场与社区都搬进了 Codex 设置页，经 /dream-skin 桥走，不再给管理器前端开口子。
+        for command in [
+            "commands::dream_skin_status,",
+            "commands::activate_dream_skin_theme,",
+            "commands::save_dream_skin_theme,",
+            "commands::install_dream_skin_market_theme,",
+            "commands::import_dream_skin_theme_package,",
+        ] {
+            assert!(!source.contains(command), "stale Tauri command {command}");
         }
     }
 
     #[test]
-    fn tray_menu_only_has_show_and_quit_in_both_languages() {
+    fn tray_menu_adds_window_list_only_on_windows_in_all_languages() {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
 
-        assert!(source.contains("Menu::with_items(app, &[&show_item, &quit_item])"));
-        assert!(source.contains("Menu::with_items(&app, &[&show, &quit])"));
+        let menu = source.split_once("fn tray_menu_items").unwrap().1
+            .split_once("fn show_codex_windows").unwrap().0;
+        assert!(menu.contains("if cfg!(windows)"));
+        assert!(menu.contains("Menu::with_items(app, &[&show, &windows, &quit])"));
+        assert!(menu.contains("Menu::with_items(app, &[&show, &quit])"));
+        assert_eq!(source.matches("tray_menu_items(").count(), 2);
+        assert!(source.contains("TRAY_MENU_WINDOWS => show_codex_windows(app)"));
+        assert!(source.contains("commands::restore_codex_multi_instance,"));
         assert!(!source.contains("tray_apply_dream_skin"));
         assert!(!source.contains("apply_dream_skin_from_tray"));
-    }
-
-    #[test]
-    fn dream_skin_theme_reset_rollback_preserves_unknown_settings_fields() {
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/commands.rs"))
-                .unwrap();
-        let start = source.find("pub fn reset_dream_skin_theme").unwrap();
-        let end = source[start..]
-            .find("pub async fn verify_dream_skin")
-            .unwrap()
-            + start;
-        let reset_source = &source[start..end];
-
-        assert!(!reset_source.contains("store.save(&previous)"));
-        assert!(reset_source.contains("codexAppDreamSkinThemeConfig"));
-        assert!(reset_source.contains("codexAppDreamSkinImagePath"));
     }
 
     #[test]
@@ -14055,14 +15515,15 @@ base_url = "https://example.invalid/v1"
         assert!(!config.contains(r#"base_url = "https://source.example/v1""#));
     }
 
-    /// 重启同步始终保护当前全局 MCP。普通通知设置仍由「切换时保留」控制。
+    /// #3115：重启时的同步也要遵守「切换时保留」——live 里改过的 MCP 条目（路径、超时、env）
+    /// 不被供应商快照里的旧条目顶掉；不开时仍按快照写，默认行为不变。
     #[test]
-    fn active_relay_sync_preserves_global_mcp_and_honors_other_settings() {
+    fn active_relay_sync_honors_preserve_nonprovider_setting() {
         for preserve in [true, false] {
             let temp = tempfile::tempdir().unwrap();
             std::fs::write(
                 temp.path().join("config.toml"),
-                "model = \"gpt-5\"\nnotify = [\"custom-notify\"]\n\n[mcp_servers.my_tool]\ncommand = \"/new/my-tool\"\ntool_timeout_sec = 120\n\n[mcp_servers.my_tool.env]\nMY_TOKEN = \"live-token\"\n",
+                "model = \"gpt-5\"\n\n[mcp_servers.my_tool]\ncommand = \"/new/my-tool\"\ntool_timeout_sec = 120\n\n[mcp_servers.my_tool.env]\nMY_TOKEN = \"live-token\"\n",
             )
             .unwrap();
             let settings = BackendSettings {
@@ -14084,10 +15545,12 @@ base_url = "https://example.invalid/v1"
 
             let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
             assert!(config.contains("https://relay.example/v1"), "{config}");
-            assert!(config.contains("/new/my-tool"), "preserve={preserve}：{config}");
-            assert!(!config.contains("/old/my-tool"), "preserve={preserve}：{config}");
-            assert!(config.contains("tool_timeout_sec = 120") && config.contains("live-token"), "{config}");
-            assert_eq!(config.contains("custom-notify"), preserve, "preserve={preserve}：{config}");
+            // 开：live 的新路径、超时、env 胜出；关：快照里的旧条目胜出（与切换路径一致）。
+            assert_eq!(config.contains("/new/my-tool"), preserve, "preserve={preserve}：{config}");
+            assert_eq!(config.contains("/old/my-tool"), !preserve, "preserve={preserve}：{config}");
+            if preserve {
+                assert!(config.contains("tool_timeout_sec = 120") && config.contains("live-token"), "{config}");
+            }
         }
     }
 
@@ -14136,52 +15599,6 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
-    fn official_restart_regenerates_model_catalog_and_retains_live_transport() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        std::fs::write(home.join("config.toml"), concat!(
-            "model = 'gpt-6.2-astra'\nmodel_provider = 'openai-http'\n",
-            "[model_providers.openai-http]\nname = 'Official HTTP'\nwire_api = 'responses'\n",
-            "requires_openai_auth = true\nsupports_websockets = false\n",
-            "[mcp_servers.local]\ncommand = 'keep-me'\n",
-        )).unwrap();
-        let settings = BackendSettings {
-            active_relay_id: "pro".into(),
-            relay_profiles: vec![RelayProfile {
-                id: "pro".into(),
-                relay_mode: codex_plus_core::settings::RelayMode::Official,
-                context_window: "500000".into(),
-                auto_compact_limit: "400000".into(),
-                model_list: "gpt-6.2-astra\ngpt-6-luna".into(),
-                model_windows: r#"{"gpt-6.2-astra":"500000","gpt-6-luna":"272000"}"#.into(),
-                model_auto_compact: r#"{"gpt-6.2-astra":"90%"}"#.into(),
-                ..RelayProfile::default()
-            }],
-            ..BackendSettings::default()
-        };
-        for _ in 0..2 {
-            restart_codex_plus_after_stop(&launch_request(true), home, Some(&settings), |_| {
-                let config = std::fs::read_to_string(home.join("config.toml"))?
-                    .parse::<toml_edit::DocumentMut>()?;
-                assert_eq!(config["model_provider"].as_str(), Some("openai-http"));
-                assert_eq!(config["model"].as_str(), Some("gpt-6.2-astra"));
-                assert_eq!(config["mcp_servers"]["local"]["command"].as_str(), Some("keep-me"));
-                assert!(config.get("model_context_window").is_none());
-                let catalog = home.join(config["model_catalog_json"].as_str().unwrap());
-                let data: Value = serde_json::from_slice(&std::fs::read(catalog)?)?;
-                let models = data["models"].as_array().unwrap();
-                let astra = models.iter().find(|m| m["slug"] == "gpt-6.2-astra").unwrap();
-                assert_eq!(astra["context_window"], 500000);
-                assert_eq!(astra["effective_context_window_percent"], 100);
-                assert_eq!(astra["auto_compact_token_limit"], 450000);
-                let luna = models.iter().find(|m| m["slug"] == "gpt-6-luna").unwrap();
-                assert_eq!(luna["context_window"], 272000);
-                Ok(())
-            }).unwrap();
-        }
-    }
-
-    #[test]
     fn active_aggregate_sync_writes_local_proxy() {
         let temp = tempfile::tempdir().unwrap();
         let settings = BackendSettings {
@@ -14203,6 +15620,11 @@ base_url = "https://example.invalid/v1"
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14239,6 +15661,11 @@ base_url = "https://example.invalid/v1"
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14297,6 +15724,11 @@ base_url = "https://example.invalid/v1"
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14639,37 +16071,6 @@ base_url = "https://example.invalid/v1"
                 })
                 .unwrap(),
             0
-        );
-    }
-
-    #[test]
-    fn project_path_identity_matches_frontend_grouping() {
-        assert_eq!(
-            codex_plus_data::normalized_project_path(r"C:\Projects\Foo\\"),
-            "C:/Projects/Foo"
-        );
-        assert_eq!(codex_plus_data::normalized_project_path("/Projects/Foo///"), "/Projects/Foo");
-        // Windows 长路径前缀不进入项目身份（#2791）。
-        assert_eq!(
-            codex_plus_data::normalized_project_path(r"\\?\C:\Projects\Foo\"),
-            "C:/Projects/Foo"
-        );
-        assert_eq!(
-            codex_plus_data::normalized_project_path(r"\\?\UNC\server\share\Foo"),
-            codex_plus_data::normalized_project_path(r"\\server\share\Foo")
-        );
-        assert_eq!(codex_plus_data::normalized_project_path(r"\\?\C:\"), "C:");
-        assert_eq!(
-            codex_plus_data::normalized_project_path(r"\\?\Volume{abc}\Foo"),
-            "//?/Volume{abc}/Foo"
-        );
-        assert_ne!(
-            codex_plus_data::normalized_project_path("/Projects/Foo"),
-            codex_plus_data::normalized_project_path("/Projects/foo")
-        );
-        assert_ne!(
-            codex_plus_data::normalized_project_path("/Projects/Foo"),
-            codex_plus_data::normalized_project_path(" /Projects/Foo")
         );
     }
 
@@ -15933,7 +17334,7 @@ model_reasoning_effort = "high"
     #[test]
     fn context_entry_commands_update_settings_payload() {
         let settings = BackendSettings::default();
-        let upsert = upsert_context_entry(ContextEntryRequest {
+        let upsert = upsert_context_entry_blocking(ContextEntryRequest {
             settings: settings.clone(),
             kind: "mcp".to_string(),
             id: "context7".to_string(),
@@ -16200,6 +17601,7 @@ model_reasoning_effort = "high"
         let instance = CodexMultiInstance {
             instance_id: "zhipu".to_string(),
             generation: 99,
+            window_id: None,
             identity: None,
             profile_id: "profile-zhipu".to_string(),
             profile_name: "Zhipu GLM".to_string(),
@@ -16257,6 +17659,7 @@ model_reasoning_effort = "high"
         let instance = CodexMultiInstance {
             instance_id: "fixture".into(),
             generation: 7,
+            window_id: None,
             identity: None,
             profile_id: "p".into(),
             profile_name: "Fixture".into(),
@@ -16370,6 +17773,7 @@ model_reasoning_effort = "high"
         let instance = CodexMultiInstance {
             instance_id: identity.instance_id.clone(),
             generation: identity.generation,
+            window_id: None,
             identity: Some(identity),
             profile_id: "fixture".into(),
             profile_name: "Fixture".into(),
@@ -16437,6 +17841,50 @@ model_reasoning_effort = "high"
         )
         .unwrap();
         instance
+    }
+
+    #[test]
+    fn restore_window_requires_a_unique_live_generation_including_main() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut worker = ready_multi_instance_fixture(temp.path());
+        worker.running = true;
+        worker.window_id = Some("123-133999999999999999".to_string());
+        let mut main = worker.clone();
+        main.instance_id = "main".into();
+        main.is_main = true;
+        main.generation = 0;
+        main.debug_port += 1;
+        main.window_id = Some("222-133999999999999990".into());
+        let instances = [worker.clone(), main.clone()];
+        for instance in &instances {
+            let request = RestoreCodexWindowRequest {
+                instance_id: instance.instance_id.clone(),
+                is_main: instance.is_main,
+                generation: instance.generation,
+                started_at_ms: instance.started_at_ms,
+                debug_port: instance.debug_port,
+                window_id: instance.window_id.clone().unwrap(),
+            };
+            assert_eq!(
+                requested_codex_window(&instances, &request).unwrap().instance_id,
+                instance.instance_id
+            );
+            for stale in [
+                RestoreCodexWindowRequest { is_main: !request.is_main, ..request.clone() },
+                RestoreCodexWindowRequest { generation: request.generation + 1, ..request.clone() },
+                RestoreCodexWindowRequest { started_at_ms: request.started_at_ms + 1, ..request.clone() },
+                RestoreCodexWindowRequest { debug_port: request.debug_port + 1, ..request.clone() },
+                RestoreCodexWindowRequest { window_id: "123-133999999999999998".into(), ..request.clone() },
+            ] {
+                assert!(requested_codex_window(&instances, &stale).is_none());
+            }
+            let mut stopped = instance.clone();
+            stopped.running = false;
+            assert!(requested_codex_window(&[stopped], &request).is_none());
+            let mut duplicate = instance.clone();
+            duplicate.instance_id = "another".into();
+            assert!(requested_codex_window(&[instance.clone(), duplicate], &request).is_none());
+        }
     }
 
     #[test]
@@ -17772,6 +19220,70 @@ model_reasoning_effort = "high"
         assert_eq!(atoms["electron:onboarding-projectless-completed"], true);
         assert!(atoms["last_completed_onboarding"].is_number());
         assert!(state.get("auth").is_none());
+    }
+
+    #[test]
+    fn multi_instance_inherits_main_permission_selection_once() {
+        let main = tempfile::tempdir().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        std::fs::write(
+            main.path().join(".codex-global-state.json"),
+            serde_json::to_vec(&json!({
+                "electron-owner-atoms:acct": {
+                    "permission-selection-by-host-id:local": { "kind": "full-access" },
+                    "preferred-non-full-access-agent-mode-by-host-id": { "local": "guardian-approvals" },
+                    "unrelated": 1
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        seed_multi_instance_permission_selection(instance.path(), main.path()).unwrap();
+        let read = || -> Value {
+            serde_json::from_slice(&std::fs::read(instance.path().join(".codex-global-state.json")).unwrap()).unwrap()
+        };
+        let state = read();
+        // 同一身份照搬；纯 API 实例的未登录身份也拿到主实例的选择（#3259）。
+        for owner in ["electron-owner-atoms:acct", "electron-owner-atoms:signed-out"] {
+            assert_eq!(state[owner]["permission-selection-by-host-id:local"]["kind"], "full-access", "{owner}");
+            assert!(state[owner].get("unrelated").is_none());
+        }
+
+        // 实例里改过以后不再被主实例覆盖。
+        let mut changed = state.clone();
+        changed["electron-owner-atoms:signed-out"]["permission-selection-by-host-id:local"] =
+            json!({ "kind": "agent-mode", "agentMode": "guardian-approvals" });
+        std::fs::write(instance.path().join(".codex-global-state.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+        seed_multi_instance_permission_selection(instance.path(), main.path()).unwrap();
+        assert_eq!(
+            read()["electron-owner-atoms:signed-out"]["permission-selection-by-host-id:local"]["kind"],
+            "agent-mode"
+        );
+    }
+
+    #[test]
+    fn multi_instance_windows_sandbox_toggle_writes_and_clears_feature_flags() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        std::fs::write(&config, "model = \"gpt-5.5\"\n\n[features]\nmemories = true\n").unwrap();
+
+        write_multi_instance_sandbox_features(home.path(), true).unwrap();
+        let doc = std::fs::read_to_string(&config).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(doc["features"]["experimental_windows_sandbox"].as_bool(), Some(false));
+        assert_eq!(doc["features"]["windows_sandbox_service"].as_bool(), Some(false));
+        assert_eq!(doc["features"]["memories"].as_bool(), Some(true));
+        assert_eq!(doc["model"].as_str(), Some("gpt-5.5"));
+
+        write_multi_instance_sandbox_features(home.path(), false).unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("windows_sandbox"), "{text}");
+        assert!(text.contains("memories = true"), "{text}");
+
+        // 实例还没建过：恢复时不凭空创建 config.toml。
+        let fresh = tempfile::tempdir().unwrap();
+        write_multi_instance_sandbox_features(fresh.path(), false).unwrap();
+        assert!(!fresh.path().join("config.toml").exists());
     }
 
     #[test]

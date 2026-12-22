@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
+use crate::settings::{BackendSettings, RelayProfile, SettingsStore};
 use serde_json::{Map, Value, json};
 
 const BASE_URL_ENV_KEYS: &[&str] = &[
@@ -30,8 +30,14 @@ struct ModelSource {
     api_key: String,
     /// 供应商自定义请求头（issue #1685）。非供应商来源为空。
     headers: Vec<crate::settings::RelayHeaderKeyValue>,
-    /// 配置了供应商协议时按实际端点过滤；环境变量等来源没有协议声明。
-    protocol: Option<RelayProtocol>,
+    /// Anthropic Messages 协议：模型列表要 `x-api-key` + `anthropic-version`，且默认只返回 20 条。
+    anthropic: bool,
+    /// Google Gemini 协议：模型列表走 `/v1beta/models?pageSize=1000` 并用 `x-goog-api-key` 认证。
+    gemini: bool,
+    /// 这家供应商发请求用的协议（`RelayProtocol`）。给了就只留声明了对应端点的模型：
+    /// 只支持 `/v1/responses` 的模型写进 Chat Completions 的列表里，选中只会 400（#3325 余项）。
+    /// 环境变量 / `config.toml` 这类来源不知道协议，留 `None` 走宽松判据。
+    protocol: Option<crate::settings::RelayProtocol>,
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +63,10 @@ pub async fn read_codex_model_catalog() -> Value {
             let catalog = if let Some(aggregate) = crate::aggregate_catalog::active_model_aggregation(&settings) {
                 crate::aggregate_catalog::catalog_summary(&home, &settings, &aggregate)
                     .unwrap_or_else(|_| relay_profile_model_catalog_value(&home, &profile))
+            } else if settings.relay_profiles_enabled
+                && let Some(native) = native_official_model_catalog(&home, &profile)
+            {
+                return model_catalog_with_prices(native, Some(&settings), &home);
             } else {
                 relay_profile_model_catalog_value(&home, &profile)
             };
@@ -149,6 +159,33 @@ fn live_gateway_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Val
 
 /// 给目录里每个模型附上公开价格表的单价（`codex_plus_price`），前端模型选择器按它画价格条。
 /// 只读本地缓存的价格表，不阻塞路由；没有缓存时后台预热，本次不带价格。
+// 只有配置显式选中的独立 API 才能使官方额度提示与发送路径分离。
+// 目录可能是缓存、唯一候选或已停用的旧供应商，不能凭其 ID 推断实际路径。
+fn external_api_provider(text: &str) -> Option<String> {
+    let config = toml::from_str::<toml::Value>(text).ok()?;
+    let profile = match config.get("profile") {
+        Some(name) => Some(config.get("profiles")?.get(name.as_str()?)?.as_table()?),
+        None => None,
+    };
+    let id = profile.and_then(|p| p.get("model_provider"))
+        .or_else(|| config.get("model_provider"))?.as_str()?;
+    if id.trim().is_empty() || matches!(id.to_ascii_lowercase().as_str(),
+        "openai" | "codex_plus_managed" | "codex-plus-gateway") {
+        return None;
+    }
+    let provider = config.get("model_providers")?.get(id)?.as_table()?;
+    if provider.get("requires_openai_auth").is_some_and(|v| v.as_bool() != Some(false)) {
+        return None;
+    }
+    let url = reqwest::Url::parse(provider.get("base_url")?.as_str()?).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    if !matches!(url.scheme(), "http" | "https") || ["openai.com", "chatgpt.com"].iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
 fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettings>, home: &Path) -> Value {
     if catalog["model_provider"] == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
         && let Ok(gateway) = crate::gateway::store::GatewayStore::default().load()
@@ -160,6 +197,14 @@ fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettin
                 .map(|provider| provider.relay.id)
                 .collect::<Vec<_>>()
         );
+    }
+    if let Some(settings) = settings.filter(|s| !s.relay_profiles_enabled)
+        && let Ok(text) = std::fs::read_to_string(home.join("config.toml"))
+        && let Some(provider) = external_api_provider(&text)
+        && !settings.relay_profiles.iter().any(|p| p.id == provider)
+    {
+        // 只向界面返回判断结果，不公开目标地址和认证配置。
+        catalog["externalApiProvider"] = json!(provider);
     }
     catalog["runtimeContext"] = runtime_context_value(home).unwrap_or_else(|error| {
         json!({ "status": "failed", "message": format!("{error:#}") })
@@ -205,6 +250,7 @@ fn runtime_context_value(home: &Path) -> anyhow::Result<Value> {
         .map(|value| value.as_integer().context("model_auto_compact_token_limit 必须为整数"))
         .transpose()?;
     let mut contexts = Map::new();
+    let mut effective_windows = Map::new();
     let mut effective_window_percents = Map::new();
     for model in models {
         let slug = model.get("slug").and_then(Value::as_str)
@@ -219,17 +265,17 @@ fn runtime_context_value(home: &Path) -> anyhow::Result<Value> {
             "model_context_window": window,
             "model_auto_compact_token_limit": compact
         }));
-        if let Some(percent) = model
-            .get("effective_context_window_percent")
-            .and_then(Value::as_i64)
+        if let Some(percent) = model.get("effective_context_window_percent").and_then(Value::as_i64)
             .filter(|percent| (1..=100).contains(percent))
         {
+            effective_windows.insert(slug.to_string(), json!(((window as i128 * percent as i128) / 100) as i64));
             effective_window_percents.insert(slug.to_string(), json!(percent));
         }
     }
     Ok(json!({
         "status": "ok",
         "models": contexts,
+        "effectiveWindows": effective_windows,
         "effectiveWindowPercents": effective_window_percents,
     }))
 }
@@ -237,6 +283,21 @@ fn runtime_context_value(home: &Path) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod runtime_context_tests {
     use super::*;
+
+    #[test]
+    fn external_api_requires_explicit_active_non_official_endpoint() {
+        let block = "[model_providers.custom]\nbase_url='http://127.0.0.1:9111/v1'\n";
+        let selected = format!("model_provider='custom'\n{block}");
+        assert_eq!(external_api_provider(&selected).as_deref(), Some("custom"));
+        assert_eq!(external_api_provider(&format!("profile='x'\n[profiles.x]\n{selected}")).as_deref(), Some("custom"));
+        for config in [block.to_owned(), format!("profile='missing'\n{selected}"),
+             format!("{selected}requires_openai_auth=true"), selected.replace("custom", "openai"),
+             selected.replace("127.0.0.1", "api.openai.com"), selected.replace("127.0.0.1", "chatgpt.com."),
+             selected.replace("custom", "codex-plus-gateway"), format!("{selected}\n[bad"),
+             format!("profile='x'\n{selected}[profiles.x]\nmodel_provider='openai'")] {
+            assert_eq!(external_api_provider(&config), None);
+        }
+    }
 
     #[test]
     fn gateway_catalog_reads_live_models_instead_of_worker_snapshot() {
@@ -334,6 +395,7 @@ mod runtime_context_tests {
             assert_eq!(context["models"]["model-a"]["model_auto_compact_token_limit"], 117964);
             assert_eq!(context["models"]["model-b"]["model_auto_compact_token_limit"], 100000);
             assert_eq!(context["effectiveWindowPercents"], json!({ "model-a": 95 }));
+            assert_eq!(context["effectiveWindows"], json!({ "model-a": 124518 }));
         }
     }
 
@@ -437,9 +499,13 @@ fn group_base_url(
         .unwrap_or_default()
 }
 
-/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，剥掉成员前缀；
-/// 默认成员的 slug 本来就是裸名，`[1M]` 这类窗口后缀交给查价的候选名处理。
+/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，Codex 非 ASCII 传输别名是
+/// `cpx-route-<hex>/<上游>`，分别剥掉前缀；默认成员的 slug 本来就是裸名，
+/// `[1M]` 这类窗口后缀交给查价的候选名处理。
 fn entry_upstream_model<'a>(slug: &'a str, group_id: &str) -> &'a str {
+    if let Some(upstream) = crate::gateway::route::strip_codex_transport_alias_prefix(slug) {
+        return upstream;
+    }
     if group_id.trim().is_empty() {
         return slug;
     }
@@ -486,6 +552,36 @@ fn warm_price_catalog() {
         let _ = crate::model_pricing::load_catalog(false).await;
         WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// 纯官方直连已经交回原生目录，不能再把导入时的旧模型通过白名单补回，
+/// 也不能从环境里的第三方 API 或管理器旧快照回退（#3734）。
+fn native_official_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Value> {
+    if !crate::relay_config::uses_native_official_catalog(profile) {
+        return None;
+    }
+    // 用户额外添加的名称仍按 Patch 模式补进原生列表。系统默认导入只会复制
+    // 当时选中的那一个模型，不能仅凭该条目把已下架的模型重新展示出来。
+    let saved = crate::relay_config::relay_profile_model(profile);
+    if profile.model_list.split(['\r', '\n', ',']).map(str::trim)
+        .any(|name| !name.is_empty() && name != saved)
+    {
+        return None;
+    }
+    let (live, effective, _) = load_codex_config(&home.join("config.toml"));
+    if effective.contains_key("model_catalog_json") || effective.contains_key("model_provider") {
+        return None;
+    }
+    Some(json!({
+        "status": "not_applied",
+        "path": home.join("config.toml").to_string_lossy(),
+        "service_tier": service_tier_value(&effective),
+        "model": "", "effective_config_model": live.effective_model,
+        "model_provider": profile.id, "codex_model_provider": "",
+        "provider_name": profile.name, "default_model": "",
+        "models": [], "modelMetadata": {}, "sources": [],
+        "responses_api": responses_api_status("unknown", "", "")
+    }))
 }
 
 fn relay_profile_model_catalog_value(home: &Path, profile: &RelayProfile) -> Value {
@@ -645,13 +741,11 @@ fn model_ui_metadata_map(models: &[String]) -> Value {
 }
 
 fn model_ui_metadata_map_with_overrides(models: &[String], user_json: &str) -> Value {
-    let user: Value = serde_json::from_str(user_json).unwrap_or(Value::Null);
+    let user = crate::relay_config::parse_model_metadata_map(user_json).unwrap_or_default();
     let mut metadata = Map::new();
     for model in models {
         let slug = crate::model_suffix::parse_model_suffix(model).0;
-        let user_override = user.as_object().and_then(|entries| entries.iter()
-            .find(|(key, value)| value.is_object() && crate::model_suffix::parse_model_suffix(key).0.eq_ignore_ascii_case(&slug))
-            .map(|(_, value)| value));
+        let user_override = user.get(&slug.to_ascii_lowercase());
         if let Some(value) = crate::model_suffix::model_ui_metadata_with_override(model, user_override) {
             metadata.insert(model.clone(), value);
         }
@@ -1029,6 +1123,8 @@ fn model_sources_from_environment(
             api_key
         },
         headers: Vec::new(),
+        anthropic: false,
+        gemini: false,
         protocol: None,
     }]
 }
@@ -1067,6 +1163,8 @@ fn model_source_from_config(
         base_url,
         api_key,
         headers: Vec::new(),
+        anthropic: false,
+        gemini: false,
         protocol: None,
     })
 }
@@ -1139,14 +1237,12 @@ async fn fetch_models_payload_from_source(
     source: &ModelSource,
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
-    let anthropic = source.protocol == Some(RelayProtocol::AnthropicMessages);
-    let gemini = source.protocol == Some(RelayProtocol::GeminiNative);
-    let mut endpoint = if gemini {
-        crate::gemini_native::models_url(&source.base_url)
+    let mut endpoint = if source.gemini {
+        crate::gemini_bridge::gemini_models_url(&safe_url_for_status(&source.base_url))
     } else {
         models_endpoint(&source.base_url)
     };
-    if anthropic && !endpoint.is_empty() {
+    if source.anthropic && !endpoint.is_empty() {
         // Anthropic 的 /v1/models 默认一页 20 条，一次取满（上限 1000）。
         endpoint.push(if endpoint.contains('?') { '&' } else { '?' });
         endpoint.push_str("limit=1000");
@@ -1171,15 +1267,23 @@ async fn fetch_models_payload_from_source(
         .header(reqwest::header::ACCEPT, "application/json");
     // 与协议代理、供应商测试共用 relay_headers：显式 Authorization 优先于 API Key。
     let has_header = |name: &str| source.headers.iter().any(|header| header.key.trim().eq_ignore_ascii_case(name));
-    let official_anthropic = anthropic && endpoint.contains("anthropic.com");
-    if gemini {
-        if !source.api_key.is_empty() && !has_header("x-goog-api-key") && !has_header("authorization") {
-            request = request.header("x-goog-api-key", &source.api_key);
-        }
-    } else if !source.api_key.is_empty() && !crate::relay_headers::has_authorization(&source.headers) && !official_anthropic {
+    let official_anthropic = source.anthropic && endpoint.contains("anthropic.com");
+    if !source.api_key.is_empty()
+        && !crate::relay_headers::has_authorization(&source.headers)
+        && !official_anthropic
+        && !source.gemini
+    {
         request = request.bearer_auth(&source.api_key);
     }
-    if anthropic {
+    if source.gemini {
+        if !source.api_key.is_empty()
+            && !has_header(crate::gemini_bridge::GEMINI_API_KEY_HEADER)
+            && !crate::relay_headers::has_authorization(&source.headers)
+        {
+            request = request.header(crate::gemini_bridge::GEMINI_API_KEY_HEADER, &source.api_key);
+        }
+    }
+    if source.anthropic {
         // 官方只认 x-api-key；第三方中转常常两种都收，Bearer 已在上面带上。
         if !source.api_key.is_empty() && !has_header("x-api-key") {
             request = request.header("x-api-key", &source.api_key);
@@ -1198,30 +1302,66 @@ async fn fetch_models_payload_from_source(
     })
     .await
     {
-        Err(_elapsed) => failed_source(safe_source, format!(
-            "上游 {} 秒内未返回模型列表（已超时中断）", timeout.as_secs()
-        )),
-        Ok(Err(error)) => failed_source(safe_source, error.to_string()),
+        Err(_elapsed) => {
+            let (models, status) = failed_source(
+                safe_source,
+                format!(
+                    "上游 {} 秒内未返回模型列表（已超时中断）",
+                    timeout.as_secs()
+                ),
+            );
+            (models, status, None)
+        }
+        Ok(Err(error)) => {
+            let (models, status) = failed_source(safe_source, error.without_url().to_string());
+            (models, status, None)
+        }
         Ok(Ok((status_code, body))) => {
-            interpret_models_response(source.protocol, status_code, &body, safe_source)
+            let (models, mut status) = interpret_models_response(
+                status_code,
+                &body,
+                safe_source,
+                source.protocol,
+            );
+            if let Some(message) = status["message"].as_str() {
+                // 有些上游在 401/403 中回显所用的 Key 或私有请求头，不能带到界面或日志里。
+                let mut safe = message.to_owned();
+                for secret in std::iter::once(source.api_key.as_str()).chain(
+                    source.headers.iter()
+                        .filter(|h| crate::gateway::provider_headers::is_secret(&h.key))
+                        .map(|h| h.value.as_str()),
+                ) {
+                    let secret = secret.trim();
+                    if !secret.is_empty() {
+                        safe = safe.replace(secret, "«已脱敏»");
+                    }
+                }
+                status["message"] = json!(crate::config_doctor::redact_secrets(&safe));
+            }
+            let payload = if models.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(body.trim()).ok()
+            };
+            (models, status, payload)
         }
     }
 }
 
 fn interpret_models_response(
-    protocol: Option<RelayProtocol>,
     status_code: u16,
     body: &str,
     mut safe_source: Value,
-) -> (Vec<String>, Value, Option<Value>) {
+    protocol: Option<crate::settings::RelayProtocol>,
+) -> (Vec<String>, Value) {
     let payload = serde_json::from_str::<Value>(body.trim()).ok();
     if !(200..300).contains(&status_code) {
         return failed_source(
             safe_source,
-            format!("HTTP {status_code}{}", upstream_error_detail(body)),
+            model_list_error(status_code, body),
         );
     }
-    let Some(mut payload) = payload else {
+    let Some(payload) = payload else {
         return failed_source(
             safe_source,
             format!(
@@ -1238,26 +1378,39 @@ fn interpret_models_response(
     if let Some(message) = business_error_message(&payload) {
         return failed_source(safe_source, message);
     }
-    if protocol == Some(RelayProtocol::GeminiNative)
-        && let Some(models) = payload.get_mut("models").and_then(Value::as_array_mut)
-    {
-        models.retain(|model| model["supportedGenerationMethods"].as_array()
-            .is_none_or(|methods| methods.iter().any(|v| v == "generateContent" || v == "streamGenerateContent")));
+    let models = unique_strings(parse_model_payload(&payload, protocol));
+    if !models.is_empty() {
+        safe_source["status"] = json!("ok");
+        safe_source["models"] = json!(models.len());
+        return (models, safe_source);
     }
-    filter_model_entries(&mut payload, protocol);
-    let models = unique_strings(parse_model_payload(&payload));
+    // HTTP 200 且无业务错误信封：维持既有语义，按“网关可达但 0 个模型”处理
     safe_source["status"] = json!("ok");
-    safe_source["models"] = json!(models.len());
-    let payload = (!models.is_empty()).then_some(payload);
-    (models, safe_source, payload)
+    safe_source["models"] = json!(0);
+    (Vec::new(), safe_source)
 }
 
-fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value, Option<Value>) {
+fn model_list_error(status: u16, body: &str) -> String {
+    let detail = upstream_error_detail(body);
+    let normalized = detail.to_ascii_lowercase();
+    let reason = match status {
+        402 | 403 | 429 if ["insufficient account balance", "insufficient balance",
+                            "insufficient_quota", "余额不足", "额度不足"]
+            .iter().any(|s| normalized.contains(s)) =>
+            "上游报告余额或额度不足，请检查该 Key 所属账户的余额和令牌额度。手动添加模型无法解除上游的额度限制。",
+        403 => "上游拒绝读取模型列表，请检查 Key 权限和该接口的访问限制。",
+        404 | 405 => "请核对 Base URL 和模型列表接口。如果上游只提供对话接口，可以手动输入模型名并按回车添加。",
+        _ => return format!("HTTP {status}{detail}"),
+    };
+    format!("HTTP {status}{detail}。{reason}")
+}
+
+fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value) {
     source["status"] = json!("failed");
     source["message"] = json!(message);
     source["models"] = json!(0);
     source["responses_api"] = responses_api_status("unknown", "", "");
-    (Vec::new(), source, None)
+    (Vec::new(), source)
 }
 
 /// 部分网关用 HTTP 200 + 业务信封承载失败。智谱 Codex 专属端点（/api/v1）在 key
@@ -1357,15 +1510,13 @@ pub async fn fetch_relay_profile_model_ids(
         return fetch_official_login_model_ids(profile).await;
     }
     let source = relay_profile_model_source(profile)?;
-    let endpoint = if profile.protocol == RelayProtocol::GeminiNative {
-        crate::gemini_native::models_url(&source.base_url)
-    } else {
-        models_endpoint(&source.base_url)
-    };
-    let client = crate::http_client::relay_client_for_request(
-        &profile.user_agent, profile, &source.base_url, profile.protocol != RelayProtocol::GeminiNative,
-    )?;
-    let (models, status) = fetch_models_from_source(&client, &source).await;
+    let endpoint = models_endpoint(&source.base_url);
+    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
+    let (models, status, payload) =
+        fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
+    if let Some(payload) = payload.as_ref() {
+        remember_upstream_modalities(profile, payload);
+    }
     if models.is_empty() {
         let message = status
             .get("message")
@@ -1384,9 +1535,7 @@ pub async fn fetch_relay_profile_models_payload(profile: &RelayProfile) -> anyho
         anyhow::bail!("官方登录供应商的模型目录由官方提供，不需要从上游同步");
     }
     let source = relay_profile_model_source(profile)?;
-    let client = crate::http_client::relay_client_for_request(
-        &profile.user_agent, profile, &source.base_url, profile.protocol != RelayProtocol::GeminiNative,
-    )?;
+    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, profile)?;
     let (models, status, payload) =
         fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
     match payload {
@@ -1426,6 +1575,8 @@ fn relay_profile_model_source(profile: &RelayProfile) -> anyhow::Result<ModelSou
         },
         api_key: crate::relay_config::relay_profile_api_key(profile),
         headers: profile.custom_headers.clone(),
+        anthropic: profile.protocol == crate::settings::RelayProtocol::AnthropicMessages,
+        gemini: profile.protocol == crate::settings::RelayProtocol::Gemini,
         protocol: Some(profile.protocol),
     };
     if source.base_url.is_empty() {
@@ -1445,11 +1596,10 @@ async fn fetch_official_login_model_ids(
     let credential = crate::official_login::resolve_official_credential(profile, false).await?;
     let base = crate::official_login::official_base_url();
     let endpoint = format!("{}/models", base.trim().trim_end_matches('/'));
-    // 在阻塞线程里强制重扫本机安装的 Codex 版本（#3652），旧 models_cache 不再把目录限制在旧客户端上（#3178）。
-    let _ = tokio::task::spawn_blocking(crate::codex_cli_version::refresh_installed_codex_version).await;
-    let version = crate::gateway::chatgpt_backend::codex_version(
+    let version = crate::gateway::chatgpt_backend::codex_version_fresh(
         &crate::codex_home::default_codex_home_dir(),
-    );
+    )
+    .await;
     let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
     let mut request = client
         .get(&endpoint)
@@ -1555,74 +1705,187 @@ fn models_endpoint(base_url: &str) -> String {
     crate::protocol_proxy::models_url(&cleaned)
 }
 
-// 供应商获取列表和元数据同步共用过滤后的原始条目，保留上下文和价格等元数据。
-fn filter_model_entries(payload: &mut Value, protocol: Option<RelayProtocol>) {
-    match payload {
-        Value::Array(items) => items.retain(|item| {
-            item.as_object().is_none_or(|object| model_entry_is_usable(object, protocol))
-        }),
-        Value::Object(object) => {
-            let mut envelope = false;
-            for key in ["data", "models", "items"] {
-                if let Some(entries) = object.get_mut(key) {
-                    filter_model_entries(entries, protocol);
-                    envelope = true;
-                }
-            }
-            if !envelope && !model_entry_is_usable(object, protocol) {
-                *payload = Value::Null;
-            }
-        }
-        _ => {}
-    }
-}
-
-fn model_entry_is_usable(object: &Map<String, Value>, protocol: Option<RelayProtocol>) -> bool {
-    // 共享名单只有模型 ID。纯生图条目必须能被现有生图选择器接收，否则会落入聊天候选。
-    let image_option = || ["id", "model", "name"].iter()
-        .filter_map(|key| object.get(*key).and_then(Value::as_str))
-        .find(|id| !id.trim().is_empty())
-        .is_some_and(crate::gateway::images::is_image_model);
-    let endpoints = object.get("supported_endpoints").and_then(Value::as_array);
-    if let Some(endpoints) = endpoints {
-        let mut declared = endpoints.iter().filter_map(Value::as_str)
-            .map(str::trim).filter(|value| !value.is_empty()).peekable();
-        if declared.peek().is_some() && !declared.any(|endpoint| {
-            let endpoint = endpoint.to_ascii_lowercase();
-            let path = endpoint.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
-            let matches = |suffix: &str| path == suffix || path.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('/'));
-            // 生图名单也从供应商获取列表生成，在 Agent 聊天列表中单独过滤。
-            ((matches("images/generations") || matches("images/edits") || matches("images/variations")) && image_option())
-                || match protocol {
-                    Some(RelayProtocol::Responses) => matches("responses"),
-                    Some(RelayProtocol::ChatCompletions) => matches("chat/completions"),
-                    Some(RelayProtocol::GeminiNative) => path.ends_with("generatecontent"),
-                    Some(RelayProtocol::AnthropicMessages) => matches("messages"),
-                    None => matches("responses") || matches("chat/completions") || matches("messages"),
-                }
-        }) {
-            return false;
+/// 上游在模型列表里给了端点 / 输出模态时（OpenRouter、ofox 这类聚合站），只留能用的：
+/// 能按**这家供应商实际会发的协议**聊天，或能生图（`images/`，生图下拉仍要用这份名单）。
+/// 视频、转写、语音合成、嵌入、决策这类模型选进 Agent 只会 400（#3325）。
+///
+/// 端点必须和协议对得上：只声明 `/v1/responses` 的模型写进 Chat Completions 的供应商，
+/// 选中就只会 400（请求体形状取自 `relay.protocol`，不会因为模型支持就改协议）。
+/// `protocol` 为 `None` 的来源（环境变量、`config.toml`）不知道协议，保持宽松的旧判据。
+fn openai_style_entry_is_usable(
+    object: &Map<String, Value>,
+    protocol: Option<crate::settings::RelayProtocol>,
+) -> bool {
+    if let Some(endpoints) = object.get("supported_endpoints").and_then(Value::as_array) {
+        let endpoints: Vec<&str> = endpoints.iter().filter_map(Value::as_str).collect();
+        if !endpoints.is_empty() {
+            let usable = usable_endpoint_marks(protocol);
+            return endpoints.iter().any(|endpoint| {
+                let endpoint = endpoint.to_ascii_lowercase();
+                usable.iter().any(|mark| endpoint.contains(mark))
+            });
         }
     }
-    let modalities = object.get("architecture").and_then(|arch| arch.get("output_modalities"))
-        .and_then(Value::as_array).or_else(|| object.get("output_modalities").and_then(Value::as_array));
+    let modalities = object
+        .get("architecture")
+        .and_then(|architecture| architecture.get("output_modalities"))
+        .or_else(|| object.get("output_modalities"))
+        .and_then(Value::as_array);
     if let Some(modalities) = modalities {
-        let mut declared = modalities.iter().filter_map(Value::as_str)
-            .map(str::trim).filter(|value| !value.is_empty()).peekable();
-        if declared.peek().is_some() {
-            return declared.any(|value| value.eq_ignore_ascii_case("text") || (value.eq_ignore_ascii_case("image") && image_option()));
+        let modalities: Vec<&str> = modalities.iter().filter_map(Value::as_str).collect();
+        if !modalities.is_empty() {
+            return modalities
+                .iter()
+                .any(|modality| matches!(modality.to_ascii_lowercase().as_str(), "text" | "image"));
         }
     }
     true
 }
 
-fn parse_model_payload(payload: &Value) -> Vec<String> {
+/// 这家供应商的协议能用哪些端点。`images/` 一律保留：生图模型的名单也来自同一个 `model_list`，
+/// 它们在聊天列表里另有名字规则拦着。
+fn usable_endpoint_marks(
+    protocol: Option<crate::settings::RelayProtocol>,
+) -> &'static [&'static str] {
+    use crate::settings::RelayProtocol;
+    match protocol {
+        Some(RelayProtocol::ChatCompletions) => &["chat/completions", "images/"],
+        Some(RelayProtocol::Responses) => &["responses", "images/"],
+        Some(RelayProtocol::AnthropicMessages) => &["messages", "images/"],
+        // Gemini 走自己的 `/v1beta/models` 列表，不用这几个字段；未知来源保持宽松。
+        Some(RelayProtocol::Gemini) | None => {
+            &["chat/completions", "responses", "messages", "images/"]
+        }
+    }
+}
+
+/// 上游 `/models` 里每个模型声明的输入 / 输出模态：`architecture.input_modalities` /
+/// `architecture.output_modalities`，也认放在顶层的同名字段。键是去掉 `[1M]` 后缀的小写模型名。
+///
+/// 网关的模型列表把这份声明原样转给客户端：DSH 的模型发现只认 `architecture`，
+/// 拿不到就按「只能收文本」兜底，识图模型也发不了图。上游没给这些字段时返回空表，
+/// 网关输出与改动前逐字节一致。
+pub fn payload_model_modalities(
+    payload: &Value,
+) -> BTreeMap<String, crate::gateway::store::SyncedModalities> {
+    fn declared(entry: &Map<String, Value>, key: &str) -> Vec<String> {
+        entry
+            .get("architecture")
+            .and_then(Value::as_object)
+            .and_then(|architecture| architecture.get(key))
+            .or_else(|| entry.get(key))
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn slug_key(model: &str) -> String {
+        crate::model_suffix::parse_model_suffix(model.trim())
+            .0
+            .to_ascii_lowercase()
+    }
+    fn walk(value: &Value, out: &mut BTreeMap<String, crate::gateway::store::SyncedModalities>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Value::Object(object) => {
+                if let Some(id) = ["id", "model", "name"].iter().find_map(|key| {
+                    object
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .map(|value| model_id_from_field(key, value))
+                }) {
+                    let key = slug_key(id);
+                    let input = declared(object, "input_modalities");
+                    let output = declared(object, "output_modalities");
+                    if !key.is_empty() && (!input.is_empty() || !output.is_empty()) {
+                        out.insert(
+                            key,
+                            crate::gateway::store::SyncedModalities { input, output },
+                        );
+                    }
+                }
+                for key in ["data", "models", "items"] {
+                    if let Some(nested) = object.get(key) {
+                        walk(nested, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut modalities = BTreeMap::new();
+    walk(payload, &mut modalities);
+    modalities
+}
+
+/// 把这次拉到的模态记进对应的网关供应商（`provider_page` / 管理器「从上游获取」都会走到这里）。
+/// 没有同名供应商、或者上游没给模态时什么都不写。
+fn remember_upstream_modalities(profile: &RelayProfile, payload: &Value) {
+    let modalities = payload_model_modalities(payload);
+    if modalities.is_empty() {
+        return;
+    }
+    let store = crate::gateway::store::GatewayStore::default();
+    // 只是普通供应商（没有同名的网关供应商）时不建/不碰 gateway.json。
+    let Ok(existing) = store.load() else {
+        return;
+    };
+    if !existing
+        .providers
+        .iter()
+        .any(|provider| provider.relay.id == profile.id)
+    {
+        return;
+    }
+    let _ = store.update(|gateway| {
+        if let Some(provider) = gateway
+            .providers
+            .iter_mut()
+            .find(|provider| provider.relay.id == profile.id)
+        {
+            provider.upstream_meta.modalities = modalities.clone();
+        }
+        Ok(())
+    });
+}
+
+fn parse_model_payload(
+    payload: &Value,
+    protocol: Option<crate::settings::RelayProtocol>,
+) -> Vec<String> {
     if let Some(array) = payload.as_array() {
         return array
             .iter()
             .filter_map(|item| {
                 item.as_str().map(str::to_string).or_else(|| {
                     item.as_object().and_then(|object| {
+                        // Gemini 模型列表会混入仅支持 embedContent / predict 的非聊天模型；
+                        // 显式给了 supportedGenerationMethods 时只留支持 generateContent 的。
+                        if let Some(methods) = object
+                            .get("supportedGenerationMethods")
+                            .and_then(Value::as_array)
+                        {
+                            if !methods.is_empty()
+                                && !methods
+                                    .iter()
+                                    .any(|m| m.as_str() == Some("generateContent"))
+                            {
+                                return None;
+                            }
+                        }
+                        if !openai_style_entry_is_usable(object, protocol) {
+                            return None;
+                        }
                         ["id", "model", "name"]
                             .iter()
                             .filter_map(|key| {
@@ -1642,18 +1905,13 @@ fn parse_model_payload(payload: &Value) -> Vec<String> {
     let Some(object) = payload.as_object() else {
         return Vec::new();
     };
-    let mut has_list = false;
     for key in ["data", "models", "items"] {
         if let Some(value) = object.get(key) {
-            has_list |= value.is_array() || value.is_object();
-            let nested = parse_model_payload(value);
+            let nested = parse_model_payload(value, protocol);
             if !nested.is_empty() {
                 return nested;
             }
         }
-    }
-    if has_list {
-        return Vec::new();
     }
     ["id", "model", "name"]
         .iter()
@@ -1875,6 +2133,51 @@ mod model_fetch_tests {
     use super::*;
 
     #[test]
+    fn native_official_directory_does_not_reinject_old_names() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "model = 'gpt-5.5'\n").unwrap();
+        let mut profile = RelayProfile {
+            model_list: "gpt-5.5".into(),
+            config_contents: "model = 'gpt-5.5'\n".into(),
+            ..RelayProfile::default()
+        };
+        let result = native_official_model_catalog(home.path(), &profile).unwrap();
+        assert_eq!(result["status"], "not_applied");
+        assert_eq!(result["models"], json!([]));
+        assert_eq!(result["effective_config_model"], "gpt-5.5");
+        assert_eq!(result["default_model"], "");
+        profile.model_windows = r#"{"gpt-5.5":"200000"}"#.into();
+        assert!(native_official_model_catalog(home.path(), &profile).is_none());
+        profile.model_windows.clear();
+        profile.model_list.push_str("\nextra-model");
+        assert!(native_official_model_catalog(home.path(), &profile).is_none());
+        profile.model_list.clear();
+        profile.official_mix_api_key = true;
+        assert!(native_official_model_catalog(home.path(), &profile).is_none());
+    }
+
+    #[test]
+    fn image_overrides_match_native_catalog_and_picker_even_for_slug_variants() {
+        let slug = "gpt-6.3-astra";
+        let raw = r#"{
+            "GPT-6.3-Astra": {"input_modalities":["text"]},
+            "gpt-6.3-astra[1M]": {"inputModalities":["text","image"], "supportsImageDetailOriginal":true}
+        }"#;
+        let base = json!({"models":[{"slug":slug,"input_modalities":["text"]}]}).to_string();
+        let overrides = crate::relay_config::parse_model_metadata_map(raw).unwrap();
+        let native: Value = serde_json::from_str(
+            &crate::relay_config::apply_model_metadata_overrides(&base, &overrides).unwrap(),
+        ).unwrap();
+        let model = &native["models"][0];
+        let picker = model_ui_metadata_map_with_overrides(&[slug.to_string()], raw);
+        assert_eq!(model["input_modalities"], json!(["text", "image"]));
+        assert_eq!(model["supports_image_detail_original"], true);
+        assert!(model.get("inputModalities").is_none());
+        assert_eq!(picker[slug]["inputModalities"], model["input_modalities"]);
+        assert_eq!(picker[slug]["supportsImageDetailOriginal"], true);
+    }
+
+    #[test]
     fn relay_profile_model_catalog_keeps_configured_default_after_model_list_sorting() {
         let profile = RelayProfile {
             model: "qwen3-coder".into(),
@@ -2032,8 +2335,12 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_keeps_ok_semantics_when_200_has_no_models() {
-        let (models, status, _) =
-            interpret_models_response(None, 200, r#"{"object":"list","data":[]}"#, json!({"id": "t"}));
+        let (models, status) = interpret_models_response(
+            200,
+            r#"{"object":"list","data":[]}"#,
+            json!({"id": "t"}),
+            None,
+        );
         assert!(models.is_empty());
         assert_eq!(status["status"], "ok");
         assert_eq!(status["models"], 0);
@@ -2041,11 +2348,11 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_surfaces_business_error_on_http_200() {
-        let (models, status, _) = interpret_models_response(
-            None,
+        let (models, status) = interpret_models_response(
             200,
             r#"{"code":401,"msg":"令牌已过期或验证不正确","success":false}"#,
             json!({"id": "t"}),
+            None,
         );
         assert!(models.is_empty());
         assert_eq!(status["status"], "failed");
@@ -2056,11 +2363,11 @@ mod model_fetch_tests {
     fn interpret_models_response_prefers_business_error_over_a_returned_model_list() {
         // 网关在错误态下回了一个列表时，错误必须优先——否则用户看到「获取成功」
         // 但令牌其实已失效，排查会往错误方向走。
-        let (models, status, _) = interpret_models_response(
-            None,
+        let (models, status) = interpret_models_response(
             200,
             r#"{"code":401,"msg":"令牌已过期","success":false,"data":[{"id":"glm-5.3"}]}"#,
             json!({"id": "t"}),
+            None,
         );
         assert!(models.is_empty(), "错误态下的列表不应被当作可用模型");
         assert_eq!(status["status"], "failed");
@@ -2077,7 +2384,7 @@ mod model_fetch_tests {
             r#"{"code":200,"success":true,"data":[{"id":"glm-5.3"}]}"#,
             r#"{"code":0,"msg":"ok","data":[{"id":"deepseek-v4"}]}"#,
         ] {
-            let (models, status, _) = interpret_models_response(None, 200, body, json!({"id": "t"}));
+            let (models, status) = interpret_models_response(200, body, json!({"id": "t"}), None);
             assert!(!models.is_empty(), "{body}");
             assert_eq!(status["status"], "ok", "{body}");
         }
@@ -2085,11 +2392,11 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_appends_upstream_reason_on_http_error() {
-        let (_, status, _) = interpret_models_response(
-            None,
+        let (_, status) = interpret_models_response(
             401,
             r#"{"error":{"code":"1001","message":"Header中未收到Authorization参数，无法进行身份验证。"}}"#,
             json!({"id": "t"}),
+            None,
         );
         assert_eq!(status["status"], "failed");
         let message = status["message"].as_str().unwrap();
@@ -2101,8 +2408,20 @@ mod model_fetch_tests {
     }
 
     #[test]
+    fn model_list_failure_distinguishes_upstream_balance_permission_and_unsupported_endpoint() {
+        let (_, status) = interpret_models_response(403,
+            r#"{"error":{"message":"Insufficient account balance"}}"#, json!({}), None);
+        let message = status["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 403") && message.contains("上游报告余额"));
+        assert!(!model_list_error(403, "not allowed").contains("余额"));
+        assert!(model_list_error(405, "").contains("手动输入模型名"));
+        assert_eq!(model_list_error(429, "rate limited"), "HTTP 429：rate limited");
+    }
+
+    #[test]
     fn interpret_models_response_reports_invalid_json_body() {
-        let (_, status, _) = interpret_models_response(None, 200, "<html>502</html>", json!({"id": "t"}));
+        let (_, status) =
+            interpret_models_response(200, "<html>502</html>", json!({"id": "t"}), None);
         assert_eq!(status["status"], "failed");
         let message = status["message"].as_str().unwrap();
         assert!(message.contains("不是有效 JSON"), "{message}");
@@ -2122,60 +2441,120 @@ mod model_fetch_tests {
     }
 
     #[test]
-    fn discovery_filters_ids_and_metadata_by_protocol_and_output() {
-        let response = json!({"id":"envelope","data":[
-            {"id":"r","supported_endpoints":["/v1/responses"],"context_length":500000},
-            {"id":"c","supported_endpoints":["/v1/chat/completions"]},
-            {"id":"a","supported_endpoints":["/v1/messages"]},
-            {"id":"both","supported_endpoints":["/v1/responses","/v1/chat/completions"]},
-            {"id":"vector","supported_endpoints":["/v1/embeddings"]},
-            {"id":"video","architecture":{"output_modalities":["video"]}},
-            {"id":"voice","supported_endpoints":["/v1/responses"],"output_modalities":["audio"]},
-            {"id":"gpt-image-2","supported_endpoints":["/v1/images/generations"]},
-            {"id":"opaque-art","supported_endpoints":["/v1/images/generations"]},
-            {"id":"opaque-art-v2","supported_endpoints":["/v1/responses"],"output_modalities":["image"]},
-            {"id":"unknown","supported_endpoints":[]}, "legacy"
-        ]});
-        for (protocol, mut expected) in [
-            (RelayProtocol::Responses, vec!["r","both"]),
-            (RelayProtocol::ChatCompletions, vec!["c","both"]),
-            (RelayProtocol::AnthropicMessages, vec!["a"]),
-        ] {
-            expected.extend(["gpt-image-2","unknown","legacy"]);
-            let (ids, status, metadata) =
-                interpret_models_response(Some(protocol), 200, &response.to_string(), json!({}));
-            assert_eq!(ids, expected);
-            assert_eq!(status["models"], ids.len());
-            let metadata = metadata.unwrap();
-            assert_eq!(parse_model_payload(&metadata), ids);
-            if protocol == RelayProtocol::Responses {
-                assert_eq!(metadata["data"][0]["context_length"], 500000);
-            }
-        }
-        let (ids, status, _) = interpret_models_response(Some(RelayProtocol::Responses), 200,
-            r#"{"id":"envelope","data":[{"id":"v","supported_endpoints":["/v1/embeddings"]}]}"#,
-            json!({}));
-        assert!(ids.is_empty());
-        assert_eq!(status["status"], "ok");
-    }
-
-    #[test]
     fn parse_model_payload_strips_gemini_models_prefix() {
-        let models = parse_model_payload(&json!({
-            "models": [
-                {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
-                {"name": "models/gemini-2.5-flash"}
-            ]
-        }));
+        let models = parse_model_payload(
+            &json!({
+                "models": [
+                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash"}
+                ]
+            }),
+            None,
+        );
         assert_eq!(models, vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
     }
 
     #[test]
     fn parse_model_payload_keeps_plain_name_fields() {
-        let models = parse_model_payload(&json!({
-            "models": [{"name": "moonshot-v1"}, {"id": "kimi-k2.6"}]
-        }));
+        let models = parse_model_payload(
+            &json!({
+                "models": [{"name": "moonshot-v1"}, {"id": "kimi-k2.6"}]
+            }),
+            None,
+        );
         assert_eq!(models, vec!["moonshot-v1", "kimi-k2.6"]);
+    }
+
+    #[test]
+    fn parse_model_payload_drops_models_that_cannot_chat_or_draw() {
+        // #3325：ofox 这类聚合站在列表里给了端点和输出模态。不知道协议时保持宽松判据。
+        let models = parse_model_payload(
+            &json!({
+                "data": [
+                    {"id": "openai/gpt-6", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]},
+                    {"id": "openai/gpt-5.3-codex", "supported_endpoints": ["/v1/responses"]},
+                    {"id": "google/gemini-nano-banana-2.1",
+                     "supported_endpoints": ["/v1/chat/completions", "/v1/images/generations"],
+                     "architecture": {"output_modalities": ["image"]}},
+                    {"id": "alibaba/wan-3.0", "supported_endpoints": ["/v1/videos"]},
+                    {"id": "openai/gpt-transcribe", "supported_endpoints": ["/v1/audio/transcriptions"],
+                     "architecture": {"output_modalities": ["text"]}},
+                    {"id": "openai/text-embedding-3-small", "supported_endpoints": ["/v1/embeddings"]},
+                    {"id": "typesafe/jev-latest", "supported_endpoints": ["/v1/decisions"]},
+                    {"id": "bytedance/seedance-2.5", "architecture": {"output_modalities": ["video"]}},
+                    {"id": "plain-model"}
+                ]
+            }),
+            None,
+        );
+        assert_eq!(
+            models,
+            vec!["openai/gpt-6", "openai/gpt-5.3-codex", "google/gemini-nano-banana-2.1", "plain-model"]
+        );
+    }
+
+    #[test]
+    fn parse_model_payload_filters_endpoints_by_provider_protocol() {
+        use crate::settings::RelayProtocol;
+        // 端点必须和这家供应商实际会发的协议对得上：只声明 /v1/responses 的模型写进
+        // Chat Completions 的列表，选中只会 400；反方向同理。
+        let payload = json!({
+            "data": [
+                {"id": "openai/gpt-6", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]},
+                {"id": "openai/gpt-5.3-codex", "supported_endpoints": ["/v1/responses"]},
+                {"id": "google/gemini-3-pro", "supported_endpoints": ["/v1/chat/completions"]},
+                {"id": "google/gemini-nano-banana-2.1",
+                 "supported_endpoints": ["/v1/chat/completions", "/v1/images/generations"]},
+                {"id": "anthropic/claude-sonnet-5", "supported_endpoints": ["/v1/messages"]},
+            ]
+        });
+        assert_eq!(
+            parse_model_payload(&payload, Some(RelayProtocol::ChatCompletions)),
+            vec!["openai/gpt-6", "google/gemini-3-pro", "google/gemini-nano-banana-2.1"]
+        );
+        // 生图端点一律保留：生图模型的名单也来自同一份 model_list。
+        assert_eq!(
+            parse_model_payload(&payload, Some(RelayProtocol::Responses)),
+            vec!["openai/gpt-6", "openai/gpt-5.3-codex", "google/gemini-nano-banana-2.1"]
+        );
+        assert_eq!(
+            parse_model_payload(&payload, Some(RelayProtocol::AnthropicMessages)),
+            vec!["google/gemini-nano-banana-2.1", "anthropic/claude-sonnet-5"]
+        );
+        // 不知道协议的来源（环境变量、config.toml）保持旧判据，不按端点收窄。
+        assert_eq!(
+            parse_model_payload(&payload, None),
+            vec![
+                "openai/gpt-6",
+                "openai/gpt-5.3-codex",
+                "google/gemini-3-pro",
+                "google/gemini-nano-banana-2.1",
+                "anthropic/claude-sonnet-5",
+            ]
+        );
+    }
+
+    #[test]
+    fn payload_model_modalities_reads_architecture_fields() {
+        // 网关模型列表要原样把上游声明的输入 / 输出模态转给客户端（DSH 拉模型时读）。
+        let payload = json!({
+            "data": [
+                {"id": "openai/gpt-5.5",
+                 "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+                {"id": "openai/gpt-4o-transcribe",
+                 "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]}},
+                {"id": "alibaba/wan-3.0[1M]",
+                 "architecture": {"input_modalities": ["text", "video"], "output_modalities": ["video"]}},
+                {"id": "plain-model"}
+            ]
+        });
+        let modalities = payload_model_modalities(&payload);
+        assert_eq!(modalities.len(), 3);
+        assert_eq!(modalities["openai/gpt-5.5"].input, vec!["text", "image"]);
+        assert_eq!(modalities["openai/gpt-5.5"].output, vec!["text"]);
+        // 后缀不参与键名，大小写归一。
+        assert_eq!(modalities["alibaba/wan-3.0"].output, vec!["video"]);
+        assert!(!modalities.contains_key("plain-model"), "没声明模态的模型不进表");
     }
 
     #[tokio::test]
@@ -2191,6 +2570,8 @@ mod model_fetch_tests {
             base_url: format!("http://{address}"),
             api_key: "key".to_string(),
             headers: Vec::new(),
+            anthropic: false,
+            gemini: false,
             protocol: None,
         };
         let (_, status) = fetch_models_from_source_with_timeout(
@@ -2395,5 +2776,10 @@ mod price_overlay_tests {
         );
         assert_eq!(entry_upstream_model("deepseek-chat", group), "deepseek-chat");
         assert_eq!(entry_upstream_model("cpx-other/x", ""), "cpx-other/x");
+        let transport = crate::gateway::route::codex_transport_model("catalog(本地分组)/gpt-6.3-astra");
+        assert_eq!(
+            entry_upstream_model(&transport, "catalog(本地分组)"),
+            "gpt-6.3-astra"
+        );
     }
 }

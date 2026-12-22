@@ -323,9 +323,6 @@ pub fn passthrough(response: reqwest::Response) -> ChatStream {
 pub async fn upstream_failure(response: reqwest::Response, vendor: &str) -> anyhow::Error {
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
-    if vendor == "Antigravity" && super::antigravity::verification_challenge(status, &body) {
-        return super::fail(status, super::antigravity::VERIFY_MESSAGE);
-    }
     let detail = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| {

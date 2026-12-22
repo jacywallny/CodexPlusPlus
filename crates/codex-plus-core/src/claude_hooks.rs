@@ -96,6 +96,12 @@ pub fn devin_settings_path() -> PathBuf {
     crate::computer_use::devin_config_dir().join("config.json")
 }
 
+/// BaoCode 的 Claude settings.json：`BAOCODE_CLAUDE_DATA_PATH` / `CLAUDE_CONFIG_DIR` 优先，
+/// 默认与 Claude Code 的 `~/.claude/settings.json` 是同一个文件。
+pub fn baocode_settings_path() -> PathBuf {
+    crate::computer_use::baocode_claude_config_dir().join("settings.json")
+}
+
 /// 钩子安装结果。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -468,6 +474,8 @@ mod tests {
 
     #[test]
     fn devin_events_only_install_stop() {
+        // 两次安装生成的命令都包含状态目录，不能让并行用例在中间切换它。
+        let _guard = crate::paths::settings_path_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, "{\n  \"permissions\": {\"allow\": []}\n}\n").unwrap();

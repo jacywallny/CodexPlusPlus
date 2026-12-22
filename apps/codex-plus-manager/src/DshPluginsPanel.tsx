@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, Copy, FolderOpen, Info, Loader2, Plug, RefreshCw, Upload } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Check, ChevronDown, Copy, FolderOpen, Info, Loader2, Plug, RefreshCw, Upload } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { appConfirm } from "./app-dialog";
 import { ExtensionConfigForm, schemasteryFields, type SchemasteryJson } from "./extension-config-form";
@@ -188,7 +187,7 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
         </CxBanner>
       ) : null}
 
-      {notice ? <div className={`dsh-plugins-notice is-${notice.tone}`}>{notice.text}</div> : null}
+      {notice ? <div className={`dsh-plugins-notice is-${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>{notice.text}</div> : null}
 
       <CxSection
         aside={integration?.registered ? <span title={t("改动在新开 Codex 对话后生效")}>{tf("已接入 Codex · {0} 个工具", [toolTotal])}</span> : null}
@@ -225,12 +224,12 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
             </button>
           </div>
           {snapshot && !snapshot.toolchain.npm ? <div className="dsh-plugins-hint">{t("未找到 npm：只能导入本地目录，或不需要额外依赖的 git 仓库。")}</div> : null}
-          {/* 从插件市场索引挑：不常用，收进折叠区。 */}
+          {/* 从 dsh 插件索引挑：不常用，收进折叠区。 */}
           <details className="dsh-index" open={Boolean(market?.length) || undefined}>
-            <summary>{t("从插件市场索引导入")}</summary>
+            <summary>{t("从 dsh 插件索引导入")}</summary>
             <div className="dsh-plugins-import">
               <Input
-                aria-label={t("插件市场索引地址")}
+                aria-label={t("dsh 插件索引地址")}
                 disabled={busy !== null}
                 onChange={(event) => setIndexUrl(event.currentTarget.value)}
                 onKeyDown={(event) => {
@@ -249,8 +248,8 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
                 {market.map((entry) => (
                   <li key={`${entry.name}@${entry.version}`}>
                     <code>{entry.title}{entry.version ? ` ${entry.version}` : ""}</code>
-                    <span>{entry.description}{entry.note ? `（${entry.note}）` : ""}</span>
-                    <Button disabled={busy !== null} onClick={() => void importSource(entry.source)} size="sm" variant="ghost">{t("导入")}</Button>
+                    <span title={entry.description || undefined}>{entry.description}{entry.note ? `（${entry.note}）` : ""}</span>
+                    <button className="cx-secondary" disabled={busy !== null} onClick={() => void importSource(entry.source)} type="button">{t("导入")}</button>
                   </li>
                 ))}
               </ul>
@@ -309,9 +308,17 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
     if (confirmed) await onRun(key("remove"), "remove", { id: plugin.id });
   };
 
+  // 复制后按钮上给个反馈；剪贴板不可用时（没有焦点、权限被拒）提示失败，不再抛出未处理的拒绝。
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const copyMcp = async () => {
     if (!plugin.mcpJson) return;
-    await navigator.clipboard.writeText(plugin.mcpJson);
+    try {
+      await navigator.clipboard.writeText(plugin.mcpJson);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    window.setTimeout(() => setCopyState("idle"), 1500);
   };
 
   const skillCount = report.skills?.length ?? 0;
@@ -328,7 +335,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
             {problems ? <CxBadge tone="warn">{tf("{0} 项不兼容", [problems])}</CxBadge> : null}
           </>
         }
-        detail={<span title={sourceText(plugin.source)}>{report.description || sourceText(plugin.source)}</span>}
+        detail={<span title={[report.description, sourceText(plugin.source)].filter(Boolean).join("\n")}>{report.description || sourceText(plugin.source)}</span>}
         icon={<CxStatusIcon tone={plugin.enabled ? "ok" : "off"}><Plug /></CxStatusIcon>}
         muted={!plugin.enabled}
         onClick={() => setOpen((value) => !value)}
@@ -372,8 +379,9 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                     <span className="dsh-plugin-row-actions">
                       {(row.kind === "plugin" && row.status !== "incompatible") || row.status === "disabled" ? (
                         <>
-                          <button disabled={busy !== null} onClick={() => startEdit(row)} type="button">{t("配置")}</button>
+                          <button className="cx-secondary" disabled={busy !== null} onClick={() => startEdit(row)} type="button">{t("配置")}</button>
                           <button
+                            className="cx-secondary"
                             disabled={busy !== null}
                             onClick={() => void onRun(key(`row:${row.id}`), "set_row_enabled", { id: plugin.id, rowId: row.id, enabled: plugin.disabledRows.includes(row.id) })}
                             type="button"
@@ -396,7 +404,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                   {row.tools.length ? (
                     <ul className="dsh-plugin-tools">
                       {row.tools.map((tool) => (
-                        <li key={tool.name}><code>{tool.name}</code><span>{tool.description}</span></li>
+                        <li key={tool.name}><code>{tool.name}</code><span title={tool.description || undefined}>{tool.description}</span></li>
                       ))}
                     </ul>
                   ) : null}
@@ -414,7 +422,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                         saveLabel={t("保存并重新分析")}
                         values={(plugin.configs[row.id] as Record<string, unknown> | undefined) ?? {}}
                       />
-                      <Button onClick={() => setRawJson(true)} size="sm" variant="ghost">{t("改用 JSON 编辑")}</Button>
+                      <button className="cx-secondary" onClick={() => setRawJson(true)} type="button">{t("改用 JSON 编辑")}</button>
                     </div>
                   ) : null}
                   {editing === row.id && rawJson ? (
@@ -429,8 +437,8 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                       <small>{t("浅合并到组合包里的配置之上；留空表示清除。")}</small>
                       {draftError ? <div className="dsh-plugins-warning">{draftError}</div> : null}
                       <div className="dsh-plugin-config-actions">
-                        <Button disabled={busy !== null} onClick={() => void saveConfig(row.id)} size="sm">{t("保存并重新分析")}</Button>
-                        <Button onClick={() => setEditing(null)} size="sm" variant="ghost">{t("取消")}</Button>
+                        <button className="cx-primary" disabled={busy !== null} onClick={() => void saveConfig(row.id)} type="button">{t("保存并重新分析")}</button>
+                        <button className="cx-secondary" onClick={() => setEditing(null)} type="button">{t("取消")}</button>
                       </div>
                     </div>
                   ) : null}
@@ -450,10 +458,10 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
           ) : null}
           {plugin.mcpJson ? (
             <div className="dsh-plugin-skills">
-              <span>{t("包里有 MCP 配置，复制后可在「MCP」页用 JSON 导入。")}</span>
+              <span role="status">{copyState === "failed" ? t("复制失败，请重试。") : t("包里有 MCP 配置，复制后可在「MCP」页用 JSON 导入。")}</span>
               <button className="cx-secondary" onClick={() => void copyMcp()} type="button">
-                <Copy />
-                {t("复制 MCP JSON")}
+                {copyState === "copied" ? <Check /> : <Copy />}
+                {copyState === "copied" ? t("已复制") : t("复制 MCP JSON")}
               </button>
             </div>
           ) : null}

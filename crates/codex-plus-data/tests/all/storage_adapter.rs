@@ -262,14 +262,15 @@ fn undo_fails_for_unknown_backup_table_without_executing_it() {
             .contains("unknown restore table")
     );
     let db = Connection::open(&db_path).unwrap();
-    let table_exists = db
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evil_table'",
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'evil_table'",
             [],
-            |_| Ok(()),
+            |row| row.get::<_, i64>(0),
         )
-        .is_ok();
-    assert!(!table_exists);
+        .unwrap(),
+        0
+    );
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM sessions WHERE id = 's1'", [], |row| {
             row.get::<_, i64>(0)
@@ -1432,30 +1433,6 @@ fn thread_usage_live_marks_real_turns_with_monotonic_session_totals() {
     assert_eq!(events[2]["turn_output_tokens"], 300);
     assert_eq!(events[1]["cached_input_tokens"], 0);
     assert_eq!(events[2]["cached_input_tokens"], 810);
-}
-
-#[test]
-fn thread_usage_live_keeps_native_first_token_only_on_matching_completed_turns() {
-    let value = live_usage_from_records(&[
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
-        live_usage_token_event(100, 100, 0),
-        live_usage_token_event(200, 100, 0),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","time_to_first_token_ms":1234}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}),
-        live_usage_token_event(300, 100, 0),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"other","time_to_first_token_ms":99}}),
-        live_usage_token_event(400, 100, 0),
-        json!({"type":"event_msg","payload":{"type":"turn_completed","turn_id":"c","time_to_first_token_ms":0}}),
-        live_usage_token_event(500, 100, 0),
-        json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"d","time_to_first_token_ms":88}}),
-    ]);
-    let events = value["events"].as_array().unwrap();
-    assert_eq!(events.len(), 5);
-    assert_eq!(events[1]["time_to_first_token_ms"], 1234);
-    assert_eq!(events[3]["time_to_first_token_ms"], 0);
-    for index in [0, 2, 4] {
-        assert!(events[index].get("time_to_first_token_ms").is_none());
-    }
 }
 
 #[test]

@@ -47,7 +47,14 @@
 
 /* ── Agent 接入（gateway） ───────────────────────────────────── */
 
+/* 「服务与接入」下 AgentsView 与 GatewayView 同在 flex 列的 .gw-content 里：
+   不设 flex-shrink:0 时带 min-height:0 的 .gw-agents.cx-page 会被压扁，内容溢出叠在下方卡片上。 */
+:root .shell .gateway-page > .gw-content > * {
+  flex-shrink: 0;
+}
+
 :root .shell .gw-agents.cx-page {
+  flex-shrink: 0;
   gap: 16px;
 }
 
@@ -56,34 +63,29 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
+:root .shell .gw-agent:has(> .gw-agent-row[data-dragging]) {
+  background: hsl(var(--card));
+}
+
 :root .shell .gw-agent > .gw-agent-row.cx-row {
   display: flex;
   min-height: 60px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   row-gap: 0;
   padding: 0 12px 0 0;
   border-bottom: 0;
 }
 
 :root .shell .gw-agent-row .cx-row-main {
+  flex: 1 1 200px;
   min-width: 140px;
+  overflow: hidden;
 }
 
-:root .shell .gw-agent-row .gw-agent-grip {
-  margin-left: -6px;
-  cursor: grab;
-  touch-action: none;
-}
-
-:root .shell .gw-agent[data-dragging="true"] {
-  position: relative;
-  z-index: 1;
-  background: var(--gw-soft);
-  box-shadow: 0 6px 18px hsl(var(--shadow-color) / 0.18);
-}
-
-:root .shell .gw-agent[data-dragging="true"] .gw-agent-grip {
-  cursor: grabbing;
+@media (max-width: 860px) {
+  :root .shell .gw-agent > .gw-agent-row.cx-row {
+    flex-wrap: wrap;
+  }
 }
 
 :root .shell .gw-agent > .gw-agent-row[data-clickable="true"] {
@@ -223,19 +225,13 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
-:root .shell .gw-agent .gw-detail-label,
-:root .shell .gw-agent .gw-detail-window > span {
+:root .shell .gw-agent .gw-detail-label {
   color: hsl(var(--muted-foreground));
   font-size: 12.5px;
 }
 
 :root .shell .gw-agent .gw-detail-value {
   font-size: 13px;
-}
-
-:root .shell .gw-agent .gw-model-chip {
-  height: 26px;
-  font-size: 12.5px;
 }
 
 /* 「高级」折叠区：一行小标题，点开是同样的标签 / 控件行。 */
@@ -310,11 +306,11 @@
 
 :root .shell .gw-agent .gw-detail-value .app-select {
   flex: none;
-  width: 240px;
+  width: min(240px, 100%);
 }
 
 :root .shell .gw-agent .gw-detail-value .app-select.gw-image-select {
-  width: 320px;
+  width: min(320px, 100%);
 }
 
 /* ── 用量 · 统计（gatewayUsage） ─────────────────────────────── */
@@ -371,6 +367,11 @@
   grid-template-rows: auto auto minmax(0, 1fr);
 }
 
+/* 「请求」页被拓展顶替、又切回内置页面时，页签下面多一条「使用拓展页面」横幅：它单独占一行，表格卡仍占满剩下的高度。 */
+:root .shell .screen.request-log-screen.has-override-banner {
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+}
+
 :root .shell .screen.request-log-screen > .request-log-page {
   display: flex;
   width: min(100%, var(--cx-content));
@@ -398,15 +399,46 @@
   padding: 0;
 }
 
-:root .shell .request-log-page .cx-filters-trailing .app-select.request-log-select {
-  width: 128px;
+/* 按实际可用宽度换行，避免状态和三个下拉互相挤压。 */
+:root .shell .request-log-page :is(.cx-filters, .cx-filters-trailing, .cx-toolbar, .cx-toolbar-actions) {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  row-gap: 6px;
 }
 
-:root .shell .request-log-page .cx-filters-trailing .app-select.request-log-session-select {
-  width: 200px;
+:root .shell .request-log-page .cx-search {
+  flex-basis: 200px;
+}
+
+:root .shell .request-log-page .request-log-diagnostic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+:root .shell .request-log-page .request-log-detail summary {
+  cursor: pointer;
+}
+
+:root .shell .request-log-page .cx-filters-trailing {
+  flex: 0 1 440px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.4fr);
+}
+
+:root .shell .request-log-page .cx-filters-trailing .app-select.request-log-select,
+:root .shell .request-log-page .cx-filters-trailing .request-log-select .app-select-trigger {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 :root .shell .request-log-page .request-log-card {
+  container: request-logs / inline-size;
   display: flex;
   min-height: 0;
   flex: 1 1 auto;
@@ -446,7 +478,7 @@
 }
 
 :root .shell .request-log-page .request-log-entry:hover,
-:root .shell .request-log-page .request-log-entry[aria-expanded="true"] {
+:root .shell .request-log-page .request-log-entry[data-expanded="true"] {
   background: hsl(var(--accent) / 0.35);
 }
 
@@ -506,6 +538,10 @@
 }
 
 :root .shell .request-log-page .request-log-chip {
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  overflow-wrap: anywhere;
   background: transparent;
 }
 
@@ -518,14 +554,51 @@
   color: hsl(var(--foreground));
 }
 
-/* 默认窗口（1180 宽）内容区约 856px：各列收紧、模型列弹性，耗时把「首字」放到第二行，整表不再被右边截掉。 */
+/* 默认窗口（1180 宽）内容区约 856px：时间列 100px 完整容纳隔日时间戳（12/5 22:06:10），状态列 64px，模型列弹性；中/窄屏依次隐藏重试、缓存、费用列防止横向溢出。 */
 :root .shell .request-log-page .request-log-row {
-  grid-template-columns: 62px 56px 104px minmax(120px, 1.6fr) 58px 52px 52px 84px 56px 66px;
+  grid-template-columns: 100px 64px 96px minmax(110px, 1.6fr) 54px 48px 48px 66px 56px 68px;
   min-width: 0;
 }
 
+:root .shell .request-log-page .request-log-toggle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root .shell .request-log-page .request-log-status,
 :root .shell .request-log-page .request-log-status.running {
   white-space: nowrap;
+}
+
+@container request-logs (max-width: 810px) {
+  :root .shell .request-log-page .request-log-row {
+    grid-template-columns: 100px 64px 92px minmax(110px, 1.6fr) 48px 48px 54px 66px;
+  }
+
+  :root .shell .request-log-page .request-log-row > :nth-child(5),
+  :root .shell .request-log-page .request-log-row > :nth-child(8) {
+    display: none;
+  }
+
+  :root .shell .request-log-page .request-log-error-cell {
+    grid-column: span 3;
+  }
+}
+
+@container request-logs (max-width: 666px) {
+  :root .shell .request-log-page .request-log-row {
+    grid-template-columns: 96px 64px 86px minmax(0, 1.6fr) 46px 46px 64px;
+  }
+
+  :root .shell .request-log-page .request-log-row > :nth-child(9) {
+    display: none;
+  }
+
+  :root .shell .request-log-page .request-log-error-cell {
+    grid-column: span 2;
+  }
 }
 
 /* ── 供应商池：展开后的明细 ───────────────────────────────────────
@@ -633,7 +706,6 @@
    一行工具条（搜索 · 自动建组 · 新建组），组卡片不再有底栏：隐藏成员、编辑、删除在标题行的三点菜单里。 */
 :root .shell .cx-routing-toolbar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
@@ -648,9 +720,46 @@
   flex: none;
   align-items: center;
   gap: 8px;
-  margin-left: 0;
   color: hsl(var(--foreground) / 0.85);
   font-size: 12.5px;
+}
+
+/* 路由组按 Agent 各自一份（#2972）：顶部一排已接入的 Agent 页签 + 「其它 Agent」下拉。 */
+:root .shell .gw-routing-agents {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+:root .shell .gw-routing-shared-hint {
+  margin: -4px 0 0;
+  font-size: 12.5px;
+}
+
+:root .shell .gw-editor-agent {
+  margin-left: 6px;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+/* 对当前 Agent 用不了的成员：留在组里、不参与调用，红叉 + 原因。 */
+:root .shell .gw-route-member-status[data-state="unavailable"],
+:root .shell .gw-member-unavailable,
+:root .shell .gw-member-unavailable-icon {
+  color: hsl(var(--destructive));
+}
+
+:root .shell .gw-route-member-status[data-state="unavailable"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+:root .shell .gw-route-member[data-state="unavailable"] .gw-route-member-name,
+:root .shell .gw-route-member[data-state="unavailable"] .gw-avatar,
+:root .shell .gw-member-edit[data-unavailable] .gw-member-edit-name strong {
+  opacity: 0.55;
 }
 
 :root .shell .gw-route-group {
@@ -776,12 +885,12 @@
   gap: 8px;
 }
 
-/* 下拉、模型选择、输入框统一 240 宽，右对齐成一列。 */
+/* 下拉、模型选择、输入框统一上限 240 宽，窄屏自动收缩不溢出。 */
 :root .shell .gw-agent .gw-set-line-control > .app-select,
 :root .shell .gw-agent .gw-set-line-control > .gw-tier-button,
 :root .shell .gw-agent .gw-set-line-control > .gw-inline-input {
   box-sizing: border-box;
-  width: 240px;
+  width: min(240px, 100%);
   height: 32px;
 }
 
@@ -929,6 +1038,10 @@
   color: hsl(var(--foreground));
 }
 
+:root .shell .gw-usage-source {
+  margin-bottom: 12px;
+}
+
 /* 折叠的分组标题：「未接入 9 ›」「已关闭 2 ›」，点一下展开。 */
 :root .shell .cx-section-toggle,
 :root .shell .gw-pool-off-toggle {
@@ -965,6 +1078,68 @@
   gap: 10px;
 }
 
+/* 供应商列表行统一两行等高：左侧只留名称与副标题，额度 / Key 预览 / 倍率 / 余额匀到右侧辅助列，
+   各行高度保持一致且左右视觉均衡。 */
+:root .shell .gw-pool-lists .cx-row {
+  min-height: 54px;
+}
+
+:root .shell .gw-pool-lists .cx-row-main {
+  padding: 7px 0 7px 14px;
+}
+
+:root .shell .gw-pool-lists .cx-row-copy {
+  gap: 2px;
+}
+
+:root .shell .gw-pool-lists .cx-row-title {
+  min-height: 20px;
+}
+
+:root .shell .gw-pool-lists .cx-row-detail {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+:root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 10px;
+  margin-top: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+:root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line code {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+:root .shell .gw-pool-lists .gw-pool-main > small > .gw-provider-reading-line:not([data-multi]) {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 0;
+  margin-left: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
+:root .shell .gw-pool-lists .gw-pool-main > small > .gw-provider-reading-line:not([data-multi])::before {
+  content: "·";
+  margin-right: -2px;
+  color: hsl(var(--muted-foreground) / 0.65);
+}
+
+:root .shell .gw-pool-lists .gw-provider-reading-line[data-multi] {
+  margin-top: 0;
+  line-height: 1.35;
+}
+
 :root .shell .gw-pool-off-toggle {
   align-self: flex-start;
   margin: 6px 4px 0;
@@ -973,7 +1148,7 @@
   font-weight: 500;
 }
 
-/* 供应商行：拖动把手不再单独占一列（左边空一大块），悬停时浮在行的左边距里。 */
+/* 供应商行：拖动把手不再单独占一列（左边空一大块），悬停时浮在行的左边距里；编辑铅笔也只在悬停时出现。 */
 :root .shell .gw-pool-row {
   position: relative;
   grid-template-columns: 28px minmax(0, 1fr) auto auto 22px;
@@ -985,6 +1160,16 @@
   top: 50%;
   left: 2px;
   transform: translateY(-50%);
+}
+
+:root .shell .gw-pool-row .gw-pool-edit {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+:root .shell .gw-pool-row:hover .gw-pool-edit,
+:root .shell .gw-pool-row .gw-pool-edit:focus-visible {
+  opacity: 1;
 }
 
 /* 发现本机已登录的订阅账号：列表下面一行小字，点开再导入。 */
@@ -1049,3 +1234,10 @@
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
 }
+
+:root .shell .gateway-page .gw-routing-view-switch {
+  align-self: flex-start; display: inline-flex; flex-wrap: wrap; max-width: 100%;
+}
+:root .shell .gateway-page .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
+:root .shell .gateway-page .cx-set-summary-hint { white-space: normal; }
+:root .shell .gw-ws-row .cx-row-detail { white-space: normal; overflow-wrap: anywhere; }

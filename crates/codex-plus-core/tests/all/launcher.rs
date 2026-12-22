@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 use codex_plus_core::app_paths::{
     build_codex_executable, codex_app_version, derive_packaged_app_user_model_id,
     find_bundled_codex_cli, find_latest_codex_app_dir, find_latest_codex_app_dir_from_roots,
-    find_linux_codex_app, find_macos_codex_app, normalize_codex_app_path,
+    find_macos_codex_app, normalize_codex_app_path,
     resolve_codex_app_dir_with_saved, user_data_candidates_from,
 };
 use codex_plus_core::launcher::{
-    CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchInjectionCancelled, LaunchOptions,
-    MacosCleanupPolicy, MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
+    CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchOptions, MacosCleanupPolicy,
+    MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
     build_codex_arguments_for_settings, build_codex_command, build_macos_cleanup_command,
-    build_macos_open_command, build_packaged_activation, launch_and_inject_with_cancellable_injection,
-    launch_and_inject_with_hooks, select_macos_debug_launch_action,
+    build_macos_open_command, build_packaged_activation, launch_and_inject_with_hooks,
+    select_macos_debug_launch_action,
 };
 #[cfg(windows)]
 use codex_plus_core::launcher::{WindowsProcessControlStrategy, windows_process_control_strategy};
@@ -22,7 +22,7 @@ use codex_plus_core::ports::{
 use codex_plus_core::settings::{
     BackendSettings, RelayMode, RelayModelRoute, RelayProfile, RelayProtocol,
 };
-use codex_plus_core::status::{LaunchStatus, StatusStore};
+use codex_plus_core::status::StatusStore;
 
 #[test]
 fn browser_identity_change_requires_two_distinct_observations() {
@@ -399,6 +399,11 @@ fn app_paths_finds_macos_bundled_codex_cli() {
     std::fs::write(&cli, "").unwrap();
 
     assert_eq!(find_bundled_codex_cli(&app).as_deref(), Some(cli.as_path()));
+
+    let current_cli = app.join("Contents/Resources/codex-cli/bin/codex");
+    std::fs::create_dir_all(current_cli.parent().unwrap()).unwrap();
+    std::fs::write(&current_cli, "").unwrap();
+    assert_eq!(find_bundled_codex_cli(&app).as_deref(), Some(current_cli.as_path()));
 }
 
 #[test]
@@ -733,7 +738,7 @@ fn app_paths_linux_finds_codex_app_from_search_roots_avoiding_empty_opt() {
 
     let roots = vec![opt, usr_lib];
     assert_eq!(
-        find_linux_codex_app(&roots).as_deref(),
+        codex_plus_core::app_paths::find_linux_codex_app(&roots).as_deref(),
         Some(chatgpt_dir.as_path())
     );
 }
@@ -1096,13 +1101,6 @@ fn launcher_macos_open_command_appends_extra_codex_arguments_after_args() {
 #[test]
 fn ports_windows_falls_back_to_ephemeral_when_requested_is_busy() {
     let selected = select_platform_loopback_port_with(9229, true, |_| false, || 43001);
-
-    assert_eq!(selected, 43001);
-}
-
-#[test]
-fn ports_packaged_debug_falls_back_to_ephemeral_when_requested_is_busy() {
-    let selected = select_packaged_codex_debug_port_with(9229, |_| false, |_| false, || 43001);
 
     assert_eq!(selected, 43001);
 }
@@ -2160,6 +2158,7 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             protocol: RelayProtocol::ChatCompletions,
             relay_mode: codex_plus_core::settings::RelayMode::MixedApi,
             official_mix_api_key: false,
+            inactive_mixed_api: None,
             official_account_ref: String::new(),
             no_auth: false,
             hide_official_usage_alert: false,
@@ -2188,11 +2187,10 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             local_compaction_prompt_at_end: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
-            merge_tool_search_history: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
-            image_compress: false,
-            history_image_compress: false,
+            strip_responses_output_encrypted_content: false,
+            image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
             disable_tool_search: false,
@@ -2205,6 +2203,9 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            account_id: String::new(),
+            ..RelayProfile::default()
         }],
         active_relay_id: "relay-chat".to_string(),
         ..BackendSettings::default()
@@ -2832,73 +2833,6 @@ async fn native_browser_lifecycle_uses_one_settings_snapshot_and_stops_on_succes
 }
 
 #[tokio::test]
-async fn stop_cancels_stalled_injection_and_cleans_up_without_overwriting_restart_status() {
-    let _state = crate::common::IsolatedTestState::new();
-    let temp = tempfile::tempdir().unwrap();
-    let app_dir = temp.path().join("Codex.app");
-    std::fs::create_dir(&app_dir).unwrap();
-    let store = StatusStore::new(temp.path().join("status.json"));
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let entered_injection = Arc::new(tokio::sync::Notify::new());
-    let mut hooks = FakeHooks::new(events.clone()).with_settings(BackendSettings {
-        codex_app_native_browser_require_identification: true,
-        enhancements_enabled: true,
-        provider_sync_enabled: false,
-        ..BackendSettings::default()
-    });
-    hooks.stalled_injection = Some(entered_injection.clone());
-    let (request_stop, stop) = tokio::sync::oneshot::channel();
-    let stopping = LaunchStatus {
-        status: "stopping".into(),
-        phase: Some("restart_stopping".into()),
-        started_at_ms: 42,
-        ..LaunchStatus::default()
-    };
-    let launch = launch_and_inject_with_cancellable_injection(
-        LaunchOptions {
-            app_dir: Some(app_dir.clone()),
-            status_store: store.clone(),
-            ..LaunchOptions::default()
-        },
-        &hooks,
-        async { stop.await.unwrap() },
-    );
-    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(launch, async {
-            entered_injection.notified().await;
-            store.save_latest(&stopping).unwrap();
-            request_stop.send(()).unwrap();
-        })
-    })
-    .await
-    .expect("停止不能等待挂载超时");
-    assert!(matches!(result, Err(error) if error.is::<LaunchInjectionCancelled>()));
-    assert_eq!(store.load_latest().unwrap(), Some(stopping));
-    {
-        let events = events.lock().unwrap();
-        let after_injection = events.split(|e| e == "inject:9229:57321").nth(1).unwrap();
-        assert_eq!(
-            after_injection,
-            ["native-browser:stop", "shutdown-helper:57321"]
-        );
-    }
-
-    hooks.stalled_injection = None;
-    let next = launch_and_inject_with_hooks(
-        LaunchOptions {
-            app_dir: Some(app_dir),
-            status_store: store.clone(),
-            ..LaunchOptions::default()
-        },
-        &hooks,
-    )
-    .await
-    .unwrap();
-    assert_eq!(store.load_latest().unwrap().unwrap().status, "running");
-    next.wait_for_codex_exit().await.unwrap();
-}
-
-#[tokio::test]
 async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     let _state = crate::common::IsolatedTestState::new();
     let temp = tempfile::tempdir().unwrap();
@@ -2926,6 +2860,37 @@ async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     assert_eq!(terminal.phase, None);
 }
 
+#[tokio::test]
+async fn updated_handover_exit_records_phase_in_status_store() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = FakeHooks::new(events);
+    hooks.wait_exit_kind = codex_plus_core::launcher::CodexExitKind::UpdatedHandover;
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 9229,
+            helper_port: 57321,
+            status_store: StatusStore::new(temp.path().join("latest-status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+    handle.wait_for_codex_exit().await.unwrap();
+    let terminal = handle.status_store.load_latest().unwrap().unwrap();
+    assert_eq!(terminal.status, "stopped");
+    assert_eq!(
+        terminal.phase.as_deref(),
+        Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
+    );
+    assert!(terminal.message.contains("updating to a new process"));
+}
+
 #[derive(Clone)]
 struct FakeHooks {
     directory: Arc<tempfile::TempDir>,
@@ -2934,7 +2899,6 @@ struct FakeHooks {
     launch_result: CodexLaunch,
     launch_error: Option<String>,
     inject_error: Option<String>,
-    stalled_injection: Option<Arc<tokio::sync::Notify>>,
     provider_sync_unsupported: bool,
     has_pending_remote_control_session_recoveries: bool,
     /// 还需要让 `start_helper` 报几次「端口被占用」，用来模拟旧 helper 尚未交还监听。
@@ -2945,6 +2909,7 @@ struct FakeHooks {
     /// 模拟与占用/保留都无关的其他 bind 失败，验证错误原样冒泡。
     helper_bind_other_error: Option<String>,
     wait_error: bool,
+    wait_exit_kind: codex_plus_core::launcher::CodexExitKind,
     captured_launch_identity: Arc<Mutex<bool>>,
     record_identity_capture: bool,
     wait_until_exit: Option<Arc<tokio::sync::Notify>>,
@@ -2963,13 +2928,13 @@ impl FakeHooks {
             },
             launch_error: None,
             inject_error: None,
-            stalled_injection: None,
             provider_sync_unsupported: false,
             has_pending_remote_control_session_recoveries: false,
             remaining_helper_bind_conflicts: Arc::new(Mutex::new(0)),
             remaining_helper_bind_forbidden: Arc::new(Mutex::new(0)),
             helper_bind_other_error: None,
             wait_error: false,
+            wait_exit_kind: codex_plus_core::launcher::CodexExitKind::Stopped,
             captured_launch_identity: Arc::new(Mutex::new(false)),
             record_identity_capture: false,
             wait_until_exit: None,
@@ -3196,10 +3161,6 @@ impl LaunchHooks for FakeHooks {
 
     async fn ensure_injection(&self, debug_port: u16, helper_port: u16, _app_dir: &Path) -> bool {
         self.event(format!("inject:{debug_port}:{helper_port}"));
-        if let Some(entered) = &self.stalled_injection {
-            entered.notify_one();
-            return std::future::pending().await;
-        }
         self.inject_error.is_none()
     }
 
@@ -3248,6 +3209,15 @@ impl LaunchHooks for FakeHooks {
             );
         }
         Ok(())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<codex_plus_core::launcher::CodexExitKind> {
+        self.wait_for_codex_exit(launch, debug_port).await?;
+        Ok(self.wait_exit_kind)
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {

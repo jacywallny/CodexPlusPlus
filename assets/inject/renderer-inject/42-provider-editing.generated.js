@@ -33,9 +33,11 @@ var codexPlusProviderEditing = (() => {
     aggregateStrategyOptions: () => aggregateStrategyOptions,
     applyRelayProfilePatchToFiles: () => applyRelayProfilePatchToFiles,
     authJsonHasOpenAiApiKey: () => authJsonHasOpenAiApiKey,
+    billing: () => relay_billing_exports,
     buildOfficialRelayAuthJson: () => buildOfficialRelayAuthJson,
     buildRelayAuthJson: () => buildRelayAuthJson,
     buildRelayConfigToml: () => buildRelayConfigToml,
+    cachedProviderBalances: () => cachedProviderBalances,
     clampAggregateRoutePriority: () => clampAggregateRoutePriority,
     clampAggregateWeight: () => clampAggregateWeight,
     codexApiKeyFromAuth: () => codexApiKeyFromAuth,
@@ -60,6 +62,7 @@ var codexPlusProviderEditing = (() => {
     isAggregateRelayProfile: () => isAggregateRelayProfile,
     isOfficialLoginMemberProfile: () => isOfficialLoginMemberProfile,
     joinTomlSections: () => joinTomlSections,
+    loadProviderBalances: () => loadProviderBalances,
     normalizeAggregateConfig: () => normalizeAggregateConfig,
     normalizeAggregateProfilesFromRelayProfiles: () => normalizeAggregateProfilesFromRelayProfiles,
     normalizeAggregateRelayProfile: () => normalizeAggregateRelayProfile,
@@ -72,7 +75,9 @@ var codexPlusProviderEditing = (() => {
     normalizeRelayProtocol: () => normalizeRelayProtocol,
     normalizeRelaySessionProvider: () => normalizeRelaySessionProvider,
     parseModelSuffix: () => parseModelSuffix,
+    profileRequiresLocalProxy: () => profileRequiresLocalProxy,
     providerAvatarText: () => providerAvatarText,
+    providerBalanceFor: () => providerBalanceFor,
     relayModelRouteIssueMessage: () => relayModelRouteIssueMessage,
     relayModelRoutesSettingsValidation: () => relayModelRoutesSettingsValidation,
     relayModelRoutesValidation: () => relayModelRoutesValidation,
@@ -85,6 +90,7 @@ var codexPlusProviderEditing = (() => {
     relaySessionProviderFromConfig: () => relaySessionProviderFromConfig,
     relaySessionProviderValidation: () => relaySessionProviderValidation,
     relaySettingsValidation: () => relaySettingsValidation,
+    relaySettingsValidationForSave: () => relaySettingsValidationForSave,
     relaySettingsWithDraft: () => relaySettingsWithDraft,
     removeCodexExperimentalBearerToken: () => removeCodexExperimentalBearerToken,
     removeRelayProfile: () => removeRelayProfile,
@@ -102,6 +108,7 @@ var codexPlusProviderEditing = (() => {
     setTomlSectionBoolKey: () => setTomlSectionBoolKey,
     setTomlSectionRawKey: () => setTomlSectionRawKey,
     setTomlSectionStringKey: () => setTomlSectionStringKey,
+    soonestResetCardExpiry: () => soonestResetCardExpiry,
     splitTomlRootAndTables: () => splitTomlRootAndTables,
     syncLegacyRelayFields: () => syncLegacyRelayFields,
     tomlDottedKeyPath: () => tomlDottedKeyPath,
@@ -115,14 +122,23 @@ var codexPlusProviderEditing = (() => {
     tomlStructureMask: () => tomlStructureMask,
     unified: () => codex_unified_providers_exports,
     updateRelayProfile: () => updateRelayProfile,
+    usableResetCardCount: () => usableResetCardCount,
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/compat-toggle-options.ts
+  function imageCompressionForProtocol(mode, protocol) {
+    return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
-    return zh;
+    const translate = globalThis.__codexPlusTranslateText;
+    return typeof translate === "function" ? translate(zh) : zh;
   }
   function tf(key, args) {
+    const translateTemplate = globalThis.__codexPlusTranslateTemplate;
+    if (typeof translateTemplate === "function") return translateTemplate(key, args);
     return String(key).replace(/\{(\d+)\}/g, (match, index) => {
       const value = args[Number(index)];
       return value === void 0 || value === null ? match : String(value);
@@ -173,6 +189,50 @@ var codexPlusProviderEditing = (() => {
       normalized.push({ ...member, profileId });
     }
     return normalized;
+  }
+
+  // apps/codex-plus-manager/src/relay-local-proxy.ts
+  function profileHasModelRoutes(routes) {
+    return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
+  }
+  function localProxyReasons(profile, legacyProxy = false) {
+    if (isAggregateRelayProfile(profile)) return ["聚合供应商"];
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
+    const reasons = [];
+    if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
+    if (profile.protocol !== "responses") reasons.push("协议转换");
+    if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
+    if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
+    if (profile.webSearchHistoryCompat) reasons.push("联网搜索历史兼容");
+    if (profile.localCompactionPromptAtEnd === true) reasons.push("压缩提示词后置");
+    if (profile.stripImageGenerationTool === true) reasons.push("移除生图工具");
+    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
+    if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
+    if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+    if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
+    if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
+    if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
+    if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
+    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return reasons;
+    try {
+      const metadata = JSON.parse(profile.modelMetadata || "{}");
+      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) reasons.push("逐模型推理参数");
+    } catch {
+    }
+    return reasons;
+  }
+  function profileRequiresLocalProxy(profile) {
+    return localProxyReasons(profile).length > 0;
+  }
+  function isAggregateRelayProfile(profile) {
+    return isAggregateProfile(profile);
+  }
+  function relayProviderView(profile) {
+    if (isAggregateRelayProfile(profile)) {
+      return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
+    }
+    return profileRequiresLocalProxy(profile) ? "routing" : "direct";
   }
 
   // apps/codex-plus-manager/src/aggregate-routes.ts
@@ -283,28 +343,23 @@ var codexPlusProviderEditing = (() => {
     }
     return null;
   }
-  function webSearchHistoryCompatEnabled(profile) {
-    return profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function localCompactionPromptAtEndEnabled(profile) {
-    return profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
   function stripImageGenerationToolEnabled(profile) {
     return profile.stripImageGenerationTool === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function stripResponsesImageDetailEnabled(profile) {
     return profile.stripResponsesImageDetail === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
+  function stripResponsesOutputEncryptedContentEnabled(profile) {
+    return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
   function imageCompressEnabled(profile) {
-    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function zstdRequestCompressionEnabled(profile) {
+    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function pureApiImageGenerationEnabled(profile) {
     return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
-  }
-  function profileRequiresLocalProxy(profile) {
-    if (profile.relayMode === "aggregate") return true;
-    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return profile.protocol !== "responses" || profile.relayMode === "pureApi" && profile.noAuth === true || independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || imageCompressEnabled(profile) || profile.protocol === "responses" && profile.historyImageCompress === true || profile.zstdRequestCompression === true || pureApiImageGenerationEnabled(profile) || Boolean(profile.autoReviewModel?.trim()) || normalizeRelayModelRoutes(profile.modelRoutes).some((route) => Boolean(route.model.trim() && route.targetRelayId.trim()));
   }
   function requestCompatibilityEnabled(profile) {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
@@ -449,7 +504,9 @@ var codexPlusProviderEditing = (() => {
     };
   }
   function buildRelayConfigToml(profile, options) {
-    const baseUrl = profileRequiresLocalProxy(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -489,7 +546,7 @@ var codexPlusProviderEditing = (() => {
       return contents;
     }
   }
-  function deriveRelayProfileFromFiles(profile, editedFile, previousConfig) {
+  function deriveRelayProfileFromFiles(profile, editedFile) {
     if (isAggregateRelayProfile(profile)) {
       return normalizeAggregateRelayProfile(profile, null);
     }
@@ -517,12 +574,6 @@ var codexPlusProviderEditing = (() => {
     }
     const configModel = codexModelFromConfig(configContents);
     const model = /\[.+\]$/.test(profile.model.trim()) ? profile.model.trim() : configModel;
-    const readLimit = (key, saved) => {
-      const value = codexTopLevelIntFromConfig(configContents, key);
-      if (value) return value;
-      if (editedFile === "config" && (previousConfig === void 0 || codexTopLevelIntFromConfig(previousConfig, key))) return "";
-      return saved || "";
-    };
     const derived = {
       ...profile,
       model,
@@ -530,8 +581,8 @@ var codexPlusProviderEditing = (() => {
       baseUrl: upstreamBaseUrl,
       upstreamBaseUrl,
       apiKey,
-      contextWindow: readLimit("model_context_window", profile.contextWindow),
-      autoCompactLimit: readLimit("model_auto_compact_token_limit", profile.autoCompactLimit),
+      contextWindow: codexTopLevelIntFromConfig(configContents, "model_context_window"),
+      autoCompactLimit: codexTopLevelIntFromConfig(configContents, "model_auto_compact_token_limit"),
       configContents,
       authContents
     };
@@ -543,6 +594,15 @@ var codexPlusProviderEditing = (() => {
     const compatibleSession = sessionProviderForProtocol(sessionProvider, protocol);
     const normalizedPatch = compatibleSession === sessionProvider ? patch : { ...patch, sessionProvider: compatibleSession };
     let next = { ...profile, ...normalizedPatch };
+    if (profile.relayMode === "official" && profile.officialMixApiKey && next.relayMode === "official" && !next.officialMixApiKey) {
+      next.inactiveMixedApi = {
+        configContents: profile.configContents || withGeneratedRelayFiles(profile).configContents,
+        upstreamBaseUrl: profile.upstreamBaseUrl || profile.baseUrl,
+        modelRoutes: profile.modelRoutes
+      };
+    } else if (profile.relayMode === "official" && !profile.officialMixApiKey && next.officialMixApiKey && profile.inactiveMixedApi) {
+      next = { ...next, ...profile.inactiveMixedApi, inactiveMixedApi: void 0 };
+    }
     if (isAggregateRelayProfile(next)) {
       return normalizeAggregateRelayProfile(next, null);
     }
@@ -576,8 +636,10 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "noAuth" in patch || "autoReviewModel" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "historyImageCompress" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
-      const baseUrlForConfig = profileRequiresLocalProxy(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+      const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
+      const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
+      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || zstdRequestCompressionEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -1023,6 +1085,20 @@ ${key} = ${value}`]);
     }
     return relayModelRoutesSettingsValidation(settings);
   }
+  function relaySettingsValidationForSave(settings, editingId) {
+    const named = (profileId, message) => {
+      if (profileId === editingId) return message;
+      const other = settings.relayProfiles.find((profile) => profile.id === profileId);
+      return tf("供应商「{0}」配置有误：{1}", [other?.name || t("未命名供应商"), message]);
+    };
+    for (const profile of settings.relayProfiles) {
+      const sessionProviderError = relaySessionProviderValidation(profile);
+      if (sessionProviderError) return named(profile.id, sessionProviderError);
+    }
+    const routeIssue = findRelayModelRouteIssue(settings.relayProfiles, settings.relayProfiles);
+    const routeMessage = relayModelRouteIssueMessage(routeIssue);
+    return routeIssue && routeMessage ? named(routeIssue.sourceRelayId, routeMessage) : null;
+  }
   function relaySessionProviderValidation(profile) {
     if (relaySessionProvider(profile) === "openai" && profile.protocol !== "responses") {
       return t("OpenAI 会话身份仅支持 Responses API；Chat Completions 不支持 ChatGPT Remote 的远程压缩。请切换协议或改回 Custom。");
@@ -1108,7 +1184,12 @@ ${key} = ${value}`]);
         })),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       };
     });
   }
@@ -1160,6 +1241,9 @@ ${key} = ${value}`]);
       vlmApiKey: "",
       vlmModel: "",
       vlmBaseUrl: "",
+      imageCompress: false,
+      zstdRequestCompression: false,
+      compactionModel: "",
       userAgent: "",
       customHeaders: [],
       sub2apiEnabled: false,
@@ -1204,6 +1288,9 @@ ${key} = ${value}`]);
         vlmApiKey: "",
         vlmModel: "",
         vlmBaseUrl: "",
+        imageCompress: false,
+        zstdRequestCompression: false,
+        compactionModel: "",
         userAgent: "",
         customHeaders: [],
         sub2apiEnabled: false,
@@ -1351,16 +1438,6 @@ ${key} = ${value}`]);
       }
     }
   ];
-  function isAggregateRelayProfile(profile) {
-    return isAggregateProfile(profile);
-  }
-  function relayProviderView(profile, localProxyByProfile) {
-    if (isAggregateRelayProfile(profile)) {
-      return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
-    }
-    const saved = localProxyByProfile?.[profile.id];
-    return (typeof saved === "boolean" ? saved : profileRequiresLocalProxy(profile)) ? "routing" : "direct";
-  }
   function normalizeAggregateRelayProfile(profile, settings) {
     const candidates = settings ? aggregateMemberCandidates(settings.relayProfiles, profile.id) : [];
     const existingProfileIds = settings ? new Set(settings.relayProfiles.map((item) => item.id)) : null;
@@ -1425,6 +1502,17 @@ ${key} = ${value}`]);
       aggregate?.autoReviewRelayId,
       new Set(members.map((member) => member.profileId))
     );
+    const memoryRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.memoryRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+    const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+    const titleRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.titleRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1432,7 +1520,12 @@ ${key} = ${value}`]);
       routes,
       defaultRelayId,
       syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-      autoReviewRelayId
+      autoReviewRelayId,
+      memoryRelayId,
+      memoryExtractModel,
+      memoryConsolidationModel,
+      titleRelayId,
+      titleModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1545,7 +1638,7 @@ ${key} = ${value}`]);
     return "official";
   }
   function normalizeRelayProtocol(value) {
-    if (value === "chatCompletions" || value === "anthropicMessages" || value === "geminiNative") return value;
+    if (value === "chatCompletions" || value === "anthropicMessages" || value === "gemini") return value;
     return "responses";
   }
   function normalizeAnthropicAuthHeader(value) {
@@ -1582,7 +1675,12 @@ ${key} = ${value}`]);
         routes: normalizeAggregateRoutes(aggregate.routes ?? []),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       }
     };
   }
@@ -1662,10 +1760,10 @@ ${key} = ${value}`]);
       strictResponsesReasoning: profile.strictResponsesReasoning === true,
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
-      imageCompress: profile.imageCompress === true,
-      historyImageCompress: profile.historyImageCompress === true,
+      stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
+      imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
       zstdRequestCompression: profile.zstdRequestCompression === true,
-      compactionModel: profile.compactionModel?.trim() ?? "",
+      compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
@@ -1684,23 +1782,22 @@ ${key} = ${value}`]);
     BUILTIN_GATEWAY_AGENTS: () => BUILTIN_GATEWAY_AGENTS,
     COMPACTION_FALLBACK_REASON_PREFIX: () => COMPACTION_FALLBACK_REASON_PREFIX,
     COMPACTION_MODEL_REASON_PREFIX: () => COMPACTION_MODEL_REASON_PREFIX,
+    CREDENTIAL_ROTATIONS: () => CREDENTIAL_ROTATIONS,
     DIRECT_PROXY: () => DIRECT_PROXY,
     FOREIGN_COMPACTION_DROPPED_REASON: () => FOREIGN_COMPACTION_DROPPED_REASON,
     GATEWAY_AGENT_NAMES: () => GATEWAY_AGENT_NAMES,
     GATEWAY_CLAUDE_PROVIDER_ID: () => GATEWAY_CLAUDE_PROVIDER_ID,
     GROUP_MODEL_PREFIX: () => GROUP_MODEL_PREFIX,
+    MAGPIE_UPSTREAM_ID: () => MAGPIE_UPSTREAM_ID,
     MAX_GATEWAY_PORT: () => MAX_GATEWAY_PORT,
     MIN_GATEWAY_PORT: () => MIN_GATEWAY_PORT,
     QUEUE_REASON_PREFIX: () => QUEUE_REASON_PREFIX,
     RECENT_USE_MS: () => RECENT_USE_MS,
-    SPONSORS: () => SPONSORS,
     activeAutoGroup: () => activeAutoGroup,
-    activeSponsorIds: () => activeSponsorIds,
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
-    agyLevels: () => agyLevels,
-    agyName: () => agyName,
+    allGroups: () => allGroups,
     appendGroupMembers: () => appendGroupMembers,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
@@ -1708,12 +1805,14 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
-    collapseAgyModels: () => collapseAgyModels,
+    canReorderGroupMembers: () => canReorderGroupMembers,
+    codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
+    credentialRotationDescription: () => credentialRotationDescription,
+    credentialRotationLabel: () => credentialRotationLabel,
     currencySymbol: () => currencySymbol,
-    currentQuotaValue: () => currentQuotaValue,
     defaultProviderAgents: () => defaultProviderAgents,
     disabledGroup: () => disabledGroup,
     dispatchStatus: () => dispatchStatus,
@@ -1731,26 +1830,36 @@ ${key} = ${value}`]);
     glanceAgents: () => glanceAgents,
     globMatches: () => globMatches,
     groupDisplayName: () => groupDisplayName,
+    groupMemberDropOrder: () => groupMemberDropOrder,
+    groupMemberKeys: () => groupMemberKeys,
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
+    groupOwner: () => groupOwner,
+    groupShareConflict: () => groupShareConflict,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
+    groupsForAgent: () => groupsForAgent,
     imageModelLabel: () => imageModelLabel,
     importCandidates: () => importCandidates,
     isDirectProxy: () => isDirectProxy,
     isFavoriteModel: () => isFavoriteModel,
     isPattern: () => isPattern,
+    isVsCodeChat: () => isVsCodeChat,
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
+    matchesGatewayAgent: () => matchesGatewayAgent,
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
+    memoryTargetFromPicker: () => memoryTargetFromPicker,
     modelDispatch: () => modelDispatch,
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGatewayAgents: () => orderGatewayAgents,
+    orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
     parseContextWindow: () => parseContextWindow,
@@ -1758,7 +1867,10 @@ ${key} = ${value}`]);
     parseKeyLimit: () => parseKeyLimit,
     parseWeight: () => parseWeight,
     patternMatches: () => patternMatches,
+    payloadForAgent: () => payloadForAgent,
+    payloadForGroupEditor: () => payloadForGroupEditor,
     pendingImportCount: () => pendingImportCount,
+    pendingImports: () => pendingImports,
     pickerSections: () => pickerSections,
     poolExcludeToggle: () => poolExcludeToggle,
     presetAdded: () => presetAdded,
@@ -1766,10 +1878,12 @@ ${key} = ${value}`]);
     prettyModelName: () => prettyModelName,
     priceFromDraft: () => priceFromDraft,
     protocolLabel: () => protocolLabel,
+    providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
     providerInput: () => providerInput,
+    providersForPoolOwner: () => providersForPoolOwner,
     proxyAddressError: () => proxyAddressError,
     qualifiedProvider: () => qualifiedProvider,
     queueWaitMs: () => queueWaitMs,
@@ -1782,19 +1896,23 @@ ${key} = ${value}`]);
     relayFilterArgs: () => relayFilterArgs,
     relayFilterFromFocus: () => relayFilterFromFocus,
     rememberAgentNames: () => rememberAgentNames,
+    rememberGatewayAgentOrder: () => rememberGatewayAgentOrder,
     routeNarrative: () => routeNarrative,
     servingProviders: () => servingProviders,
     shortDate: () => shortDate,
     shortPath: () => shortPath,
+    shortProviderName: () => shortProviderName,
     skippedAgents: () => skippedAgents,
     slugify: () => slugify,
     speedOf: () => speedOf,
     splitModels: () => splitModels,
+    strictTargetAvailable: () => strictTargetAvailable,
     subscriptionBlockReason: () => subscriptionBlockReason,
+    toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
-    usageRangeStart: () => usageRangeStart,
+    usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
     visibleOwnModels: () => visibleOwnModels
@@ -1940,28 +2058,7 @@ ${key} = ${value}`]);
       modelList: ["LongCat-Flash-Chat"],
       websiteUrl: "https://longcat.chat/platform"
     },
-    // ── 聚合/中转 ──
-    {
-      id: "jojocode-max",
-      name: "JOJO Code",
-      websiteUrl: "https://max2.jojocode.com/",
-      apiKeyUrl: "https://max2.jojocode.com/",
-      category: "aggregator",
-      baseUrl: "https://max2.jojocode.com/v1",
-      protocol: "responses",
-      // 模型留空：添加时「从上游获取」或手填。
-      model: ""
-    },
-    {
-      id: "runapi",
-      name: "RunAPI",
-      websiteUrl: "https://runapi.host",
-      apiKeyUrl: "https://runapi.host",
-      category: "aggregator",
-      baseUrl: "https://runapi.host/v1",
-      protocol: "responses",
-      model: "gpt-5.5"
-    },
+    // ── 聚合/中转（赞助商不在这里，见 sponsorPresets）──
     {
       id: "siliconflow",
       name: "SiliconFlow",
@@ -1991,38 +2088,6 @@ ${key} = ${value}`]);
       protocol: "responses",
       model: "gpt-5.5",
       websiteUrl: "https://aihubmix.com"
-    },
-    {
-      id: "apikeyfun",
-      name: "APIKEY.FUN",
-      category: "aggregator",
-      baseUrl: "https://api.apikey.fun/v1",
-      protocol: "responses",
-      model: "gpt-5.5",
-      modelList: ["gpt-5.5"],
-      websiteUrl: "https://apikey.fun"
-    },
-    {
-      id: "cccccc-api",
-      name: "ccccccAPI",
-      websiteUrl: "https://dzhsmartai.com",
-      apiKeyUrl: "https://dzhsmartai.com/register?promo=CODEXPLUSPLUS",
-      category: "aggregator",
-      baseUrl: "https://dzhsmartai.com/v1",
-      protocol: "responses",
-      // 模型留空：添加时「从上游获取」或手填。
-      model: ""
-    },
-    {
-      id: "tokenmy",
-      name: "TokenMy",
-      websiteUrl: "https://agent.tokenmy.ai",
-      apiKeyUrl: "https://agent.tokenmy.ai",
-      category: "aggregator",
-      baseUrl: "https://agent.tokenmy.ai/v1",
-      protocol: "responses",
-      // 模型留空：添加时「从上游获取」或手填。
-      model: ""
     },
     {
       id: "novita",
@@ -2128,10 +2193,193 @@ ${key} = ${value}`]);
   }
 
   // apps/codex-plus-manager/src/gateway-model.ts
+  function providersForPoolOwner(providers, owner) {
+    return owner ? providers.filter((provider) => provider.poolOwner === owner) : providers;
+  }
+  var CREDENTIAL_ROTATIONS = ["inOrder", "rotate", "weighted", "usage", "drain"];
+  function credentialRotationLabel(rotation) {
+    switch (rotation) {
+      case "rotate":
+        return "轮换";
+      case "weighted":
+        return "按权重";
+      case "usage":
+        return "额度优先";
+      case "drain":
+        return "用完再换";
+      default:
+        return "依次";
+    }
+  }
+  function credentialRotationDescription(rotation) {
+    switch (rotation) {
+      case "rotate":
+        return "新对话轮流分给各个 Key / 账号";
+      case "weighted":
+        return "新对话按权重比例分配";
+      case "usage":
+        return "新对话给剩余额度最多的账号";
+      case "drain":
+        return "一直用排在前面的，用完才换下一个；前面的恢复后再回来";
+      default:
+        return "新对话总从排在前面的开始，答不了再换下一个";
+    }
+  }
   function keyLabel(keys, keyId) {
     const list = keys ?? [];
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
-    return found ? found.masked : keyId;
+    return found ? found.name?.trim() || found.masked : keyId;
+  }
+  function groupShareConflict(views, owner, id, name, targets) {
+    for (const view of views) {
+      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      for (const group of view.groups) {
+        if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+          return { agent: view.name, group };
+        }
+      }
+    }
+  }
+  function canReorderGroupMembers({ mode, members }) {
+    return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+  }
+  function groupMemberKeys(members) {
+    const seen = /* @__PURE__ */ new Map();
+    return members.map(({ model }) => {
+      const count = seen.get(model) ?? 0;
+      seen.set(model, count + 1);
+      return count === 0 ? model : `${model}
+${count + 1}`;
+    });
+  }
+  function groupMemberDropOrder(group, active, over) {
+    if (!canReorderGroupMembers(group) || !over || active === over) return null;
+    const keys = groupMemberKeys(group.members);
+    const from = keys.indexOf(active);
+    const to = keys.indexOf(over);
+    if (from < 0 || to < 0) return null;
+    const models = group.members.map((member) => member.model);
+    models.splice(to, 0, ...models.splice(from, 1));
+    return models;
+  }
+  function orderGroupMembers(members, models) {
+    if (members.length !== models.length) return null;
+    const remaining = [...members];
+    const ordered = [];
+    for (const model of models) {
+      const index = remaining.findIndex((member) => member.model === model);
+      if (index < 0) return null;
+      ordered.push(...remaining.splice(index, 1));
+    }
+    return ordered;
+  }
+  function matchesGatewayAgent(agent, text) {
+    const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
+    const query = normalize(text);
+    return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
+  function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
+    const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+    switch (state) {
+      case "off":
+        return {
+          badgeLabel: null,
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "legacyEnabled":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "notConnected":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "ready":
+        return {
+          badgeLabel: "配置已生效",
+          badgeTone: "ok",
+          detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "missingConfig": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "未写入配置",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "explicitlyDisabled": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "配置已禁用",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "改为启用并同步" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "blockedMixedProtocol":
+        return {
+          badgeLabel: "协议池受限",
+          badgeTone: "warn",
+          detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "upstreamHttpFallback":
+        return {
+          badgeLabel: "已回退 HTTP",
+          badgeTone: "warn",
+          detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "unreadableConfig":
+        return {
+          badgeLabel: "配置无法读取",
+          badgeTone: "warn",
+          detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+    }
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -2162,8 +2410,15 @@ ${key} = ${value}`]);
       titleModel: source.titleModel ?? "",
       compactionModel: source.compactionModel ?? "",
       compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+      memoryExtractModel: source.memoryExtractModel ?? "",
+      memoryExtractTarget: source.memoryExtractTarget,
+      memoryConsolidationModel: source.memoryConsolidationModel ?? "",
+      memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
+      claudeModelPicker: source.claudeModelPicker === true,
+      claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+      claudeAutoModeTarget: source.claudeAutoModeTarget,
       poolExclude: [...source.poolExclude ?? []],
       autoJoinProviders: source.autoJoinProviders !== false
     };
@@ -2257,13 +2512,57 @@ ${key} = ${value}`]);
       titleModel: draft.titleModel.trim(),
       compactionModel: draft.compactionModel.trim(),
       compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+      memoryExtractModel: draft.memoryExtractModel.trim(),
+      memoryExtractTarget: draft.memoryExtractTarget,
+      memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
+      memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
+      claudeModelPicker: draft.claudeModelPicker,
+      claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+      claudeAutoModeTarget: draft.claudeAutoModeTarget,
       poolExclude: [...draft.poolExclude],
       autoJoinProviders: draft.autoJoinProviders
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function isVsCodeChat(agent) {
+    return agent === "vscode" || agent === "vscode-insiders";
+  }
+  function groupOwner(agent) {
+    return agent === "claude-desktop-local" ? "claude-desktop" : agent;
+  }
+  function groupsForAgent(payload, agent) {
+    const owner = groupOwner(agent);
+    return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
+  }
+  var agentPayloads = /* @__PURE__ */ new WeakMap();
+  function payloadForAgent(payload, agent) {
+    if (!payload) return payload;
+    const groups = groupsForAgent(payload, agent);
+    if (groups === payload.groups) return payload;
+    let cache2 = agentPayloads.get(payload);
+    if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
+    let scoped = cache2.get(agent);
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    return scoped;
+  }
+  function allGroups(payload) {
+    const seen = /* @__PURE__ */ new Set();
+    const groups = [];
+    for (const group of [...payload?.groups ?? [], ...(payload?.agentGroups ?? []).flatMap((view) => view.groups)]) {
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      groups.push(group);
+    }
+    return groups;
+  }
+  function payloadForGroupEditor(payload, agent) {
+    const scoped = payloadForAgent(payload, agent);
+    if (!scoped) return scoped;
+    const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
+    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
   }
@@ -2313,14 +2612,33 @@ ${key} = ${value}`]);
     const lower = model.trim().toLowerCase();
     return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
   }
+  function memoryTargetFromPicker(item, previous) {
+    if (item.defaultModelSelection) {
+      const reselect = previous?.kind === "provider" && previous.providerRemoved;
+      return { kind: "provider", ...item.defaultModelSelection, ...reselect ? { reselect: true } : {} };
+    }
+    return { kind: item.model.startsWith(GROUP_MODEL_PREFIX) ? "group" : "auto" };
+  }
+  function strictTargetAvailable(payload, model, exclude, target) {
+    const slug = modelSlugFromRowName(model.trim());
+    if (!slug || !payload) return true;
+    if (target?.kind === "provider") {
+      const upstream = modelSlugFromRowName(target.upstreamModel);
+      return !target.providerRemoved && slug === `${target.providerId}/${upstream}` && servingProviders(payload, upstream, exclude).some((entry) => entry.id === target.providerId && (entry.source ?? "") === target.providerSource);
+    }
+    if (target?.kind === "group") {
+      return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+    }
+    return target?.kind === "auto" && servingProviders(payload, slug, exclude).length > 0;
+  }
   function validateDraft(draft, payload, retainedModel, retainedSelection) {
     if (payload) {
-      if (!agentPoolProviders(payload, draft.poolExclude).length) return "供应商池是空的，先到「供应商」里添加";
+      if (!agentPoolProviders(payload, draft.poolExclude).length) return "共享供应商是空的，先在「共享供应商」里添加供应商";
       const model = draft.model.trim();
       const retainedDisabledModel = draft.model === retainedModel && disabledGroup(payload, model);
       const retainedProvider = retainedSelection && payload.pool.find((entry) => entry.id === retainedSelection.providerId);
       const retainedUnavailableModel = draft.model === retainedModel && retainedSelection && modelSlugFromRowName(model).toLowerCase() === `${retainedSelection.providerId}/${modelSlugFromRowName(retainedSelection.upstreamModel)}`.toLowerCase() && (retainedSelection.providerRemoved || !retainedProvider || !providerEnabled(retainedProvider) || draft.poolExclude.includes(retainedProvider.id));
-      if (model && !retainedDisabledModel && !retainedUnavailableModel && !modelRoutable(payload, model, draft.poolExclude)) return "供应商池里没有这个模型";
+      if (model && !retainedDisabledModel && !retainedUnavailableModel && !modelRoutable(payload, model, draft.poolExclude)) return "共享供应商里没有这个模型";
     }
     const window = parseContextWindow(draft.contextWindow);
     if (window !== null && (!Number.isFinite(window) || window < 1e3)) return "上下文窗口格式不对，例如 200000、200k 或 1M";
@@ -2330,10 +2648,10 @@ ${key} = ${value}`]);
     switch (protocol) {
       case "chatCompletions":
         return "Chat";
-      case "geminiNative":
-        return "Gemini";
       case "anthropicMessages":
         return "Anthropic";
+      case "gemini":
+        return "Gemini";
       default:
         return "Responses";
     }
@@ -2367,10 +2685,19 @@ ${key} = ${value}`]);
     return `${hours}h${minutes % 60 ? `${minutes % 60}m` : ""}`;
   }
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
-  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex", agy: "Antigravity" };
-  var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok", "agy"];
+  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
+  var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var agentDisplayOrder = /* @__PURE__ */ new Map();
+  function rememberGatewayAgentOrder(ids) {
+    agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+  }
+  function orderGatewayAgents(agents) {
+    if (!agentDisplayOrder.size) return agents;
+    const rank = (item) => ("enabled" in item ? item.enabled : item.connected) ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size : agentDisplayOrder.size + 1;
+    return [...agents].sort((a, b) => rank(a) - rank(b));
+  }
   function glanceAgents(agents) {
-    return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+    return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
   }
   function agentName(agent) {
     return GATEWAY_AGENT_NAMES[agent] ?? agent;
@@ -2384,7 +2711,7 @@ ${key} = ${value}`]);
     if (!query) return true;
     return values.some((value) => value.toLowerCase().includes(query));
   }
-  function pickerSections(payload, rawQuery, avatar, exclude = [], skipGroup, sectionOnly = null, hasOwnMatch = false) {
+  function pickerSections(payload, rawQuery, avatar, exclude = [], skipGroup, sectionOnly = null, _hasOwnMatch = false) {
     if (!payload) return [];
     const query = rawQuery.trim().toLowerCase();
     const sections = [];
@@ -2419,27 +2746,7 @@ ${key} = ${value}`]);
     if (autoItems.length) sections.push({ key: "auto", title: "自动组", avatar: "", items: autoItems });
     const groups = payload.groups.filter((group) => !group.disabled && group.id !== skipGroup && group.members.length && matches(query, group.name, groupModelId(group.id))).map((group) => ({ model: groupModelId(group.id), label: group.name, sub: `${GROUP_MODEL_PREFIX}${group.name}`, avatar: avatar(group.name) }));
     if (groups.length) sections.push({ key: "group", title: "我的组", avatar: "", items: groups });
-    const typed = rawQuery.trim();
-    const visible = sectionOnly ? sections.filter((section) => section.key === sectionOnly) : sections;
-    const qualified = qualifiedProvider(payload, typed, exclude);
-    const canOfferCustom = !sectionOnly || sectionOnly.startsWith("provider:");
-    if (typed && !/\s/.test(typed) && canOfferCustom && !disabledGroup(payload, typed) && !visible.length && !hasOwnMatch && (!modelRoutable(payload, typed, exclude) || qualified)) {
-      const targets = providers.filter((entry) => (!sectionOnly || sectionOnly === `provider:${entry.id}`) && (!qualified || entry.id === qualified.entry.id)).slice(0, 6);
-      if (!targets.length) return sections;
-      sections.push({
-        key: "custom",
-        title: "自定义模型",
-        avatar: "",
-        items: targets.map((entry) => ({
-          model: qualified ? typed : `${entry.id}/${typed}`,
-          defaultModelSelection: { providerId: entry.id, upstreamModel: modelSlugFromRowName(qualified ? qualified.model : typed), providerSource: entry.source ?? "" },
-          label: typed,
-          sub: maskAccountName(entry.name),
-          avatar: avatar(entry.name),
-          custom: true
-        }))
-      });
-    }
+    void sectionOnly;
     return sections;
   }
   function visibleOwnModels(agent, payload) {
@@ -2463,7 +2770,15 @@ ${key} = ${value}`]);
   }
   function groupDisplayName(payload, model) {
     const key = model.trim().toLowerCase();
-    return payload?.groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    return found(payload?.groups ?? []) ?? found(allGroups(payload));
+  }
+  function providerDisplayName(payload, relayId) {
+    const id = relayId?.trim();
+    if (!id) return void 0;
+    const provider = payload?.pool.find((entry) => entry.id === id);
+    if (provider?.account || provider?.source?.startsWith("login:")) return void 0;
+    return provider?.name?.trim() || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -2569,6 +2884,8 @@ ${key} = ${value}`]);
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "整个会话固定（重启保留）";
       case "session":
         return "整个会话固定";
       case "off":
@@ -2579,6 +2896,8 @@ ${key} = ${value}`]);
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":
         return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
       case "off":
@@ -2592,7 +2911,7 @@ ${key} = ${value}`]);
     if (!trimmed) return null;
     const value = Number(trimmed);
     if (!Number.isFinite(value)) return null;
-    return Math.min(4294967295, Math.max(1, Math.floor(value)));
+    return Math.max(1, Math.floor(value));
   }
   var MIN_GATEWAY_PORT = 1024;
   var MAX_GATEWAY_PORT = 65535;
@@ -2648,10 +2967,6 @@ ${key} = ${value}`]);
   function quotaWindowFresh(quota, window, nowMs, maxAgeSeconds = 600) {
     const observed = window.observedAtMs ?? quota.updatedAtMs;
     return observed <= nowMs && nowMs - observed <= maxAgeSeconds * 1e3 && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100 && (window.resetsAtMs === null || window.resetsAtMs > nowMs);
-  }
-  function currentQuotaValue(quota, window, estimates, nowMs, maxAgeSeconds = 600) {
-    if (!quotaWindowFresh(quota, window, nowMs, maxAgeSeconds)) return void 0;
-    return estimates.find((value) => value.windowMinutes === window.windowMinutes && value.toMs === (window.observedAtMs ?? quota.updatedAtMs) && Number.isFinite(value.equivalentFullUsd) && value.equivalentFullUsd > 0 && Number.isFinite(value.remainingUsd) && value.remainingUsd >= 0);
   }
   function subscriptionBlockReason(entry, nowMs = Date.now()) {
     if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
@@ -2722,7 +3037,13 @@ ${key} = ${value}`]);
     }
     const answered = activity.filter((agent) => agent.last?.result === "answered" && agent.last.steps.at(-1)?.relayId === relayId && nowMs - agent.last.finishedAtMs < RECENT_USE_MS).sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
     if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
-    if (unhealthy.length) return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+    if (unhealthy.length) {
+      const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+      const cooling = unhealthy.length - disabled;
+      if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
+      if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+      return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+    }
     return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
   }
   function dispatchStatus(payload, relayId, model, nowMs = Date.now()) {
@@ -2744,7 +3065,7 @@ ${key} = ${value}`]);
     const requested = groupDisplayName(payload, record.requestedModel || record.model) ?? (record.requestedModel || record.model);
     const plan = record.planned.map((member) => `${maskAccountName(member.relayName)}/${groupDisplayName(payload, member.model) ?? member.model}`).join(", ");
     if (record.groupId) {
-      const group = payload?.groups.find((item) => item.id === record.groupId);
+      const group = groupsForAgent(payload, agent).find((item) => item.id === record.groupId) ?? allGroups(payload).find((item) => item.id === record.groupId);
       lines.push({ tone: "muted", text: "{0} 请求 {1}，交给模型组「{2}」：{3}", args: [who, requested, group?.name ?? record.groupId, plan] });
       if (record.planned[0]) lines.push({ tone: "step", text: "{0} 排在第一个。", args: [maskAccountName(record.planned[0].relayName)] });
     } else {
@@ -2770,7 +3091,7 @@ ${key} = ${value}`]);
     return lines;
   }
   function connectedAgents(payload) {
-    return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+    return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
   }
   function modelDispatch(payload) {
     const connected = connectedAgents(payload);
@@ -2796,15 +3117,6 @@ ${key} = ${value}`]);
   }
   var GATEWAY_EXTRA_PRESETS = [
     {
-      key: "nanlab-agy",
-      name: "NaNLab AGY",
-      baseUrl: "https://sub.nanlabapi.top/antigravity",
-      protocol: "geminiNative",
-      model: "gemini-4-neon",
-      modelList: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
-      section: "relay"
-    },
-    {
       key: "anthropic",
       name: "Anthropic",
       baseUrl: "https://api.anthropic.com",
@@ -2813,6 +3125,16 @@ ${key} = ${value}`]);
       modelList: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
       section: "vendor",
       apiKeyUrl: "https://console.anthropic.com/settings/keys"
+    },
+    {
+      key: "google-gemini",
+      name: "Google Gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      protocol: "gemini",
+      model: "gemini-2.5-pro",
+      modelList: ["gemini-2.5-pro", "gemini-2.5-flash"],
+      section: "vendor",
+      apiKeyUrl: "https://aistudio.google.com/apikey"
     },
     {
       key: "xai",
@@ -2867,38 +3189,29 @@ ${key} = ${value}`]);
       defaultKey: "lm-studio"
     }
   ];
-  var SPONSORS = [
-    { id: "jojocode-max", expiresAt: "2029-06-15" },
-    { id: "runapi", expiresAt: "2026-12-07" },
-    { id: "apikeyfun", expiresAt: "2026-11-22" },
-    { id: "cccccc-api", expiresAt: "2026-12-01" },
-    { id: "tokenmy", expiresAt: "2026-11-20" }
-  ];
-  function localDay(now) {
-    const pad = (value) => String(value).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  }
-  function activeSponsorIds(now = /* @__PURE__ */ new Date()) {
-    const today = localDay(now);
-    return SPONSORS.filter((sponsor) => sponsor.expiresAt >= today).map((sponsor) => sponsor.id);
-  }
-  function gatewayPresets(now = /* @__PURE__ */ new Date()) {
-    const sponsorIds = activeSponsorIds(now);
-    const expired = new Set(SPONSORS.map((sponsor) => sponsor.id).filter((id) => !sponsorIds.includes(id)));
-    const shared = PRESETS.filter((preset) => !expired.has(preset.id)).map((preset) => ({
+  function toGatewayPreset(preset, section) {
+    return {
       key: preset.id,
       name: preset.name,
       baseUrl: preset.baseUrl,
       protocol: preset.protocol,
       model: preset.model,
       modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
-      section: sponsorIds.includes(preset.id) ? "sponsor" : preset.category === "official" || preset.category === "cn_official" ? "vendor" : "relay",
-      apiKeyUrl: preset.apiKeyUrl
-    }));
+      section,
+      apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
+    };
+  }
+  function gatewayPresets(sponsors = []) {
+    const sponsorIds = new Set(sponsors.map((preset) => preset.id));
+    const shared = PRESETS.filter((preset) => !sponsorIds.has(preset.id)).map((preset) => toGatewayPreset(preset, preset.category === "official" || preset.category === "cn_official" ? "vendor" : "relay"));
     const vendors = [...GATEWAY_EXTRA_PRESETS.filter((preset) => preset.section === "vendor"), ...shared.filter((preset) => preset.section === "vendor")];
     const relays = [...GATEWAY_EXTRA_PRESETS.filter((preset) => preset.section === "relay"), ...shared.filter((preset) => preset.section === "relay")];
-    const sponsors = sponsorIds.flatMap((id) => shared.filter((preset) => preset.key === id));
-    return [...sponsors, ...vendors, ...relays, ...GATEWAY_EXTRA_PRESETS.filter((preset) => preset.section === "local")];
+    return [
+      ...sponsors.map((preset) => toGatewayPreset(preset, "sponsor")),
+      ...vendors,
+      ...relays,
+      ...GATEWAY_EXTRA_PRESETS.filter((preset) => preset.section === "local")
+    ];
   }
   function normalizeUrl(url) {
     return url.trim().replace(/\/+$/, "").toLowerCase();
@@ -2915,38 +3228,7 @@ ${key} = ${value}`]);
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, imageCompress: false, historyImageCompress: false, zstdRequestCompression: false, compactionModel: "", disableToolSearch: false };
-  var AGY_FAMILIES = /* @__PURE__ */ new Map([
-    ["gemini-4-neon", "Gemini 4 Neon"],
-    ["gemini-4-carbon", "Gemini 4 Carbon"],
-    ["gemini-4-hydrogen", "Gemini 4 Hydrogen"]
-  ]);
-  function agyLevels(model) {
-    if (!AGY_FAMILIES.has(model)) return [];
-    return model === "gemini-4-carbon" ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"];
-  }
-  function agyName(model) {
-    return AGY_FAMILIES.get(model) ?? model;
-  }
-  function collapseAgyModels(models) {
-    return [...new Set(models.map((model) => {
-      const index = model.lastIndexOf("-");
-      const base = model.slice(0, index);
-      return agyLevels(base).includes(model.slice(index + 1)) ? base : model;
-    }))];
-  }
-  function agyDefaults(models, metadata = "") {
-    let saved = {};
-    try {
-      saved = JSON.parse(metadata || "{}") ?? {};
-    } catch {
-    }
-    return Object.fromEntries(collapseAgyModels(models).filter((m) => AGY_FAMILIES.has(m)).map((model) => {
-      const old = models[0]?.startsWith(model + "-") ? models[0].slice(model.length + 1) : "";
-      const level = saved[model]?.default_reasoning_level ?? old;
-      return [model, agyLevels(model).includes(level) ? level : "medium"];
-    }));
-  }
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -2956,21 +3238,17 @@ ${key} = ${value}`]);
       protocol: preset.protocol,
       model: preset.model,
       modelList: preset.modelList.join("\n"),
-      ...preset.key === "nanlab-agy" ? { agyEfforts: agyDefaults(preset.modelList) } : {},
       ...NO_PRICE
     };
   }
   function providerDraftFromEntry(entry) {
-    const agy = entry.protocol === "geminiNative" && (entry.source === "preset:nanlab-agy" || entry.modelMetadata?.includes('"codex_plus_agy"') || entry.baseUrl.replace(/\/+$/, "") === "https://sub.nanlabapi.top/antigravity");
-    const models = agy ? collapseAgyModels(entry.models) : entry.models;
     return {
-      ...agy ? { agyEfforts: agyDefaults(entry.models, entry.modelMetadata) } : {},
       name: entry.name,
       baseUrl: entry.baseUrl,
       keys: "",
       protocol: entry.protocol,
-      model: models[0] ?? "",
-      modelList: models.join("\n"),
+      model: entry.models[0] ?? "",
+      modelList: entry.models.join("\n"),
       priceCurrency: entry.price?.currency || "CNY",
       priceInput: entry.price ? String(entry.price.input) : "",
       priceCached: entry.price ? String(entry.price.cachedInput) : "",
@@ -2979,20 +3257,18 @@ ${key} = ${value}`]);
       stripImageGenerationTool: entry.stripImageGenerationTool === true,
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
-      imageCompress: entry.imageCompress === true,
-      historyImageCompress: entry.historyImageCompress === true,
+      stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
+      imageCompress: entry.imageCompress ?? false,
       zstdRequestCompression: entry.zstdRequestCompression === true,
-      compactionModel: entry.compactionModel?.trim() ?? "",
       disableToolSearch: entry.disableToolSearch === true,
+      localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
+      compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
     };
   }
   function providerInput(draft) {
-    const agy = draft.protocol === "geminiNative" && draft.agyEfforts;
-    const models = splitModels(draft.modelList);
     return {
-      ...agy ? { agyEfforts: Object.fromEntries(models.filter((model) => agyLevels(model).length).map((model) => [model, agyLevels(model).includes(agy[model]) ? agy[model] : "medium"])) } : {},
       name: draft.name.trim(),
       baseUrl: draft.baseUrl.trim(),
       protocol: draft.protocol,
@@ -3005,14 +3281,13 @@ ${key} = ${value}`]);
       stripImageGenerationTool: draft.stripImageGenerationTool === true,
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
-      imageCompress: draft.imageCompress === true,
-      historyImageCompress: draft.historyImageCompress === true,
+      stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
+      imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
       zstdRequestCompression: draft.zstdRequestCompression === true,
-      compactionModel: draft.compactionModel?.trim() ?? "",
       disableToolSearch: draft.disableToolSearch === true,
-      ...draft.multiAgent === void 0 ? {} : {
-        multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : ""
-      },
+      localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
+      multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+      compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }
@@ -3040,12 +3315,10 @@ ${key} = ${value}`]);
     if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
-  function usageRangeStart(range, now = /* @__PURE__ */ new Date()) {
-    const days = range === "yesterday" ? 2 : range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
-    if (!days) return void 0;
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - (days - 1));
-    return start.getTime();
+  function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {
+    const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
+    const midnight = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    return { sinceMs: days ? midnight(1 - days) : null, untilMs: range === "yesterday" ? midnight(0) : null };
   }
   function relayFilterFromFocus(focus) {
     if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
@@ -3081,7 +3354,8 @@ ${key} = ${value}`]);
     }
   }
   function formatMoney(amount, currency) {
-    return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+    const formatted = Number.isFinite(amount) ? amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : amount.toFixed(2);
+    return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
@@ -3145,6 +3419,9 @@ ${key} = ${value}`]);
   function maskEmailsIn(text) {
     return text.replace(EMAIL_PATTERN, (_match, lead, email) => lead + maskEmail(email));
   }
+  function shortProviderName(name) {
+    return name.split("·")[0].trim() || name;
+  }
   function maskAccountName(name) {
     const masked = maskEmailsIn(name);
     const match = /^((?:ChatGPT|Copilot|SuperGrok|GitHub Copilot)[^·]*·\s*)(.+)$/.exec(masked);
@@ -3170,12 +3447,28 @@ ${key} = ${value}`]);
       ...plain("codex", payload?.codexProviders),
       ...(payload?.codexAggregates ?? []).map((item) => ({ source: "aggregate", id: item.id, name: item.name, imported: item.imported })),
       ...plain("claude", payload?.claudeProviders),
+      ...plain("ccswitch", payload?.ccSwitchClaude),
+      ...plain("claudemom", payload?.claudeMomProfiles),
+      ...plain("magpie", payload?.magpieProviders),
       ...plain("grok", payload?.grokProfiles),
       ...plain("opencode", payload?.opencodeKeys)
     ];
   }
+  var MAGPIE_UPSTREAM_ID = "@gateway";
+  function pendingImports(payload) {
+    const candidates = importCandidates(payload);
+    const magpie = candidates.filter((item) => item.source === "magpie");
+    const magpieDone = magpie.some((item) => item.imported);
+    const upstream = magpie.find((item) => item.id === MAGPIE_UPSTREAM_ID);
+    return candidates.filter((item) => {
+      if (item.imported) return false;
+      if (item.source !== "magpie") return true;
+      if (magpieDone) return false;
+      return upstream ? item === upstream : true;
+    });
+  }
   function pendingImportCount(payload) {
-    return importCandidates(payload).filter((item) => !item.imported).length;
+    return pendingImports(payload).length;
   }
   function pinnedBare(payload, model) {
     const slash = model.indexOf("/");
@@ -3310,13 +3603,13 @@ ${key} = ${value}`]);
   }
   function diagnosticEvidenceLabel(code) {
     const labels = {
-      matches: "与网关配置一致",
-      matched: "与网关配置一致",
+      matches: "与本地服务配置一致",
+      matched: "与本地服务配置一致",
       missing: "配置项缺失",
       missingFile: "文件不存在",
       missing_file: "文件不存在",
       changed: "配置项已改变",
-      mismatch: "与网关配置不符",
+      mismatch: "与本地服务配置不符",
       endpointChanged: "地址已改变",
       endpoint_changed: "地址已改变",
       unreadable: "无法读取",
@@ -3326,21 +3619,21 @@ ${key} = ${value}`]);
       credential_changed: "本地凭据已改变",
       credentialMissing: "本地凭据缺失",
       credential_missing: "本地凭据缺失",
-      endpointMatched: "与网关配置一致",
-      endpointPortMismatch: "端口与网关配置不符",
-      endpointHostMismatch: "主机与网关配置不符",
-      endpointPathMismatch: "路径与网关配置不符",
+      endpointMatched: "与本地服务配置一致",
+      endpointPortMismatch: "端口与本地服务配置不符",
+      endpointHostMismatch: "主机与本地服务配置不符",
+      endpointPathMismatch: "路径与本地服务配置不符",
       endpointMissing: "地址缺失",
       selectionChanged: "当前供应商或模型已改变",
       fileMissing: "文件不存在",
       fileUnreadable: "无法读取",
       invalidConfig: "配置格式无效",
       unsupportedConfig: "此配置暂无法验证",
-      endpoint_match: "与网关配置一致",
-      credential_match: "与网关配置一致",
+      endpoint_match: "与本地服务配置一致",
+      credential_match: "与本地服务配置一致",
       credential_sealed: "凭据已由系统安全存储加密保存",
-      selection_match: "与网关配置一致",
-      managed_config_match: "与网关配置一致",
+      selection_match: "与本地服务配置一致",
+      managed_config_match: "与本地服务配置一致",
       config_missing: "配置缺失",
       config_unreadable: "无法读取",
       config_invalid: "配置格式无效",
@@ -3348,9 +3641,10 @@ ${key} = ${value}`]);
       unsupported_agent: "此 Agent 暂无法验证",
       endpoint_missing: "地址缺失",
       endpoint_invalid: "地址格式无效",
-      endpoint_host_mismatch: "主机与网关配置不符",
-      endpoint_port_mismatch: "端口与网关配置不符",
-      endpoint_path_mismatch: "路径与网关配置不符",
+      endpoint_host_mismatch: "主机与本地服务配置不符",
+      endpoint_port_mismatch: "端口与本地服务配置不符",
+      endpoint_path_mismatch: "路径与本地服务配置不符",
+      workspace_backend_stale: "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex",
       selection_changed: "当前供应商或模型已改变",
       managed_config_changed: "托管配置已改变"
     };
@@ -3381,17 +3675,29 @@ ${key} = ${value}`]);
   __export(codex_unified_providers_exports, {
     buildCodexUnifiedProviders: () => buildCodexUnifiedProviders,
     codexItemSupportsAggregate: () => codexItemSupportsAggregate,
-    codexItemSupportsDirect: () => codexItemSupportsDirect
+    codexItemSupportsDirect: () => codexItemSupportsDirect,
+    codexProviderKeyPreview: () => codexProviderKeyPreview,
+    codexProviderListSections: () => codexProviderListSections,
+    codexProviderPlan: () => codexProviderPlan,
+    codexProviderQuotaRows: () => codexProviderQuotaRows,
+    enabledProvidersFirst: () => enabledProvidersFirst,
+    keepListOrder: () => keepListOrder,
+    poolProviderOn: () => poolProviderOn
   });
-  function buildCodexUnifiedProviders(profiles, entries) {
+  function buildCodexUnifiedProviders(profiles, entries, options) {
     const byRelayId = /* @__PURE__ */ new Map();
+    const hasChatgptAccount = entries.some((entry) => entry.account === "chatgpt");
     for (const entry of entries) {
-      const relayId = entry.source?.startsWith("codex:") ? entry.source.slice(6) : null;
+      const relayId = entry.linkedCodexRelay ?? (entry.source?.startsWith("codex:") ? entry.source.slice(6) : null);
       if (relayId && !byRelayId.has(relayId)) byRelayId.set(relayId, entry);
     }
     const matchedPoolIds = /* @__PURE__ */ new Set();
     const result = [];
     for (const profile of profiles) {
+      const isPureOfficial = profile.relayMode === "official" && !profile.officialMixApiKey;
+      if (isPureOfficial && hasChatgptAccount && options?.activeOfficialExternalId !== profile.id) {
+        continue;
+      }
       const poolEntry = byRelayId.get(profile.id) ?? null;
       if (poolEntry) matchedPoolIds.add(poolEntry.id);
       result.push({
@@ -3418,11 +3724,315 @@ ${key} = ${value}`]);
     const entry = item.poolEntry;
     if (!entry) return false;
     if (entry.account) return true;
-    if (entry.source?.startsWith("codex:") && !entry.baseUrl.trim()) return false;
+    if (entry.linkedCodexRelay && !entry.baseUrl.trim()) return false;
     return true;
   }
   function codexItemSupportsDirect(item) {
-    return item.profile !== null;
+    return item.profile !== null || item.poolEntry?.account === "chatgpt";
+  }
+  function poolProviderOn(entry, excludedIds) {
+    return Boolean(entry && providerEnabled(entry) && !excludedIds.includes(entry.id));
+  }
+  function enabledProvidersFirst(items, on) {
+    const active = [];
+    const inactive = [];
+    for (const item of items) (on(item) ? active : inactive).push(item);
+    return [...active, ...inactive];
+  }
+  function keepListOrder(sorted, keyOf, previous) {
+    const keys = sorted.map(keyOf);
+    if (previous && previous.length === keys.length) {
+      const position = new Map(previous.map((key, index) => [key, index]));
+      if (position.size === keys.length && keys.every((key) => position.has(key))) {
+        return { items: [...sorted].sort((a, b) => position.get(keyOf(a)) - position.get(keyOf(b))), order: [...previous] };
+      }
+    }
+    return { items: sorted, order: keys };
+  }
+  function codexProviderListSections(items, mode, { excludedIds = [], activeProfileId, activeAccountRef } = {}) {
+    const supports = mode === "aggregate" ? codexItemSupportsAggregate : codexItemSupportsDirect;
+    const primary = enabledProvidersFirst(items.filter(supports), ({ profile, poolEntry }) => mode === "aggregate" ? poolProviderOn(poolEntry, excludedIds) : profile ? profile.id === activeProfileId : poolEntry?.account === "chatgpt" && poolEntry.id === activeAccountRef);
+    return { primary, folded: items.filter((item) => !supports(item)) };
+  }
+  function codexProviderPlan(entry) {
+    if (!entry.account) return "";
+    const plans = [entry.plan, ...entry.credentials?.filter((item) => item.kind === "account").map((item) => item.plan) ?? []];
+    return [...new Set(plans.map((plan) => plan?.trim()).filter(Boolean))].join(" / ");
+  }
+  function codexProviderQuotaRows(entry) {
+    if (!quotaSupported(entry)) return [];
+    const accounts = entry.credentials?.filter((item) => item.kind === "account") ?? [];
+    if (accounts.length < 2) return [{ id: entry.id, label: "", quota: entry.quota ?? accounts[0]?.quota, primary: true }];
+    const primary = accounts.find((account) => account.id === "official" || account.id === "primary") ?? accounts[0];
+    return accounts.map((account) => ({
+      id: account.id,
+      label: account.label,
+      quota: account.quota ?? (account === primary ? entry.quota : null),
+      primary: account === primary
+    }));
+  }
+  function codexProviderKeyPreview(item) {
+    const { poolEntry, profile } = item;
+    if (poolEntry?.account) return "";
+    const masked = poolEntry?.keys?.find((key) => key.id === poolEntry.activeKeyId)?.masked;
+    if (masked) return masked;
+    const keys = profile?.apiKeys ?? [];
+    const selected = keys.find((key) => key.id === profile?.activeApiKeyId) ?? keys[0];
+    if (selected?.preview) return selected.preview;
+    const raw = (selected?.apiKey || profile?.apiKey || "").trim();
+    if (raw) {
+      const chars = Array.from(raw);
+      return chars.length <= 8 ? "••••" : `${chars.slice(0, 3).join("")}…${chars.slice(-4).join("")}`;
+    }
+    return poolEntry?.keys?.[0]?.masked ?? "";
+  }
+
+  // apps/codex-plus-manager/src/relay-billing.ts
+  var relay_billing_exports = {};
+  __export(relay_billing_exports, {
+    RELAY_BILLING_FAILURE_TTL_MS: () => RELAY_BILLING_FAILURE_TTL_MS,
+    RELAY_BILLING_NEGATIVE_STORAGE_KEY: () => RELAY_BILLING_NEGATIVE_STORAGE_KEY,
+    RELAY_BILLING_NEGATIVE_TTL_MS: () => RELAY_BILLING_NEGATIVE_TTL_MS,
+    RELAY_BILLING_POSITIVE_TTL_MS: () => RELAY_BILLING_POSITIVE_TTL_MS,
+    formatRelayAmount: () => formatRelayAmount,
+    formatRelayMultiplier: () => formatRelayMultiplier,
+    mergeRelayBillingResult: () => mergeRelayBillingResult,
+    newApiAccessHint: () => newApiAccessHint,
+    newApiAccessVisibility: () => newApiAccessVisibility,
+    normalizeRelayBillingProbe: () => normalizeRelayBillingProbe,
+    relayAppliedPeak: () => relayAppliedPeak,
+    relayBalanceBadge: () => relayBalanceBadge,
+    relayBillingCacheKey: () => relayBillingCacheKey,
+    relayBillingCacheUsable: () => relayBillingCacheUsable,
+    relayBillingGatewayCacheKey: () => relayBillingGatewayCacheKey,
+    relayBillingNegativeCached: () => relayBillingNegativeCached,
+    relayBillingParts: () => relayBillingParts,
+    relayBillingProbeEligible: () => relayBillingProbeEligible,
+    relayPlatformLabel: () => relayPlatformLabel,
+    rememberRelayBillingNegative: () => rememberRelayBillingNegative
+  });
+  function relayBillingParts(probe) {
+    const { rate, usage } = probe;
+    const parts = [];
+    if (rate) {
+      parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
+      const peak = relayAppliedPeak(rate);
+      if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
+    }
+    if (!usage) return parts;
+    if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
+    if (usage.remaining !== null) {
+      const amount = formatRelayAmount(usage.remaining, usage.unit);
+      const tone = usage.remaining <= 0 ? "danger" : void 0;
+      if (usage.kind === "keyQuota") {
+        parts.push({
+          text: usage.quotaLimit !== null ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)]) : tf("Key 额度剩余 {0}", [amount]),
+          tone
+        });
+      } else if (usage.kind === "subscription") {
+        parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
+      } else {
+        parts.push({ text: tf("余额 {0}", [amount]), tone });
+      }
+    } else if (usage.kind === "unlimited") {
+      parts.push({ text: t("Key 不限额度") });
+    } else if (usage.kind === "subscription" && usage.planName) {
+      parts.push({ text: usage.planName });
+    }
+    for (const window of usage.rateLimits) {
+      parts.push({
+        text: tf("{0} 剩 {1}", [window.window, formatRelayAmount(window.remaining, usage.unit)]),
+        tone: window.remaining <= 0 ? "danger" : void 0
+      });
+    }
+    return parts;
+  }
+  function relayPlatformLabel(platform) {
+    return platform === "newapi" ? "new-api" : "sub2api";
+  }
+  var RELAY_BILLING_POSITIVE_TTL_MS = 5 * 6e4;
+  var RELAY_BILLING_NEGATIVE_TTL_MS = 24 * 60 * 6e4;
+  var RELAY_BILLING_FAILURE_TTL_MS = 5 * 6e4;
+  var RELAY_BILLING_NEGATIVE_STORAGE_KEY = "codex-plus-relay-billing-negative-probes";
+  function normalizeRelayBillingProbe(result) {
+    const platform = result.platform === "sub2api" || result.platform === "newapi" ? result.platform : null;
+    return {
+      platform,
+      rate: result.rate ?? null,
+      usage: result.usage ?? null,
+      detail: result.detail ?? "",
+      outcome: platform ? "recognized" : result.outcome === "unavailable" ? "unavailable" : "notRelay",
+      newapiAccess: platform === "newapi" ? result.newapiAccess ?? null : null
+    };
+  }
+  function newApiAccessHint(probe) {
+    if (probe.platform !== "newapi" || probe.usage?.kind !== "unlimited") return null;
+    const access = probe.newapiAccess;
+    if (access?.configured && access.error) return { text: access.error, failed: true };
+    if (access?.configured) return null;
+    return { text: "", failed: false };
+  }
+  function newApiAccessVisibility(entry, platform) {
+    if (entry.account || entry.official) return "hidden";
+    if (entry.newapiAccess || platform === "newapi") return "newapi";
+    if (platform === "sub2api" || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "hidden";
+    return "unknown";
+  }
+  function mergeRelayBillingResult(previous, probe, now) {
+    if (probe.outcome === "recognized") return { entry: { probe, at: now, failure: null }, negative: "clear" };
+    if (probe.outcome === "notRelay") return { entry: null, negative: "remember" };
+    return {
+      entry: { probe: previous?.probe ?? null, at: previous?.at ?? 0, failure: { at: now, detail: probe.detail } },
+      negative: "keep"
+    };
+  }
+  function relayBillingCacheUsable(entry, now) {
+    if (!entry) return false;
+    if (entry.failure) return now - entry.failure.at < RELAY_BILLING_FAILURE_TTL_MS;
+    return entry.probe !== null && now - entry.at < RELAY_BILLING_POSITIVE_TTL_MS;
+  }
+  function activeApiKey(profile) {
+    const keys = profile.apiKeys ?? [];
+    const selected = keys.find((entry) => entry.id === profile.activeApiKeyId) ?? keys[0];
+    return (selected?.apiKey ?? profile.apiKey).trim();
+  }
+  function upstreamUrl(profile) {
+    return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
+  }
+  function isLoopbackBaseUrl(raw) {
+    const text = raw.trim();
+    if (!text) return false;
+    try {
+      const url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost");
+    } catch {
+      return false;
+    }
+  }
+  function relayBillingProbeEligible(profile) {
+    if (profile.relayMode === "aggregate" || profile.noAuth) return false;
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    const url = upstreamUrl(profile);
+    if (!url || isLoopbackBaseUrl(url)) return false;
+    return Boolean(activeApiKey(profile));
+  }
+  function fingerprint(text) {
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+  function relayBillingCacheKey(profile) {
+    return `${profile.id}|${fingerprint(`${upstreamUrl(profile)}
+${activeApiKey(profile)}`)}`;
+  }
+  function relayBillingGatewayCacheKey(entry) {
+    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim() || isLoopbackBaseUrl(entry.baseUrl)) return "";
+    const url = entry.baseUrl.trim().replace(/\/+$/, "");
+    const access = entry.newapiAccess ? `
+${entry.newapiAccess.masked}
+${entry.newapiAccess.userId}` : "";
+    const active = entry.activeKeyId ? `
+#${entry.activeKeyId}` : "";
+    return `gateway:${entry.id}|${fingerprint(`${url}
+${entry.keyCount}
+${entry.proxy ?? ""}${access}${active}`)}`;
+  }
+  function readNegatives(storage) {
+    try {
+      const parsed = JSON.parse(storage?.getItem(RELAY_BILLING_NEGATIVE_STORAGE_KEY) ?? "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function relayBillingNegativeCached(storage, key, now = Date.now()) {
+    const checkedAt = readNegatives(storage)[key];
+    return typeof checkedAt === "number" && now - checkedAt < RELAY_BILLING_NEGATIVE_TTL_MS;
+  }
+  function rememberRelayBillingNegative(storage, key, negative, now = Date.now()) {
+    const next = {};
+    for (const [entryKey, checkedAt] of Object.entries(readNegatives(storage))) {
+      if (entryKey !== key && typeof checkedAt === "number" && now - checkedAt < RELAY_BILLING_NEGATIVE_TTL_MS) {
+        next[entryKey] = checkedAt;
+      }
+    }
+    if (negative) next[key] = now;
+    try {
+      storage?.setItem(RELAY_BILLING_NEGATIVE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+    }
+  }
+  function formatRelayMultiplier(value) {
+    return `${Number(value.toFixed(4))}x`;
+  }
+  function formatRelayAmount(value, unit) {
+    const amount = value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const normalized = unit.trim().toUpperCase();
+    if (!normalized || normalized === "USD") return `$${amount}`;
+    if (normalized === "CNY" || normalized === "RMB") return `¥${amount}`;
+    return `${amount} ${unit.trim()}`;
+  }
+  function relayAppliedPeak(rate) {
+    const peak = rate?.appliedPeakMultiplier;
+    return typeof peak === "number" && Number.isFinite(peak) && peak !== 1 ? peak : null;
+  }
+  function relayBalanceBadge(usage) {
+    if (usage.remaining === null) return null;
+    const ratio = usage.kind === "keyQuota" && usage.quotaLimit && usage.quotaLimit > 0 ? Math.min(1, Math.max(0, usage.remaining / usage.quotaLimit)) : null;
+    const exhausted = usage.remaining <= 0 || !usage.isValid || usage.rateLimits.some((window) => window.remaining <= 0);
+    const tone = exhausted ? "low" : ratio !== null && ratio <= 0.1 ? "low" : ratio !== null && ratio <= 0.3 ? "mid" : "ok";
+    return { amount: formatRelayAmount(usage.remaining, usage.unit), ratio, tone };
+  }
+
+  // apps/codex-plus-manager/src/provider-balances.ts
+  var PROVIDER_BALANCE_TTL_MS = 5 * 6e4;
+  var cache = { balances: null, at: 0 };
+  var inflight = null;
+  var listeners = /* @__PURE__ */ new Set();
+  function cachedProviderBalances() {
+    return cache;
+  }
+  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
+    return entry.balances !== null && now - entry.at < ttl;
+  }
+  function providerBalanceFor(balances, id) {
+    return balances?.find((balance) => balance.providerId === id) ?? null;
+  }
+  function loadProviderBalances(loader, options = {}) {
+    const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
+    if (inflight) return inflight;
+    if (!force && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+      return Promise.resolve(cache.balances);
+    }
+    inflight = loader().then((result) => result.balances ?? []).catch(() => cache.balances ?? []).then((balances) => {
+      cache.balances = balances;
+      cache.at = Date.now();
+      for (const listener of listeners) listener(balances);
+      return balances;
+    }).finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  }
+
+  // apps/codex-plus-manager/src/reset-card-operation.ts
+  function resetCardUsable(card, now = Date.now()) {
+    return card.usable && card.status === "available" && (card.expiresAtMs == null || Number.isFinite(card.expiresAtMs) && card.expiresAtMs > now);
+  }
+  function usableResetCardCount(entry, now = Date.now()) {
+    const cards = entry?.resetCredits;
+    if (!cards) return null;
+    if (!cards.credits?.length) return cards.applicableAvailableCount ?? cards.availableCount ?? null;
+    return cards.credits.filter((card) => resetCardUsable(card, now)).length;
+  }
+  function soonestResetCardExpiry(entry, now = Date.now()) {
+    const cards = entry?.resetCredits?.credits?.filter((card) => resetCardUsable(card, now)) ?? [];
+    const expiries = cards.map((card) => card.expiresAtMs).filter((at) => typeof at === "number" && at > 0);
+    return expiries.length ? Math.min(...expiries) : null;
   }
   return __toCommonJS(provider_editing_entry_exports);
 })(); // 结束 codexPlusProviderEditing

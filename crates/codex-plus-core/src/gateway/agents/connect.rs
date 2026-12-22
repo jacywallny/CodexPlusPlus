@@ -27,34 +27,55 @@ pub fn wiring(
     id: &str,
     port: u16,
 ) -> Wiring {
+    // 路由组按 Agent 各自一份（#2972）：只列这个 Agent 的路由组。
+    let scoped = gateway.for_agent(&ToolId::Unknown(id.to_string()));
+    let gateway: &GatewaySettings = &scoped;
     let default_model = route::binding_default_model(gateway, binding);
+    // 一条接线里的每个模型都要问一遍能力，而每问一次都会把成员目录整份重建。把缓存提到循环外面，
+    // 一个成员只建一次目录：上游上百个模型时，保存供应商从几十秒降到一次目录构建（#3574）。
+    let mut catalogs = crate::gateway::apply::MemberCatalogCache::new(gateway, binding);
     let models = route::binding_exposed_models(gateway, binding)
         .into_iter()
         .filter(|model| !model.is_empty())
-        .map(|model| ModelEntry {
-            display_name: route::model_display_name(gateway, &model).to_string(),
-            context_window: route::model_entry_window(gateway, binding, &model)
-                .or(binding.context_window),
-            reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),
-            id: model,
+        .map(|model| {
+            let caps = crate::gateway::apply::model_entry_catalog_caps_cached(
+                &mut catalogs,
+                gateway,
+                binding,
+                &model,
+            );
+            // 裸模型优先取 modelMetadata 的 display_name（缺省回落裸 id），模型组保持组名（#3444 / #3455）。
+            let fallback = route::model_display_name(gateway, &model).to_string();
+            let display_name = if model.starts_with(crate::gateway::store::GROUP_MODEL_PREFIX) {
+                None
+            } else {
+                route::model_entry_display_name(gateway, binding, &model)
+            };
+            ModelEntry {
+                display_name: display_name.unwrap_or(fallback),
+                context_window: route::model_entry_window(gateway, binding, &model)
+                    .or(binding.context_window),
+                reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),
+                input_modalities: caps.input_modalities,
+                supports_reasoning: caps.reasoning,
+                default_reasoning_level: caps.default_reasoning_level,
+                max_output_tokens: caps.max_output_tokens,
+                id: model,
+            }
         })
         .collect();
     let small_model = Some(binding.claude_roles.haiku.trim())
         .filter(|model| !model.is_empty() && !route::is_disabled_group_model(gateway, model))
         .map(str::to_string)
         .unwrap_or_else(|| default_model.clone());
-    let mut wiring = Wiring {
+    Wiring {
         agent: id.to_string(),
         root: gateway_base_url(port, &ToolId::Unknown(id.to_string())),
         token: binding.token.clone(),
         default_model,
         small_model,
         models,
-    };
-    if id == "agy" {
-        super::agy::project(&mut wiring, gateway, binding);
     }
-    wiring
 }
 
 /// 把 Agent 的配置指向网关。已经接着时再写一遍（模型列表变了），改到的键追加进原有存档。
@@ -90,6 +111,8 @@ pub fn restore(ctx: &ApplyContext, spec: &AgentSpec) -> anyhow::Result<()> {
     let Some(agent_stash) = stash::load_stash::<AgentStash>(&path) else {
         return Ok(());
     };
+    // 先算出整组还原内容。若 DSH 补丁无法确认边界，不能先还原凭据，留下仍指向网关的补丁。
+    let mut updates = Vec::new();
     for (file, record) in &agent_stash.files {
         let current = stash::read_optional(file)?;
         let restored = if matches!(spec.id, "vscode" | "vscode-insiders" | "vscodium")
@@ -109,17 +132,22 @@ pub fn restore(ctx: &ApplyContext, spec: &AgentSpec) -> anyhow::Result<()> {
             && file.file_name().is_some_and(|name| name == "cordis.patch.yml")
             && record.format == files::FileFormat::Raw
         {
-            super::catalog_tools::restore_dsh_patch(
-                file,
-                record.stash.before.as_deref(),
-                current.as_deref(),
-            )?
+            super::catalog_tools::restore_saved_dsh_patch(file, record, current.as_deref())?
         } else {
             files::restored_text(record, current.as_deref())?
         };
         if restored != current {
-            files::write_file(file, restored.as_deref())?;
+            updates.push((file, current, restored));
         }
+    }
+    for (file, current, _) in &updates {
+        anyhow::ensure!(
+            stash::read_optional(file)? == *current,
+            "断开期间配置已变更，请重新核对后再试"
+        );
+    }
+    for (file, _, restored) in updates {
+        files::write_file(file, restored.as_deref())?;
     }
     stash::remove_stash(&path);
     Ok(())
@@ -293,7 +321,6 @@ mod tests {
                             members: vec![GroupMember {
                                 model: "gpt-6.1-sol".to_string(),
                                 weight: 1,
-                                disabled: false,
                             }],
                             ..GroupInput::default()
                         },
@@ -394,5 +421,41 @@ mod tests {
         assert!(mentions_gateway("\"http://127.0.0.1:1/gw/qoder\"", "qoder"));
         assert!(!mentions_gateway("http://127.0.0.1:1/gw/qoder-cn/v1", "qoder"));
         assert!(!mentions_gateway("http://127.0.0.1:1/gw/other", "qoder"));
+    }
+
+    /// #3574：一条接线只把成员目录建一次，防止百模型保存退回平方级重建。
+    #[test]
+    fn wiring_builds_each_member_catalog_once() {
+        use crate::settings::{RelayProfile, RelayProtocol};
+        use serde_json::json;
+
+        let models: Vec<String> = (0..100).map(|index| format!("m{index}")).collect();
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "a".into(),
+                    protocol: RelayProtocol::ChatCompletions,
+                    base_url: "https://gateway.test/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "m0".into(),
+                    model_list: models.join("\n"),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let binding = AgentBinding {
+            model: "m0".into(),
+            token: crate::gateway::store::new_client_token(&ToolId::Unknown("pi".into())),
+            ..AgentBinding::default()
+        };
+
+        let before = crate::aggregate_catalog::member_catalog_builds();
+        let wired = wiring(&gateway, &binding, "pi", 57321);
+        let builds = crate::aggregate_catalog::member_catalog_builds() - before;
+
+        assert_eq!(wired.models.len(), 100, "一条接线要覆盖全部模型");
+        assert_eq!(builds, 1, "100 个模型只该建一次成员目录");
     }
 }

@@ -34,12 +34,13 @@
    后续默认使用本对话的关联继续修改。代码放在 `files` 里（默认入口 `renderer.js`）。`codexpp.json` 由工具生成，不要自己写。
 4. 看返回结果里的 `status` / `error`：
    - `reload.reloaded = null`：重载请求超时、执行结果尚未确认。先检查实际效果，不要自动重复重载。
-   - `loaded` 且没有 `error`：改了界面的话用 `codexpp_extension_screenshot` 截图确认真的生效（选择器没命中
-     时拓展不会报错，只是没效果），再告诉用户去哪里看（例如「左侧图标栏新出现的 X 入口」）。
+   - `loaded` 且没有 `error`：改了界面的话，默认调用 `codexpp_extension_screenshot({ saveAs: "assets/preview.png", setPreview: true })`
+     （需要聚焦某个区域可附带 `selector`），既确认选择器真的生效、又顺手把实拍封面图存进包内并写入 `codexpp.json` 的
+     `preview` 字段（拓展市场和 Web 拓展广场会直接展示这张效果图），再告诉用户去哪里看（例如「左侧图标栏新出现的 X 入口」）。
    - `failed` 或有 `error`：读错误、改代码、在同一个关联拓展上再写一次，不要因报错另建一个。
    - `reload.reloaded = false`：按 `reload.reason` 告诉用户需要做什么（通常是在 Codex++ 管理器里点「热重载」）。
 5. 改已有拓展前先 `codexpp_extension_read` 读回现有代码，在它的基础上改。
-6. 不提供删除：用户不想要了就 `codexpp_extension_set_enabled` 停用，并告诉用户拓展目录在哪里、可以手动删除。
+6. 不提供删除：用户不想要了就 `codexpp_extension_set_enabled` 停用，并告诉用户拓展目录在哪里、可以手动删除。启停和写入一样只能动本对话关联的拓展；用户明确要停用 / 启用别的拓展时，先 `codexpp_extension_read(id, select: true)` 关联它。
 
 ## 代码骨架
 
@@ -258,7 +259,7 @@ export default (error) => (error.status === 429 && error.attempt < 2 ? { retry: 
 
 拓展要自己接管某一步时，在 `gateway` 参数里写 `"replaces": ["builtin:…"]`，拓展启用时关掉那个内置环节、停用后恢复：
 
-- 两种模式都经过：`builtin:auto-retry`（请求避震，关掉后上游错误原样交回，重试交给 `gateway.error`）、
+- 两种模式都经过：`builtin:auto-retry`（请求避震，默认关闭、用户在本地服务设置里打开才生效；关掉后上游错误原样交回，重试交给 `gateway.error`）、
   `builtin:foreign-reasoning`（别家加密推理内容的处理）、`builtin:unlisted-model-mapping`（目录外模型名映射）、
   `builtin:local-compaction`（本地压缩）、`builtin:reasoning-collapse`、`builtin:exec-adapt`、`builtin:relay-rotation`（失败换下一个供应商）。
 - 网关模式：`builtin:gateway-failover`（候选失败换下一个）、`builtin:key-cooldown`（429 后 Key 冷却）、
@@ -454,11 +455,12 @@ ctx.backend.on("tick", ({ count }) => ctx.toast(`第 ${count} 分钟`));
 </script>
 ```
 
-- `manager` 里再写 `"nav": "management"`（或 `gateway` / `tools`）就进管理器侧栏、整页打开；`"replaces": ["gatewayUsage"]` 顶替管理器的内置页面（上方有「查看内置页面」可切回；「万物皆拓展」「内置拓展」「设置」不能顶替）；`"data": ["requestLogs"]` 后能用 `codexPlusManager.data("requestLogs", { limit })` 读只读数据（`requestFlow` / `requestLogs` / `gatewayUsage` / `localSessions`），`codexPlusManager.navigate("hub")` 跳到别的页面。
-- 能用的只有：`config.get()` / `config.set(values)` / `config.onChange(fn)`（本拓展配置，只能写声明过的项）、
+- `manager` 里再写 `"nav": "management"`（或 `gateway` / `tools`）就进管理器侧栏、整页打开；`"replaces": ["gatewayUsage"]` 顶替管理器的内置页面（上方有「查看内置页面」可切回；「万物皆拓展」「启动急救」「设置」不能顶替）；`"data": ["requestLogs"]` 后能用 `codexPlusManager.data("requestLogs", { limit })` 读只读数据（`requestFlow` / `requestLogs` / `gatewayUsage` / `localSessions`，以及 `gatewayProviders` / `gatewayRouting` / `gatewayHealth` / `gatewayQuota` / `installedSkills` / `installedPlugins` / `agentCollaboration`，都不含 Key），`codexPlusManager.navigate("hub")` 跳到别的页面。
+- 能用的只有：`config.get()` / `config.set(values)` / `config.onChange(fn)`（本拓展配置，只能写声明过的项；`set` 只覆盖给出的项，其余保留）、
   `backend.call(method, params)`（本拓展的常驻后台，要同时声明 `backend`）、`asset(path)`（本拓展 assets/ 的 data URL）、
-  `toast(text)`、`theme()` / `onTheme(fn)`。都返回 Promise。
-- 页面在沙箱 iframe 里：**不能联网、不能加载外部或包内其它文件**，脚本和样式写在页面里；图片用 `asset()` 取；
+  `toast(text)`、`theme()` / `onTheme(fn)`，加上上面说的 `data(name, params)` / `navigate(target)`，以及 `call(route, payload)`
+  （只能调清单 `permissions.routes` 声明过、且开放给拓展页面的数据路由，目前是 `/agent-pet/*`）。都返回 Promise。
+- 页面在沙箱 iframe 里：**不要在页面里联网、不能加载外部或包内其它文件**（CSP 会拦掉外部资源请求和表单外发），脚本和样式写在页面里；图片用 `asset()` 取；
   要联网或读写本机文件就放进常驻后台，经 `backend.call` 调。页面最大 1 MiB。
 - 没法用 `codexpp_extension_screenshot` 看管理器（它只截 Codex 页面），写好后让用户打开面板看看。
 
@@ -543,3 +545,12 @@ codexPlus.extension((ctx) => {
   );
 });
 ```
+
+
+## 封面预览图与发布前自检
+
+写完拓展并确认效果满意后，建议顺手补齐封面图与展示元信息，让它在拓展市场和 Web 拓展广场更显眼：
+
+1. 调用 `codexpp_extension_screenshot({ selector: "...", saveAs: "assets/preview.png", setPreview: true })`，自动把效果图存到拓展包内并写入 `codexpp.json` 的 `preview` 和 `screenshots`。
+2. 在 `codexpp_extension_write` 里可以补充 `description`、`keywords`、`author`、`license` 等展示字段。
+3. 当用户说「帮我检查能不能发布」或「准备发布到市场」时，调用 `codexpp_extension_publish_check()` 检查必填项、预览图与密钥扫描，补全后引导用户在 Codex++ 管理器「万物皆拓展 → 本地 → 更多操作 → 发布到 GitHub」完成一键发布。

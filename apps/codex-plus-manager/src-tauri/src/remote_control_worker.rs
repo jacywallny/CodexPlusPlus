@@ -17,6 +17,8 @@ type Reply = Result<Value, String>;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Route {
     Control,
+    Robots,
+    UserScriptsChanged { published_changed: bool },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +47,13 @@ pub(crate) fn serve(requests: io::PipeReader, replies: io::PipeWriter) {
             replies,
             |route, payload| match route {
                 Route::Control => codex_plus_core::remote_control::bridge_route(payload),
+                Route::Robots => tauri::async_runtime::block_on(
+                    codex_plus_core::remote_control::robots_bridge_route(payload),
+                ),
+                Route::UserScriptsChanged { published_changed } => {
+                    codex_plus_core::user_scripts::notify_user_scripts_changed(published_changed);
+                    Ok(Value::Null)
+                }
             },
         );
         if let Err(error) = result {
@@ -66,13 +75,28 @@ pub(crate) fn register_routes() -> anyhow::Result<()> {
         .context("无法隔离多开 worker 的远程控制管道")?;
     let (sender, receiver) = mpsc::channel(8);
     std::thread::spawn(move || forward_requests(receiver, BufReader::new(replies), requests));
-    codex_plus_core::routes::register_host_route(
-        "/remote-control",
-        std::sync::Arc::new(move |payload| {
-            let sender = sender.clone();
-            Box::pin(async move { call(&sender, Route::Control, payload, REQUEST_TIMEOUT).await })
-        }),
-    );
+    for (path, route) in [
+        ("/remote-control", Route::Control),
+        ("/remote-control/robots", Route::Robots),
+    ] {
+        let sender = sender.clone();
+        codex_plus_core::routes::register_host_route(
+            path,
+            std::sync::Arc::new(move |payload| {
+                let sender = sender.clone();
+                Box::pin(async move { call(&sender, route, payload, REQUEST_TIMEOUT).await })
+            }),
+        );
+    }
+    // 复用父进程管道，只转发失效信号。没有页面可调用的新路由。
+    codex_plus_core::user_scripts::on_user_scripts_changed(move |published_changed| {
+        let sender = sender.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = call(&sender, Route::UserScriptsChanged { published_changed }, Value::Null, REQUEST_TIMEOUT).await {
+                eprintln!("通知管理器刷新多开拓展状态失败：{error:#}");
+            }
+        });
+    });
     Ok(())
 }
 
@@ -212,14 +236,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn routes_status_and_action_errors_over_parent_pipes() {
+    async fn routes_status_robots_and_action_errors_over_parent_pipes() {
         let (requests, worker_output) = io::pipe().unwrap();
         let (worker_input, replies) = io::pipe().unwrap();
         let manager = std::thread::spawn(move || {
             serve_requests(BufReader::new(requests), replies, |route, payload| {
                 match (route, payload["action"].as_str()) {
                     (Route::Control, Some("status")) => Ok(json!({ "lan": { "port": 1234 } })),
-
+                    (Route::Robots, Some("status")) => Ok(json!({ "dingtalk": {}, "feishu": {} })),
+                    (Route::UserScriptsChanged { published_changed }, None) if payload.is_null() => Ok(Value::Bool(published_changed)),
                     _ => anyhow::bail!("action rejected"),
                 }
             })
@@ -230,11 +255,21 @@ mod tests {
             forward_requests(receiver, BufReader::new(worker_input), worker_output);
         });
         let status = json!({ "action": "status" });
+        for published_changed in [false, true] {
+            assert_eq!(call(&sender, Route::UserScriptsChanged { published_changed }, Value::Null, REQUEST_TIMEOUT)
+                .await.unwrap(), published_changed);
+        }
         assert_eq!(
-            call(&sender, Route::Control, status, REQUEST_TIMEOUT)
+            call(&sender, Route::Control, status.clone(), REQUEST_TIMEOUT)
                 .await
                 .unwrap(),
             json!({ "lan": { "port": 1234 } }),
+        );
+        assert_eq!(
+            call(&sender, Route::Robots, status, REQUEST_TIMEOUT)
+                .await
+                .unwrap(),
+            json!({ "dingtalk": {}, "feishu": {} }),
         );
         assert_eq!(
             call(

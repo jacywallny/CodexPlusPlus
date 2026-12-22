@@ -2,13 +2,13 @@ use std::io::Write;
 
 use codex_plus_core::extension_discovery::{
     CommunityStore, CuratedFilter, Endpoints, PinnedPackage, SearchRepo, asset_name, community_entry, extract_package,
-    parse_search_page, pick_latest_tag,
+    manifest_permissions, package_permissions, parse_search_page, pick_latest_tag,
 };
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SHA_V1: &str = "1111111111111111111111111111111111111111";
@@ -125,6 +125,69 @@ fn latest_tag_prefers_highest_stable_semver() {
     assert_eq!(pick_latest_tag(["1.0.0", "release"]), None);
 }
 
+/// 安装确认框读的就是这份摘要：清单里每一种「装上就会干活」的声明都要出现，
+/// 否则只声明它的包会显示成「没有声明任何能力」。
+#[test]
+fn permissions_cover_every_capability_a_manifest_can_declare() {
+    // 只声明一种能力的清单，以及摘要里应当出现的那一项。
+    let cases: Vec<(Value, &str, Value)> = vec![
+        (json!({ "backend": { "script": "backend/main.mjs", "http": true } }), "backend", json!("backend/main.mjs")),
+        (json!({ "backend": { "script": "backend/main.mjs", "http": true } }), "backendHttp", json!(true)),
+        (json!({ "schedules": [{ "method": "tick", "everyMinutes": 5 }] }), "schedules", json!(1)),
+        (json!({ "launch": { "before": "launch/before.mjs" } }), "launchBefore", json!("launch/before.mjs")),
+        (json!({ "launch": { "after": "launch/after.mjs" } }), "launchAfter", json!("launch/after.mjs")),
+        (json!({ "launch": { "args": ["--force-dark-mode"] } }), "launchArgs", json!(["--force-dark-mode"])),
+        (json!({ "mcpServers": { "files": { "command": "node", "args": ["server.mjs"] } } }), "mcpServers", json!(["files"])),
+        (json!({ "dsh": "plugin" }), "dsh", json!("plugin")),
+        (json!({ "hooks": { "Stop": [{ "script": "hooks/stop.mjs" }] } }), "hooks", json!([{ "event": "Stop", "matcher": "" }])),
+        (json!({ "toolPipeline": { "preExecute": [{ "script": "a.mjs" }], "postExecute": [{ "script": "b.mjs" }] } }), "toolPipeline", json!(2)),
+        (json!({ "gateway": { "request": [{ "script": "g.mjs" }] } }), "gatewayRequest", json!(1)),
+        (json!({ "gateway": { "response": [{ "script": "g.mjs" }] } }), "gatewayResponse", json!(1)),
+        (json!({ "gateway": { "error": [{ "script": "g.mjs" }] } }), "gatewayError", json!(1)),
+        (json!({ "gateway": { "replaces": ["builtin:auth-headers"] } }), "gatewayReplaces", json!(["builtin:auth-headers"])),
+        (json!({ "providers": [{ "id": "acme", "name": "Acme" }] }), "providers", json!(["Acme"])),
+        (json!({ "tools": [{ "name": "count", "script": "tools/count.mjs" }] }), "tools", json!(["count"])),
+        (json!({ "skills": ["skills/review"] }), "skills", json!(["skills/review"])),
+        (json!({ "agents": [{ "name": "reviewer" }] }), "agents", json!(["reviewer"])),
+        (json!({ "prompts": [{ "name": "summarize" }] }), "prompts", json!(["summarize"])),
+        (json!({ "instructions": "Always answer in haiku." }), "instructions", json!(true)),
+        (json!({ "replaces": ["native-fast"] }), "replaces", json!(["native-fast"])),
+        (json!({ "manager": { "page": "panel.html", "replaces": ["gatewayUsage"] } }), "managerReplaces", json!(["gatewayUsage"])),
+        (json!({ "manager": { "page": "panel.html", "data": ["requestLogs"] } }), "managerData", json!(["requestLogs"])),
+        (json!({ "permissions": { "routes": ["/usage/history"] } }), "routes", json!(["/usage/history"])),
+        (json!({ "preload": { "scripts": ["early.js"], "reloadOnLaunch": true } }), "preload", json!(["early.js"])),
+        (json!({ "preload": "early.js" }), "preload", json!(["early.js"])),
+        (json!({ "renderer": ["main.js"] }), "renderer", json!(["main.js"])),
+    ];
+    // 什么都没声明时，每一项都是「空」；下面据此判断某项有没有被报出来。
+    let empty = manifest_permissions(&json!({ "id": "x" }));
+    for (manifest, key, expected) in &cases {
+        let permissions = manifest_permissions(manifest);
+        assert_eq!(&permissions[*key], expected, "{manifest} 应当报出 {key}");
+        assert_ne!(permissions[*key], empty[*key], "{key} 报出来的值不能和「没声明」一样");
+    }
+    // 摘要里的每一项都有用例守着：以后加了新项却没写用例，这里会失败。
+    let covered = cases.iter().map(|(_, key, _)| *key).collect::<std::collections::BTreeSet<_>>();
+    let keys = empty.as_object().unwrap().keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(keys, covered);
+}
+
+/// 清单没写 `skills` 时，包里的 `skills/<名字>/SKILL.md` 装上后也会同步进 Codex，确认框要列出来。
+#[test]
+fn package_permissions_list_skills_discovered_from_the_package_directory() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("skills/review")).unwrap();
+    std::fs::write(dir.join("skills/review/SKILL.md"), "# review").unwrap();
+    std::fs::create_dir_all(dir.join("skills/not-a-skill")).unwrap();
+    let manifest = json!({ "id": "x", "renderer": "main.js" });
+    assert_eq!(manifest_permissions(&manifest)["skills"], json!([]));
+    assert_eq!(package_permissions(&manifest, dir)["skills"], json!(["review"]));
+    // 清单写了 skills 就以清单为准（加载器也是这样）。
+    let declared = json!({ "id": "x", "skills": [] });
+    assert_eq!(package_permissions(&declared, dir)["skills"], json!([]));
+}
+
 #[test]
 fn community_entry_reads_manifest_and_flags_newer_engines() {
     let (repos, _) = parse_search_page(&json!({ "items": [search_item("alice/word-count")] })).unwrap();
@@ -221,6 +284,33 @@ fn extract_rejects_unsafe_or_mismatched_packages() {
 }
 
 #[tokio::test]
+async fn remote_readme_is_bounded_unauthenticated_and_pinned_when_requested() {
+    use codex_plus_core::extension_discovery::repository_readme;
+    let server = MockServer::start().await;
+    let mut endpoints = endpoints(&server);
+    endpoints.token = Some("unused-test-token".into());
+    Mock::given(method("GET"))
+        .and(path("/repos/alice/notes/readme"))
+        .and(header("accept", "application/vnd.github.raw+json"))
+        .and(query_param("ref", SHA_V1))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(600 * 1024)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let readme = repository_readme(&endpoints, "alice/notes", Some(SHA_V1)).await.unwrap();
+    assert_eq!(readme["truncated"], true);
+    assert_eq!(readme["markdown"].as_str().unwrap().len(), 512 * 1024);
+    assert_eq!(readme["baseUrl"], format!("{}/alice/notes/{SHA_V1}/", endpoints.raw));
+    let empty = repository_readme(&endpoints, "alice/missing", None).await.unwrap();
+    assert_eq!(empty["markdown"], "");
+    assert!(repository_readme(&endpoints, "alice/../notes", None).await.is_err());
+    assert!(repository_readme(&endpoints, "alice/notes", Some("main")).await.is_err());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| !request.headers.contains_key("authorization")));
+}
+
+#[tokio::test]
 async fn listing_is_cached_and_falls_back_when_github_fails() {
     let root = tempdir().unwrap();
     let server = MockServer::start().await;
@@ -307,7 +397,7 @@ async fn installs_release_asset_pinned_to_tag_commit() {
     Mock::given(method("GET"))
         .and(path("/assets/word-count.zip"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(asset))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     let store = CommunityStore::new(root.path());
@@ -326,6 +416,7 @@ async fn installs_release_asset_pinned_to_tag_commit() {
     assert_eq!(prepared["fromDefaultBranch"], false);
     assert_eq!(prepared["conflict"], Value::Null);
     assert_eq!(prepared["permissions"]["hooks"][0]["event"], "PreToolUse");
+    assert_eq!(prepared["previousPermissions"], Value::Null, "本机没装过：没有可比的旧版本");
     // 暂存期间还没进用户目录。
     assert!(!root.path().join("user_scripts/word-count").exists());
 
@@ -345,6 +436,36 @@ async fn installs_release_asset_pinned_to_tag_commit() {
     let listed = store.list(&endpoints, &manager, false).await;
     assert_eq!(listed["entries"][0]["installed"]["version"], "1.0.0");
     assert_eq!(listed["entries"][0]["installed"]["sha"], SHA_V1);
+    let inventory = manager.inventory().unwrap();
+    let package = &inventory["scripts"][0]["package"];
+    assert_eq!(package["repo"], "alice/codexpp-word-count");
+    assert_eq!(package["channel"], "community");
+
+    let file = manager.user_dir().join("word-count/codexpp.json");
+    release_manifest["version"] = json!("1.5.0");
+    std::fs::write(&file, release_manifest.to_string()).unwrap();
+    let modified = store.list(&endpoints, &manager, false).await;
+    assert_eq!(modified["entries"][0]["installed"]["version"], "1.5.0");
+    assert_eq!(modified["entries"][0]["installed"]["channel"], "local");
+    let prepared = store.prepare(&endpoints, &manager, "alice/codexpp-word-count").await.unwrap();
+    assert_eq!(prepared["conflict"]["source"], "local");
+    assert!(store.install(&manager, prepared["token"].as_str().unwrap(), false, false).is_err());
+
+    release_manifest["repository"] = json!("https://github.com/bob/fork.git");
+    std::fs::write(&file, release_manifest.to_string()).unwrap();
+    let listing = store.list(&endpoints, &manager, false).await;
+    assert!(listing["entries"][0]["installed"].is_null(), "同 id 不同仓库不能操作本地副本");
+    let market = codex_plus_core::script_market::parse_market_manifest(json!({"packages": [
+        {"id": "word-count", "repo": "alice/codexpp-word-count", "sha": SHA_V1},
+        {"id": "word-count", "repo": "Bob/Fork", "sha": SHA_HEAD}
+    ]})).unwrap();
+    let (packages, _) = codex_plus_core::script_market::market_packages_payload(&manager, &market);
+    assert_eq!(packages[0]["installed"], false);
+    assert_eq!(packages[1]["localSource"], true);
+    assert_eq!(packages[1]["installedVersion"], "1.5.0");
+    assert_eq!(packages[1]["updateAvailable"], false);
+    manager.delete_user_script_with_trash("user:word-count", &root.path().join("trash")).unwrap();
+    assert!(!store.load_state().installs.contains_key("word-count"));
 }
 
 #[tokio::test]
@@ -377,13 +498,17 @@ async fn falls_back_to_default_branch_and_guards_local_conflicts() {
     let endpoints = endpoints(&server);
     store.list(&endpoints, &manager, false).await;
 
-    // 本机已有一个手写的同 id 拓展。
+    // 本机已有一个手写的同 id 拓展（只有页面脚本，没有钩子）。
     let local = root.path().join("user_scripts/word-count");
     std::fs::create_dir_all(&local).unwrap();
-    std::fs::write(local.join("codexpp.json"), serde_json::to_string(&manifest("word-count", "0.1.0")).unwrap()).unwrap();
+    std::fs::write(local.join("codexpp.json"), json!({ "id": "word-count", "version": "0.1.0", "renderer": "main.js" }).to_string()).unwrap();
     std::fs::write(local.join("main.js"), "// 手写版本").unwrap();
 
     let prepared = store.prepare(&endpoints, &manager, "alice/codexpp-word-count").await.unwrap();
+    // 带上本机那一版的能力，确认框据此标出新版本多了钩子和路由。
+    assert_eq!(prepared["previousPermissions"]["renderer"], json!(["main.js"]));
+    assert_eq!(prepared["previousPermissions"]["hooks"], json!([]));
+    assert_eq!(prepared["permissions"]["hooks"][0]["event"], "PreToolUse");
     assert_eq!(prepared["fromDefaultBranch"], true);
     assert_eq!(prepared["tag"], Value::Null);
     assert_eq!(prepared["sha"], SHA_HEAD);
@@ -612,6 +737,38 @@ async fn community_listing_honours_blocked_and_curated_repos_and_flags_impostors
     assert!(ids(&store.list_filtered(&endpoints, &manager, false, &curated).await).is_empty());
 }
 
+#[tokio::test]
+async fn recent_publication_overlays_stale_market_entries_only_for_the_same_repo() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_listing(&server, 2).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let first = store.list(&endpoints, &manager, false).await;
+    let at = first["fetchedAt"].as_u64().unwrap();
+    let publish = |repo: &str, version: &str, time: u64| {
+        std::fs::write(root.path().join("extension_publish.json"), json!({
+            "word-count": {"repo":repo, "version":version, "publishedAt":time, "name":"New",
+                "preview":"", "screenshots":["https://raw.githubusercontent.com/alice/codexpp-word-count/v1.2.0/demo.png"]}
+        }).to_string()).unwrap();
+    };
+    let repo = "Alice/codexpp-word-count";
+    for (source, version, time) in [("bob/fork", "2.0.0", at), (repo, "1.0.0", at), (repo, "2.0.0", at - 601)] {
+        publish(source, version, time);
+        assert_eq!(store.list(&endpoints, &manager, false).await["entries"], first["entries"]);
+    }
+    publish(repo, "1.2.0", at);
+    for force in [false, true] {
+        let list = store.list(&endpoints, &manager, force).await;
+        let item = &list["entries"][0];
+        assert_eq!(item["version"], "1.2.0");
+        assert_eq!(item["name"], "New");
+        assert_eq!(item["preview"], item["screenshots"][0]);
+        assert!(item["installed"].is_null());
+    }
+}
+
 #[test]
 fn self_proclaimed_official_entries_are_flagged() {
     let repo = SearchRepo {
@@ -632,4 +789,79 @@ fn self_proclaimed_official_entries_are_flagged() {
     assert!(filter.warnings(&entry).iter().any(|warning| warning.contains("自称官方")));
     let official = community_entry(&SearchRepo { owner: "bigpizzav3".into(), repo: "BigPizzaV3/codexpp-tools".into(), ..repo }, "https://raw.example", &claimed).unwrap();
     assert!(filter.warnings(&official).is_empty(), "官方账号自己的仓库不算自称");
+}
+
+#[test]
+fn preview_screenshots_safety_profile_and_low_quality_detection() {
+    use codex_plus_core::extension_discovery::{is_low_quality_test_repo, safety_profile};
+    let repo = SearchRepo {
+        repo: "alice/codexpp-rainbow".into(),
+        url: "https://github.com/alice/codexpp-rainbow".into(),
+        owner: "alice".into(),
+        owner_avatar: String::new(),
+        description: "彩虹进度条".into(),
+        stars: 5,
+        license: "MIT".into(),
+        default_branch: "main".into(),
+        pushed_at: String::new(),
+    };
+    let ui_manifest = json!({
+        "id": "rainbow",
+        "name": "彩虹进度条",
+        "version": "1.0.0",
+        "description": "彩虹进度条",
+        "renderer": "main.js",
+        "preview": "assets/preview.png",
+        "screenshots": ["assets/preview.png", "https://evil.example/a.png", "../escape.png", "assets/shot2.png"],
+    });
+    let entry = community_entry(&repo, "https://raw.githubusercontent.com", &ui_manifest).unwrap();
+    assert_eq!(entry.preview, "https://raw.githubusercontent.com/alice/codexpp-rainbow/main/assets/preview.png");
+    assert_eq!(entry.screenshots.len(), 2);
+    assert_eq!(safety_profile(&entry.permissions)["level"], "appearance");
+    assert!(!is_low_quality_test_repo(&entry));
+
+    let readonly_perms = manifest_permissions(&json!({ "id": "ro", "renderer": "main.js", "permissions": { "routes": ["/usage/history"] } }));
+    assert_eq!(safety_profile(&readonly_perms)["level"], "readonly");
+
+    let elevated_perms = manifest_permissions(&json!({ "id": "bg", "backend": { "script": "bg.mjs" } }));
+    assert_eq!(safety_profile(&elevated_perms)["level"], "elevated");
+
+    let smoke_repo = SearchRepo { repo: "BigPizzaV3/codexpp-publish-smoke-test".into(), description: "实测包，可以删除".into(), stars: 0, ..repo };
+    let smoke_entry = community_entry(&smoke_repo, "https://raw.githubusercontent.com", &ui_manifest).unwrap();
+    assert!(is_low_quality_test_repo(&smoke_entry));
+}
+
+#[test]
+fn remix_local_clones_independent_draft_with_prompt() {
+    let dir = tempdir().unwrap();
+    let mgr = manager(dir.path());
+    let src_dir = mgr.user_dir().join("demo-pet");
+    std::fs::create_dir_all(src_dir.join("assets")).unwrap();
+    std::fs::write(
+        src_dir.join("codexpp.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "demo-pet",
+            "name": "干饭桌宠",
+            "version": "1.2.3",
+            "repository": "alice/codexpp-demo-pet",
+            "renderer": "main.js"
+        })).unwrap(),
+    ).unwrap();
+    std::fs::write(src_dir.join("main.js"), "codexPlus.extension(() => {});").unwrap();
+    std::fs::write(src_dir.join("assets/pet.png"), b"pngdata").unwrap();
+
+    let store = CommunityStore::new(dir.path());
+    let result = store.remix_local(&mgr, "demo-pet", Some("把桌宠换成我家橘猫")).unwrap();
+    assert_eq!(result["id"], "demo-pet-remix");
+    assert_eq!(result["sourceRepo"], "alice/codexpp-demo-pet");
+    assert_eq!(result["name"], "干饭桌宠（二创）");
+    assert!(result["prompt"].as_str().unwrap().contains("codexpp_extension_read(id: \"demo-pet-remix\", select: true)"));
+    assert!(result["prompt"].as_str().unwrap().contains("把桌宠换成我家橘猫"));
+
+    let cloned_manifest: Value = serde_json::from_slice(&std::fs::read(mgr.user_dir().join("demo-pet-remix/codexpp.json")).unwrap()).unwrap();
+    assert_eq!(cloned_manifest["id"], "demo-pet-remix");
+    assert_eq!(cloned_manifest["version"], "0.1.0");
+    assert!(cloned_manifest.get("repository").is_none());
+    assert_eq!(cloned_manifest["remixedFrom"]["repo"], "alice/codexpp-demo-pet");
+    assert!(mgr.user_dir().join("demo-pet-remix/assets/pet.png").is_file());
 }

@@ -110,7 +110,7 @@ fn collect_stderr_tail(sink: &Arc<Mutex<VecDeque<String>>>) -> String {
 }
 
 /// 留空或托管路径失效时，Windows 选用桌面版维护的标准 CLI，
-/// 其余平台沿用 PATH 里的 codex（macOS 桌面版内置路径本来就可执行）。
+/// macOS 优先复用桌面版的 CLI，找不到时再使用 PATH。
 fn resolve_startup_executable(configured: &str) -> String {
     #[cfg(windows)]
     {
@@ -124,8 +124,27 @@ fn resolve_startup_executable(configured: &str) -> String {
         if !configured.is_empty() {
             return configured.to_string();
         }
+        #[cfg(target_os = "macos")]
+        {
+            let settings = crate::settings::SettingsStore::default().load().ok();
+            let app_dir = crate::app_paths::resolve_codex_app_dir_with_saved(
+                None,
+                settings.as_ref().map(|settings| settings.codex_app_path.as_str()),
+            );
+            return macos_startup_executable(app_dir.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
         "codex".to_string()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_startup_executable(app_dir: Option<&Path>) -> String {
+    app_dir
+        .and_then(crate::app_paths::find_bundled_codex_cli)
+        .filter(|path| validate_codex_executable(&path.to_string_lossy()).is_ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "codex".to_string())
 }
 
 #[cfg(windows)]
@@ -234,11 +253,7 @@ fn spawn_failure_hint(executable: &str, kind: std::io::ErrorKind) -> &'static st
 }
 
 impl CodexAppServer {
-    pub async fn start(config: AppServerConfig) -> anyhow::Result<Self> {
-        Self::start_with_home(config, None).await
-    }
-
-    pub(crate) async fn start_with_home(mut config: AppServerConfig, home: Option<&Path>) -> anyhow::Result<Self> {
+    pub async fn start(mut config: AppServerConfig) -> anyhow::Result<Self> {
         config.work_dir = std::path::absolute(&config.work_dir).context("无法解析微信工作目录")?;
         let executable = resolve_startup_executable(config.executable.trim());
         validate_codex_executable(&executable)?;
@@ -251,9 +266,6 @@ impl CodexAppServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(home) = home {
-            command.env("CODEX_HOME", home);
-        }
         // Windows 下不设 CREATE_NO_WINDOW 时，app-server 会拿到可见控制台并弹出
         // CMD/Windows Terminal 窗口，它派生的 MCP 子进程（memory 等）也会各起一个
         // conhost。仓库其它 spawn 路径都已设该标志，仅此处遗漏（issue #2048）。
@@ -2360,11 +2372,30 @@ mod tests {
             resolve_startup_executable("C:/x/codex.exe"),
             "C:/x/codex.exe"
         );
+        #[cfg(not(target_os = "macos"))]
         let fallback = resolve_startup_executable("");
+        #[cfg(target_os = "macos")]
+        let fallback = macos_startup_executable(None);
         assert!(
             fallback == "codex" || fallback.to_ascii_lowercase().ends_with("codex.exe"),
             "{fallback}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_weixin_uses_an_executable_bundled_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("ChatGPT.app");
+        for suffix in ["codex", "codex-cli/bin/codex"] {
+            let cli = app.join("Contents/Resources").join(suffix);
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "fixture").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(macos_startup_executable(Some(&app)), cli.to_string_lossy());
+        }
+        assert_eq!(resolve_startup_executable("my-cli"), "my-cli");
     }
 
     #[test]

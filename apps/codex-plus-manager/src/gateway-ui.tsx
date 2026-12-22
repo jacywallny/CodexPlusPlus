@@ -1,7 +1,8 @@
 /** 本地网关页各标签共用的小组件与类型。 */
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { KeyRound, Shuffle, Waypoints } from "lucide-react";
+import { resetProgress } from "./quota-reset-progress";
+import { KeyRound, RefreshCw, Shuffle, Waypoints } from "lucide-react";
 import { t, tf } from "./i18n";
 import {
   agentName,
@@ -16,14 +17,20 @@ import {
   type ModelView,
   type ProviderQuota,
 } from "./gateway-model";
+import { CxCard, CxEmpty } from "./cx-layout";
+import { refreshGateway } from "./gateway-store";
 import { BRAND_ICON_URLS } from "./provider-brand-icons";
 import { brandIconIsColor, brandIconKey } from "./provider-brands";
 import { providerAvatarText } from "./provider-name";
 
 export type Status = "ok" | "failed" | "warning" | "info";
 export type Notify = (title: string, message: string, status?: Status) => Promise<void>;
-/** `background`：不占全局 busy（订阅登录要等用户在浏览器里操作几分钟，不能把其它按钮都锁住）。 */
-export type RunOptions = { background?: boolean };
+/**
+ * `background`：不占全局 busy（订阅登录要等用户在浏览器里操作几分钟，不能把其它按钮都锁住）。
+ * `quiet`：失败也不弹提示（界面自己发起的后台刷新，用户没点就别打扰）。
+ * `onResult`：收到后端结果时回调，用来读命令附带的额外字段。
+ */
+export type RunOptions = { background?: boolean; quiet?: boolean; onResult?: (result: GatewayResult) => void };
 export type Run = (
   key: string,
   command: string,
@@ -43,15 +50,16 @@ export function makeRun(setBusy: (key: string | null) => void, accept: (result: 
     try {
       const result = await invoke<GatewayResult>(command, args);
       accept(result);
+      options.onResult?.(result);
       if (result.status === "cancelled") return false;
       if (result.status !== "ok") {
-        await notify(tf("{0}失败", [title]), maskAccountText(result.message), "failed");
+        if (!options.quiet) await notify(tf("{0}失败", [title]), maskAccountText(result.message), "failed");
         return false;
       }
       if (!silent) await notify(title, maskAccountText(result.message), "ok");
       return true;
     } catch (error) {
-      await notify(t("调用失败"), maskAccountText(String(error)), "failed");
+      if (!options.quiet) await notify(t("调用失败"), maskAccountText(String(error)), "failed");
       return false;
     } finally {
       if (!options.background) setBusy(null);
@@ -78,6 +86,7 @@ const AGENT_BRANDS: Record<string, string> = {
   "copilot-cli": "githubcopilot",
   "copilot-jetbrains": "githubcopilot",
   dsh: "deepseek-color",
+  cursor: "cursor",
   "command-code": "commandcode",
   hermes: "hermesagent",
   "kimi-code": "kimi-color",
@@ -88,12 +97,12 @@ const AGENT_BRANDS: Record<string, string> = {
   "qoder-cn": "qoder-color",
   "grok-app": "grok",
   zcode: "zai",
+  antigravity: "antigravity-color",
   workbuddy: "workbuddy-color",
   "workbuddy-ai": "workbuddy-color",
   codebuddy: "codebuddy-color",
   openclaw: "openclaw-color",
   "claude-desktop": "claude-color",
-  agy: "antigravity-color",
   "gemini-cli": "geminicli-color",
   zed: "zed",
   // VS Code 蓝、Insiders 绿，两版官方图标（#2970）。
@@ -113,11 +122,10 @@ export function agentIconIsColor(agent: string): boolean {
 }
 
 /**
- * 网关里 Agent 的图标。Codex 用 Codex 应用自己的彩色图标；Claude Code、Grok 只有黑色单色图，
- * 直接当 <img> 在深色主题里看不见，所以用遮罩按当前文字颜色绘制，跟随主题。
+ * 网关里 Agent 的图标。Codex、Claude Code、Grok 等单色图标用遮罩按当前文字颜色绘制，
+ * 深浅主题下都能看清且风格一致；带 -color 后缀的彩色品牌图原样渲染。
  */
 export function AgentIcon({ agent, className = "" }: { agent: string; className?: string }) {
-  if (agent === "codex") return <img alt="" className={className} src={AGENT_ICONS.codexApp} />;
   const url = AGENT_ICONS[agent];
   if (url && agentIconIsColor(agent)) return <img alt="" className={className} data-agent-icon={agent} src={url} />;
   // 通用 Agent 没有打包图标：用名字首字母。
@@ -160,7 +168,7 @@ export function Avatar({ name, baseUrl = "", size = "md", plain = false }: { nam
  * `pending`：页面上有保存在进行（#2973）。此时只拦点击、不变灰，避免整页开关一起闪；
  * 被点的那个先乐观显示新状态，保存结束后以最新数据为准（失败即回滚）。
  */
-export function Switch({ on, disabled, pending, label, onToggle }: { on: boolean; disabled?: boolean; pending?: boolean; label: string; onToggle: () => void }) {
+export function Switch({ on, disabled, pending, label, title, onToggle }: { on: boolean; disabled?: boolean; pending?: boolean; label: string; title?: string; onToggle: () => void }) {
   const [optimistic, setOptimistic] = useState<boolean | null>(null);
   useEffect(() => {
     if (!pending) setOptimistic(null);
@@ -180,6 +188,7 @@ export function Switch({ on, disabled, pending, label, onToggle }: { on: boolean
         onToggle();
       }}
       role="switch"
+      title={title}
       type="button"
     >
       <span />
@@ -242,10 +251,18 @@ export function QuotaBadge({ quota }: { quota: ProviderQuota }) {
 }
 
 /** 官方实际返回的窗口；卡片与详情共用，未知读数不显示为恢复。 */
-export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number }) {
+export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trailing }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number; trailing?: ReactNode }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick(n => n + 1), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
   const now = Date.now();
   const fresh = quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAgeSeconds * 1000;
-  if (!quota.windows.length) return <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
+  if (!quota.windows.length) {
+    const message = <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
+    return trailing ? <span className="gw-provider-quota-tail">{message}{trailing}</span> : message;
+  }
   return (
     <span className="gw-quota-windows" data-compact={compact || undefined}>
       {quota.windows.map((window, index) => {
@@ -253,15 +270,21 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { 
         const label = quotaWindowLabel(window);
         const known = quotaWindowFresh(quota, window, now, maxAgeSeconds);
         const used = Math.round(window.usedPercent);
+        const progress = resetProgress(window, now);
         const name = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : label.args.length ? tf(label.text, label.args) : t(label.text);
-        return (
+        const reading = (
           <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={reset ? tf("{0} 后重置", [reset]) : undefined}>
             <b>{name}</b>
-            <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties} />
+            <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties}>
+              {progress !== null && <span className="quota-time-marker" style={{ left: `${progress}%` }} />}
+            </i>
             <span>{known ? tf("已用 {0}%", [used]) : t("待刷新")}</span>
             {!compact && reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
           </span>
         );
+        return trailing && index === quota.windows.length - 1
+          ? <span className="gw-provider-quota-tail" key={index}>{reading}{trailing}</span>
+          : reading;
       })}
     </span>
   );
@@ -275,6 +298,22 @@ export function MemberStatusLabel({ status }: { status: MemberStatus }) {
       <>
         <KeyCount count={Number(status.args[0])} />
         {tf("{0} 个冷却中", [status.args[1]])}
+      </>
+    );
+  }
+  if (status.text === "{0} 个 Key · {1} 个已停用") {
+    return (
+      <>
+        <KeyCount count={Number(status.args[0])} />
+        {tf("{0} 个已停用", [status.args[1]])}
+      </>
+    );
+  }
+  if (status.text === "{0} 个 Key · {1} 个已停用 · {2} 个冷却中") {
+    return (
+      <>
+        <KeyCount count={Number(status.args[0])} />
+        {tf("{0} 个已停用 · {1} 个冷却中", [status.args[1], status.args[2]])}
       </>
     );
   }
@@ -295,4 +334,43 @@ export function AutoTag({ view }: { view: ModelView }) {
     return <em className="gw-auto-tag" title={t("请重新选择默认模型")}>{t(label)}</em>;
   }
   return view.auto ? <em className="gw-auto-tag" title={view.sub}>{t("自动")}</em> : null;
+}
+
+/** 网关状态读不出来、手里还没有任何数据时的空状态：写明原因、给个重试，不再一直显示「正在读取…」。 */
+export function GatewayLoadError({ error }: { error: string }) {
+  const [retrying, setRetrying] = useState(false);
+  const retry = () => {
+    setRetrying(true);
+    void refreshGateway()
+      .catch(() => undefined)
+      .finally(() => setRetrying(false));
+  };
+  return (
+    <CxCard className="gw-load-error">
+      <CxEmpty detail={maskAccountText(error)} title={t("读取本地服务状态失败")}>
+        <button className="cx-secondary" disabled={retrying} onClick={retry} type="button">
+          <RefreshCw className={retrying ? "animate-spin" : undefined} />
+          {t("重试")}
+        </button>
+      </CxEmpty>
+    </CxCard>
+  );
+}
+
+/**
+ * 列表框（role="listbox"）里的方向键：上下移到前一个 / 后一个选项，Home / End 到头尾；跳过不可选的。
+ * 挂在包住一个或几个列表框的容器上（模型选择器按供应商分段，每段一个列表框，方向键跨段走）。返回是否处理了这个键。
+ */
+export function moveOptionFocus(container: HTMLElement, key: string): boolean {
+  if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return false;
+  const options = [...container.querySelectorAll<HTMLElement>('[role="option"]:not([aria-disabled="true"])')];
+  if (!options.length) return false;
+  const index = options.indexOf(document.activeElement as HTMLElement);
+  const next = key === "Home" ? 0
+    : key === "End" ? options.length - 1
+      : key === "ArrowDown" ? (index < 0 ? 0 : Math.min(options.length - 1, index + 1))
+        : (index < 0 ? options.length - 1 : Math.max(0, index - 1));
+  options[next].focus();
+  options[next].scrollIntoView({ block: "nearest" });
+  return true;
 }

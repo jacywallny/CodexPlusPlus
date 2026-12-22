@@ -30,7 +30,7 @@ function harness({ settings = {}, windows = false, respond } = {}) {
     showToast: (message) => toasts.push(message),
     loadBackendSettings: async () => { reloads += 1; },
     emitCodexPlusSettingsChanged: () => {},
-    codexPlusAsk: async () => "clear",
+    codexPlusAsk: async () => ({ value: "clear", text: null }),
     openCodexPlusPage: () => {},
   });
   vm.runInContext(source, context);
@@ -60,7 +60,8 @@ async function runServiceSettingsTests() {
     const dictation = context.renderCodexPlusDictationServiceSection();
     assert.ok(!dictation.includes("sk-private-fixture"), "语音 Key 不能出现在页面里");
     assert.match(dictation, /data-codex-plus-dictation-secret="apiKey" type="password" value="" placeholder="已配置（留空不改）"/);
-    assert.match(dictation, /<option value="groq" selected>Groq<\/option>/);
+    assert.match(dictation, /class="codex-plus-menu-trigger"[^>]*data-codex-plus-dictation-preset="true"[^>]*data-value="groq"[^>]*><span class="codex-plus-select-menu-label">Groq<\/span>/);
+    assert.doesNotMatch(dictation, /<select\b/);
     assert.match(dictation, /data-codex-plus-dictation-secret-clear="apiKey"/);
     assert.doesNotMatch(dictation, /配置不完整/);
     const stepwise = context.renderCodexPlusStepwiseServiceSection();
@@ -128,7 +129,7 @@ async function runServiceSettingsTests() {
     assert.equal(h.reloads(), 1);
   }
 
-  // 6. 选预设只改端点、模型与 provider；「自定义」不动现有值。
+  // 6. 选预设只改端点、模型与 provider；从 SenseVoice 切「自定义」会切回 api 并清掉本地占位地址。
   {
     const h = harness({ settings: { dictation: { provider: "api", baseUrl: "https://example.test/v1", model: "x" } } });
     const select = { value: "custom", closest: (selector) => (selector.includes("[data-codex-plus-dictation-preset]") ? select : null) };
@@ -137,6 +138,20 @@ async function runServiceSettingsTests() {
     h.context.handleCodexPlusServiceSettingsChange(select);
     await flush();
     assert.deepEqual(h.posts, [["/settings/set", { dictation: { provider: "sensevoice", baseUrl: "local://sensevoice", model: "SenseVoiceSmall (INT8)" } }]]);
+
+    select.value = "custom";
+    h.context.handleCodexPlusServiceSettingsChange(select);
+    await flush();
+    assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { provider: "api", baseUrl: "", model: "" } }]);
+
+    // 清除 API Key：codexPlusAsk 返回 { value: "clear", text: null } 时确实发出清空请求。
+    const clearButton = {
+      closest: (selector) => (selector.includes("data-codex-plus-dictation-secret-clear") ? clearButton : null),
+      hasAttribute: (name) => name === "data-codex-plus-dictation-secret-clear",
+    };
+    assert.equal(h.context.handleCodexPlusServiceSettingsClick(clearButton), true);
+    await flush();
+    assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { apiKey: "" } }]);
   }
 
   // 7. 原生浏览器状态：只读，文案与管理器一致；读失败显示检测失败。
@@ -192,6 +207,69 @@ async function runServiceSettingsTests() {
     assert.equal(issue({ ...local, apiKeyEnv: "ASR_API_KEY" }), "");
     assert.equal(issue({ ...local, enabled: false, baseUrl: "" }), "");
     assert.equal(issue({ enabled: true, provider: "sensevoice", baseUrl: "local://sensevoice", model: "SenseVoiceSmall (INT8)" }), "");
+  }
+
+  // 11. 会话维护：接在「会话」分组后面；没读到报告前显示读取中，从没修过显示没有记录。
+  {
+    const { context } = harness();
+    const html = context.renderCodexPlusServiceSettingsAfterGroup("chat");
+    assert.match(html, /data-codex-plus-service-section="session-maintenance"/);
+    assert.match(html, /data-codex-plus-session-repair="true">修复会话索引</);
+    assert.match(html, /data-codex-plus-session-open-manager="true"/);
+    assert.match(html, /正在读取…/);
+    vm.runInContext("codexPlusServiceSettingsState", context).sessionIndexReport = null;
+    assert.match(context.renderCodexPlusSessionMaintenanceSection(), /还没有检查记录。/);
+  }
+
+  // 12. 读报告只读一次；报告里的中止原因和警告各成一行提示。
+  {
+    const report = { checkedAtMs: 0, repairedItems: 3, alreadyPresent: 9, deferredItems: 1, skippedItems: 2, abortedReason: "数据库被占用", warnings: ["备份目录不可写"] };
+    const h = harness({ respond: (path) => (path === "/session-index/report" ? { status: "ok", report } : { status: "ok" }) });
+    h.context.codexPlusEnsureSessionIndexReportLoaded();
+    h.context.codexPlusEnsureSessionIndexReportLoaded();
+    await flush();
+    await flush();
+    assert.deepEqual(h.posts, [["/session-index/report", {}]]);
+    const html = h.context.renderCodexPlusSessionMaintenanceSection();
+    assert.match(html, /恢复消息 3 · 已存在 9 · 短暂等待 1 · 需核查 2/);
+    assert.match(html, /旧版报告未记录时间/);
+    assert.match(html, /修复已中止.*数据库被占用/s);
+    assert.match(html, /修复警告.*备份目录不可写/s);
+  }
+
+  // 13. 修复：进行中按钮置灰，完成后用返回的报告替换；失败显示原因，旧报告保留。
+  {
+    let finish;
+    const h = harness({ respond: (path) => (path === "/session-index/repair"
+      ? new Promise((resolve) => { finish = resolve; })
+      : { status: "ok" }) });
+    const button = { closest: (selector) => (selector === "[data-codex-plus-session-repair]" ? button : null) };
+    assert.equal(h.context.handleCodexPlusServiceSettingsClick(button), true);
+    assert.match(h.context.renderCodexPlusSessionMaintenanceSection(), /data-codex-plus-session-repair="true" disabled>正在检查…/);
+    assert.equal(h.context.handleCodexPlusServiceSettingsClick(button), true);
+    finish({ status: "ok", message: "会话索引检查完成，恢复 4 条消息。", report: { checkedAtMs: 0, repairedItems: 4 } });
+    await flush();
+    assert.deepEqual(h.posts, [["/session-index/repair", {}]], "进行中再点不重复发");
+    let html = h.context.renderCodexPlusSessionMaintenanceSection();
+    assert.match(html, /会话索引检查完成，恢复 4 条消息。/);
+    assert.match(html, /恢复消息 4/);
+
+    const failed = harness({ respond: () => ({ status: "failed", message: "锁被占用" }) });
+    vm.runInContext("codexPlusServiceSettingsState", failed.context).sessionIndexReport = { checkedAtMs: 0, repairedItems: 7 };
+    await failed.context.repairCodexPlusSessionIndex();
+    html = failed.context.renderCodexPlusSessionMaintenanceSection();
+    assert.match(html, /role="alert" data-tone="error">锁被占用/);
+    assert.match(html, /恢复消息 7/);
+  }
+
+  // 14. 修复历史会话 / 移动目录去管理器的「会话」页；打不开时就地提示。
+  {
+    const h = harness({ respond: () => ({ status: "failed", message: "找不到管理工具" }) });
+    const button = { closest: (selector) => (selector === "[data-codex-plus-session-open-manager]" ? button : null) };
+    assert.equal(h.context.handleCodexPlusServiceSettingsClick(button), true);
+    await flush();
+    assert.deepEqual(h.posts, [["/manager/open", { page: "sessions" }]]);
+    assert.match(h.context.renderCodexPlusSessionMaintenanceSection(), /找不到管理工具/);
   }
 }
 

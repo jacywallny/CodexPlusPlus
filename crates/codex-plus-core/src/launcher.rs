@@ -132,6 +132,7 @@ const HELPER_BIND_RETRY_INTERVAL_MS: u64 = 200;
 /// 期间界面上一直停在「启动中」。改成按总时长收敛：预算耗尽即判失败并降级，
 /// 由上层写入 `running_degraded` 让用户知道增强没生效。
 const INJECTION_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+const INJECTION_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 /// 两次注入尝试之间的间隔；失败很快时用它避免忙等。
 const INJECTION_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// 注入失败日志的节流周期：只在第 1 次和之后每隔这么多次各记一条。
@@ -354,6 +355,28 @@ impl std::fmt::Debug for LaunchHandle {
     }
 }
 
+/// 自动更新后旧受管进程正常退出、新版本 Codex 主进程已接管的终态 phase 标识（#3823）。
+pub const UPDATED_HANDOVER_PHASE: &str = "updated_handover";
+
+/// 受管 Codex 进程退出分类（#3823）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexExitKind {
+    /// 常规停止或无替代进程的退出。
+    Stopped,
+    /// 受管进程以退出码 0 正常退出，且检测到同族新版本/替代 Codex 主进程已接管运行。
+    UpdatedHandover,
+}
+
+/// 根据退出码与是否存在接替主进程，判定是否为自动更新交接（纯函数）。
+///
+/// 非零退出码一律按普通停止/异常退出处理，绝不误判为正常更新交接。
+pub fn classify_codex_exit(exit_code: Option<u32>, replacement_running: bool) -> CodexExitKind {
+    match (exit_code, replacement_running) {
+        (Some(0), true) => CodexExitKind::UpdatedHandover,
+        _ => CodexExitKind::Stopped,
+    }
+}
+
 impl LaunchHandle {
     pub async fn stop_isolated_api_quota_gate(&self) {
         if let Some(runtime) = &self.isolated_quota_gate {
@@ -364,7 +387,7 @@ impl LaunchHandle {
     pub async fn wait_for_codex_exit(&self) -> anyhow::Result<()> {
         let result = self
             .hooks
-            .wait_for_codex_exit(&self.launch, self.debug_port)
+            .wait_for_codex_exit_outcome(&self.launch, self.debug_port)
             .await;
         self.stop_isolated_api_quota_gate().await;
         if self.helper_started {
@@ -372,13 +395,20 @@ impl LaunchHandle {
         }
         self.hooks.stop_native_browser_compatibility().await;
         crate::extension_launch::run_scripts("after", &self.extension_launch_context, &self.extension_launches).await;
-        let (status, message) = match &result {
-            Ok(()) => (
+        let (status, phase, message) = match &result {
+            Ok(CodexExitKind::UpdatedHandover) => (
                 "stopped",
+                Some(UPDATED_HANDOVER_PHASE),
+                "Codex exited cleanly after updating to a new process; restart Codex from Codex++ to reattach enhancements.".to_string(),
+            ),
+            Ok(CodexExitKind::Stopped) => (
+                "stopped",
+                None,
                 "Codex target is no longer available; launcher stopped.".to_string(),
             ),
             Err(error) => (
                 "failed",
+                None,
                 format!("Codex process monitoring failed: {error:#}"),
             ),
         };
@@ -388,6 +418,7 @@ impl LaunchHandle {
                 "debug_port": self.debug_port,
                 "helper_port": self.helper_port,
                 "status": status,
+                "phase": phase,
                 "message": message,
             }),
         );
@@ -395,6 +426,7 @@ impl LaunchHandle {
             &self.status_store,
             self.status_started_at_ms,
             status,
+            phase,
             &message,
         ) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -402,7 +434,7 @@ impl LaunchHandle {
                 serde_json::json!({ "message": format!("{error:#}") }),
             );
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -410,18 +442,20 @@ fn save_terminal_launch_status(
     store: &StatusStore,
     started_at_ms: u64,
     status: &str,
+    phase: Option<&str>,
     message: &str,
 ) -> anyhow::Result<()> {
     let Some(mut latest) = store.load_latest()? else {
         return Ok(());
     };
     // 重启过程中管理器可能已写入新请求；旧 launcher 不能把它覆盖成 stopped。
-    if latest.started_at_ms != started_at_ms {
+    // 同样，管理器已写入用户主动停止（user_stopped）的终态也不能被擦成无 phase。
+    if latest.started_at_ms != started_at_ms || latest.phase.as_deref() == Some("user_stopped") {
         return Ok(());
     }
     latest.status = status.to_string();
     latest.message = message.to_string();
-    latest.phase = None;
+    latest.phase = phase.map(str::to_string);
     latest.progress = Some(100);
     store.save_latest(&latest)
 }
@@ -497,6 +531,9 @@ pub trait LaunchHooks: Send + Sync {
     fn effective_settings(&self, settings: BackendSettings) -> BackendSettings {
         settings
     }
+    /// 新的一次启动开始：上一场「跳过拓展」会话留下的标记到此为止（见 `UserScriptConfig::skipped_session`）。
+    /// 测试用的钩子不碰真实配置。
+    fn begin_extension_session(&self) {}
     /// 启用中拓展的启动前后声明（codexpp.json 的 `launch`）。测试用的钩子没有。
     fn extension_launches(&self) -> Vec<(String, Value, crate::extension_launch::ExtensionLaunch)> {
         Vec::new()
@@ -516,13 +553,10 @@ pub trait LaunchHooks: Send + Sync {
     ) -> anyhow::Result<()> {
         self.inject(debug_port, helper_port).await
     }
-    fn injection_attempt_limit(&self) -> std::time::Duration {
-        INJECTION_TOTAL_BUDGET
-    }
     async fn ensure_injection(&self, debug_port: u16, helper_port: u16, app_dir: &Path) -> bool {
         let outcome = run_injection_attempts(
             INJECTION_TOTAL_BUDGET,
-            self.injection_attempt_limit(),
+            INJECTION_ATTEMPT_BUDGET,
             INJECTION_RETRY_INTERVAL,
             INJECTION_LOG_EVERY_ATTEMPTS,
             |attempt, message| {
@@ -575,6 +609,15 @@ pub trait LaunchHooks: Send + Sync {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()>;
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<CodexExitKind> {
+        self.wait_for_codex_exit(launch, debug_port)
+            .await
+            .map(|()| CodexExitKind::Stopped)
+    }
     async fn shutdown_helper(&self, helper_port: u16);
     async fn terminate_codex(&self, launch: &CodexLaunch);
 }
@@ -676,7 +719,7 @@ struct InjectionOutcome {
 /// 而不必去动进程级的诊断日志路径（那是全局状态，并发测试会互相干扰）。
 async fn run_injection_attempts<F, Fut, L>(
     budget: std::time::Duration,
-    attempt_limit: std::time::Duration,
+    attempt_budget: std::time::Duration,
     retry_interval: std::time::Duration,
     log_every_attempts: u32,
     mut log_failure: L,
@@ -705,8 +748,8 @@ where
             };
         }
         attempts += 1;
-        let limit = remaining.min(attempt_limit);
-        match tokio::time::timeout(limit, attempt(attempts)).await {
+        let attempt_timeout = remaining.min(attempt_budget);
+        match tokio::time::timeout(attempt_timeout, attempt(attempts)).await {
             Ok(Ok(())) => {
                 return InjectionOutcome {
                     ready: true,
@@ -720,7 +763,7 @@ where
             Err(_) => {
                 last_error = Some(format!(
                     "injection attempt timed out after {} ms",
-                    limit.as_millis()
+                    attempt_timeout.as_millis()
                 ));
             }
         }
@@ -890,25 +933,10 @@ pub async fn launch_and_inject_with_hooks<H>(
 where
     H: IntoLaunchHooks,
 {
-    launch_and_inject_with_cancellable_injection(options, hooks, std::future::pending()).await
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("Codex 停止请求已取消旧会话的增强挂载")]
-pub struct LaunchInjectionCancelled;
-
-/// 仅在等待增强挂载时响应停止；启动事务和清理流程仍要完整执行。
-pub async fn launch_and_inject_with_cancellable_injection<H>(
-    options: LaunchOptions,
-    hooks: H,
-    stop: impl Future<Output = ()>,
-) -> anyhow::Result<LaunchHandle>
-where
-    H: IntoLaunchHooks,
-{
     let hooks = hooks.into_launch_hooks();
     let mut debug_port = hooks.select_debug_port(options.debug_port);
     let mut helper_port = hooks.select_helper_port(options.helper_port);
+    hooks.begin_extension_session();
     // 被拓展顶替的内置拓展（原生 Fast、强制中文、Work 视图、原生浏览器兼容……）在这次启动里按「关」处理。
     let settings = hooks.effective_settings(hooks.load_settings().await?);
     // 请求体上限必须在 helper 绑定端口、开始接收请求前生效；环境变量优先级更高，
@@ -994,24 +1022,8 @@ where
         }
         timeline.mark("sanitize_historical_model_suffixes_done", 50);
         // issue #2081：切换时只记录了待迁移项，这里 Codex 尚未启动，再回填旧会话模型。
-        match crate::codex_sqlite::apply_pending_thread_model_migration(
-            &home,
-            settings.thread_model_follow_switch_enabled,
-        ) {
-            Ok(0) => {}
-            Ok(updated) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration",
-                    serde_json::json!({ "updated": updated }),
-                );
-            }
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration_failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-            }
-        }
+        // 必须在下面的 align_live_config_model_with_goal_thread 之后执行（#3441）：
+        // 对齐要先看到待迁移记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
         // issue #2632：纯 API 供应商下 Work 视图要求 ChatGPT 账号身份，发送即失败。
         // 开关打开时在 Codex 启动前把详情模式写回 Codex 视图；失败不阻断启动。
         match crate::work_view::apply_detail_mode_preference(&home, &settings) {
@@ -1058,11 +1070,25 @@ where
                 }
             }
         }
-        if let Err(error) = crate::relay_config::refresh_active_fast_catalog(&home, &settings) {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "launcher.fast_catalog_refresh_failed",
-                serde_json::json!({ "error": error.to_string() }),
-            );
+        // issue #2081：消费待迁移记录，回填旧会话模型。放在目标模型对齐之后
+        // （#3441）：对齐要先看到记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
+        match crate::codex_sqlite::apply_pending_thread_model_migration(
+            &home,
+            settings.thread_model_follow_switch_enabled,
+        ) {
+            Ok(0) => {}
+            Ok(updated) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration",
+                    serde_json::json!({ "updated": updated }),
+                );
+            }
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration_failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+            }
         }
         if protocol_proxy_enabled {
             timeline.mark("protocol_proxy_config", 55);
@@ -1096,7 +1122,7 @@ where
         }
 
         // 拓展的启动前脚本与追加的启动参数（codexpp.json 的 `launch`）。
-        let extension_launches = hooks.extension_launches();
+        let extension_launches = extension_launches_for_this_start(&settings, hooks.extension_launches());
         let extension_launch_context = crate::extension_launch::LaunchContext {
             codex_home: home.clone(),
             state_dir: hooks.state_dir(),
@@ -1107,6 +1133,10 @@ where
             crate::extension_launch::run_scripts("before", &extension_launch_context, &extension_launches).await;
         }
         let launch_args = crate::extension_launch::merged_launch_args(&settings.codex_extra_args, &extension_launches);
+        // 纯 API Key 下解锁 ChatGPT 登录专属入口。放在供应商配置都写完之后：切供应商会去掉
+        // `chatgpt_base_url`，这里每次启动补回。失败不阻断启动，模型请求不经过兼容服务。
+        timeline.mark("chatgpt_compat", 69);
+        reconcile_chatgpt_compat(&home, &settings).await;
         timeline.mark("launch_codex", 70);
         // 启动 Codex 之前清一遍选择器残留：换过模型目录之后，
         // 「最近使用」里会留着上一个目录的模型 ID，用户点到就是必然 400 的模型。
@@ -1132,22 +1162,9 @@ where
         let mut injection_degraded = false;
         if settings.enhancements_enabled {
             timeline.mark("ensure_injection", 85);
-            let injection_started = std::time::Instant::now();
-            let injection_ready = tokio::select! {
-                biased;
-                _ = stop => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "launcher.ensure_injection_cancelled",
-                        serde_json::json!({
-                            "debug_port": debug_port,
-                            "helper_port": helper_port,
-                            "elapsed_ms": injection_started.elapsed().as_millis(),
-                        }),
-                    );
-                    return Err(LaunchInjectionCancelled.into());
-                }
-                ready = hooks.ensure_injection(debug_port, helper_port, &app_dir) => ready,
-            };
+            let injection_ready = hooks
+                .ensure_injection(debug_port, helper_port, &app_dir)
+                .await;
             timeline.mark("ensure_injection_done", 95);
             if injection_ready {
                 keep_launched_on_error = false;
@@ -1187,7 +1204,7 @@ where
 
         // 注入降级或只启用协议代理也要固定身份；后台重注入不能为旧启动器换绑实例。
         hooks.capture_injected_launch_identity(debug_port).await;
-        if settings.enhancements_enabled && !injection_degraded {
+        if settings.enhancements_enabled {
             hooks.start_bridge_watchdog(debug_port, helper_port).await?;
         }
 
@@ -1236,15 +1253,112 @@ where
                     hooks.terminate_codex(launch).await;
                 }
             }
-            // 停止状态由调用方管理，旧挂载取消不得将其或下一次启动写成失败。
-            if error.is::<LaunchInjectionCancelled>() {
-                return Err(error);
-            }
             let message = error.to_string();
             let failure = launch_status("failed", &message, debug_port, helper_port, &app_dir);
             let _ = status_store.save_latest(&failure);
             hooks.write_status("failed").await;
             Err(error)
+        }
+    }
+}
+
+/// 供 launcher 激活已有实例等路径复用：按设置对齐 `~/.codex` 并确保兼容服务在线（#3618）。
+pub async fn ensure_chatgpt_compat_reconciled(home: &Path, settings: &BackendSettings) {
+    reconcile_chatgpt_compat(home, settings).await;
+}
+
+/// 按开关对齐兼容服务：写入 / 还原 `~/.codex`，起 / 停本地服务。只记日志，不返回错误。
+async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
+    // 当前供应商用不了本地账号：设置也退回「不登录」，不再每次启动都试着写、再被拒。
+    let fell_back = crate::chatgpt_compat_apply::fall_back_when_blocked(
+        home,
+        &crate::settings::SettingsStore::default(),
+    )
+    .unwrap_or(false);
+    let enabled = settings.chatgpt_compat_enabled && !fell_back;
+    // 资料要在写假登录之前定：登录 token 里也带邮箱和名字。
+    crate::chatgpt_compat::set_profile(crate::chatgpt_compat::Profile::from_settings(
+        &settings.chatgpt_compat_name,
+        &settings.chatgpt_compat_username,
+        &settings.chatgpt_compat_email,
+    ));
+    match crate::chatgpt_compat_apply::reconcile(home, enabled) {
+        Ok(()) if enabled => {
+            if let Err(error) = crate::chatgpt_compat::start().await {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.chatgpt_compat_start_failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+            }
+        }
+        Ok(()) => crate::chatgpt_compat::stop(),
+        Err(error) => {
+            crate::chatgpt_compat::stop();
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.chatgpt_compat_skipped",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+}
+
+/// 兼容服务开着时，启动桌面要带的环境变量：后端地址、本地证书、token 刷新地址。
+///
+/// 关着时返回空。证书写不出来时记日志并返回空，桌面会因证书校验失败连不上兼容服务，
+/// 但不影响模型请求（模型不经过它）。
+fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
+    // 写入被拒绝（当前供应商依赖登录）时不带环境，Codex 按原样启动。
+    if !settings.chatgpt_compat_enabled {
+        return Vec::new();
+    }
+    if !crate::chatgpt_compat_apply::enabled() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.chatgpt_compat_launch_env_skipped",
+            serde_json::json!({ "reason": "config_stash_missing" }),
+        );
+        return Vec::new();
+    }
+    match crate::chatgpt_compat::launch_env() {
+        Ok(env) => env,
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.chatgpt_compat_env_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
+fn codex_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
+    let mut env = chatgpt_compat_launch_env(settings);
+    if settings.codex_app_skip_cloud_session {
+        env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".to_string()));
+    }
+    env
+}
+
+/// 兼容服务开着时追加的启动参数：信任兼容服务证书的公钥指纹。
+fn chatgpt_compat_launch_args(settings: &BackendSettings) -> Vec<String> {
+    if !settings.chatgpt_compat_enabled {
+        return Vec::new();
+    }
+    if !crate::chatgpt_compat_apply::enabled() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.chatgpt_compat_launch_args_skipped",
+            serde_json::json!({ "reason": "config_stash_missing" }),
+        );
+        return Vec::new();
+    }
+    match crate::chatgpt_compat::spki_hash() {
+        Ok(hash) => vec![format!("--ignore-certificate-errors-spki-list={hash}")],
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.chatgpt_compat_spki_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            Vec::new()
         }
     }
 }
@@ -1485,17 +1599,16 @@ impl LaunchHooks for DefaultLaunchHooks {
         &self,
         app_dir: &Path,
         debug_port: u16,
-        settings: &BackendSettings,
+        _settings: &BackendSettings,
         extra_args: &[String],
         instance: &LaunchInstance,
     ) -> anyhow::Result<CodexLaunch> {
         // 远程控制开着时补上桌面镜像要的开关：Codex 窗口在后台、被挡住时照常出画面，不降帧。
-        let launch_extra_args = crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args));
+        let mut launch_extra_args = crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args));
+        // 兼容服务开着时，让窗口信任它的自签证书（只认这一张，不关闭证书校验）。
+        launch_extra_args.extend(chatgpt_compat_launch_args(_settings));
         let isolated_multi_instance =
             std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1");
-        let local_app_server_home = (cfg!(windows) && settings.codex_api_only_local_app_server)
-            .then(|| instance.codex_home.clone().unwrap_or_else(codex_plus_default_codex_home))
-            .filter(|home| has_file_based_api_only_auth(home));
         // 打包版（MSIX/Store）上的多开必须另走一条路。
         //
         // 主实例走 AUMID 激活，它是 Windows 上唯一能给进程包身份的方式；但 AUMID 激活
@@ -1507,15 +1620,16 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
+        let launch_extra_env = codex_launch_env(_settings);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
                 debug_port,
                 &launch_extra_args,
+                &launch_extra_env,
                 instance.state_dir.as_deref(),
                 instance.codex_home.as_deref(),
                 instance.sqlite_home.as_deref(),
-                local_app_server_home.is_some(),
             )
             .await
             {
@@ -1563,60 +1677,100 @@ impl LaunchHooks for DefaultLaunchHooks {
                 #[cfg(windows)]
                 {
                     let executable = crate::app_paths::build_codex_executable(app_dir);
-                    let blocking = existing_main_instances_blocking_debug_launch(
+                    if let Some(blocking) = existing_main_instances_blocking_debug_launch(
                         &executable,
                         debug_port,
                         &launch_extra_args,
                     )
-                    .await;
-                    if !blocking.is_empty() {
+                    .await
+                    {
                         let _ = crate::diagnostic_log::append_diagnostic_log(
                             "launcher.packaged_existing_main_instance_blocks_launch",
                             serde_json::json!({
                                 "app_user_model_id": app_user_model_id,
                                 "debug_port": debug_port,
-                                "process_ids": blocking,
+                                "process_ids": &blocking.process_ids,
+                                "reason": format!("{:?}", blocking.reason),
                                 "replace": instance.replace_blocking_main_instance,
                             }),
                         );
-                    }
-                    // 「重启 Codex」：先请它们退出、再只结束主进程本身（不连树），等退出后走下面的正常激活。
-                    if !blocking.is_empty() && instance.replace_blocking_main_instance {
-                        stop_main_instances_blocking_debug_launch(
-                            &executable,
-                            debug_port,
-                            &launch_extra_args,
-                            blocking,
-                        )
-                        .await?;
-                    } else if !blocking.is_empty() {
-                        // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出。
-                        let executable_name = executable
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Codex".to_string());
-                        anyhow::bail!(
-                            crate::packaged_launch::existing_main_instance_blocks_launch_message(
+                        // 「重启 Codex」：先请它们退出、再只结束主进程本身（不连树），等退出后走下面的正常激活。
+                        if instance.replace_blocking_main_instance {
+                            stop_main_instances_blocking_debug_launch(
+                                &executable,
                                 debug_port,
-                                &executable_name,
-                                &blocking,
+                                &launch_extra_args,
+                                blocking.process_ids,
                             )
+                            .await?;
+                        } else {
+                            // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出或重启。
+                            let executable_name = executable
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Codex".to_string());
+                            let message = match blocking.reason {
+                                crate::packaged_launch::BlockingMainInstanceReason::MissingDebugPort => {
+                                    crate::packaged_launch::existing_main_instance_blocks_launch_message(
+                                        debug_port,
+                                        &executable_name,
+                                        &blocking.process_ids,
+                                    )
+                                }
+                                crate::packaged_launch::BlockingMainInstanceReason::CompatArgsMismatch => {
+                                    crate::packaged_launch::existing_main_instance_compat_mismatch_message(
+                                        &executable_name,
+                                        &blocking.process_ids,
+                                        crate::packaged_launch::expected_compat_spki_arg(
+                                            &launch_extra_args,
+                                        )
+                                        .is_some(),
+                                    )
+                                }
+                            };
+                            anyhow::bail!(message);
+                        }
+                    }
+                }
+                // 需要透传自定义启动环境变量（如 CODEX_APP_SERVER_FORCE_CLI=1，#3435）时，
+                // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
+                #[cfg(windows)]
+                if !launch_extra_env.is_empty() {
+                    if _settings.chatgpt_compat_enabled {
+                        let env_keys: Vec<&str> =
+                            launch_extra_env.iter().map(|(k, _)| *k).collect();
+                        let has_spki_arg = crate::packaged_launch::expected_compat_spki_arg(
+                            &launch_extra_args,
+                        )
+                        .is_some();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "launcher.chatgpt_compat_launch_attached",
+                            serde_json::json!({
+                                "env_keys": env_keys,
+                                "has_spki_arg": has_spki_arg,
+                                "launch_path": "windows_packaged_context",
+                            }),
                         );
                     }
-                    if let Some(home) = local_app_server_home.as_deref() {
-                        launch_packaged_main_in_package_context(
-                            app_dir,
-                            app_user_model_id,
-                            debug_port,
-                            &launch_extra_args,
-                            Some(home),
-                        )
-                        .await?;
-                        *self.packaged_executable.lock().await = Some(executable);
-                        *self.packaged_activation_process.lock().await = None;
-                        *self.packaged_launch_identity.lock().await = None;
-                        return Ok(activation);
-                    }
+                    let executable = crate::app_paths::build_codex_executable(app_dir);
+                    let process = launch_packaged_main_in_package_context(
+                        app_dir,
+                        app_user_model_id,
+                        debug_port,
+                        &launch_extra_args,
+                        &launch_extra_env,
+                        true,
+                    )
+                    .await?;
+                    let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
+                    *self.packaged_executable.lock().await = Some(executable);
+                    *self.packaged_activation_process.lock().await = process;
+                    *self.packaged_launch_identity.lock().await = None;
+                    return Ok(CodexLaunch::PackagedActivation {
+                        app_user_model_id: app_user_model_id.clone(),
+                        arguments: arguments.clone(),
+                        process_id: discovered_pid,
+                    });
                 }
                 // 激活前留一条记录：日志停在这里就说明卡在激活调用本身（#2795）。
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1668,23 +1822,25 @@ impl LaunchHooks for DefaultLaunchHooks {
                                         "debug_port": debug_port,
                                     }),
                                 );
-                                launch_packaged_main_in_package_context(
+                                let process = launch_packaged_main_in_package_context(
                                     app_dir,
                                     app_user_model_id,
                                     debug_port,
                                     &launch_extra_args,
-                                    None,
+                                    &launch_extra_env,
+                                    false,
                                 )
                                 .await?;
+                                let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
                                 *self.packaged_executable.lock().await = Some(executable);
-                                *self.packaged_activation_process.lock().await = None;
+                                *self.packaged_activation_process.lock().await = process;
                                 *self.packaged_launch_identity.lock().await = None;
-                                // 包上下文里拉起的是 cmd.exe，拿不到应用进程 PID；
-                                // 退出等待按调试端口归属去发现实际进程。
+                                // 若能从调试端口监听表反查到实际主进程 PID（#3504），直接回填；
+                                // 否则退出等待仍按调试端口归属去发现实际进程。
                                 return Ok(CodexLaunch::PackagedActivation {
                                     app_user_model_id: app_user_model_id.clone(),
                                     arguments: arguments.clone(),
-                                    process_id: None,
+                                    process_id: discovered_pid,
                                 });
                             }
                             *self.packaged_executable.lock().await = Some(executable);
@@ -1753,9 +1909,21 @@ impl LaunchHooks for DefaultLaunchHooks {
         if app_dir.extension().and_then(|value| value.to_str()) == Some("app")
             && !isolated_multi_instance
         {
-            let launch_action = select_macos_debug_launch_action(
-                is_macos_app_running(app_dir).await,
-                crate::cdp::endpoint_available(debug_port),
+            let expected_spki_arg = launch_extra_args
+                .iter()
+                .find(|arg| arg.starts_with(CHATGPT_COMPAT_SPKI_ARG_PREFIX))
+                .map(String::as_str);
+            let app_running = is_macos_app_running(app_dir).await;
+            let cdp_available = crate::cdp::endpoint_available(debug_port);
+            let compat_args_match = if app_running && cdp_available {
+                macos_running_app_matches_compat_requirement(app_dir, expected_spki_arg).await
+            } else {
+                true
+            };
+            let launch_action = select_macos_debug_launch_action_with_compat(
+                app_running,
+                cdp_available,
+                compat_args_match,
             );
             let cleanup_policy = match launch_action {
                 MacosDebugLaunchAction::LaunchNew => MacosCleanupPolicy::QuitIfNotPreviouslyRunning,
@@ -1763,25 +1931,49 @@ impl LaunchHooks for DefaultLaunchHooks {
                     MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning
                 }
                 MacosDebugLaunchAction::RestartRunningApp => {
+                    let event_name = if cdp_available && !compat_args_match {
+                        "launcher.macos_existing_app_compat_mismatch_restart_requested"
+                    } else {
+                        "launcher.macos_existing_app_without_cdp_restart_requested"
+                    };
                     let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "launcher.macos_existing_app_without_cdp_restart_requested",
+                        event_name,
                         serde_json::json!({
                             "app_dir": app_dir,
-                            "debug_port": debug_port
+                            "debug_port": debug_port,
+                            "compat_enabled": expected_spki_arg.is_some(),
                         }),
                     );
                     quit_macos_app_and_wait(app_dir).await?;
                     MacosCleanupPolicy::QuitIfNotPreviouslyRunning
                 }
             };
-            let command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
+            let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
+            let no_proxy_env = crate::proxy::codex_launch_no_proxy_env();
+            // 兼容服务的后端地址/证书与回环直连 NO_PROXY 都必须用 `open --env` 传给目标 `.app`
+            // （macOS LaunchServices 不会把 `open` 进程自身环境透传给拉起的应用，#3618）；
+            // `--env` 必须放在 `--args` 之前，之后的内容会原样变成 Codex 的命令行参数。
+            let env_args = macos_open_env_args(&launch_extra_env, &no_proxy_env);
+            if let Some(index) = command.iter().position(|part| part == "--args") {
+                command.splice(index..index, env_args);
+            }
+            if _settings.chatgpt_compat_enabled {
+                let env_keys: Vec<&str> = launch_extra_env.iter().map(|(k, _)| *k).collect();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.chatgpt_compat_launch_attached",
+                    serde_json::json!({
+                        "env_keys": env_keys,
+                        "has_spki_arg": expected_spki_arg.is_some(),
+                        "macos_launch_action": format!("{launch_action:?}"),
+                    }),
+                );
+            }
             let executable = command
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("macOS open command is empty"))?;
             let child = Command::new(executable)
                 .args(&command[1..])
-                // `open` 会把自身环境带给新启动的应用：回环地址不走系统代理（issue #3131）。
-                .envs(crate::proxy::codex_launch_no_proxy_env())
+                .envs(no_proxy_env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1802,9 +1994,10 @@ impl LaunchHooks for DefaultLaunchHooks {
         let mut child_command = Command::new(executable);
         child_command
             .args(&command[1..])
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            // 兼容服务与额外启动开关的环境变量随进程环境带给桌面。
+            .envs(launch_extra_env.iter().map(|(k, v)| (*k, v.as_str())));
         if let Some(user_data_dir) = multi_instance_user_data_dir_from_args(&launch_extra_args) {
             child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
         } else if isolated_multi_instance {
@@ -1814,11 +2007,6 @@ impl LaunchHooks for DefaultLaunchHooks {
         // 而 Windows 上 `directories` 走 SHGetKnownFolderPath、不读 HOME。
         if let Some(state_dir) = instance.state_dir.as_deref() {
             child_command.env(crate::paths::STATE_DIR_ENV, state_dir);
-        }
-        if let Some(home) = local_app_server_home.as_deref() {
-            child_command
-                .env(crate::packaged_launch::LOCAL_APP_SERVER_ENV, "1")
-                .env("CODEX_HOME", home);
         }
         // 发往本地网关 / 协议代理的请求不能被系统代理拦走（issue #3131）。
         child_command.envs(crate::proxy::codex_launch_no_proxy_env());
@@ -1845,6 +2033,13 @@ impl LaunchHooks for DefaultLaunchHooks {
 
     fn effective_settings(&self, settings: BackendSettings) -> BackendSettings {
         crate::builtin_takeover::mask_settings(settings)
+    }
+
+    fn begin_extension_session(&self) {
+        // Codex 还开着就不是新的一场会话（多开、补回桥接）：那个页面要是带着「跳过拓展」启动的，现在仍然没有拓展。
+        if !self.codex_desktop_running() {
+            let _ = crate::user_scripts::default_user_script_manager().end_skipped_session();
+        }
     }
 
     fn extension_launches(&self) -> Vec<(String, Value, crate::extension_launch::ExtensionLaunch)> {
@@ -2005,6 +2200,16 @@ impl LaunchHooks for DefaultLaunchHooks {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()> {
+        self.wait_for_codex_exit_outcome(launch, debug_port)
+            .await
+            .map(|_| ())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<CodexExitKind> {
         match launch {
             CodexLaunch::Process { .. } => {
                 if let Some(mut child) = self.child.lock().await.take() {
@@ -2071,7 +2276,18 @@ impl LaunchHooks for DefaultLaunchHooks {
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            let unattached_main_running = tokio::task::spawn_blocking(|| {
+                !crate::watcher::find_macos_codex_processes_without_debug_port().is_empty()
+            })
+            .await
+            .unwrap_or(false);
+            if unattached_main_running {
+                return Ok(CodexExitKind::UpdatedHandover);
+            }
+        }
+        Ok(CodexExitKind::Stopped)
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {
@@ -2146,6 +2362,12 @@ fn write_dictation_helper_receipt(helper_port: u16) {
         helper_port,
         crate::dictation::helper_token(),
     );
+    // Claude 页面拓展的后台也由这个 helper 托管，凭据同写同删（见 claude_page_host）。
+    write_dictation_helper_receipt_at(
+        &crate::claude_page_host::receipt_path(),
+        helper_port,
+        crate::claude_page_host::token(),
+    );
 }
 
 fn write_dictation_helper_receipt_at(path: &Path, helper_port: u16, token: &str) {
@@ -2183,6 +2405,7 @@ fn write_dictation_helper_receipt_at(path: &Path, helper_port: u16, token: &str)
 /// 误删。凭据整体只在 helper 停止时清理，与旧行为一致。
 fn remove_dictation_helper_receipt_for_port(helper_port: u16) {
     remove_dictation_helper_receipt_at_for_port(&dictation_helper_receipt_path(), helper_port);
+    remove_dictation_helper_receipt_at_for_port(&crate::claude_page_host::receipt_path(), helper_port);
 }
 
 fn remove_dictation_helper_receipt_at_for_port(path: &Path, helper_port: u16) {
@@ -2194,6 +2417,49 @@ fn remove_dictation_helper_receipt_at_for_port(path: &Path, helper_port: u16) {
     if matches {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// `/claude-ext/v1/<op>`：只认带本进程令牌的 POST，不接受网页发来的请求（带 Origin 的一律拒绝）。
+async fn handle_claude_page_host_connection(
+    stream: &mut tokio::net::TcpStream,
+    method: &str,
+    op: &str,
+    request_headers: &str,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    use crate::claude_page_host::{HostError, TOKEN_HEADER, handle, token_matches};
+    let refused = |status: u16, message: &str| HostError {
+        status,
+        code: (status == 403).then_some("unauthorized"),
+        message: message.to_string(),
+    };
+    let from_page = header_value_from_headers(request_headers, "origin").is_some_and(|origin| !origin.trim().is_empty());
+    let authorized = header_value_from_headers(request_headers, TOKEN_HEADER).is_some_and(|given| token_matches(given.trim()));
+    let outcome = if method != "POST" {
+        Err(refused(405, "只接受 POST"))
+    } else if from_page || !authorized {
+        Err(refused(403, "令牌不对"))
+    } else {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(body) if body.is_object() => handle(op, &body).await,
+            _ => Err(refused(400, "请求体必须是 JSON 对象")),
+        }
+    };
+    let (status, reply) = match &outcome {
+        Ok(result) => (200, serde_json::json!({ "ok": true, "result": result })),
+        Err(error) => (error.status, error.reply()),
+    };
+    let status_line = match status {
+        200 => "200 OK".to_string(),
+        400 => "400 Bad Request".to_string(),
+        403 => "403 Forbidden".to_string(),
+        404 => "404 Not Found".to_string(),
+        405 => "405 Method Not Allowed".to_string(),
+        other => format!("{other} Error"),
+    };
+    write_http_response(stream, &status_line, "application/json; charset=utf-8", &serde_json::to_vec(&reply)?).await?;
+    stream.shutdown().await?;
+    Ok(())
 }
 
 /// helper 的连接来自哪个监听。
@@ -2213,12 +2479,28 @@ async fn handle_helper_connection(
 }
 
 pub(crate) async fn handle_helper_connection_on(
+    stream: tokio::net::TcpStream,
+    remote_addr: Option<SocketAddr>,
+    listener: HelperListener,
+) -> anyhow::Result<()> {
+    // 所有路由的状态加起来很大。把连接分派独立装箱，避免每层 spawn、select、跨线程
+    // 调度时都在调用栈上移动整份请求状态（#3362）。正文继续按入站上限单独管理。
+    Box::pin(dispatch_helper_connection(stream, remote_addr, listener)).await
+}
+
+async fn dispatch_helper_connection(
     mut stream: tokio::net::TcpStream,
     remote_addr: Option<SocketAddr>,
     listener: HelperListener,
 ) -> anyhow::Result<()> {
     let request = match read_http_request(&mut stream).await {
         Ok(request) => request,
+        // 读到请求头后发现提交余量不足，或接收缓冲分配失败：统一回 503 local_memory_pressure，
+        // 带上标记头，本机双跳的第一跳不会在同一进程里重发（#3362）。
+        Err(error) if error.is_memory_pressure() => {
+            proxy_memory::write_pressure_response(&mut stream).await?;
+            return Ok(());
+        }
         Err(error) => {
             let body = serde_json::to_vec(&serde_json::json!({
                 "status": "failed",
@@ -2250,6 +2532,18 @@ pub(crate) async fn handle_helper_connection_on(
         header_value_from_headers(&request_headers, "x-opencode-session");
     let request_content_type = header_value_from_headers(&request_headers, "content-type");
     let request_content_encoding = header_value_from_headers(&request_headers, "content-encoding");
+    // Skydive 仅接受本机专用令牌。SDP、请求行里的查询串及会话标识均不进通用日志。
+    if crate::gateway::skydive::is_path(path) {
+        return crate::gateway::skydive::handle(
+            &mut stream,
+            listener == HelperListener::Loopback,
+            method,
+            raw_path,
+            &request_headers,
+            &request.body,
+        )
+        .await;
+    }
     let remote_addr_text = remote_addr.map(|addr| addr.to_string());
 
     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -2268,7 +2562,7 @@ pub(crate) async fn handle_helper_connection_on(
     if listener == HelperListener::Wsl && !crate::wsl_network::wsl_listener_allows(path) {
         let body = serde_json::to_vec(&serde_json::json!({
             "status": "forbidden",
-            "message": "WSL 网卡上只开放 Codex++ 网关接口。"
+            "message": "WSL 网卡上只开放 Codex++ 本地服务接口。"
         }))?;
         write_http_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", &body)
             .await?;
@@ -2311,6 +2605,10 @@ pub(crate) async fn handle_helper_connection_on(
         stream.shutdown().await?;
         return Ok(());
     }
+    // Claude 页面拓展的后台调用（claude-local 的本地服务、补丁副本的主进程 hook、Mods 的 MCP 进程转来的）。
+    if let Some(op) = path.strip_prefix(crate::claude_page_host::ROUTE_PREFIX) {
+        return handle_claude_page_host_connection(&mut stream, method, op, &request_headers, &request.body).await;
+    }
     // 拓展挂的 HTTP 路由（webhook）：/ext/<拓展 id>/…，交给声明了 backend.http 的拓展后台处理。
     if path.starts_with("/ext/") {
         // WebSocket 升级（dsh 的 webServer.registerUpgrade）：交给拓展后台给出的本机 socket，之后字节对拷到连接结束。
@@ -2345,15 +2643,16 @@ pub(crate) async fn handle_helper_connection_on(
                 passthrough,
                 crate::extension_gateway::EXTENSIONS_ALREADY_APPLIED.scope(
                     applied,
-                    crate::gateway::server::handle(
+                    Box::pin(crate::gateway::server::handle(
                         &mut stream,
                         method,
                         raw_path,
                         &request_headers,
-                        &request.body,
-                        request.read_ahead.clone(),
+                        // 正文整份移交给网关，不再借用：否则这份原文会在整个流式响应期间一直活着（#3362）。
+                        request.body,
+                        request.read_ahead,
                         remote_addr_text,
-                    ),
+                    )),
                 ),
             )
             .await;
@@ -2436,11 +2735,23 @@ pub(crate) async fn handle_helper_connection_on(
         return Ok(());
     }
     if crate::protocol_proxy::is_responses_proxy_path(path) && method == "POST" {
-        let request_body = match decode_protocol_proxy_request_body(
-            &request.body,
+        let request_body = match decode_proxy_body_limited(
+            request.body,
             request_content_encoding.as_deref(),
+            configured_http_body_bytes(),
         ) {
             Ok(body) => body,
+            Err(error) if error.is::<proxy_memory::MemoryPressure>() => {
+                proxy_memory::write_pressure_response(&mut stream).await?;
+                log_helper_response(
+                    "helper.protocol_proxy_decode_memory_pressure",
+                    method,
+                    path,
+                    "503 Service Unavailable",
+                    remote_addr_text,
+                );
+                return Ok(());
+            }
             Err(error) => {
                 let body = serde_json::to_vec(&serde_json::json!({
                     "status": "failed",
@@ -2526,36 +2837,11 @@ pub(crate) async fn handle_helper_connection_on(
             "helper.backend_status_ok",
         )
     } else if path == "/proxy-status" && matches!(method, "GET" | "POST" | "OPTIONS") {
-        let mut active = crate::request_log::running_requests();
-        active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
-        let requests = active
-            .into_iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "id": entry.id,
-                    "model": entry.model,
-                    "threadId": entry.thread_id,
-                    "relayName": entry.relay_name,
-                    "startedAtMs": entry.started_at_ms,
-                    "attempts": entry.attempts,
-                    "autoRetries": entry.auto_retries,
-                    "retryReasons": entry.retry_reasons,
-                    "phase": entry.phase,
-                    "retryAtMs": entry.retry_at_ms,
-                    "firstTokenMs": entry.first_token_ms,
-                    "estimatedOutputTokens": entry.estimated_output_tokens,
-                    "attemptDetails": entry.attempt_details,
-                })
-            })
-            .collect::<Vec<_>>();
         (
             "200 OK".to_string(),
-            serde_json::to_vec(&serde_json::json!({
-                "status": "ok",
-                "requests": requests
-            }))?,
+            serde_json::to_vec(&crate::request_log::proxy_status_snapshot())?,
             "application/json; charset=utf-8".to_string(),
-            "helper.proxy_status_ok",
+            "",
         )
     } else if path == "/diagnostics/log" && matches!(method, "POST" | "OPTIONS") {
         if method == "POST" {
@@ -2605,15 +2891,17 @@ pub(crate) async fn handle_helper_connection_on(
             "helper.unknown_path",
         )
     };
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        log_event,
-        serde_json::json!({
-            "method": method,
-            "path": path,
-            "status": status,
-            "remote_addr": remote_addr_text
-        }),
-    );
+    if !log_event.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            log_event,
+            serde_json::json!({
+                "method": method,
+                "path": path,
+                "status": status,
+                "remote_addr": remote_addr_text
+            }),
+        );
+    }
     let response = if method == "OPTIONS" {
         format!(
             "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2636,19 +2924,83 @@ pub(crate) fn decode_protocol_proxy_request_body(
     body: &[u8],
     content_encoding: Option<&str>,
 ) -> anyhow::Result<String> {
-    let encoding = content_encoding.unwrap_or_default().trim();
-    let decoded = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
-        body.to_vec()
-    } else if encoding.eq_ignore_ascii_case("zstd") {
-        let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body))?;
-        let max_body_bytes = configured_http_body_bytes();
-        let mut limited = decoder.take((max_body_bytes + 1) as u64);
-        let mut decoded = Vec::new();
-        limited.read_to_end(&mut decoded)?;
-        if decoded.len() > max_body_bytes {
+    decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
+}
+
+/// 同 [`decode_protocol_proxy_request_body`]，但接管正文：未压缩时直接把缓冲移交给 String，不再复制一份。
+/// 分配失败时返回 [`proxy_memory::MemoryPressure`]（调用方回 503）。
+pub(crate) fn decode_protocol_proxy_request_body_owned(
+    body: Vec<u8>,
+    content_encoding: Option<&str>,
+) -> anyhow::Result<String> {
+    decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
+}
+
+/// zstd 解码允许的最大窗口（2^23 = 8 MiB）。正常客户端的压缩级别用不到更大的窗口；
+/// 帧头声明超大窗口的「压缩炸弹」在分配之前就被拒绝。
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+/// 解码时每次从解压器读取的块大小。
+const ZSTD_READ_CHUNK: usize = 64 * 1024;
+/// 解码缓冲每次至少增长这么多；之后按当前长度的一半增长，且不超过上限。
+const ZSTD_GROW_MIN: usize = 1024 * 1024;
+
+fn decode_memory_pressure() -> anyhow::Error {
+    anyhow::Error::new(proxy_memory::MemoryPressure)
+}
+
+/// zstd 自己的分配失败（创建解压上下文、窗口缓冲）映射成内存压力；
+/// 「帧需要过多内存」属于窗口超限，是请求本身的问题，照旧按 400 处理。
+fn zstd_io_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::OutOfMemory
+        || error.to_string().to_ascii_lowercase().contains("allocation")
+    {
+        decode_memory_pressure()
+    } else {
+        error.into()
+    }
+}
+
+fn decode_zstd_limited(body: &[u8], max_body_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    let mut decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body)).map_err(zstd_io_error)?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).map_err(zstd_io_error)?;
+    let mut chunk = vec![0_u8; ZSTD_READ_CHUNK];
+    let mut decoded: Vec<u8> = Vec::new();
+    loop {
+        let read = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(zstd_io_error(error)),
+        };
+        if decoded.len().saturating_add(read) > max_body_bytes {
             anyhow::bail!("解压后的请求体超过大小限制");
         }
-        decoded
+        // 不用 read_to_end 的翻倍增长：按 1.5 倍、封顶到上限地可失败扩容，
+        // 分配失败时回 503，而不是让进程在堆分配里中止。
+        if decoded.capacity() - decoded.len() < read {
+            let grow = (decoded.len() / 2)
+                .max(ZSTD_GROW_MIN)
+                .max(read)
+                .min(max_body_bytes - decoded.len());
+            decoded.try_reserve_exact(grow).map_err(|_| decode_memory_pressure())?;
+        }
+        decoded.extend_from_slice(&chunk[..read]);
+    }
+    Ok(decoded)
+}
+
+fn decode_proxy_body_limited<'a>(
+    body: impl Into<std::borrow::Cow<'a, [u8]>>,
+    content_encoding: Option<&str>,
+    max_body_bytes: usize,
+) -> anyhow::Result<String> {
+    let body = body.into();
+    let encoding = content_encoding.unwrap_or_default().trim();
+    let decoded = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        // 常驻 helper 已拥有正文，直接移交给 String。借用正文的网关调用仍可保留原文。
+        body.into_owned()
+    } else if encoding.eq_ignore_ascii_case("zstd") {
+        decode_zstd_limited(body.as_ref(), max_body_bytes)?
     } else {
         anyhow::bail!("不支持的 Content-Encoding：{encoding}");
     };
@@ -2692,7 +3044,7 @@ fn dream_skin_image_response() -> (String, Vec<u8>, String, &'static str) {
         let (content_type, image) = crate::assets::dream_skin_default_image();
         return (
             "200 OK".to_string(),
-            image.to_vec(),
+            image,
             content_type.to_string(),
             "helper.dream_skin_default_image_ok",
         );
@@ -2871,48 +3223,6 @@ async fn handle_models_proxy_connection(
     stream.shutdown().await?;
     Ok(())
 }
-
-// 请求日志保留原有错误展示。诊断日志仅接收固定分类、本地生成的请求编号和耗时，
-// 不转存上游正文、URL、请求头或工具参数。此处只观察最终结果，不参与重试判定。
-fn stream_failure_diagnostic(
-    request_id: &str,
-    reason: &str,
-    detail: Option<&str>,
-    status: u16,
-    elapsed_ms: u128,
-    first_token_ms: Option<u64>,
-) -> Value {
-    let conflict = |text: &str| text.contains("codex_cli_continuation_conflict");
-    let cause = if conflict(reason) || detail.is_some_and(conflict) {
-        "continuation_conflict"
-    } else {
-        match reason {
-            "downstream_cancelled" => "downstream_closed",
-            "上游在收到响应头后未按时返回模型输出" => "first_output_timeout",
-            "上游 SSE 响应体传输超时" => "body_idle_timeout",
-            text if text.starts_with("上游响应流空闲超时") => "body_idle_timeout",
-            "上游缺少完成事件" | "原生 Responses 上游在完成事件前结束了响应流" => "missing_terminal",
-            "原生 Responses 上游返回 response.incomplete" => "response_incomplete",
-            "原生 Responses 上游返回 response.failed" | "原生 Responses 上游返回 error 事件"
-            | "上游返回了流式错误事件" => "upstream_error",
-            "compaction stream failed" => "compaction_failed",
-            "exec stream failed" => "exec_failed",
-            text if text.starts_with("error decoding response body")
-                || text.starts_with("error reading a body")
-                || text.starts_with("上游响应流读取失败") => "stream_read_error",
-            _ => "unclassified",
-        }
-    };
-    serde_json::json!({
-        "requestId": request_id,
-        "status": status,
-        "stream_outcome": "failed",
-        "cause": cause,
-        "elapsedMs": elapsed_ms,
-        "firstTokenMs": first_token_ms,
-    })
-}
-
 /// 单次协议代理请求的日志草稿。
 ///
 /// 用 Drop 兜底写盘：这个函数分支很多（错误、非 2xx、原生压缩、流式、协议转换），
@@ -2925,24 +3235,9 @@ pub(crate) struct ProxyRequestLog {
     /// 网关那一跳会记一条带 Agent 与路由的，这里不重复记。
     silent: bool,
     final_response_eligible: bool,
-    responses_stream_started: bool,
 }
 
 impl ProxyRequestLog {
-    pub(crate) fn cancellation(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-        (!self.silent).then(|| crate::request_log::register_cancellation(&self.entry.id))
-    }
-
-    pub(crate) fn record_manual_cancellation(&mut self) {
-        if let Some(current) = crate::request_log::running_request(&self.entry.id)
-            && self.entry.status_code == 0
-        {
-            self.entry = current;
-        }
-        self.record_error("499", "请求已在请求日志中手动取消".to_string());
-        self.entry.stream_outcome = Some("cancelled_by_user".to_string());
-    }
-
     pub(crate) fn begin(
         method: &str,
         path: &str,
@@ -2970,6 +3265,10 @@ impl ProxyRequestLog {
         let log = Self {
             started: std::time::Instant::now(),
             entry: crate::request_log::RequestLogEntry {
+                route: None,
+                purpose: request.and_then(crate::request_log::request_purpose),
+                locally_rejected: false,
+                context_summary: None,
                 id: crate::request_log::RequestLogEntry::new_id(started_at_ms),
                 timestamp_ms: started_at_ms,
                 started_at_ms,
@@ -2978,7 +3277,7 @@ impl ProxyRequestLog {
                 path: path.to_string(),
                 status_code: 0,
                 success: false,
-                stream: request.and_then(|request| request.get("stream")).and_then(Value::as_bool).unwrap_or(false),
+                stream: false,
                 model,
                 thread_id,
                 upstream_model: String::new(),
@@ -2990,25 +3289,25 @@ impl ProxyRequestLog {
                 retry_reasons: Vec::new(),
                 attempt_details: Vec::new(),
                 state: Some("running".to_string()),
-                upstream_started_at_ms: None,
                 first_token_ms: None,
+                upstream_started_at_ms: None,
                 estimated_output_tokens: None,
                 phase: Some("requesting".to_string()),
-                retry_at_ms: None,
                 error: None,
                 stream_outcome: None,
                 usage: None,
                 cache_hit_ratio: None,
                 final_response_evidence: None,
                 final_response_id: None,
-                transport: None,
-                purpose: request.and_then(crate::request_log::request_purpose),
                 agent: None,
+                request_body_bytes: None,
+                inline_image_count: None,
+                inline_image_bytes: None,
+                payload_shrunk: None,
             },
             written: false,
             silent,
             final_response_eligible: false,
-            responses_stream_started: false,
         };
         if !silent {
             crate::request_log::start_request(&log.entry);
@@ -3043,6 +3342,7 @@ impl ProxyRequestLog {
         self.entry.retry_reasons = trace.retry_reasons.clone();
         self.entry.attempt_details = trace.attempt_details.clone();
         self.entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+        self.entry.apply_payload_stats(trace);
         if let Some(first_output_at_ms) = trace.first_output_at_ms {
             self.entry.first_token_ms =
                 Some(first_output_at_ms.saturating_sub(self.entry.started_at_ms));
@@ -3053,7 +3353,8 @@ impl ProxyRequestLog {
     pub(crate) fn record_upstream(&mut self, upstream: &crate::protocol_proxy::UpstreamProxyResponse) {
         self.entry.final_response_evidence = None;
         self.entry.final_response_id = None;
-        self.final_response_eligible = upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses
+        self.final_response_eligible = matches!(upstream.wire_api,
+            crate::protocol_proxy::UpstreamWireApi::Responses | crate::protocol_proxy::UpstreamWireApi::ChatCompletions)
             && !upstream.compaction
             && !upstream.native_compaction_passthrough
             && !upstream.exec_adapted
@@ -3079,6 +3380,7 @@ impl ProxyRequestLog {
             self.entry.retry_reasons = trace.retry_reasons.clone();
             self.entry.attempt_details = trace.attempt_details.clone();
             self.entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+            self.entry.apply_payload_stats(trace);
             if let Some(first_output_at_ms) = trace.first_output_at_ms {
                 self.entry.first_token_ms =
                     Some(first_output_at_ms.saturating_sub(self.entry.started_at_ms));
@@ -3116,8 +3418,12 @@ impl ProxyRequestLog {
             && self.entry.error.is_none()
             && Some(&terminal.usage) == self.entry.usage.as_ref()
         {
-            self.entry.final_response_evidence =
-                Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1.to_string());
+            self.entry.final_response_evidence = if terminal.usage.cached_tokens_known {
+                Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1.to_string())
+            } else {
+                terminal.response_id.as_ref()
+                    .map(|_| crate::request_log::FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1.to_string())
+            };
             self.entry.final_response_id = terminal.response_id;
         }
     }
@@ -3130,15 +3436,6 @@ impl ProxyRequestLog {
     ) {
         match failure {
             Some(reason) => {
-                if !self.silent {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "helper.protocol_proxy_stream_failed",
-                        stream_failure_diagnostic(
-                            &self.entry.id, reason, failure_detail.as_deref(), self.entry.status_code,
-                            self.started.elapsed().as_millis(), self.entry.first_token_ms,
-                        ),
-                    );
-                }
                 self.entry.final_response_evidence = None;
                 self.entry.final_response_id = None;
                 self.entry.success = false;
@@ -3177,11 +3474,14 @@ impl ProxyRequestLog {
         if self.written || self.silent {
             return;
         }
+        if self.entry.stream && self.entry.success && self.entry.stream_outcome.is_none() {
+            self.record_stream(Some("响应流未完成"), None, None);
+        }
         self.written = true;
         let finished_at_ms = current_time_ms();
         self.entry.finish(finished_at_ms);
         // 非流式响应没有首字概念，用总耗时作为首字耗时展示。
-        if self.entry.success && !self.entry.stream && self.entry.first_token_ms.is_none() {
+        if !self.entry.stream && self.entry.first_token_ms.is_none() {
             self.entry.first_token_ms = Some(self.entry.duration_ms);
         }
         crate::request_log::finish_request(&self.entry);
@@ -3209,6 +3509,29 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
+pub(crate) const LARGE_REQUEST_BYTES: usize = 512 * 1024;
+// 各平台都编译：非 Windows 取不到提交额度，预留只计数、不拦截。网关入口也用它做预留（#3362）。
+pub(crate) mod proxy_memory;
+mod proxy_stream;
+pub(crate) mod ssh_relay;
+mod web_search_stream;
+pub(crate) use proxy_stream::forward_upstream_stream;
+
+fn protocol_proxy_memory_route(
+    opener: &ProxyOpener,
+    hops_through_gateway: bool,
+) -> Option<proxy_memory::Route> {
+    // 本机双跳（Codex 直连代理 → 同进程 /gw/codex/v1/responses）的第一跳不额外预留，
+    // 由第二跳按 Route::Gateway 统一预留一次，避免单笔请求在同进程内被重复计成 6x + 10x。
+    if hops_through_gateway {
+        None
+    } else if matches!(opener, ProxyOpener::Gateway(_)) {
+        Some(proxy_memory::Route::Gateway)
+    } else {
+        Some(proxy_memory::Route::Direct)
+    }
+}
+
 pub(crate) async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
     request_body: &str,
@@ -3222,10 +3545,24 @@ pub(crate) async fn handle_protocol_proxy_connection(
 ) -> anyhow::Result<()> {
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
-    let future = handle_protocol_proxy_connection_inner(
+    // 在解析、复制和发送上游之前判断。内存紧张时也不格式化整个请求或错误上下文。
+    // 预留持有到这个函数返回（响应转发完、出错或客户端断开），期间计入进程级在途预留。
+    let _memory = match protocol_proxy_memory_route(&opener, hops_through_gateway) {
+        Some(memory_route) => {
+            let Some(reservation) =
+                proxy_memory::reserve_or_respond(stream, request_body.len(), memory_route).await?
+            else {
+                return Ok(());
+            };
+            reservation
+        }
+        None => proxy_memory::MemoryReservation::none(),
+    };
+    // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。
+    let future = Box::pin(handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
         method, path, remote_addr_text, opener, hops_through_gateway,
-    );
+    ));
     if hops_through_gateway {
         crate::extension_gateway::with_codex_response_plan(future).await
     } else {
@@ -3252,7 +3589,7 @@ async fn handle_protocol_proxy_connection_inner(
     if matches!(opener, ProxyOpener::Legacy) && !hops_through_gateway {
         session_headers.client_identity = &[];
     }
-    let request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
+    let mut request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
     let request_thread_id = session_headers
         .thread_id
         .or(session_headers.session_id)
@@ -3267,53 +3604,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_thread_id,
         quiet,
     );
-    if !request_log.silent {
-        crate::request_log::record_input_bytes(&request_log.entry.id, request_body.len());
+    if request_body.len() >= LARGE_REQUEST_BYTES && let Some(context) = &mut request_json {
+        crate::protocol_proxy::trim_response_context(context);
     }
-    let mut cancellation = request_log.cancellation();
-    // 取消整个转发 future，覆盖候选选择、等待、流和所有重试路径。
-    let forwarded = tokio::select! {
-        biased;
-        _ = crate::request_log::wait_for_cancellation(cancellation.as_mut()) => None,
-        result = forward_protocol_proxy_request(
-            stream, request_body, request_json, request_user_agent, request_beta_features,
-            session_headers, method, path, remote_addr_text, opener, codex_usage_policy, &mut request_log,
-        ) => Some(result),
-    };
-    if let Some(result) = forwarded {
-        return result;
-    }
-    let response_pending = request_log.entry.status_code == 0;
-    request_log.record_manual_cancellation();
-    if request_log.responses_stream_started {
-        stream.write_all(b"\n\ndata: {\"type\":\"error\",\"code\":\"invalid_request_error\",\"message\":\"Request cancelled by user\"}\n\n").await?;
-    } else if response_pending {
-        write_http_response(
-            stream,
-            "400 Bad Request",
-            "application/json; charset=utf-8",
-            br#"{"error":{"type":"invalid_request_error","code":"request_cancelled","message":"Request cancelled by user"}}"#,
-        ).await?;
-    }
-    stream.shutdown().await?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn forward_protocol_proxy_request(
-    stream: &mut tokio::net::TcpStream,
-    request_body: &str,
-    request_json: Option<Value>,
-    request_user_agent: Option<&str>,
-    request_beta_features: Option<&str>,
-    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
-    method: &str,
-    path: &str,
-    remote_addr_text: Option<String>,
-    opener: ProxyOpener,
-    codex_usage_policy: bool,
-    request_log: &mut ProxyRequestLog,
-) -> anyhow::Result<()> {
     let live_request_id = request_log.entry.id.clone();
     // 经网关的非 Codex 客户端（Grok 等）不认识 ChatGPT 订阅后端的私有事件。
     let foreign_client =
@@ -3359,26 +3652,38 @@ async fn forward_protocol_proxy_request(
                 let vlm_failure = error.downcast_ref::<crate::vision::VlmPreprocessError>();
                 let local_limited = error.downcast_ref::<crate::gateway::pipeline::LocalRateLimited>();
                 let retired_model = error.downcast_ref::<crate::gateway::server::RetiredCodexModel>();
-                let header_wait = error.downcast_ref::<crate::gateway::http_wait::HeaderWaitError>();
-                let reconnect = error.downcast_ref::<crate::gateway::http_wait::CodexReconnect>();
-                if matches!(opener, ProxyOpener::Gateway(_))
-                    && let Some(entry) = crate::request_log::running_request(&live_request_id)
-                {
-                    request_log.entry = entry;
-                }
-                if error.is::<crate::gateway::pipeline::DownstreamCancelled>() {
-                    request_log.record_stream(
-                        Some("downstream_cancelled"), None, Some(error.to_string()),
+                if let Some(mem_err) = error.downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>() {
+                    request_log.entry.locally_rejected = true;
+                    let error_chain = mem_err.to_string();
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "error": {
+                            "message": error_chain.clone(),
+                            "type": "server_error",
+                            "code": crate::protocol_proxy::LOCAL_MEMORY_PRESSURE_CODE,
+                        }
+                    }))?;
+                    crate::launcher::proxy_memory::write_pressure_response_with_body(
+                        stream,
+                        "application/json; charset=utf-8",
+                        &body,
+                    )
+                    .await?;
+                    log_helper_proxy_failure(
+                        "helper.protocol_proxy_memory_pressure",
+                        method,
+                        path,
+                        &error_chain,
+                        remote_addr_text,
                     );
+                    request_log.record_error("503 Service Unavailable", error_chain);
                     return Ok(());
                 }
-                let status = if reconnect.is_some() {
-                    "503 Service Unavailable"
-                } else if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
-                    || retired_model.is_some() || header_wait.is_some()
+                let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
+                    || retired_model.is_some()
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
                     "400 Bad Request"
                 } else if local_limited.is_some() {
+                    request_log.entry.locally_rejected = true;
                     // 网关本地限速排队超时：按限流回给客户端，不当成上游故障。
                     "429 Too Many Requests"
                 } else {
@@ -3395,17 +3700,10 @@ async fn forward_protocol_proxy_request(
                         .or_else(|| retired_model.map(|error| serde_json::json!({
                             "error": { "message": error.to_string(), "type": "invalid_request_error", "code": "model_not_found" }
                         })))
-                        .or_else(|| reconnect.map(|error| serde_json::json!({
-                            "error": { "message": error.to_string(), "type": "gateway_error", "code": error.code() }
-                        })))
-                        .or_else(|| header_wait.map(|error| serde_json::json!({
-                            "error": { "message": error.to_string(), "type": "gateway_error", "code": error.code() }
-                        })))
                         .unwrap_or_else(
                             || serde_json::json!({"status":"failed","message":error_chain.clone()}),
                         ),
                 )?;
-                request_log.record_error(status, error_chain.clone());
                 write_http_response(stream, status, "application/json; charset=utf-8", &body)
                     .await?;
                 log_helper_proxy_failure(
@@ -3415,6 +3713,7 @@ async fn forward_protocol_proxy_request(
                     &error_chain,
                     remote_addr_text,
                 );
+                request_log.record_error(status, error_chain.clone());
                 stream.shutdown().await?;
                 return Ok(());
             }
@@ -3424,6 +3723,10 @@ async fn forward_protocol_proxy_request(
         let status = upstream.status();
         let upstream_content_type = upstream.content_type.clone();
         let upstream_body = upstream.read_body().await?;
+        // 与成功分支一致：请求检查器也要能看到上游的错误原文（413 等）。
+        if crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
+        }
         request_log.record_usage_json(&upstream_body);
         let mut error = crate::protocol_proxy::responses_error_from_upstream(
             upstream.status_code,
@@ -3440,6 +3743,12 @@ async fn forward_protocol_proxy_request(
                 &upstream_body,
             ),
         );
+        // 413 附带请求体大小、图片统计与可操作的缩小建议（#3879），保留原 code 与 type。
+        if upstream.status_code == 413 {
+            if let Some(trace) = upstream.request_trace.as_ref() {
+                crate::protocol_proxy::annotate_payload_too_large(&mut error, trace);
+            }
+        }
         // 网关池里有好几家：Agent 看到的错误补上是哪一家、哪个模型、什么状态码（#2741）。
         if matches!(opener, ProxyOpener::Gateway(_)) {
             crate::protocol_proxy::annotate_gateway_upstream_error(
@@ -3475,7 +3784,6 @@ async fn forward_protocol_proxy_request(
     if upstream.native_compaction_passthrough {
         let body = upstream.read_body().await?;
         request_log.record_usage_json(&body);
-        request_log.record_stream(None, None, None);
         let content_type = if upstream.content_type.is_empty() {
             if upstream.is_stream {
                 "text/event-stream; charset=utf-8"
@@ -3494,39 +3802,12 @@ async fn forward_protocol_proxy_request(
             remote_addr_text,
         );
         stream.shutdown().await?;
+        request_log.record_stream(None, None, None);
         return Ok(());
     }
     if upstream.is_stream {
         write_http_stream_headers_with_usage(stream, "200 OK", "text/event-stream; charset=utf-8", usage_headers).await?;
-        request_log.responses_stream_started = true;
-        if let Some(body) = upstream.buffered_body.take() {
-            // buffered 模式：整段 SSE 已由协议代理收齐并重试完成，这里一次性转发。
-            let mut transformer =
-                crate::protocol_proxy::ResponsesSseTransformer::for_request(request_json.as_ref())
-                    .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
-                    .stripping_backend_events(foreign_client);
-            let mut out = transformer.push_bytes(&body);
-            out.extend(transformer.flush_pending());
-            stream.write_all(&out).await?;
-            let final_usage = transformer.final_response_usage();
-            let usage = transformer.take_usage();
-            let detail = transformer.take_failure_detail();
-            let failure = transformer.finish();
-            request_log.record_stream(failure.as_deref(), usage, detail);
-            if failure.is_none() {
-                log_helper_response(
-                    "helper.protocol_proxy_stream_ok",
-                    method,
-                    path,
-                    "200 OK",
-                    remote_addr_text,
-                );
-            }
-            stream.shutdown().await?;
-            request_log.record_final_response(final_usage);
-            return Ok(());
-        }
-        if upstream.compaction {
+        if upstream.buffered_body.is_none() && upstream.compaction {
             // v2 远程压缩：无论上游协议都重组为恰好一个 compaction 输出项，
             // 压缩无增量展示诉求，收齐上游文本后一次性下发。
             // SSE 事件可能跨网络 chunk 拆开，converter 内部按事件边界缓冲。
@@ -3539,26 +3820,41 @@ async fn forward_protocol_proxy_request(
             );
             let is_anthropic_upstream =
                 upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::AnthropicMessages;
+            let is_gemini_upstream =
+                upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini;
             if upstream.wire_api != crate::protocol_proxy::UpstreamWireApi::Responses {
                 converter = converter.with_chat_upstream();
             }
-            // Anthropic 事件流先落成 chat 事件流，再进既有的 chat 压缩聚合器。
+            // Anthropic / Gemini 事件流先落成 chat 事件流，再进既有的 chat 压缩聚合器。
             let mut anthropic_bridge = is_anthropic_upstream
                 .then(crate::anthropic_bridge::AnthropicSseToChatSse::default);
+            let mut gemini_bridge = is_gemini_upstream
+                .then(crate::gemini_bridge::GeminiSseToChatSse::default);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
-            let idle = upstream_stream_idle_timeout();
-            while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle).await {
+            let idle_timeout = upstream_stream_idle_timeout();
+            let mut stream_error = None;
+            while let Some(chunk) = next_upstream_chunk_cancellable(
+                &mut bytes_stream,
+                idle_timeout,
+                Some(&live_request_id),
+            )
+            .await
+            {
                 match chunk {
                     Ok(bytes) => {
-                        let payload = match anthropic_bridge.as_mut() {
-                            Some(bridge) => bridge.push_bytes(&bytes),
-                            None => bytes.to_vec(),
+                        let payload = if let Some(bridge) = anthropic_bridge.as_mut() {
+                            bridge.push_bytes(&bytes)
+                        } else if let Some(bridge) = gemini_bridge.as_mut() {
+                            bridge.push_bytes(&bytes)
+                        } else {
+                            bytes.to_vec()
                         };
                         if !payload.is_empty() {
                             converter.push_upstream_bytes(&payload);
                         }
                     }
                     Err(reason) => {
+                        stream_error = Some(reason.clone());
                         converter.fail(reason, Some("stream_error".to_string()));
                         break;
                     }
@@ -3571,12 +3867,26 @@ async fn forward_protocol_proxy_request(
                     converter.fail("Anthropic 压缩流缺少正常 message_stop".to_string(), Some("compaction_incomplete".to_string()));
                 }
             }
+            if let Some(bridge) = gemini_bridge.as_mut() {
+                let tail = bridge.finish();
+                converter.push_upstream_bytes(&tail);
+                if !bridge.has_successful_compaction_completion() {
+                    converter.fail("Gemini 压缩流缺少正常 STOP 结束标记".to_string(), Some("compaction_incomplete".to_string()));
+                }
+            }
+            // bridge.finish() may report a generic missing-terminal-event failure. Keep the
+            // actionable transport/idle-timeout/cancellation reason as the final outcome.
+            if let Some(reason) = stream_error.as_ref() {
+                converter.fail(reason.clone(), Some("stream_error".to_string()));
+            }
             let outcome = converter.finish_with_outcome();
-            request_log.record_stream(
-                (!outcome.succeeded).then_some("compaction stream failed"),
-                None,
-                None,
-            );
+            if !outcome.succeeded {
+                request_log.record_stream(
+                    Some(stream_error.as_deref().unwrap_or("compaction stream failed")),
+                    None,
+                    None,
+                );
+            }
             stream.write_all(&outcome.payload).await?;
             log_helper_response(
                 if outcome.succeeded { "helper.protocol_proxy_compaction_ok" } else { "helper.protocol_proxy_compaction_failed" },
@@ -3586,29 +3896,55 @@ async fn forward_protocol_proxy_request(
                 remote_addr_text,
             );
             stream.shutdown().await?;
+            if outcome.succeeded {
+                request_log.record_stream(None, None, None);
+            }
             return Ok(());
         }
-        if upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses
+        if upstream.buffered_body.is_none()
+            && upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Responses
             && upstream.exec_adapted
         {
             let mut converter =
                 crate::responses_exec_sse::ExecSseAdapter::for_adaptation(upstream.tool_adaptation());
             // exec 兼容链路不经过 ResponsesSseTransformer，阶段标记要在它的输出上单独补（#2761）。
-            let mut phase = (crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client)
-                .then(crate::protocol_proxy::ResponsesSseTransformer::phase_fill_only);
+            let fill = crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client;
+            let deepseek = crate::protocol_proxy::inline_reasoning::is_deepseek(
+                request_json.as_ref().and_then(|v| v.get("model")),
+            );
+            let mut phase = (fill || deepseek).then(|| {
+                crate::protocol_proxy::ResponsesSseTransformer::for_adapted_stream(request_json.as_ref(), fill)
+            });
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
+            let idle_timeout = upstream_stream_idle_timeout();
+            let mut stream_error = None;
             // exec 兼容链路同样过拓展的网关响应流中间件。
             let mut extension_filter =
                 crate::extension_gateway::ResponseFilter::start(path, request_json.as_ref()).await;
-            let idle = upstream_stream_idle_timeout();
-            while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle).await {
+            while let Some(chunk) = next_upstream_chunk_cancellable(
+                &mut bytes_stream,
+                idle_timeout,
+                Some(&live_request_id),
+            )
+            .await
+            {
                 let converted = match chunk {
                     Ok(bytes) => match converter.push_bytes(&bytes) {
                         Ok(converted) => converted,
                         Err(_) => converter.fail(),
                     },
-                    Err(_) => converter.fail(),
+                    Err(reason) => {
+                        stream_error = Some(reason);
+                        converter.fail()
+                    }
                 };
+                if converter.is_complete() && !converter.succeeded() {
+                    request_log.record_stream(
+                        Some(stream_error.as_deref().unwrap_or("exec stream failed")),
+                        None,
+                        None,
+                    );
+                }
                 let converted = match phase.as_mut() {
                     Some(phase) => phase.push_bytes(&converted),
                     None => converted,
@@ -3618,11 +3954,19 @@ async fn forward_protocol_proxy_request(
                     None => converted,
                 };
                 stream.write_all(&converted).await?;
-                if converter.is_complete() {
+                if converter.is_complete() || stream_error.is_some() {
                     break;
                 }
             }
             let mut tail = converter.finish()?;
+            let exec_succeeded = converter.succeeded();
+            if !exec_succeeded && request_log.entry.stream_outcome.is_none() {
+                request_log.record_stream(
+                    Some(stream_error.as_deref().unwrap_or("exec stream failed")),
+                    None,
+                    None,
+                );
+            }
             if let Some(phase) = phase.as_mut() {
                 tail = phase.push_bytes(&tail);
                 tail.extend(phase.flush_pending());
@@ -3632,60 +3976,35 @@ async fn forward_protocol_proxy_request(
                 tail.extend(filter.finish().await);
             }
             stream.write_all(&tail).await?;
-            let exec_succeeded = converter.succeeded();
             if let Some(outcome) = upstream.exec_outcome.as_mut() {
                 outcome.finish(exec_succeeded);
             }
-            request_log.record_stream((!exec_succeeded).then_some("exec stream failed"), None, None);
             stream.shutdown().await?;
+            if exec_succeeded {
+                request_log.record_stream(None, None, None);
+            }
             return Ok(());
         }
-        let stream_prefix = std::mem::take(&mut upstream.stream_prefix);
-        // 拓展的网关响应流中间件：在 Codex++ 自己的转换之后、写给 Codex 之前改写事件。
-        let mut sink = ExtensionResponseSink::new(stream, path, request_json.as_ref()).await;
-        let response_unmodified = sink.filter.is_none();
-        let mut continuation_attempted = false;
-        let mut final_usage = None;
-        let forwarded =
-            forward_protocol_proxy_stream_for_client_with_live_request(
-                &mut sink,
-                &stream_prefix,
-                upstream.take_response()?,
-                upstream.wire_api,
-                request_json.as_ref(),
-                session_headers.thread_id,
-                foreign_client,
-                matches!(&opener, ProxyOpener::Gateway(crate::tools::ToolId::Codex)),
-                Some(live_request_id.as_str()),
-                &mut final_usage,
-                &mut request_log.entry.usage,
-                _key_slot.as_ref(),
-                &mut continuation_attempted,
-            )
-            .await;
-        if continuation_attempted {
-            request_log.entry.attempts = request_log.entry.attempts.saturating_add(1);
-            request_log.entry.retry_reasons.push("stream_text_continuation".to_owned());
-        }
-        let forwarded = match forwarded {
-            Ok(outcome) => sink.finish().await.map(|()| outcome).map_err(anyhow::Error::from),
-            Err(error) => Err(error),
-        };
-        let (failure, usage, failure_detail, first_output_at_ms) = match forwarded {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                request_log.record_stream(Some("downstream_cancelled"), None, Some(error.to_string()));
-                return Err(error);
-            }
-        };
-        if !response_unmodified {
-            final_usage = None;
-        }
-        if let Some(first_output_at_ms) = first_output_at_ms {
-            request_log.mark_first_token_at(first_output_at_ms);
-        }
-        request_log.record_stream(failure.as_deref(), usage, failure_detail);
-        if failure.is_none() {
+        let (failure, failure_detail) = proxy_stream::deliver_http_stream(
+            stream, &mut upstream, path, request_json.as_ref(), session_headers,
+            foreign_client, &mut request_log,
+        ).await?;
+        if let Some(reason) = failure.as_deref() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "helper.protocol_proxy_stream_failed",
+                serde_json::json!({
+                    "method": method,
+                    "path": path,
+                    "status": "200 OK",
+                    "stream_outcome": "failed",
+                    "wireApi": upstream.wire_api,
+                    "compactV2": request_json.as_ref().is_some_and(crate::protocol_proxy::request_has_compaction_trigger),
+                    "error": reason,
+                    "detail": failure_detail.as_deref(),
+                    "remote_addr": remote_addr_text
+                }),
+            );
+        } else {
             log_helper_response(
                 "helper.protocol_proxy_stream_ok",
                 method,
@@ -3694,8 +4013,6 @@ async fn forward_protocol_proxy_request(
                 remote_addr_text,
             );
         }
-        stream.shutdown().await?;
-        request_log.record_final_response(final_usage);
         return Ok(());
     }
     let upstream_body = match upstream.read_body().await {
@@ -3708,10 +4025,17 @@ async fn forward_protocol_proxy_request(
             return Err(error);
         }
     };
+    if crate::gateway::capture::is_enabled() {
+        crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
+    }
     request_log.record_usage_json(&upstream_body);
     if upstream.compaction {
         // v2 远程压缩非流式路径：同样重组为单个 compaction 输出项。
-        if upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::AnthropicMessages {
+        if matches!(
+            upstream.wire_api,
+            crate::protocol_proxy::UpstreamWireApi::AnthropicMessages
+                | crate::protocol_proxy::UpstreamWireApi::Gemini
+        ) {
             let original: serde_json::Value = serde_json::from_slice(&upstream_body)?;
             if let Err(error) = crate::protocol_proxy::validate_compaction_json_completion(&original, upstream.wire_api) {
                 let mut converter = crate::protocol_proxy::CompactionSseConverter::new("");
@@ -3751,6 +4075,7 @@ async fn forward_protocol_proxy_request(
                 &upstream_body,
                 &upstream.tool_adaptation(),
             );
+            let body = crate::protocol_proxy::inline_reasoning::normalize_bytes(body);
             write_http_response_with_usage(stream, "200 OK", "application/json; charset=utf-8", &body, usage_headers).await?;
             if let Some(outcome) = upstream.exec_outcome.as_mut() {
                 outcome.finish(valid);
@@ -3758,11 +4083,14 @@ async fn forward_protocol_proxy_request(
             stream.shutdown().await?;
             return Ok(());
         } else {
-            upstream_body
+            crate::protocol_proxy::inline_reasoning::normalize_bytes(upstream_body)
         };
         request_log.record_usage_json(&body);
         let final_usage = serde_json::from_slice::<Value>(&body).ok()
             .as_ref().and_then(crate::request_log::final_response_usage);
+        if crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
+        }
         write_http_response_with_usage(
             stream,
             "200 OK",
@@ -3786,13 +4114,19 @@ async fn forward_protocol_proxy_request(
         request_log.record_final_response(final_usage);
         return Ok(());
     }
-    let response_json = non_stream_body_to_responses(
+    let (response_json, usage) = non_stream_body_to_responses(
         upstream.wire_api,
         &upstream_body,
         request_json.as_ref(),
     )?;
     let body = serde_json::to_vec(&response_json)?;
-    request_log.record_usage_json(&body);
+    if crate::gateway::capture::is_enabled() {
+        crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
+    }
+    request_log.entry.usage = request_log.entry.usage.take().or(usage);
+    let final_usage = (upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions)
+        .then(|| crate::request_log::converted_final_response_usage(&response_json, request_log.entry.usage.clone()))
+        .flatten();
     write_http_response_with_usage(stream, "200 OK", "application/json; charset=utf-8", &body, usage_headers).await?;
     log_helper_response(
         "helper.protocol_proxy_ok",
@@ -3802,6 +4136,7 @@ async fn forward_protocol_proxy_request(
         remote_addr_text,
     );
     stream.shutdown().await?;
+    request_log.record_final_response(final_usage);
     Ok(())
 }
 
@@ -3812,24 +4147,33 @@ mod final_response_gateway_tests;
 #[cfg(test)]
 #[path = "launcher/reported_usage_tests.rs"]
 mod reported_usage_tests;
-/// 非流式的 Chat / Anthropic 上游响应体 → Responses 响应 JSON。
+/// 转换非流式响应，同时为请求日志保留转换后省略的显式缓存零值。
 pub(crate) fn non_stream_body_to_responses(
     wire_api: crate::protocol_proxy::UpstreamWireApi,
     upstream_body: &[u8],
     request_json: Option<&Value>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(Value, Option<crate::request_log::RequestUsage>)> {
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
         // ChatGPT 订阅后端只回流式结果：客户端要非流式时，从 response.completed 里取完整响应。
-        if let Ok(upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
-            return Ok(upstream_json);
+        if let Ok(mut upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
+            crate::protocol_proxy::inline_reasoning::normalize(&mut upstream_json);
+            let usage = upstream_json.get("usage").and_then(crate::request_log::usage_from_usage_value);
+            return Ok((upstream_json, usage));
         }
-        if let Some(response) =
+        if let Some(mut response) =
             crate::gateway::chatgpt_backend::responses_json_from_sse(upstream_body)
         {
-            return Ok(response);
+            crate::protocol_proxy::inline_reasoning::normalize(&mut response);
+            let usage = response.get("usage").and_then(crate::request_log::usage_from_usage_value);
+            return Ok((response, usage));
         }
     }
     let upstream_json: serde_json::Value = serde_json::from_slice(upstream_body)?;
+    let explicit_chat_zero = wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions
+        && upstream_json
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .or_else(|| upstream_json.pointer("/usage/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64) == Some(0);
     // Anthropic 上游先落成 chat 响应体，再复用同一份 chat → Responses 映射；
     // 签名思考块要挂回 Responses 的 reasoning item，下一轮才能原样回放。
     let (chat_json, thinking_blocks) =
@@ -3839,6 +4183,11 @@ pub(crate) fn non_stream_body_to_responses(
             (
                 crate::anthropic_bridge::anthropic_message_to_chat_completion(upstream_json)?,
                 blocks,
+            )
+        } else if wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini {
+            (
+                crate::gemini_bridge::gemini_response_to_chat_completion(upstream_json)?,
+                Vec::new(),
             )
         } else {
             (upstream_json, Vec::new())
@@ -3851,7 +4200,14 @@ pub(crate) fn non_stream_body_to_responses(
     if !thinking_blocks.is_empty() {
         crate::anthropic_bridge::attach_thinking_to_responses(&mut response_json, &thinking_blocks);
     }
-    Ok(response_json)
+    let mut usage = crate::request_log::usage_from_response_json(&response_json);
+    if let Some(usage) = usage.as_mut()
+        && explicit_chat_zero
+        && usage.cached_tokens == 0
+    {
+        usage.cached_tokens_known = true;
+    }
+    Ok((response_json, usage))
 }
 
 async fn handle_dictation_connection(
@@ -4536,6 +4892,50 @@ async fn transcribe_until_disconnect(
 #[cfg(test)]
 mod dictation_receipt_tests {
     use super::*;
+
+    /// Claude 页面拓展的后台接口只认带本进程令牌的 POST；网页（带 Origin）发来的一律拒绝。
+    #[tokio::test]
+    async fn claude_page_host_route_requires_the_token_and_refuses_web_pages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, remote)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = handle_helper_connection_on(stream, Some(remote), HelperListener::Loopback).await;
+                });
+            }
+        });
+        let token = crate::claude_page_host::token();
+        let send = |method: &'static str, headers: String, body: &'static str| async move {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "{method} /claude-ext/v1/nope HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+                body.len()
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            let status: u16 = response.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let reply: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            (status, reply)
+        };
+        let good = format!("X-Codex-Plus-Claude-Ext: {token}\r\n");
+        for (label, method, headers, body, status, code) in [
+            ("没有令牌", "POST", String::new(), "{}", 403, Some("unauthorized")),
+            ("令牌不对", "POST", "X-Codex-Plus-Claude-Ext: wrong\r\n".to_string(), "{}", 403, Some("unauthorized")),
+            ("网页发来的", "POST", format!("{good}Origin: https://claude.ai\r\n"), "{}", 403, Some("unauthorized")),
+            ("不是 POST", "GET", good.clone(), "", 405, None),
+            ("请求体不是对象", "POST", good.clone(), "[]", 400, None),
+            ("没有这个接口", "POST", good.clone(), "{}", 404, None),
+        ] {
+            let (got, reply) = send(method, headers, body).await;
+            assert_eq!(got, status, "{label}: {reply}");
+            assert_eq!(reply["ok"], false, "{label}");
+            assert_eq!(reply.get("code").and_then(Value::as_str), code, "{label}");
+        }
+        assert!(crate::claude_page_host::token_matches(token));
+        assert!(!crate::claude_page_host::token_matches(&token[..token.len() - 1]));
+    }
 
     #[test]
     fn receipt_round_trip_keeps_port_token_and_owner_only_permissions() {
@@ -5549,6 +5949,16 @@ async fn handle_chat_completions_proxy_connection(
     path: &str,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
+    // 与 Responses 直连同一套大请求保护：预留持有到响应转发结束（#3362）。
+    let Some(_memory) = proxy_memory::reserve_or_respond(
+        stream,
+        request_body.len(),
+        proxy_memory::Route::Direct,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
     let mut upstream = match crate::protocol_proxy::open_chat_completions_proxy_request(
         request_body,
         request_user_agent,
@@ -5632,18 +6042,6 @@ async fn handle_chat_completions_proxy_connection(
     Ok(())
 }
 
-fn is_codex_usage_origin(origin: &str) -> bool {
-    matches!(origin, "Codex Desktop" | "codex_work_desktop" | "codex_cli_rs" | "codex_exec")
-}
-
-#[test]
-fn reported_usage_accepts_only_known_origins() {
-    for name in ["Codex Desktop", "codex_work_desktop", "codex_cli_rs", "codex_exec"] {
-        assert!(is_codex_usage_origin(name));
-    }
-    assert!(!is_codex_usage_origin("other_codex_work_desktop"));
-}
-
 /// 「按上报用量判断压缩（实验）」对这个请求是否生效：原生 Codex 客户端（看 originator），
 /// 增强总开关和实验开关都开着，内置拓展没被替换；经网关的其他 Agent 不算。
 /// HTTP 和 Responses WebSocket 两条路径共用（#3333）。
@@ -5651,7 +6049,10 @@ pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity:
     !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
         && client_identity.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("originator")
-                && is_codex_usage_origin(value)
+                && matches!(
+                    value.as_str(),
+                    "Codex Desktop" | "codex_work_desktop" | "codex_cli_rs" | "codex_exec"
+                )
         })
         && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
             settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
@@ -5722,29 +6123,26 @@ async fn write_http_stream_headers_with_usage(
 /// 上游 → Responses 的整条归一化链路（Chat / Anthropic / 原生 Responses）因此只有一份。
 pub(crate) trait SseSink {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()>;
-
-    async fn wait_for_disconnect(&self) {
-        std::future::pending::<()>().await;
-    }
-
-    fn allows_text_continuation(&self) -> bool {
-        false
-    }
 }
 
 impl SseSink for tokio::net::TcpStream {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.write_all(bytes).await
     }
+}
 
-    async fn wait_for_disconnect(&self) {
-        if matches!(self.peek(&mut [0]).await, Ok(1)) {
-            std::future::pending::<()>().await;
+/// 仅在主动开启抓包时记录经过中间件后实际发送的响应。
+struct DownstreamCaptureSink<'a> {
+    inner: &'a mut tokio::net::TcpStream,
+    live_request_id: &'a str,
+}
+
+impl SseSink for DownstreamCaptureSink<'_> {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if !bytes.is_empty() && crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::append_downstream_response(self.live_request_id, Some(200), bytes);
         }
-    }
-
-    fn allows_text_continuation(&self) -> bool {
-        true
+        self.inner.write_all(bytes).await
     }
 }
 
@@ -5758,6 +6156,10 @@ impl<'a, S: SseSink> ExtensionResponseSink<'a, S> {
     pub(crate) async fn new(inner: &'a mut S, request_path: &str, request: Option<&Value>) -> Self {
         let filter = crate::extension_gateway::ResponseFilter::start(request_path, request).await;
         Self { inner, filter }
+    }
+
+    pub(crate) fn is_unmodified(&self) -> bool {
+        self.filter.is_none()
     }
 
     /// 上游结束后调用：交出残余字节与中间件在流尾追加的事件。
@@ -5785,17 +6187,86 @@ impl<S: SseSink> SseSink for ExtensionResponseSink<'_, S> {
             None => self.inner.send(bytes).await,
         }
     }
+}
 
-    async fn wait_for_disconnect(&self) {
-        self.inner.wait_for_disconnect().await;
+// 上游流空闲超时：这么久一个字节都没收到就放弃这次转发。挂住的上游流会让网关请求
+// 处理函数永远不结束，InFlight 标记和本地限速名额一起泄漏（#3265）。
+pub(crate) fn upstream_stream_idle_timeout() -> std::time::Duration {
+    let settings = crate::settings::SettingsStore::default()
+        .load()
+        .unwrap_or_default();
+    upstream_stream_idle_timeout_for_settings(&settings)
+}
+
+fn upstream_stream_idle_timeout_for_settings(
+    settings: &crate::settings::BackendSettings,
+) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        crate::settings::clamp_upstream_stream_idle_timeout_secs(
+            settings.upstream_stream_idle_timeout_secs,
+        ),
+    )
+}
+
+/// 读上游流的下一段：正常返回 `Some(Ok(bytes))`，EOF 返回 `None`；
+/// 读取出错或超过 `idle` 没有任何数据时返回 `Some(Err(原因))`（空闲超时按断流处理）。
+pub(crate) async fn next_upstream_chunk<T, S>(
+    chunks: &mut S,
+    idle: std::time::Duration,
+) -> Option<Result<T, String>>
+where
+    S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
+{
+    next_upstream_chunk_cancellable(chunks, idle, None).await
+}
+
+/// 上游在完成事件前断流时写给客户端的错误文案。带上英文原句：不少客户端按
+/// 「stream ended before …」识别可重试的传输错误（#3563），纯中文会被当成未知错误不重试。
+pub(crate) const STREAM_CUT_MESSAGE: &str =
+    "上游在完成事件前结束了响应流（stream ended before completion event）";
+
+pub(crate) async fn next_upstream_chunk_cancellable<T, S>(
+    chunks: &mut S,
+    idle: std::time::Duration,
+    live_request_id: Option<&str>,
+) -> Option<Result<T, String>>
+where
+    S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
+{
+    match (UpstreamWait { live_request_id, idle }).run(chunks.next()).await {
+        Ok(chunk) => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        Err(error) => Some(Err(error.to_string())),
+    }
+}
+
+/// 每次真正收到上游数据后才开始下一次等待。保活只写下游，不重置空闲期限。
+#[derive(Clone, Copy)]
+pub(crate) struct UpstreamWait<'a> {
+    live_request_id: Option<&'a str>,
+    idle: std::time::Duration,
+}
+
+impl<'a> UpstreamWait<'a> {
+    pub(crate) fn new(live_request_id: Option<&'a str>, settings: &crate::settings::BackendSettings) -> Self {
+        Self { live_request_id, idle: upstream_stream_idle_timeout_for_settings(settings) }
     }
 
-    fn allows_text_continuation(&self) -> bool {
-        self.filter.is_none() && self.inner.allows_text_continuation()
+    pub(crate) async fn run<T>(&self, future: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
+        tokio::select! {
+            biased;
+            _ = crate::request_log::wait_cancelled(self.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消")
+            }
+            result = future => Ok(result),
+            _ = tokio::time::sleep(self.idle) => {
+                anyhow::bail!("上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发", self.idle.as_secs())
+            }
+        }
     }
 }
 
 // 返回流失败原因与（可选的）usage；HTTP 响应头已经发送，不能再把失败伪装成第二个 HTTP 502。
+#[cfg(test)]
 pub(crate) async fn forward_protocol_proxy_stream<S: SseSink>(
     stream: &mut S,
     prefix: &[u8],
@@ -5817,6 +6288,7 @@ pub(crate) async fn forward_protocol_proxy_stream<S: SseSink>(
 
 /// 同 `forward_protocol_proxy_stream`；`foreign_client` 为真时下游不是 Codex，
 /// Responses 流里去掉 ChatGPT 订阅后端的私有事件。
+#[cfg(test)]
 pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     stream: &mut S,
     prefix: &[u8],
@@ -5831,255 +6303,173 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     Option<String>,
     Option<u64>,
 )> {
-    forward_protocol_proxy_stream_for_client_with_live_request(
-        stream, prefix, response, wire_api, request, thread_id, foreign_client, false, None, &mut None, &mut None, None, &mut false,
-    )
-    .await
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", request, None, true);
+    let (failure, detail, first_output_at_ms) =
+        forward_protocol_proxy_stream_for_client_with_live_request(
+            stream, prefix, response, wire_api, request, thread_id, foreign_client, None,
+            &mut None, &mut log,
+        )
+        .await?;
+    Ok((failure, log.entry.usage.take(), detail, first_output_at_ms))
 }
 
-pub(crate) fn upstream_stream_idle_timeout() -> std::time::Duration {
-    let settings = crate::settings::SettingsStore::default()
-        .load()
-        .unwrap_or_default();
-    upstream_stream_idle_timeout_for_settings(&settings)
-}
-fn upstream_stream_idle_timeout_for_settings(
-    settings: &crate::settings::BackendSettings,
-) -> std::time::Duration {
-    std::time::Duration::from_secs(
-        crate::settings::clamp_upstream_stream_idle_timeout_secs(
-            settings.upstream_stream_idle_timeout_secs,
-        ),
-    )
+// 只约束已经交付明确终态之后的传输收尾，不影响模型思考或生成期间的空闲时限。
+const STREAM_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+// 无独立消息边界的 HTTP/1 流由 [DONE] 结束；分块、定长或 HTTP/2 还有独立的
+// 传输完成信号。短暂核验尾部，只决定是否登记回执，不追发失败或重试已交付的内容。
+fn needs_chat_body_end(response: &reqwest::Response) -> bool {
+    response.headers().contains_key(reqwest::header::TRANSFER_ENCODING)
+        || response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
+        || !matches!(response.version(), reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11)
 }
 
-pub(crate) async fn next_upstream_chunk<T, S>(
-    chunks: &mut S, idle: std::time::Duration,
-) -> Option<Result<T, String>>
-where S: futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin {
-    match tokio::time::timeout(idle, futures_util::StreamExt::next(chunks)).await {
-        Ok(next) => next.map(|result| result.map_err(|error| error.without_url().to_string())),
-        Err(_) => Some(Err(format!("上游响应流空闲超时（{} 秒没有任何数据）", idle.as_secs()))),
-    }
+async fn chat_body_end_verified<T: AsRef<[u8]>>(
+    chunks: &mut (impl futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin),
+) -> bool {
+    tokio::time::timeout(STREAM_TERMINAL_GRACE, async {
+        while let Some(chunk) = chunks.next().await {
+            if !chunk.is_ok_and(|bytes| bytes.as_ref().iter().all(u8::is_ascii_whitespace)) {
+                return false;
+            }
+        }
+        true
+    }).await.unwrap_or(false)
 }
 
-#[tokio::test]
-async fn model_idle_timeout_preserves_eof_and_reports_missing_chunk() {
-    use std::time::Duration;
-    let mut pending = futures_util::stream::pending::<Result<u8, reqwest::Error>>();
-    assert!(next_upstream_chunk(&mut pending, Duration::from_millis(10)).await.unwrap().unwrap_err().contains("空闲"));
-    let mut ready = futures_util::stream::iter([Ok(1u8)]);
-    assert_eq!(next_upstream_chunk(&mut ready, Duration::from_secs(1)).await, Some(Ok(1)));
-    assert!(next_upstream_chunk(&mut ready, Duration::from_secs(1)).await.is_none());
-}
-
-// 保持网关等现有调用者的接口；Codex 代理额外传入进行中日志 id。
+// 先登记已观察到的计量与失败；下游断开不能抹去上游的真实结果。
 async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     stream: &mut S,
     prefix: &[u8],
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     wire_api: crate::protocol_proxy::UpstreamWireApi,
     request: Option<&Value>,
     thread_id: Option<&str>,
     foreign_client: bool,
-    stop_codex_replay: bool,
     live_request_id: Option<&str>,
     final_response_usage: &mut Option<crate::request_log::FinalResponseUsage>,
-    observed_usage: &mut Option<crate::request_log::RequestUsage>,
-    key_slot: Option<&crate::gateway::key_pool::KeySlot>,
-    continuation_attempted: &mut bool,
+    request_log: &mut ProxyRequestLog,
 ) -> anyhow::Result<(
     Option<String>,
-    Option<crate::request_log::RequestUsage>,
     Option<String>,
     Option<u64>,
 )> {
     *final_response_usage = None;
-    use crate::gateway::stream_health::{Body as StreamHealth, End};
-    use crate::protocol_proxy::text_continuation::Pending;
-    let continuation = if stop_codex_replay && !foreign_client && stream.allows_text_continuation() {
-        key_slot.and_then(|slot| Pending::take(&mut response).map(|pending| (pending, slot)))
-    } else {
-        None
-    };
-    let mut health = StreamHealth::take(&mut response);
-    let idle = upstream_stream_idle_timeout();
+    let idle_timeout = upstream_stream_idle_timeout();
+    let check_body_end = needs_chat_body_end(&response);
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
         let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::for_request(request)
             .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
-            .stripping_backend_events(foreign_client)
-            .protecting_gateway_replay(stop_codex_replay)
-            .tracking_text_prefix(continuation.is_some());
-        let mut observe = |bytes: &[u8],
-                           transformer: &crate::protocol_proxy::ResponsesSseTransformer,
-                           health: &mut Option<StreamHealth>| {
-            if let Some(health) = health {
-                let progress = transformer.has_model_output();
-                health.observe(!bytes.is_empty(), progress);
-                if progress {
-                    observe_protocol_proxy_output(bytes, &mut first_output_at_ms, live_request_id);
-                }
-                if transformer.has_failed() {
-                    health.finish(if transformer.is_upstream_overloaded() {
-                        End::UpstreamOverloaded
-                    } else {
-                        End::UpstreamTerminalError
-                    });
-                } else if transformer.has_completed() {
-                    health.finish(End::Completed);
-                }
-            } else {
-                observe_protocol_proxy_output(bytes, &mut first_output_at_ms, live_request_id);
-            }
-        };
+            .stripping_backend_events(foreign_client);
         // 代理预读过的开头必须先原样补写，否则 Codex 会丢掉 response.created 等事件。
         if !prefix.is_empty() {
+            if crate::gateway::capture::is_enabled()
+                && let Some(id) = live_request_id
+            {
+                crate::gateway::capture::append_upstream_response(id, Some(200), prefix);
+            }
             let out = transformer.push_bytes(prefix);
-            if let Some(usage) = transformer.observed_usage() {
-                *observed_usage = Some(usage);
+            if let Some(usage) = transformer.take_usage() {
+                request_log.entry.usage = Some(usage);
             }
-            observe(prefix, &transformer, &mut health);
-            stream.send(&out).await?;
             if transformer.has_failed() {
-                let usage = transformer.take_usage();
                 let detail = transformer.take_failure_detail();
-                return Ok((transformer.finish(), usage, detail, first_output_at_ms));
+                let failure = transformer.finish().expect("failed stream has a reason");
+                request_log.record_stream(Some(&failure), None, detail.clone());
+                stream.send(&out).await?;
+                return Ok((Some(failure), detail, first_output_at_ms));
             }
+            stream.send(&out).await?;
         }
-        let mut interruption = None;
-        while !stop_codex_replay || !transformer.has_completed() {
-            let default_deadline = (std::time::Instant::now() + idle, End::BodyIdleTimeout);
-            let deadline = health.as_ref().and_then(StreamHealth::deadline)
-                .filter(|(at, _)| *at <= default_deadline.0).or(Some(default_deadline));
-            let next = tokio::select! {
-                biased;
-                () = stream.wait_for_disconnect(), if continuation.is_some() => {
-                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        // 预读前缀也可能已经包含完成帧。部分中转在 response.completed 后仍发心跳或不关流，
+        // 不应一直占住会话。短暂接收尾部的失败和 HTTP 结束信号，心跳不能重置这个截止点。
+        let mut terminal_deadline = None;
+        loop {
+            let read = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id);
+            let next = if transformer.has_completed() {
+                let deadline = *terminal_deadline.get_or_insert_with(|| tokio::time::Instant::now() + STREAM_TERMINAL_GRACE);
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok((None, None, first_output_at_ms));
                 }
-                next = async {
-                    match deadline {
-                        Some((deadline, end)) => tokio::time::timeout_at(deadline.into(), chunks.next())
-                            .await.map_err(|_| end),
-                        None => Ok(chunks.next().await),
-                    }
-                } => next,
+                let Ok(chunk) = tokio::time::timeout_at(deadline, read).await else {
+                    // 已传出完成事件，不追加失败、不重发。缺少传输结束证据，保留用量但不登记回执。
+                    return Ok((None, None, first_output_at_ms));
+                };
+                chunk
+            } else {
+                read.await
             };
-            let next = match next {
-                Ok(next) => next,
-                Err(end) => {
-                    let reason = if end == End::FirstOutputTimeout {
-                        "上游在收到响应头后未按时返回模型输出"
-                    } else {
-                        "上游 SSE 响应体传输超时"
-                    };
-                    interruption = Some((end, reason.to_string()));
-                    break;
-                }
-            };
-            let Some(chunk) = next else {
-                break;
-            };
-            match chunk {
+            let Some(next) = next else { break };
+            match next {
                 Ok(bytes) => {
+                    observe_protocol_proxy_output(
+                        &bytes, &mut first_output_at_ms, live_request_id,
+                    );
                     let out = transformer.push_bytes(&bytes);
-                    if let Some(usage) = transformer.observed_usage() {
-                        *observed_usage = Some(usage);
+                    // 先保留上游计量：下游可能在写出终态事件时断开。
+                    if let Some(usage) = transformer.take_usage() {
+                        request_log.entry.usage = Some(usage);
                     }
-                    observe(&bytes, &transformer, &mut health);
-                    stream.send(&out).await?;
                     // 超限等终态失败要立即结束流，不能等上游 EOF；
                     // 否则上游保持连接时失败迟迟不上报，残片也会继续被转发。
                     if transformer.has_failed() {
-                        let usage = transformer.take_usage();
                         let detail = transformer.take_failure_detail();
-                        return Ok((transformer.finish(), usage, detail, first_output_at_ms));
+                        let failure = transformer.finish().expect("failed stream has a reason");
+                        request_log.record_stream(Some(&failure), None, detail.clone());
+                        stream.send(&out).await?;
+                        return Ok((Some(failure), detail, first_output_at_ms));
                     }
+                    stream.send(&out).await?;
                 }
-                Err(error) => {
-                    interruption = Some((End::StreamReadError, error.without_url().to_string()));
-                    break;
+                Err(reason) => {
+                    // 断流（含空闲超时）时仍在暂存的消息原样补写，不丢事件。
+                    let pending = transformer.flush_pending();
+                    let detail = transformer.take_failure_detail();
+                    request_log.record_stream(Some(&reason), None, detail.clone());
+                    if !pending.is_empty() {
+                        stream.send(&pending).await?;
+                    }
+                    return Ok((
+                        Some(reason),
+                        detail,
+                        first_output_at_ms,
+                    ));
                 }
             }
         }
-        if let Some(health) = health.as_mut() {
-            health.finish(interruption.as_ref().map_or(End::MissingTerminal, |(end, _)| *end));
+        let pending = transformer.flush_eof();
+        if let Some(usage) = transformer.take_usage() {
+            request_log.entry.usage = Some(usage);
         }
-        if !transformer.has_completed()
-            && interruption.as_ref().is_none_or(|(end, _)| *end == End::StreamReadError)
-            && let Some((continuation, key_slot)) = continuation
-            && let Some(text_prefix) = transformer.take_text_prefix()
-        {
-            drop(chunks);
-            let start = current_time_ms();
-            let recovered = tokio::select! {
-                biased;
-                () = stream.wait_for_disconnect() => None,
-                result = continuation.complete(text_prefix, key_slot, continuation_attempted) => Some(result),
-            };
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "gateway.http_text_continuation",
-                serde_json::json!({
-                    "requestId": live_request_id,
-                    "attempted": *continuation_attempted,
-                    "completed": recovered.as_ref().is_some_and(Result::is_ok),
-                    "downstreamDisconnected": recovered.is_none(),
-                    "elapsedMs": current_time_ms().saturating_sub(start),
-                }),
-            );
-            let Some(recovered) = recovered else {
-                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-            };
-            if let Ok(events) = recovered {
-                let out = transformer.push_bytes(&events);
-                if let Some(usage) = transformer.observed_usage() {
-                    *observed_usage = Some(usage);
-                }
-                stream.send(&out).await?;
-                return Ok((None, None, None, first_output_at_ms));
-            }
-            stream.send(&gateway_stream_stop_event(
-                "Codex++ 网关：自动续写未完成，已保留此前收到的文字。",
-            )).await?;
-            return Ok((Some("自动续写未完成".to_owned()), None, None, first_output_at_ms));
-        }
-        let pending = transformer.flush_pending();
-        if let Some(usage) = transformer.observed_usage() {
-            *observed_usage = Some(usage);
+        let detail = transformer.take_failure_detail();
+        let terminal = transformer.final_response_usage();
+        let failure = transformer.finish();
+        if let Some(reason) = failure.as_deref() {
+            request_log.record_stream(Some(reason), None, detail.clone());
         }
         if !pending.is_empty() {
             stream.send(&pending).await?;
         }
-        if stop_codex_replay && !transformer.has_completed() {
-            let reason = interruption.as_ref().and_then(|(end, reason)| match end {
-                End::FirstOutputTimeout | End::BodyIdleTimeout => Some(reason.as_str()),
-                _ => None,
-            });
-            stop_codex_stream_replay(
-                stream, &transformer, reason,
-            ).await?;
-        }
-        let usage = transformer.take_usage();
-        let detail = transformer.take_failure_detail();
-        *final_response_usage = transformer.final_response_usage();
-        let failure = interruption.map(|(_, reason)| reason).or_else(|| transformer.finish());
-        return Ok((failure, usage, detail, first_output_at_ms));
+        *final_response_usage = terminal;
+        return Ok((failure, detail, first_output_at_ms));
     }
     if wire_api == crate::protocol_proxy::UpstreamWireApi::AnthropicMessages {
         // Anthropic SSE → chat SSE → Responses SSE，终端事件语义与 chat 上游一致。
         let mut converter = request
             .map(crate::anthropic_bridge::AnthropicSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(chunk) = next_upstream_chunk(&mut chunks, idle).await {
-            match chunk {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
+            match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
                         &bytes, &mut first_output_at_ms, live_request_id,
                     );
                     let converted = converter.push_bytes(&bytes);
-                    if let Some(usage) = converter.request_usage() {
-                        *observed_usage = Some(usage);
+                    request_log.entry.usage = converter.request_usage();
+                    if converter.has_failed() {
+                        request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
                     }
                     if !converted.is_empty() {
                         stream.send(&converted).await?;
@@ -6087,21 +6477,20 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                     if converter.has_failed() {
                         return Ok((
                             Some("上游返回了流式错误事件".to_string()),
-                            converter.request_usage(),
                             None,
                             first_output_at_ms,
                         ));
                     }
                 }
-                Err(error) => {
+                Err(reason) => {
                     let failed = converter.fail(
                         "上游响应流读取失败".to_string(),
                         Some("stream_error".to_string()),
                     );
+                    request_log.record_stream(Some(&reason), converter.request_usage(), None);
                     stream.send(&failed).await?;
                     return Ok((
-                        Some(error),
-                        converter.request_usage(),
+                        Some(reason),
                         None,
                         first_output_at_ms,
                     ));
@@ -6112,104 +6501,169 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         // 已发出的文本和工具增量不能自动重放。
         if !converter.has_terminal_event() {
             let failed = converter.fail(
-                "上游在完成事件前结束了响应流".to_string(),
+                STREAM_CUT_MESSAGE.to_string(),
                 Some("stream_incomplete".to_string()),
             );
+            request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
             stream.send(&failed).await?;
             return Ok((
                 Some("上游缺少完成事件".to_string()),
-                converter.request_usage(),
                 None,
                 first_output_at_ms,
             ));
         }
-        stream.send(&converter.finish()).await?;
-        return Ok((None, converter.request_usage(), None, first_output_at_ms));
+        let tail = converter.finish();
+        request_log.entry.usage = converter.request_usage();
+        stream.send(&tail).await?;
+        return Ok((None, None, first_output_at_ms));
     }
-    let mut converter = request
-        .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
-        .unwrap_or_default();
-    while let Some(chunk) = next_upstream_chunk(&mut chunks, idle).await {
-        match chunk {
-            Ok(bytes) => {
-                observe_protocol_proxy_output(
-                    &bytes, &mut first_output_at_ms, live_request_id,
-                );
-                let converted = converter.push_bytes(&bytes);
-                if let Some(usage) = converter.request_usage() {
-                    *observed_usage = Some(usage);
+    if wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini {
+        // Gemini SSE → chat SSE → Responses SSE，终端事件语义与 Anthropic / chat 一致。
+        let mut converter = request
+            .map(crate::gemini_bridge::GeminiSseToResponsesConverter::with_request)
+            .unwrap_or_default();
+        while let Some(chunk) = next_upstream_chunk_cancellable(
+            &mut chunks,
+            idle_timeout,
+            live_request_id,
+        )
+        .await
+        {
+            match chunk {
+                Ok(bytes) => {
+                    observe_protocol_proxy_output(
+                        &bytes, &mut first_output_at_ms, live_request_id,
+                    );
+                    let converted = converter.push_bytes(&bytes);
+                    request_log.entry.usage = converter.request_usage();
+                    if converter.has_failed() {
+                        request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+                    }
+                    if !converted.is_empty() {
+                        stream.send(&converted).await?;
+                    }
+                    if converter.has_failed() {
+                        return Ok((
+                            Some("上游返回了流式错误事件".to_string()),
+                            None,
+                            first_output_at_ms,
+                        ));
+                    }
                 }
-                stream.send(&converted).await?;
-                if converter.has_failed() {
+                Err(reason) => {
+                    let failed = converter.fail(
+                        "上游响应流读取失败".to_string(),
+                        Some("stream_error".to_string()),
+                    );
+                    request_log.record_stream(Some(&reason), converter.request_usage(), None);
+                    stream.send(&failed).await?;
                     return Ok((
-                        Some("上游返回了流式错误事件".to_string()),
-                        converter.request_usage(),
+                        Some(reason),
                         None,
                         first_output_at_ms,
                     ));
                 }
             }
-            Err(error) => {
+        }
+        if !converter.has_terminal_event() {
+            let failed = converter.fail(
+                STREAM_CUT_MESSAGE.to_string(),
+                Some("stream_incomplete".to_string()),
+            );
+            request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
+            stream.send(&failed).await?;
+            return Ok((
+                Some("上游缺少完成事件".to_string()),
+                None,
+                first_output_at_ms,
+            ));
+        }
+        let tail = converter.finish();
+        request_log.entry.usage = converter.request_usage();
+        stream.send(&tail).await?;
+        return Ok((None, None, first_output_at_ms));
+    }
+    let mut converter = request
+        .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
+        .unwrap_or_default();
+    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
+        match next {
+            Ok(bytes) => {
+                observe_protocol_proxy_output(
+                    &bytes, &mut first_output_at_ms, live_request_id,
+                );
+                let converted = converter.push_bytes(&bytes);
+                request_log.entry.usage = converter.request_usage();
+                if converter.has_failed() {
+                    request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+                }
+                stream.send(&converted).await?;
+                if converter.has_failed() {
+                    return Ok((
+                        Some("上游返回了流式错误事件".to_string()),
+                        None,
+                        first_output_at_ms,
+                    ));
+                }
+                if converter.saw_done() {
+                    if check_body_end && !chat_body_end_verified(&mut chunks).await {
+                        record_chat_converter_usage(thread_id, &converter);
+                        return Ok((None, None, first_output_at_ms));
+                    }
+                    break;
+                }
+            }
+            Err(reason) => {
                 let failed = converter.fail(
                     "上游响应流读取失败".to_string(),
                     Some("stream_error".to_string()),
                 );
+                request_log.record_stream(Some(&reason), converter.request_usage(), None);
                 stream.send(&failed).await?;
                 return Ok((
-                    Some(error),
-                    converter.request_usage(),
+                    Some(reason),
                     None,
                     first_output_at_ms,
                 ));
             }
         }
     }
+    // 正常 EOF 可能紧跟在最后一个 data 行后，先接收真实终态、用量或错误。
+    let last = converter.flush_eof();
+    request_log.entry.usage = converter.request_usage();
+    if converter.has_failed() {
+        let reason = "上游返回了流式错误事件";
+        request_log.record_stream(Some(reason), None, None);
+        stream.send(&last).await?;
+        return Ok((Some(reason.to_string()), None, first_output_at_ms));
+    }
+    if !last.is_empty() {
+        stream.send(&last).await?;
+    }
     // EOF 不是 Chat 协议的完成事件；已发出的文本和工具增量不能自动重放。
     if !converter.has_terminal_event() {
         let failed = converter.fail(
-            "上游在完成事件前结束了响应流".to_string(),
+            STREAM_CUT_MESSAGE.to_string(),
             Some("stream_incomplete".to_string()),
         );
+        request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
         stream.send(&failed).await?;
         return Ok((
             Some("上游缺少完成事件".to_string()),
-            converter.request_usage(),
             None,
             first_output_at_ms,
         ));
     }
-    stream.send(&converter.finish()).await?;
+    let tail = converter.finish();
+    request_log.entry.usage = converter.request_usage();
+    stream.send(&tail).await?;
     record_chat_converter_usage(thread_id, &converter);
+    *final_response_usage = converter.final_response_usage();
     // 流式 Chat 上游的用量也要进请求日志和网关用量统计（#2803）。
-    Ok((None, converter.request_usage(), None, first_output_at_ms))
+    Ok((None, None, first_output_at_ms))
 }
 
-async fn stop_codex_stream_replay<S: SseSink>(
-    sink: &mut S,
-    transformer: &crate::protocol_proxy::ResponsesSseTransformer,
-    reason: Option<&str>,
-) -> std::io::Result<()> {
-    let mut frame = transformer.discard_unfinished_passthrough().to_vec();
-    let reason = reason.unwrap_or("上游响应流在完成前断开");
-    frame.extend(gateway_stream_stop_event(&format!(
-        "Codex++ 网关：{reason}。已停止重发，请先检查本轮输出和工具执行状态。"
-    )));
-    sink.send(&frame).await
-}
 
-pub(crate) fn gateway_stream_stop_event(message: &str) -> Vec<u8> {
-    let failure = serde_json::json!({
-        "type": "response.failed",
-        "response": {
-            "status": "failed",
-            "error": {
-                "code": "invalid_prompt",
-                "message": message
-            }
-        }
-    });
-    format!("event: response.failed\ndata: {failure}\n\n").into_bytes()
-}
 
 // 沿用普通转发的首字口径：第一段非空上游 body；HTTP 头和空块不算。
 // 在写给下游之前发布，避免下游背压或长流让实时状态一直停在等待。
@@ -6218,6 +6672,11 @@ fn observe_protocol_proxy_output(
     first_output_at_ms: &mut Option<u64>,
     live_request_id: Option<&str>,
 ) {
+    if !bytes.is_empty() && crate::gateway::capture::is_enabled()
+        && let Some(id) = live_request_id
+    {
+        crate::gateway::capture::append_upstream_response(id, Some(200), bytes);
+    }
     if !bytes.is_empty() && first_output_at_ms.is_none() {
         *first_output_at_ms = Some(current_time_ms());
         if let Some(id) = live_request_id {
@@ -6359,7 +6818,7 @@ fn resolve_http_body_bytes(env_value: Option<&str>, setting_bytes: usize) -> usi
         .unwrap_or_else(|| normalize_http_body_bytes(setting_bytes))
 }
 
-fn configured_http_body_bytes() -> usize {
+pub(crate) fn configured_http_body_bytes() -> usize {
     let stored = CONFIGURED_HTTP_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let setting_bytes = if stored == 0 {
         DEFAULT_HTTP_BODY_BYTES
@@ -6426,6 +6885,19 @@ impl HttpRequestReadError {
     fn status(&self) -> &'static str {
         self.status
     }
+
+    /// 读到请求头后提交余量不足，正文还没开始接收（#3362）。
+    fn memory_pressure() -> Self {
+        Self {
+            status: "503 Service Unavailable",
+            message: proxy_memory::PRESSURE_MESSAGE.to_string(),
+        }
+    }
+
+    /// 503 只用于本机内存压力（提交余量不足或接收缓冲分配失败），调用方据此回 local_memory_pressure。
+    fn is_memory_pressure(&self) -> bool {
+        self.status.starts_with("503")
+    }
 }
 
 impl std::fmt::Display for HttpRequestReadError {
@@ -6450,12 +6922,6 @@ enum HttpBodyFraming {
 }
 
 #[derive(Debug)]
-enum ChunkedBody {
-    Incomplete,
-    Complete(Vec<u8>),
-}
-
-#[derive(Debug)]
 enum ChunkedBodyScan {
     Incomplete,
     Complete,
@@ -6469,13 +6935,11 @@ struct ChunkedScanState {
 }
 
 impl ChunkedScanState {
-    fn advance(&mut self, encoded: &[u8]) -> Result<ChunkedBodyScan, HttpRequestReadError> {
-        self.advance_with_limit(encoded, DEFAULT_HTTP_BODY_BYTES)
-    }
-
+    // position 指向下一个未解析块，前 decoded_len 个字节始终为已校验的正文。
+    // 只在收到整块及其 CRLF 后移动数据。下一次读到的字节仍追加在原缓冲末尾。
     fn advance_with_limit(
         &mut self,
-        encoded: &[u8],
+        encoded: &mut [u8],
         max_body_bytes: usize,
     ) -> Result<ChunkedBodyScan, HttpRequestReadError> {
         if self.complete {
@@ -6536,12 +7000,13 @@ impl ChunkedScanState {
             let chunk_end = data_start
                 .checked_add(chunk_size)
                 .ok_or_else(|| HttpRequestReadError::payload_too_large_with_limit(max_body_bytes))?;
-            if encoded.len() < chunk_end + 2 {
+            if encoded.len().saturating_sub(chunk_end) < 2 {
                 return Ok(ChunkedBodyScan::Incomplete);
             }
             if &encoded[chunk_end..chunk_end + 2] != b"\r\n" {
                 return Err(HttpRequestReadError::bad_request("chunk 数据后缺少 CRLF"));
             }
+            encoded.copy_within(data_start..chunk_end, self.decoded_len);
             self.decoded_len = next_decoded_len;
             self.position = chunk_end + 2;
         }
@@ -6570,6 +7035,21 @@ async fn read_http_request_with_limits(
         if read == 0 {
             break;
         }
+        if read > buffer.capacity() - buffer.len() {
+            // 只为已经抵达的分块增长，不依据未兑现的 Content-Length 一次性分配。
+            // 接近正文末尾时按真实剩余量封顶，避免多几字节就把整个缓冲翻倍。
+            let reserve = match (&framing, header_end) {
+                (HttpBodyFraming::ContentLength(length), Some(end)) => {
+                    let remaining = length.saturating_sub(buffer.len() - (end + 4));
+                    buffer.try_reserve_exact(remaining.min(buffer.capacity()).max(read))
+                }
+                _ => buffer.try_reserve(read),
+            };
+            reserve.map_err(|_| HttpRequestReadError {
+                status: "503 Service Unavailable",
+                message: "内存不足，无法接收本次请求体".into(),
+            })?;
+        }
         buffer.extend_from_slice(&chunk[..read]);
         if header_end.is_none() {
             header_end = find_header_end(&buffer);
@@ -6585,12 +7065,38 @@ async fn read_http_request_with_limits(
                     break;
                 }
                 framing = http_body_framing(&buffer[..end])?;
+                // 声明的大正文先查提交余量，再开始接收（也在回 100 Continue 之前）：
+                // 余量不够就不为正文分配接收缓冲，直接回 503（#3362）。超限的照旧走 413。
+                if let HttpBodyFraming::ContentLength(declared) = framing
+                    && declared >= LARGE_REQUEST_BYTES
+                    && declared <= limits.decoded
+                    && proxy_memory::admit_declared_body(declared).await.is_err()
+                {
+                    return Err(HttpRequestReadError::memory_pressure());
+                }
+                // 部分客户端在长上下文请求上会等 100 才上传正文。先验证分帧和长度，
+                // 避免双方互等；已发送正文、升级请求和超限请求均不回临时响应。
+                if buffer.len() == end + 4
+                    && match framing {
+                        HttpBodyFraming::ContentLength(n) => n > 0 && n <= limits.decoded,
+                        HttpBodyFraming::Chunked => true,
+                        HttpBodyFraming::Empty => false,
+                    }
+                {
+                    let head = String::from_utf8_lossy(&buffer[..end]);
+                    if head.lines().next().is_some_and(|line| line.ends_with(" HTTP/1.1"))
+                        && header_value_from_headers(&head, "expect")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+                    {
+                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    }
+                }
             } else if buffer.len() > MAX_HTTP_HEADER_BYTES {
                 return Err(HttpRequestReadError::bad_request("HTTP 请求头过大"));
             }
         }
         if let Some(end) = header_end {
-            let body = &buffer[end + 4..];
+            let body = &mut buffer[end + 4..];
             if body.len() > limits.encoded {
                 return Err(HttpRequestReadError::payload_too_large_with_limit(limits.decoded));
             }
@@ -6615,27 +7121,24 @@ async fn read_http_request_with_limits(
     let header_end =
         header_end.ok_or_else(|| HttpRequestReadError::bad_request("HTTP 请求头不完整"))?;
     let headers = buffer[..header_end].to_vec();
-    let encoded_body = &buffer[header_end + 4..];
-    let body = match framing {
-        HttpBodyFraming::Empty => Vec::new(),
-        HttpBodyFraming::ContentLength(content_length) => {
-            content_length_body_with_limit(encoded_body, content_length, limits.decoded)?
-        }
-        HttpBodyFraming::Chunked => match decode_chunked_body_with_limit(encoded_body, limits.decoded)? {
-            ChunkedBody::Complete(body) => body,
-            ChunkedBody::Incomplete => {
-                return Err(HttpRequestReadError::bad_request(
-                    "chunked HTTP 请求体不完整",
-                ));
-            }
-        },
-    };
+    let body_start = header_end + 4;
     let read_ahead = if local_dictation_upgrade {
-        encoded_body.to_vec()
+        buffer[body_start..].to_vec()
     } else {
         Vec::new()
     };
-
+    let body = match framing {
+        HttpBodyFraming::Empty => Vec::new(),
+        HttpBodyFraming::ContentLength(content_length) => {
+            content_length_body_with_limit(buffer, body_start, content_length, limits.decoded)?
+        }
+        HttpBodyFraming::Chunked => {
+            if !chunked_scan.complete {
+                return Err(HttpRequestReadError::bad_request("chunked HTTP 请求体不完整"));
+            }
+            content_length_body_with_limit(buffer, body_start, chunked_scan.decoded_len, limits.decoded)?
+        }
+    };
     Ok(HttpRequest {
         headers,
         body,
@@ -6717,98 +7220,26 @@ fn http_body_framing(headers: &[u8]) -> Result<HttpBodyFraming, HttpRequestReadE
     }
 }
 
-fn content_length_body(
-    encoded: &[u8],
-    content_length: usize,
-) -> Result<Vec<u8>, HttpRequestReadError> {
-    content_length_body_with_limit(encoded, content_length, DEFAULT_HTTP_BODY_BYTES)
-}
-
 fn content_length_body_with_limit(
-    encoded: &[u8],
+    mut buffer: Vec<u8>,
+    body_start: usize,
     content_length: usize,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, HttpRequestReadError> {
     if content_length > max_body_bytes {
         return Err(HttpRequestReadError::payload_too_large_with_limit(max_body_bytes));
     }
-    if encoded.len() < content_length {
+    let Some(end) = body_start.checked_add(content_length).filter(|&end| end <= buffer.len()) else {
         return Err(HttpRequestReadError::bad_request("HTTP 请求体不完整"));
-    }
-    Ok(encoded[..content_length].to_vec())
-}
-
-fn decode_chunked_body(encoded: &[u8]) -> Result<ChunkedBody, HttpRequestReadError> {
-    decode_chunked_body_with_limit(encoded, DEFAULT_HTTP_BODY_BYTES)
-}
-
-fn decode_chunked_body_with_limit(
-    encoded: &[u8],
-    max_body_bytes: usize,
-) -> Result<ChunkedBody, HttpRequestReadError> {
-    let mut decoded = Vec::new();
-    let mut position = 0;
-    loop {
-        let Some(line_end_offset) = encoded[position..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-        else {
-            if encoded.len().saturating_sub(position) > MAX_HTTP_HEADER_BYTES {
-                return Err(HttpRequestReadError::bad_request("chunk size 行过大"));
-            }
-            return Ok(ChunkedBody::Incomplete);
-        };
-        if line_end_offset > MAX_HTTP_HEADER_BYTES {
-            return Err(HttpRequestReadError::bad_request("chunk size 行过大"));
-        }
-        let line_end = position + line_end_offset;
-        let size_text = std::str::from_utf8(&encoded[position..line_end])
-            .map_err(|_| HttpRequestReadError::bad_request("chunk size 不是有效 ASCII"))?;
-        let size_token = size_text.split(';').next().unwrap_or_default().trim();
-        let chunk_size = usize::from_str_radix(size_token, 16)
-            .map_err(|_| HttpRequestReadError::bad_request("chunk size 无效"))?;
-        position = line_end + 2;
-
-        if chunk_size == 0 {
-            loop {
-                let Some(trailer_end_offset) = encoded[position..]
-                    .windows(2)
-                    .position(|window| window == b"\r\n")
-                else {
-                    if encoded.len().saturating_sub(line_end + 2) > MAX_HTTP_HEADER_BYTES {
-                        return Err(HttpRequestReadError::bad_request("chunk trailer 过大"));
-                    }
-                    return Ok(ChunkedBody::Incomplete);
-                };
-                if position + trailer_end_offset - (line_end + 2) > MAX_HTTP_HEADER_BYTES {
-                    return Err(HttpRequestReadError::bad_request("chunk trailer 过大"));
-                }
-                if trailer_end_offset == 0 {
-                    return Ok(ChunkedBody::Complete(decoded));
-                }
-                position += trailer_end_offset + 2;
-            }
-        }
-        if decoded.len().saturating_add(chunk_size) > max_body_bytes {
-            return Err(HttpRequestReadError::payload_too_large_with_limit(max_body_bytes));
-        }
-        let chunk_end = position
-            .checked_add(chunk_size)
-            .ok_or_else(|| HttpRequestReadError::payload_too_large_with_limit(max_body_bytes))?;
-        if encoded.len() < chunk_end + 2 {
-            return Ok(ChunkedBody::Incomplete);
-        }
-        if &encoded[chunk_end..chunk_end + 2] != b"\r\n" {
-            return Err(HttpRequestReadError::bad_request("chunk 数据后缺少 CRLF"));
-        }
-        decoded.extend_from_slice(&encoded[position..chunk_end]);
-        position = chunk_end + 2;
-    }
+    };
+    buffer.copy_within(body_start..end, 0);
+    buffer.truncate(content_length);
+    Ok(buffer)
 }
 
 #[cfg(test)]
 fn scan_chunked_body(encoded: &[u8]) -> Result<ChunkedBodyScan, HttpRequestReadError> {
-    ChunkedScanState::default().advance(encoded)
+    ChunkedScanState::default().advance_with_limit(&mut encoded.to_vec(), DEFAULT_HTTP_BODY_BYTES)
 }
 
 pub(crate) fn header_value_from_headers(headers: &str, header_name: &str) -> Option<String> {
@@ -6898,10 +7329,10 @@ async fn launch_packaged_multi_instance(
     app_dir: &Path,
     debug_port: u16,
     extra_args: &[String],
+    extra_env: &[(&str, String)],
     state_dir: Option<&Path>,
     codex_home: Option<&Path>,
     sqlite_home: Option<&Path>,
-    local_app_server: bool,
 ) -> anyhow::Result<Option<CodexLaunch>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     // 只有「目录确实对应一个已注册的 MSIX 包」时才认为需要包上下文：
@@ -6927,7 +7358,7 @@ async fn launch_packaged_multi_instance(
     // 端口选择在写脚本之前定：脚本里的端口就是实例身份的一部分，必须能让调用方
     // 知道（否则注入会打到旧端口）。
     let known_ports = [debug_port, crate::ports::find_available_loopback_port()];
-    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port(
+    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port_and_env(
         state_dir,
         &executable,
         &resolved_codex_home,
@@ -6935,7 +7366,7 @@ async fn launch_packaged_multi_instance(
         &user_data_dir,
         debug_port,
         &known_ports,
-        local_app_server,
+        extra_env,
     )?;
     let actual_port = wrapper.debug_port;
     let wrapper_path = wrapper.path;
@@ -6965,11 +7396,11 @@ async fn launch_packaged_multi_instance(
         Err(error) => {
             // 包上下文不可用时退回按路径启动：打包版上它很可能仍会失败，
             // 但至少不比改动前更差，而且失败会由多开 worker 的就绪校验如实报出。
-            match crate::packaged_launch::fallback_direct_launch(
+            match crate::packaged_launch::fallback_direct_launch_with_env(
                 &executable,
                 &build_codex_arguments(actual_port, extra_args),
                 state_dir,
-                local_app_server.then_some(resolved_codex_home.as_path()),
+                extra_env,
             ) {
                 Ok(pid) => {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -6997,8 +7428,12 @@ async fn launch_packaged_multi_instance(
 }
 
 /// 包上下文兜底启动后等待调试端口就绪的上限。超过即报错，不再进入 90 秒注入预算。
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 宿主已确认 `PORT_READY=1` 时，Electron 渲染主页面冷启动在慢机上可达 35–45 秒（#3559），给 60 秒宽限。
+#[cfg_attr(not(windows), allow(dead_code))]
+const PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// AUMID 激活后的观察：直到调试端口就绪、确认激活进程秒退、或验证窗口耗尽（issue #2700）。
 ///
@@ -7036,54 +7471,9 @@ async fn verify_packaged_activation(
     }
 }
 
-/// 宿主没有确认端口就绪时，留一小段时间检查 CDP 页面。
-#[cfg(windows)]
+/// 宿主已经等过端口时，`wait_for_instance_ready` 至少再等这么久（判 CDP 页面是否就绪）。
+#[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[cfg(windows)]
-fn packaged_context_ready_timeout(
-    activation_elapsed: std::time::Duration,
-    port_ready_in_host: Option<bool>,
-) -> std::time::Duration {
-    if port_ready_in_host == Some(true) {
-        // TCP 已可连接，Electron 主页面仍可能在冷启动中（#3559）。
-        return std::time::Duration::from_secs(60);
-    }
-    PACKAGED_CONTEXT_READY_TIMEOUT
-        .saturating_sub(activation_elapsed)
-        .max(PACKAGED_CONTEXT_READY_MIN_WAIT)
-}
-
-#[cfg(windows)]
-async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
-    let Ok(targets) = crate::cdp::list_targets(debug_port).await else {
-        return (false, serde_json::json!({ "ok": false }));
-    };
-    let matched = crate::cdp::pick_injectable_codex_page_target(&targets)
-        .ok()
-        .and_then(|target| target.web_socket_debugger_url)
-        .is_some_and(|url| crate::cdp::validate_cdp_websocket_url(&url, debug_port).is_ok());
-    let items: Vec<_> = targets
-        .iter()
-        .take(8)
-        .map(|target| {
-            let parsed = reqwest::Url::parse(target.url.trim()).ok();
-            let url = parsed.as_ref().map(|url| {
-                format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
-            });
-            serde_json::json!({
-                "type": target.target_type,
-                "url": url,
-                "has_query": parsed.as_ref().is_some_and(|url| url.query().is_some()),
-                "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|url| !url.is_empty()),
-            })
-        })
-        .collect();
-    (
-        matched,
-        serde_json::json!({ "ok": true, "matched": matched, "targets": items }),
-    )
-}
 
 /// 与 Codex 主程序同名的进程 PID（仅诊断用：判断 Codex 是「没起来 / 起来又退了」
 /// 还是「活着但没开调试端口」，以及回退前 AUMID 激活是否有残留进程）。
@@ -7099,16 +7489,20 @@ fn codex_process_ids_for_diagnostics(executable: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// 找出会挡住本次带调试端口启动的主 Codex 进程（issue #2764）。
+/// 找出会挡住本次带调试端口启动的主 Codex 进程（issue #2764 / #3840）。
 ///
-/// 只有「调试端口当前没有 Codex 在应答」且「确有没带本次端口的主进程」时才返回非空；
-/// 归类逻辑见 `packaged_launch::main_instances_blocking_debug_launch`（纯函数，有单测）。
+/// 涵盖两类场景：
+/// - 调试端口当前没有 Codex 在应答且确有没带本次端口的主进程；
+/// - 已有主进程虽带本次调试端口，但虚拟账号 SPKI 参数与本次启动不一致（即使 CDP 端口可连，
+///   也不能静默复用旧进程，否则旧进程缺少 `CODEX_CA_CERTIFICATE` / `CODEX_API_BASE_URL`）。
+///
+/// 归类逻辑见 `packaged_launch::blocking_main_instances_for_debug_launch`（纯函数，有单测）。
 #[cfg(windows)]
 async fn existing_main_instances_blocking_debug_launch(
     executable: &Path,
     debug_port: u16,
     launch_args: &[String],
-) -> Vec<u32> {
+) -> Option<crate::packaged_launch::BlockingMainInstances> {
     let executable = executable.to_path_buf();
     let launch_args = launch_args.to_vec();
     tokio::task::spawn_blocking(move || {
@@ -7117,32 +7511,29 @@ async fn existing_main_instances_blocking_debug_launch(
             &executable,
         );
         if candidates.is_empty() {
-            return Vec::new();
+            return None;
         }
-        let blocking = crate::packaged_launch::main_instances_blocking_debug_launch(
+        crate::packaged_launch::blocking_main_instances_for_debug_launch(
             candidates,
             debug_port,
             &launch_args,
+            crate::cdp::endpoint_available(debug_port),
             crate::windows_integration::process_command_line,
-        );
-        // 端口上已经有 Codex 在应答时交给原有流程（激活会复用它），不拦。
-        if blocking.is_empty() || crate::cdp::endpoint_available(debug_port) {
-            return Vec::new();
-        }
-        blocking
+        )
     })
     .await
-    .unwrap_or_default()
+    .ok()
+    .flatten()
 }
 
-/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
+/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 `(PID, 可执行文件路径)`。
 ///
 /// 只认同一包族：另装的 ChatGPT 桌面版也叫 ChatGPT.exe，单实例锁互不相干。
 #[cfg(windows)]
-fn same_package_codex_process_ids(
+fn same_package_codex_process_candidates(
     processes: &[crate::windows_integration::WindowsProcessInfo],
     executable: &Path,
-) -> Vec<u32> {
+) -> Vec<(u32, String)> {
     let Some(file_name) = executable.file_name().map(|name| name.to_string_lossy()) else {
         return Vec::new();
     };
@@ -7150,15 +7541,24 @@ fn same_package_codex_process_ids(
     processes
         .iter()
         .filter(|info| info.exe_file.eq_ignore_ascii_case(&file_name))
-        .filter(|info| {
-            info.executable_path.as_deref().is_some_and(|path| {
-                crate::packaged_launch::same_windows_apps_package_family(
-                    &path.to_string_lossy(),
-                    &executable_text,
-                )
-            })
+        .filter_map(|info| {
+            let path = info.executable_path.as_deref()?;
+            let path_text = path.to_string_lossy().into_owned();
+            crate::packaged_launch::same_windows_apps_package_family(&path_text, &executable_text)
+                .then_some((info.process_id, path_text))
         })
-        .map(|info| info.process_id)
+        .collect()
+}
+
+/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
+#[cfg(windows)]
+fn same_package_codex_process_ids(
+    processes: &[crate::windows_integration::WindowsProcessInfo],
+    executable: &Path,
+) -> Vec<u32> {
+    same_package_codex_process_candidates(processes, executable)
+        .into_iter()
+        .map(|(pid, _)| pid)
         .collect()
 }
 
@@ -7366,6 +7766,143 @@ async fn stop_main_instances_blocking_debug_launch(
     .map_err(|error| anyhow::anyhow!("结束已运行的 Codex 主进程时后台任务失败：{error}"))?
 }
 
+/// 包上下文兜底启动后等待调试端口 CDP 就绪的预算（纯函数，全平台可单测）。
+///
+/// 宿主已确认端口可连接（`PORT_READY=1`）时不能把激活耗时从预算里扣掉：宿主等的
+/// 只是 TCP 可连接，CDP `/json` 返回 Codex 页面目标可能滞后数十秒（Electron 冷启动
+/// 时渲染进程要等 `app://-/` 主页面），两者是不同的就绪判据。此时给满额预算，避免
+/// 宿主等待耗时较长把 CDP 等待窗口压缩，把「已经带端口起来了、只差 CDP 就绪」的实例
+/// 误判成启动失败（issue #3559）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn packaged_context_ready_timeout(
+    activation_elapsed: std::time::Duration,
+    port_ready_in_host: Option<bool>,
+    configured_secs: Option<&str>,
+) -> std::time::Duration {
+    let floor = PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15));
+    if port_ready_in_host == Some(true) {
+        // 仅允许慢机放宽已确认端口后的目标等待，不延长未监听、单次注入或重试的预算。
+        let default_secs = PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT.as_secs();
+        let secs = configured_secs
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(default_secs)
+            .clamp(default_secs, 120);
+        return std::time::Duration::from_secs(secs);
+    }
+    PACKAGED_CONTEXT_READY_TIMEOUT
+        .saturating_sub(activation_elapsed)
+        .max(floor)
+}
+
+/// 解析超时后的 `/json` 目标列表：若已存在可注入的 Codex / ChatGPT 主页面且 WebSocket 合法，
+/// 仍认定就绪（避免压线超时或探针差异造成假失败，#3559）；同时生成脱敏诊断摘要。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn packaged_context_cdp_probe_outcome(
+    targets: &[crate::cdp::CdpTarget],
+    debug_port: u16,
+) -> (bool, serde_json::Value) {
+    let recovered = targets
+        .iter()
+        .any(|target| crate::cdp::is_ready_codex_app_target(target, debug_port));
+    let items: Vec<serde_json::Value> = targets
+        .iter()
+        .take(8)
+        .map(|target| {
+            // data: 的 path 可能就是整份页面，普通 URL 路径也可能带会话标识。只写固定分类。
+            let target_type = match target.target_type.as_str() {
+                "page" | "worker" | "service_worker" | "iframe" => target.target_type.as_str(),
+                _ => "other",
+            };
+            serde_json::json!({
+                "type": target_type,
+                "kind": crate::cdp::extension_cdp_kind(target).unwrap_or("other"),
+                "has_query": reqwest::Url::parse(target.url.trim()).is_ok_and(|u| u.query().is_some()),
+                "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
+                "matched": crate::cdp::is_ready_codex_app_target(target, debug_port),
+            })
+        })
+        .collect();
+    (
+        recovered,
+        serde_json::json!({ "ok": true, "matched": recovered, "targets": items }),
+    )
+}
+
+/// 超时后做一次轻量脱敏 `/json` 探查（只记目标分类与匹配标记），
+/// 若已发现合法可注入页面则直接回收为就绪（issue #3559）。
+#[cfg(windows)]
+async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
+    match crate::cdp::list_targets(debug_port).await {
+        Ok(targets) => packaged_context_cdp_probe_outcome(&targets, debug_port),
+        Err(_) => (
+            false,
+            serde_json::json!({ "ok": false, "matched": false, "error": "target_query_failed" }),
+        ),
+    }
+}
+
+#[cfg(windows)]
+struct PackagedMainReadiness {
+    ready: bool,
+    timeout: std::time::Duration,
+    probe_after_timeout: Option<Value>,
+    listener_confirmed_before_wait: bool,
+    listener_query_failed: bool,
+    process: Option<crate::windows_integration::TrackedWindowsProcess>,
+}
+
+// 宿主只探 IPv4，输出被占用时也可能丢失 PORT_READY。此时以本机验证过映像的监听者
+// 补足等待预算，仍须等到可注入的主页面。两次查询间端口可能换主，交付时重新取稳定句柄。
+#[cfg(windows)]
+async fn wait_for_packaged_main_cdp(
+    debug_port: u16,
+    executable: &Path,
+    activation: &crate::packaged_launch::PackageContextActivation,
+    configured_secs: Option<&str>,
+) -> anyhow::Result<PackagedMainReadiness> {
+    use crate::windows_integration::capture_debug_listener;
+    let host_confirmed = activation.port_ready_in_host == Some(true);
+    let elapsed = std::time::Duration::from_millis(activation.elapsed_ms);
+    let path = executable.to_path_buf();
+    let configured = configured_secs.map(str::to_owned);
+    let (ready, timeout, listener_confirmed_before_wait) = tokio::task::spawn_blocking(move || {
+        let listener_confirmed = !host_confirmed
+            && matches!(capture_debug_listener(debug_port, &path), Ok(Some(_)));
+        let timeout = packaged_context_ready_timeout(
+            elapsed,
+            Some(host_confirmed || listener_confirmed),
+            configured.as_deref(),
+        );
+        let ready = crate::packaged_launch::wait_for_instance_ready(debug_port, timeout);
+        (ready, timeout, listener_confirmed)
+    })
+    .await
+    .context("包上下文 CDP 等待任务异常退出")?;
+    let (ready, probe_after_timeout) = if ready {
+        (true, None)
+    } else {
+        let (matched, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
+        (matched, Some(summary))
+    };
+    // 不能按排序随便取第一个 PID，更不能将映像不符的 PID 存入失败清理路径。
+    let listener = if ready {
+        let path = executable.to_path_buf();
+        tokio::task::spawn_blocking(move || capture_debug_listener(debug_port, &path))
+            .await
+            .context("包上下文监听进程查询任务异常退出")?
+    } else {
+        Ok(None)
+    };
+    Ok(PackagedMainReadiness {
+        ready,
+        timeout,
+        probe_after_timeout,
+        listener_confirmed_before_wait,
+        listener_query_failed: listener.is_err(),
+        process: listener.ok().flatten(),
+    })
+}
+
 /// 主实例的包上下文兜底启动（issue #2700）：AUMID 激活后进程秒退时，改用
 /// `Invoke-CommandInDesktopPackage` wrapper 带同一份参数拉起 exe，并等待调试端口就绪。
 ///
@@ -7381,15 +7918,16 @@ async fn launch_packaged_main_in_package_context(
     app_user_model_id: &str,
     debug_port: u16,
     extra_args: &[String],
-    local_app_server_home: Option<&Path>,
-) -> anyhow::Result<()> {
+    extra_env: &[(&str, String)],
+    direct_for_env: bool,
+) -> anyhow::Result<Option<crate::windows_integration::TrackedWindowsProcess>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
-    let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper(
+    let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper_with_env(
         &crate::paths::default_app_state_dir(),
-        app_user_model_id,
+        &executable,
         &arguments,
-        local_app_server_home,
+        extra_env,
     )?;
     // 只记变量名，不记值。
     let scrubbed_env =
@@ -7430,25 +7968,29 @@ async fn launch_packaged_main_in_package_context(
                 }),
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
-            anyhow::bail!("Codex 包上下文启动失败：{error:#}");
+            if direct_for_env {
+                anyhow::bail!("通过包上下文启动 Codex（以注入虚拟账号/启动环境变量）失败：{error:#}");
+            }
+            anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    let ready_timeout = packaged_context_ready_timeout(
-        std::time::Duration::from_millis(activation.elapsed_ms),
-        activation.port_ready_in_host,
-    );
-    let mut ready = tokio::task::spawn_blocking(move || {
-        crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
-    })
-    .await
-    .unwrap_or(false);
-    let cdp_probe_after_timeout = if ready {
-        None
-    } else {
-        let (matched, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
-        ready = matched;
-        Some(summary)
-    };
+    let wait_started = std::time::Instant::now();
+    let PackagedMainReadiness {
+        ready,
+        timeout: ready_timeout,
+        probe_after_timeout: cdp_probe_after_timeout,
+        listener_confirmed_before_wait,
+        listener_query_failed,
+        process,
+    } = wait_for_packaged_main_cdp(
+        debug_port,
+        &executable,
+        &activation,
+        std::env::var("CODEX_PLUS_PACKAGED_CDP_WAIT_SECS").ok().as_deref(),
+    )
+    .await?;
+    let cdp_wait_ms = wait_started.elapsed().as_millis();
+    let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
     let codex_pids_after = codex_process_ids_for_diagnostics(&executable);
     // 宿主观察期间新出现过的进程（不在回退前的快照里）。
     let codex_pids_new_in_host = activation.seen_process_ids.as_ref().map(|seen| {
@@ -7466,16 +8008,17 @@ async fn launch_packaged_main_in_package_context(
             "wrapper_path": wrapper_path,
             "debug_port": debug_port,
             "ready": ready,
-            "ready_timeout_secs": ready_timeout.as_secs(),
-            "cdp_probe_after_timeout": cdp_probe_after_timeout,
+            "discovered_pid": discovered_pid,
+            "direct_for_env": direct_for_env,
             "cmd_pid": (activation.process_id != crate::packaged_launch::UNKNOWN_PROCESS_ID)
                 .then_some(activation.process_id),
             "port_ready_in_host": activation.port_ready_in_host,
             "host": activation.host,
             "exit_code": activation.exit_code,
             "activation_elapsed_ms": activation.elapsed_ms,
-            "activation_output": activation.output,
-            "command": activation.command,
+            "activation_report_present": !activation.output.is_empty(),
+            "listener_confirmed_before_wait": listener_confirmed_before_wait,
+            "listener_query_failed": listener_query_failed,
             "elevated": elevated,
             "scrubbed_env": scrubbed_env,
             "codex_pids_before": codex_pids_before,
@@ -7483,11 +8026,20 @@ async fn launch_packaged_main_in_package_context(
             "codex_pids_seen_in_host": activation.seen_process_ids,
             "codex_pids_new_in_host": codex_pids_new_in_host,
             "wrapper_trace": wrapper_trace,
+            "ready_timeout_secs": ready_timeout.as_secs(),
+            "cdp_wait_ms": cdp_wait_ms,
+            "recovered_after_timeout": ready && cdp_probe_after_timeout.is_some(),
+            "cdp_probe_after_timeout": cdp_probe_after_timeout,
         }),
     );
     if !ready {
+        let prefix = if direct_for_env {
+            "通过包上下文启动 Codex 后"
+        } else {
+            "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后"
+        };
         anyhow::bail!(
-            "Codex 包上下文启动后 {} 秒内调试端口 {debug_port} 仍未就绪\
+            "{prefix} {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
             ready_timeout.as_secs(),
             match activation.port_ready_in_host {
@@ -7502,7 +8054,7 @@ async fn launch_packaged_main_in_package_context(
             codex_pids_after.len()
         );
     }
-    Ok(())
+    Ok(process)
 }
 
 /// 从启动参数里取出实例自己的 `--user-data-dir`（多开由管理器注入）。
@@ -7516,31 +8068,6 @@ fn multi_instance_user_data_dir_from_args(args: &[String]) -> Option<String> {
 
 fn codex_plus_default_codex_home() -> PathBuf {
     crate::codex_home::default_codex_home_dir()
-}
-
-fn has_file_based_api_only_auth(home: &Path) -> bool {
-    let Ok(auth) = std::fs::read(home.join("auth.json")) else {
-        return false;
-    };
-    let Ok(auth) = serde_json::from_slice::<serde_json::Value>(&auth) else {
-        return false;
-    };
-    let api_key = auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str);
-    let api_mode = auth.get("auth_mode").is_none_or(|mode| {
-        mode.is_null() || mode.as_str().is_some_and(|mode| mode.eq_ignore_ascii_case("apikey"))
-    });
-    if !api_mode || api_key.is_none_or(|key| key.trim().is_empty())
-        || auth.get("tokens").is_some_and(|tokens| !tokens.is_null())
-    {
-        return false;
-    }
-    // With keyring or auto storage, the file alone cannot establish that ChatGPT is signed out.
-    match std::fs::read_to_string(home.join("config.toml")) {
-        Ok(config) => config.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
-            doc.get("cli_auth_credentials_store").is_none_or(|store| store.as_str() == Some("file"))
-        }),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    }
 }
 
 async fn retry_injection(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
@@ -7669,6 +8196,24 @@ impl PackagedBrowserBinding {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_exit_code_hex(code: u32) -> String {
+    format!("0x{code:08X}")
+}
+
+#[cfg(windows)]
+fn log_windows_codex_exit(debug_port: u16, process_id: Option<u32>, source: &str, code: Option<u32>) {
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "launcher.windows_codex_process_exited",
+        serde_json::json!({
+            "debug_port": debug_port,
+            "process_id": process_id,
+            "source": source,
+            "exit_code_hex": code.map(windows_exit_code_hex),
+        }),
+    );
+}
+
 #[cfg(windows)]
 async fn wait_for_windows_packaged_exit(
     executable: &Path,
@@ -7676,9 +8221,11 @@ async fn wait_for_windows_packaged_exit(
     activation: Option<crate::windows_integration::TrackedWindowsProcess>,
     identity: PackagedLaunchIdentity,
     debug_port: u16,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CodexExitKind> {
     use crate::windows_integration::{TrackedWindowsProcess, capture_debug_listener};
     let mut tracked = identity.process;
+    let mut exit_logged = false;
+    let mut tracked_exit_code: Option<u32> = None;
     let mut browser = PackagedBrowserBinding {
         initial_id: identity.browser_id,
         replaced: false,
@@ -7751,7 +8298,19 @@ async fn wait_for_windows_packaged_exit(
             }
         }
         let process_alive = if let Some(process) = &tracked {
-            Some(process.is_alive()?)
+            let alive = process.is_alive()?;
+            // 确认实际监听进程退出就留证，不等 10 秒宽限，也不用中转进程的退出码代替（#3362）。
+            if !alive && !exit_logged {
+                tracked_exit_code = process.exit_code().ok().flatten();
+                log_windows_codex_exit(
+                    debug_port,
+                    Some(process.process_id),
+                    "packaged_listener",
+                    tracked_exit_code,
+                );
+                exit_logged = true;
+            }
+            Some(alive)
         } else if browser.replaced {
             Some(false)
         } else {
@@ -7765,12 +8324,36 @@ async fn wait_for_windows_packaged_exit(
                 })
         };
         if !grace.keep_waiting(process_alive, owned_browser, std::time::Instant::now()) {
+            let exited_pid = tracked.as_ref().map(|process| process.process_id);
+            let executable_for_probe = executable.to_path_buf();
+            let replacement_pids = tokio::task::spawn_blocking(move || {
+                let candidates = same_package_codex_process_candidates(
+                    &crate::windows_integration::enumerate_processes(),
+                    &executable_for_probe,
+                );
+                crate::packaged_launch::replacement_packaged_codex_main_pids(
+                    candidates,
+                    &executable_for_probe.to_string_lossy(),
+                    exited_pid,
+                    debug_port,
+                    crate::windows_integration::process_command_line,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            let exit_kind = classify_codex_exit(tracked_exit_code, !replacement_pids.is_empty());
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "launcher.packaged_target_exited",
                 serde_json::json!({
                     "debug_port": debug_port,
                     "activation_pid": activation_pid,
-                    "process_id": tracked.as_ref().map(|process| process.process_id),
+                    "process_id": exited_pid,
+                    "exit_code_hex": tracked_exit_code.map(windows_exit_code_hex),
+                    "replacement_pids": replacement_pids,
+                    "exit_kind": match exit_kind {
+                        CodexExitKind::Stopped => "stopped",
+                        CodexExitKind::UpdatedHandover => UPDATED_HANDOVER_PHASE,
+                    },
                     "process_alive": process_alive,
                     "owned_browser_available": owned_browser,
                     "browser_identity_bound": browser.initial_id.is_some(),
@@ -7781,7 +8364,7 @@ async fn wait_for_windows_packaged_exit(
                     "activation_grace_ms": 30000,
                 }),
             );
-            return Ok(());
+            return Ok(exit_kind);
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -7946,7 +8529,7 @@ async fn run_bridge_reinjector(
     }
 }
 
-async fn bridge_health_ok(debug_port: u16) -> anyhow::Result<bool> {
+pub async fn bridge_health_ok(debug_port: u16) -> anyhow::Result<bool> {
     let targets = crate::cdp::list_targets(debug_port).await?;
     let target = crate::cdp::pick_injectable_codex_page_target(&targets)?;
     let websocket_url = target
@@ -7971,6 +8554,44 @@ fn runtime_evaluate_result_is_true(result: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// 这次启动要用的拓展启动声明。增强总开关关着时一个也不用：启动前脚本不跑、不加启动参数、退出后脚本也不跑，
+/// 和页面里的拓展、preload 一致（增强关着时都不加载）。总开关是出问题时的急救手段，关了就不该还有拓展代码在跑。
+fn extension_launches_for_this_start<T>(settings: &BackendSettings, launches: Vec<T>) -> Vec<T> {
+    if settings.enhancements_enabled { launches } else { Vec::new() }
+}
+
+#[cfg(test)]
+mod extension_launch_gate_tests {
+    use super::*;
+
+    /// 增强总开关关着时拓展的启动声明一个也不用（启动前后脚本不跑、不加启动参数）；开着时原样交给启动流程。
+    #[test]
+    fn extension_launches_follow_the_enhancements_switch() {
+        let mut settings = BackendSettings::default();
+        settings.enhancements_enabled = true;
+        assert_eq!(extension_launches_for_this_start(&settings, vec!["a", "b"]), ["a", "b"]);
+        settings.enhancements_enabled = false;
+        assert!(extension_launches_for_this_start(&settings, vec!["a", "b"]).is_empty());
+    }
+}
+
+/// 注入时登记的新文档脚本：Codex++ 的页面脚本，后面跟着启用中拓展的页面最早期脚本（codexpp.json 的 `preload`，
+/// 增强开着时才有），都在 Codex 自己的脚本之前执行。被拓展顶替的内置功能在这里按「关」处理。
+///
+/// 这里的注入和启动器自己的注入（`apps/codex-plus-launcher`，带用户脚本服务的那条，发布版走的就是它）共用这一份：
+/// 以前两边各拼各的，启动器那边漏了 preload 和顶替，清单里声明了也不生效。
+pub fn injection_document_scripts(helper_port: u16) -> Vec<String> {
+    let settings = crate::builtin_takeover::mask_settings(SettingsStore::default().load().unwrap_or_default());
+    let mut scripts = vec![crate::assets::injection_script_with_settings(helper_port, &settings)];
+    if settings.enhancements_enabled
+        && let Ok((entries, _)) = crate::user_scripts::default_user_script_manager().enabled_preloads()
+        && let Some(preload) = crate::extension_launch::preload_document_script(&entries)
+    {
+        scripts.push(preload);
+    }
+    scripts
+}
+
 async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
     let targets = crate::cdp::list_targets(debug_port).await?;
     let target = crate::cdp::pick_injectable_codex_page_target(&targets)?;
@@ -7978,18 +8599,10 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
         .web_socket_debugger_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
-    let settings = crate::builtin_takeover::mask_settings(SettingsStore::default().load().unwrap_or_default());
-    let mut scripts = vec![
-        crate::assets::injection_script_with_settings(helper_port, &settings),
-        crate::user_scripts::BOOTSTRAP_SCRIPT.to_string(),
-    ];
-    // 拓展的页面最早期脚本（codexpp.json 的 `preload`）：增强开着时随新文档脚本一起登记，在 Codex 自己的脚本之前执行。
-    if settings.enhancements_enabled
-        && let Ok((entries, _)) = crate::user_scripts::default_user_script_manager().enabled_preloads()
-        && let Some(preload) = crate::extension_launch::preload_document_script(&entries)
-    {
-        scripts.push(preload);
-    }
+    let mut scripts = injection_document_scripts(helper_port);
+    // 与 `apps/codex-plus-launcher` 对齐：core 侧重注入也挂上用户脚本启动器，
+    // 避免页面重注入后缺失 `__codexPlusUserScriptsBootstrap` 导致热重载报错（#3559）。
+    scripts.push(crate::user_scripts::BOOTSTRAP_SCRIPT.to_string());
     let runtime = crate::routes::CoreRuntimeService::new(debug_port, StatusStore::default())
         .with_user_scripts(crate::user_scripts::default_user_script_manager())
         .with_websocket_url(websocket_url);
@@ -8319,6 +8932,27 @@ pub fn build_macos_open_command(
     command
 }
 
+/// 组装传给 macOS `open --env` 的环境变量参数（#3618）：
+/// 兼容服务与回环直连 `NO_PROXY` / `no_proxy` 都要走 `--env`，避免系统代理拦截 `localhost:8000`。
+pub(crate) fn macos_open_env_args(
+    launch_extra_env: &[(&str, String)],
+    no_proxy_env: &[(&str, String)],
+) -> Vec<String> {
+    let mut args = Vec::with_capacity((launch_extra_env.len() + no_proxy_env.len()) * 2);
+    for (key, value) in launch_extra_env {
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    for (key, value) in no_proxy_env {
+        if launch_extra_env.iter().any(|(existing, _)| existing == key) {
+            continue;
+        }
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args
+}
+
 pub fn build_macos_cleanup_command(
     app_dir: &Path,
     policy: MacosCleanupPolicy,
@@ -8340,15 +8974,75 @@ pub fn build_macos_cleanup_command(
     ])
 }
 
+use crate::packaged_launch::CHATGPT_COMPAT_SPKI_ARG_PREFIX;
+
 pub fn select_macos_debug_launch_action(
     app_running: bool,
     codex_cdp_available: bool,
 ) -> MacosDebugLaunchAction {
-    match (app_running, codex_cdp_available) {
-        (false, _) => MacosDebugLaunchAction::LaunchNew,
-        (true, true) => MacosDebugLaunchAction::ReuseRunningDebugApp,
-        (true, false) => MacosDebugLaunchAction::RestartRunningApp,
+    select_macos_debug_launch_action_with_compat(app_running, codex_cdp_available, true)
+}
+
+/// 考虑虚拟登录（ChatGPT 兼容服务）环境一致性后的 macOS 启动决策：
+/// 即使旧实例已开着调试端口，只要虚拟登录开关或证书指纹与当前预期不一致，
+/// `open -W -a` 不会把新的 `--env` / `--args` 注入运行中进程，必须先退出再重启。
+pub(crate) fn select_macos_debug_launch_action_with_compat(
+    app_running: bool,
+    codex_cdp_available: bool,
+    compat_args_match: bool,
+) -> MacosDebugLaunchAction {
+    match (app_running, codex_cdp_available, compat_args_match) {
+        (false, _, _) => MacosDebugLaunchAction::LaunchNew,
+        (true, true, true) => MacosDebugLaunchAction::ReuseRunningDebugApp,
+        (true, _, _) => MacosDebugLaunchAction::RestartRunningApp,
     }
+}
+
+/// 根据 `ps -ax -o args=` 的进程命令行判断目标 `.app` 的主实例是否带着预期的虚拟登录证书参数。
+/// 未找到主进程行时返回 `true`（保守不误杀）。
+pub(crate) fn macos_process_lines_match_compat_spki(
+    app_dir: &Path,
+    process_lines: &str,
+    expected_spki_arg: Option<&str>,
+) -> bool {
+    let prefix = format!("{}/Contents/MacOS/", app_dir.to_string_lossy().trim_end_matches('/'));
+    let Some(main_line) = process_lines.lines().map(str::trim).find(|line| {
+        line.starts_with(&prefix)
+            && !line.contains(" --type=")
+            && !line.contains(" --user-data-dir=")
+    }) else {
+        return true;
+    };
+    match expected_spki_arg {
+        Some(expected) => main_line.contains(expected),
+        None => !main_line.contains(CHATGPT_COMPAT_SPKI_ARG_PREFIX),
+    }
+}
+
+async fn macos_running_app_matches_compat_requirement(
+    app_dir: &Path,
+    expected_spki_arg: Option<&str>,
+) -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-ax", "-o", "args="])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    macos_process_lines_match_compat_spki(
+        app_dir,
+        &String::from_utf8_lossy(&output.stdout),
+        expected_spki_arg,
+    )
 }
 
 async fn run_macos_cleanup_command(
@@ -8657,45 +9351,6 @@ fn activate_packaged_app_blocking(app_user_model_id: &str, arguments: &str) -> a
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    #[test]
-    fn packaged_context_waits_for_the_page_when_the_host_confirmed_the_port() {
-        let host_wait = std::time::Duration::from_secs(29);
-        assert_eq!(
-            super::packaged_context_ready_timeout(host_wait, Some(true)),
-            std::time::Duration::from_secs(60),
-        );
-        assert_eq!(
-            super::packaged_context_ready_timeout(host_wait, Some(false)),
-            std::time::Duration::from_secs(5),
-        );
-    }
-
-    #[test]
-    fn local_app_server_requires_api_key_without_chatgpt_auth() {
-        let temp = tempfile::tempdir().unwrap();
-        let auth = temp.path().join("auth.json");
-        assert!(!super::has_file_based_api_only_auth(temp.path()));
-        for fixture in [
-            r#"{"OPENAI_API_KEY":"fixture-key"}"#,
-            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fixture-key","tokens":null}"#,
-        ] {
-            std::fs::write(&auth, fixture).unwrap();
-            assert!(super::has_file_based_api_only_auth(temp.path()));
-        }
-        for fixture in [
-            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"fixture-key"}"#,
-            r#"{"OPENAI_API_KEY":"fixture-key","tokens":{"access_token":"fixture-token"}}"#,
-            r#"{"OPENAI_API_KEY":" "}"#,
-        ] {
-            std::fs::write(&auth, fixture).unwrap();
-            assert!(!super::has_file_based_api_only_auth(temp.path()));
-        }
-        std::fs::write(auth, r#"{"OPENAI_API_KEY":"fixture-key"}"#).unwrap();
-        std::fs::write(temp.path().join("config.toml"), "cli_auth_credentials_store = 'keyring'").unwrap();
-        assert!(!super::has_file_based_api_only_auth(temp.path()));
-    }
-
     #[tokio::test]
     async fn stopping_bridge_watchdog_waits_for_its_cleanup_and_is_idempotent() {
         let hooks = super::DefaultLaunchHooks::default();
@@ -8788,7 +9443,6 @@ mod tests {
             written: true,
             silent: true,
             final_response_eligible: false,
-            responses_stream_started: false,
         };
         let mut trace = crate::request_log::RequestTrace {
             relay_id: "final-supplier".to_string(),
@@ -8799,6 +9453,7 @@ mod tests {
         };
         trace.bind_upstream_model(&serde_json::json!({"model":"after-middleware"}));
         let mut upstream = crate::protocol_proxy::UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             is_stream: true,
             content_type: "text/event-stream".to_string(),
@@ -8833,7 +9488,7 @@ mod tests {
         assert!(log.entry.final_response_evidence.is_none());
         log.entry.error = None;
 
-        for case in ["unbound", "missing-model", "missing-relay", "exec", "compaction", "native", "chat", "http-error"] {
+        for case in ["unbound", "missing-model", "missing-relay", "exec", "compaction", "native", "anthropic", "http-error"] {
             let saved_trace = upstream.request_trace.clone();
             match case {
                 "unbound" => upstream.request_trace.as_mut().unwrap().upstream_model_bound = false,
@@ -8842,7 +9497,7 @@ mod tests {
                 "exec" => upstream.exec_adapted = true,
                 "compaction" => upstream.compaction = true,
                 "native" => upstream.native_compaction_passthrough = true,
-                "chat" => upstream.wire_api = crate::protocol_proxy::UpstreamWireApi::ChatCompletions,
+                "anthropic" => upstream.wire_api = crate::protocol_proxy::UpstreamWireApi::AnthropicMessages,
                 "http-error" => upstream.status_code = 502,
                 _ => unreachable!(),
             }
@@ -9031,6 +9686,13 @@ mod tests {
     }
 
     #[test]
+    fn windows_exit_code_matches_event_viewer_even_for_signed_child_status() {
+        let child_status = 0xc000_0409_u32 as i32;
+        assert_eq!(windows_exit_code_hex(child_status as u32), "0xC0000409");
+        assert_eq!(windows_exit_code_hex(0), "0x00000000");
+    }
+
+    #[test]
     fn packaged_launcher_exits_after_bounded_continuous_absence() {
         let now = std::time::Instant::now();
         let mut grace = PackagedExitGrace::default();
@@ -9189,6 +9851,149 @@ mod tests {
     }
 
     #[test]
+    fn packaged_context_ready_timeout_gives_full_budget_when_host_confirmed_port() {
+        // 宿主确认端口可连接（PORT_READY=1）时不扣激活耗时且给足 60 秒渲染宽限：
+        // CDP 页面就绪与 TCP 可连接是不同判据，慢机冷启动可能超过 30 秒（issue #3559）。
+        let timeout = packaged_context_ready_timeout(
+            PACKAGED_CONTEXT_READY_TIMEOUT - std::time::Duration::from_secs(1),
+            Some(true),
+            None,
+        );
+        assert_eq!(timeout, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
+
+        let long_host_wait = packaged_context_ready_timeout(
+            PACKAGED_CONTEXT_READY_TIMEOUT + std::time::Duration::from_secs(30),
+            Some(true),
+            None,
+        );
+        assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn packaged_cdp_wait_recovers_missing_host_report_and_tracks_verified_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut requests = 0;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // 完整读掉请求头，避免 Windows 在仍有未读数据时关闭套接字造成连接重置。
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 4096);
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                requests += 1;
+                let mut targets = serde_json::json!([{"type":"worker", "id":"w", "url":""}]);
+                if requests > 1 {
+                    targets.as_array_mut().unwrap().push(serde_json::json!({
+                        "type":"page", "id":"p", "title":"当前会话", "url":"app://-/index.html?hostId=local",
+                        "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/p"),
+                    }));
+                }
+                let body = targets.to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let activation = crate::packaged_launch::PackageContextActivation {
+            elapsed_ms: 20_000,
+            ..Default::default()
+        };
+        let executable = std::env::current_exe().unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_packaged_main_cdp(port, &executable, &activation, Some("91")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.listener_confirmed_before_wait && result.ready);
+        assert_eq!(result.timeout.as_secs(), 91);
+        assert!(result.probe_after_timeout.is_none());
+        assert_eq!(result.process.unwrap().process_id, std::process::id());
+        let other = executable.with_file_name("not-the-listener.exe");
+        let foreign = wait_for_packaged_main_cdp(port, &other, &activation, Some("91")).await.unwrap();
+        assert_eq!(foreign.timeout.as_secs(), 15);
+        assert!(foreign.process.is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn packaged_cdp_wait_override_is_bounded_and_requires_host_confirmation() {
+        use std::time::Duration;
+        let elapsed = Duration::from_secs(5);
+        for (value, expected) in [("invalid", 60), ("0", 60), (" 95 ", 95), ("9999", 120)] {
+            assert_eq!(
+                packaged_context_ready_timeout(elapsed, Some(true), Some(value)),
+                Duration::from_secs(expected),
+            );
+            for host in [None, Some(false)] {
+                assert_eq!(
+                    packaged_context_ready_timeout(elapsed, host, Some(value)),
+                    Duration::from_secs(25),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packaged_cdp_recovery_rejects_non_main_targets_and_redacts_details() {
+        let targets: Vec<_> = [
+            ("worker", "app://-/index.html", 9229),
+            ("page", "https://chatgpt.com/c/private-thread", 9229),
+            ("page", "data:text/html,private-content", 9229),
+            ("page", "app://-/index.html?initialRoute=/avatar-overlay", 9229),
+            ("page", "app://-/index.html?initialRoute=/chatgpt/quick-chat", 9229),
+            ("page", "app://-/index.html?private-query#private-fragment", 9230),
+            ("private-type", "private-invalid-url", 9229),
+        ]
+        .into_iter()
+        .map(|(kind, url, port)| crate::cdp::CdpTarget {
+            id: "private-id".into(),
+            target_type: kind.into(),
+            title: "ChatGPT".into(),
+            url: url.into(),
+            web_socket_debugger_url: Some(format!("ws://127.0.0.1:{port}/devtools/page/private-id")),
+        })
+        .collect();
+        let (ready, summary) = packaged_context_cdp_probe_outcome(&targets, 9229);
+        assert!(!ready);
+        assert_eq!(summary["matched"], false);
+        assert_eq!(summary["targets"][3]["kind"], "avatar-overlay");
+        let text = summary.to_string();
+        assert!(!text.contains("private") && !text.contains("ChatGPT") && !text.contains("ws://"));
+    }
+
+    #[test]
+    fn packaged_context_cdp_probe_recovers_when_injectable_target_is_present() {
+        let targets = vec![crate::cdp::CdpTarget {
+            id: "main".to_string(),
+            target_type: "page".to_string(),
+            title: "ChatGPT".to_string(),
+            url: "app://-/index.html?hostId=local".to_string(),
+            web_socket_debugger_url: Some("ws://127.0.0.1:9229/devtools/page/main".to_string()),
+        }];
+        let (recovered, summary) = packaged_context_cdp_probe_outcome(&targets, 9229);
+        assert!(recovered);
+        assert_eq!(summary["matched"], true);
+        assert_eq!(summary["targets"][0]["has_query"], true);
+    }
+
+    #[test]
+    fn packaged_context_ready_timeout_still_subtracts_without_host_confirmation() {
+        let timeout = packaged_context_ready_timeout(
+            std::time::Duration::from_secs(20), Some(false), Some("120"),
+        );
+        assert_eq!(timeout, std::time::Duration::from_secs(15));
+
+        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None, None);
+        assert_eq!(unknown, std::time::Duration::from_secs(15));
+    }
+
+    #[test]
     fn degraded_packaged_launch_keeps_its_captured_browser_after_activation_grace_expires() {
         let now = std::time::Instant::now();
         let mut binding = PackagedBrowserBinding {
@@ -9239,7 +10044,7 @@ mod tests {
                 ..LaunchStatus::default()
             })
             .unwrap();
-        save_terminal_launch_status(&store, 10, "stopped", "Codex exited").unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "Codex exited").unwrap();
         let status = store.load_latest().unwrap().unwrap();
         assert_eq!(status.status, "stopped");
         assert_eq!(status.message, "Codex exited");
@@ -9258,8 +10063,60 @@ mod tests {
             ..LaunchStatus::default()
         };
         store.save_latest(&next_request).unwrap();
-        save_terminal_launch_status(&store, 10, "stopped", "old process exited").unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "old process exited").unwrap();
         assert_eq!(store.load_latest().unwrap(), Some(next_request));
+    }
+
+    #[test]
+    fn terminal_status_records_updated_handover_phase_and_preserves_user_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StatusStore::new(temp.path().join("status.json"));
+        store
+            .save_latest(&LaunchStatus {
+                status: "running".to_string(),
+                started_at_ms: 10,
+                phase: Some("ready".to_string()),
+                debug_port: Some(9229),
+                ..LaunchStatus::default()
+            })
+            .unwrap();
+        save_terminal_launch_status(
+            &store,
+            10,
+            "stopped",
+            Some(UPDATED_HANDOVER_PHASE),
+            "Codex updated",
+        )
+        .unwrap();
+        let handed_over = store.load_latest().unwrap().unwrap();
+        assert_eq!(handed_over.status, "stopped");
+        assert_eq!(handed_over.phase.as_deref(), Some(UPDATED_HANDOVER_PHASE));
+
+        // 管理器标记 user_stopped 后，旧 launcher 写终态不得覆盖掉 user_stopped。
+        store
+            .save_latest(&LaunchStatus {
+                status: "stopped".to_string(),
+                started_at_ms: 10,
+                phase: Some("user_stopped".to_string()),
+                message: "Codex 已停止。".to_string(),
+                ..LaunchStatus::default()
+            })
+            .unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "Codex exited").unwrap();
+        let user_stopped = store.load_latest().unwrap().unwrap();
+        assert_eq!(user_stopped.phase.as_deref(), Some("user_stopped"));
+    }
+
+    #[test]
+    fn classify_codex_exit_requires_zero_exit_code_and_replacement_process() {
+        assert_eq!(classify_codex_exit(Some(0), true), CodexExitKind::UpdatedHandover);
+        assert_eq!(classify_codex_exit(Some(0), false), CodexExitKind::Stopped);
+        assert_eq!(classify_codex_exit(Some(1), true), CodexExitKind::Stopped);
+        assert_eq!(
+            classify_codex_exit(Some(0xC000_0005), true),
+            CodexExitKind::Stopped
+        );
+        assert_eq!(classify_codex_exit(None, true), CodexExitKind::Stopped);
     }
 
     #[test]
@@ -9551,15 +10408,18 @@ mod tests {
         let mut exact = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES).into_bytes();
         exact.resize(exact.len() + TEST_HTTP_BODY_BYTES, b'a');
         exact.extend_from_slice(b"\r\n0\r\n\r\n");
-        let ChunkedBody::Complete(decoded) =
-            decode_chunked_body_with_limit(&exact, TEST_HTTP_BODY_BYTES).unwrap()
-        else {
-            panic!("expected complete chunked body");
-        };
-        assert_eq!(decoded.len(), TEST_HTTP_BODY_BYTES);
+        let mut scan = ChunkedScanState::default();
+        assert!(matches!(
+            scan.advance_with_limit(&mut exact, TEST_HTTP_BODY_BYTES).unwrap(),
+            ChunkedBodyScan::Complete
+        ));
+        assert_eq!(scan.decoded_len, TEST_HTTP_BODY_BYTES);
+        assert!(exact[..scan.decoded_len].iter().all(|&byte| byte == b'a'));
 
-        let oversized = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES + 1).into_bytes();
-        let error = decode_chunked_body_with_limit(&oversized, TEST_HTTP_BODY_BYTES).unwrap_err();
+        let mut oversized = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES + 1).into_bytes();
+        let error = ChunkedScanState::default()
+            .advance_with_limit(&mut oversized, TEST_HTTP_BODY_BYTES)
+            .unwrap_err();
         assert_eq!(error.status(), "413 Payload Too Large");
     }
 
@@ -9577,9 +10437,21 @@ mod tests {
             scan_chunked_body(encoded).unwrap(),
             ChunkedBodyScan::Complete
         ));
-        let ChunkedBody::Complete(decoded) = decode_chunked_body(encoded).unwrap() else {
-            panic!("expected complete chunked body");
-        };
+        // 同一缓冲逐字节到达。横跨 chunk 的二进制、扩展、尾部字段及多读字节都不能混入结果。
+        let header = b"HEAD\r\n\r\n";
+        let mut data = Vec::with_capacity(header.len() + encoded.len() + 4);
+        let base = data.as_ptr();
+        data.extend_from_slice(header);
+        let mut scan = ChunkedScanState::default();
+        for (pos, &byte) in encoded.iter().enumerate() {
+            data.push(byte);
+            let progress = scan.advance_with_limit(&mut data[header.len()..], 5).unwrap();
+            assert_eq!(matches!(progress, ChunkedBodyScan::Complete), pos + 1 == encoded.len());
+        }
+        assert_eq!(&data[..header.len()], header);
+        data.extend_from_slice(b"NEXT");
+        let decoded = content_length_body_with_limit(data, header.len(), scan.decoded_len, 5).unwrap();
+        assert_eq!(decoded.as_ptr(), base);
         assert_eq!(decoded, [0x00, 0x80, 0xff, b'A', b'B']);
     }
 
@@ -9596,17 +10468,32 @@ mod tests {
     }
 
     #[test]
+    fn content_length_body_reuses_the_receive_buffer_without_trailing_bytes() {
+        let buffer = b"head\r\n\r\nmessageNEXT".to_vec();
+        let start = buffer.as_ptr();
+        let body = content_length_body_with_limit(buffer, 8, 7, 7).unwrap();
+        assert_eq!(body, b"message");
+        let text = decode_proxy_body_limited(body, Some("identity"), 7).unwrap();
+        assert_eq!(text.as_ptr(), start);
+        assert_eq!(text, "message");
+        for (offset, len) in [(2, 3), (usize::MAX, 2), (6, 0)] {
+            let error = content_length_body_with_limit(vec![0; 4], offset, len, 8).unwrap_err();
+            assert_eq!(error.status(), "400 Bad Request");
+        }
+    }
+
+    #[test]
     fn content_length_body_accepts_exact_limit_and_rejects_one_byte_more() {
         let exact = vec![b'a'; TEST_HTTP_BODY_BYTES];
         assert_eq!(
-            content_length_body_with_limit(&exact, TEST_HTTP_BODY_BYTES, TEST_HTTP_BODY_BYTES)
+            content_length_body_with_limit(exact, 0, TEST_HTTP_BODY_BYTES, TEST_HTTP_BODY_BYTES)
                 .unwrap()
                 .len(),
             TEST_HTTP_BODY_BYTES
         );
 
         let error =
-            content_length_body_with_limit(&[], TEST_HTTP_BODY_BYTES + 1, TEST_HTTP_BODY_BYTES)
+            content_length_body_with_limit(Vec::new(), 0, TEST_HTTP_BODY_BYTES + 1, TEST_HTTP_BODY_BYTES)
                 .unwrap_err();
         assert_eq!(error.status(), "413 Payload Too Large");
     }
@@ -9713,6 +10600,44 @@ mod tests {
         .await;
 
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn helper_accepts_expect_continue_without_waiting_for_body_and_preserves_limits() {
+        for (framing, encoded) in [
+            ("Content-Length: 2", "{}"),
+            ("Transfer-Encoding: chunked", "2\r\n{}\r\n0\r\n\r\n"),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = tokio::spawn(async move {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let header = format!("POST /v1/responses HTTP/1.1\r\n{framing}\r\neXpEcT: 100-Continue\r\n\r\n");
+                stream.write_all(header.as_bytes()).await.unwrap();
+                let mut ack = [0;25];
+                tokio::time::timeout(std::time::Duration::from_secs(2),stream.read_exact(&mut ack))
+                    .await.expect("代理需在客户端发送正文前确认 100 Continue").unwrap();
+                assert_eq!(&ack,b"HTTP/1.1 100 Continue\r\n\r\n");
+                stream.write_all(encoded.as_bytes()).await.unwrap();
+            });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let result = read_http_request(&mut stream).await;
+            client.await.unwrap();
+            assert_eq!(result.unwrap().body,b"{}");
+        }
+        let oversized = format!("POST /v1/responses HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", DEFAULT_HTTP_BODY_BYTES+1);
+        assert!(send_raw_helper_request(oversized.as_bytes()).await.starts_with(b"HTTP/1.1 413"));
+    }
+
+    #[tokio::test]
+    async fn helper_connection_task_stays_small_when_requests_overlap() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, addr) = listener.accept().await.unwrap();
+        let task = handle_helper_connection(stream,Some(addr));
+        let bytes = std::mem::size_of_val(&task);
+        eprintln!("helper_connection_future_bytes={bytes}");
+        assert!(bytes < 16 * 1024, "同一运行时不应内联整个代理任务: {bytes}");
     }
 
     #[tokio::test]
@@ -10086,6 +11011,7 @@ mod tests {
                 "relayMode": "pureApi"
             }],
             "activeRelayId": "buffered-overload-relay",
+            "protocolProxyAutoRetry": true,
             "protocolProxyAutoRetryMode": "buffered",
             "protocolProxyAutoRetryMaxAttempts": 2,
             "protocolProxyAutoRetryIntervalSeconds": 0
@@ -10794,10 +11720,42 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_stream_tests {
-    use super::forward_protocol_proxy_stream;
+    use super::{
+        forward_protocol_proxy_stream,
+        non_stream_body_to_responses, upstream_stream_idle_timeout_for_settings,
+    };
     use crate::protocol_proxy::UpstreamWireApi;
+    use serde_json::Value;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn upstream_stream_idle_timeout_uses_normalized_settings_boundaries() {
+        let defaults = crate::settings::BackendSettings::default();
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&defaults),
+            Duration::from_secs(300)
+        );
+
+        let mut settings = defaults.clone();
+        settings.upstream_stream_idle_timeout_secs = 1;
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&settings),
+            Duration::from_secs(30)
+        );
+        settings.upstream_stream_idle_timeout_secs = 36_000;
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&settings),
+            Duration::from_secs(3_600)
+        );
+    }
+
+    #[path = "common.rs"]
+    mod common;
+    #[path = "helpers.rs"]
+    mod helpers;
+    #[path = "web_search.rs"]
+    mod web_search;
 
     async fn forward_fixture(
         body: &str,
@@ -10828,22 +11786,6 @@ mod proxy_stream_tests {
         truncated: bool,
         wire: UpstreamWireApi,
         initial_delay: Duration,
-    ) -> (
-        Option<String>,
-        String,
-        Option<u64>,
-        Option<crate::request_log::RequestUsage>,
-    ) {
-        forward_fixture_with_replay_policy(prefix, body, truncated, wire, initial_delay, false).await
-    }
-
-    async fn forward_fixture_with_replay_policy(
-        prefix: &[u8],
-        body: &str,
-        truncated: bool,
-        wire: UpstreamWireApi,
-        initial_delay: Duration,
-        stop_codex_replay: bool,
     ) -> (
         Option<String>,
         String,
@@ -10890,9 +11832,9 @@ mod proxy_stream_tests {
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
             let (result, usage, _detail, first_output_at_ms) =
-                super::forward_protocol_proxy_stream_for_client_with_live_request(
-                    &mut writer, &prefix, response, wire, None, None, false, stop_codex_replay, None, &mut None, &mut None, None, &mut false,
-                ).await.unwrap();
+                forward_protocol_proxy_stream(&mut writer, &prefix, response, wire, None, None)
+                    .await
+                    .unwrap();
             writer.shutdown().await.unwrap();
             (result, first_output_at_ms, usage)
         });
@@ -10926,7 +11868,63 @@ mod proxy_stream_tests {
         assert_eq!(usage.input_tokens, 120);
         assert_eq!(usage.output_tokens, 30);
         assert_eq!(usage.cached_tokens, 100);
+        assert!(usage.cached_tokens_known);
         assert_eq!(usage.reasoning_tokens, 8);
+    }
+
+    #[tokio::test]
+    async fn upstream_chunk_reader_enforces_idle_timeout_without_changing_eof_behavior() {
+        let mut pending = futures_util::stream::pending::<Result<Vec<u8>, reqwest::Error>>();
+        let error = super::next_upstream_chunk(&mut pending, Duration::from_millis(10))
+            .await
+            .expect("idle timeout is a stream failure, not EOF")
+            .expect_err("pending stream must time out");
+        assert!(error.contains("空闲超时"), "{error}");
+
+        let mut ready = futures_util::stream::iter([Ok::<_, reqwest::Error>(b"chunk".to_vec())]);
+        assert_eq!(
+            super::next_upstream_chunk(&mut ready, Duration::from_secs(1)).await,
+            Some(Ok(b"chunk".to_vec()))
+        );
+        assert_eq!(
+            super::next_upstream_chunk(&mut ready, Duration::from_secs(1)).await,
+            None,
+            "a normally completed stream still reports EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_usage_keeps_explicit_zero_in_logs_without_changing_wire_format() {
+        for cached in [None, Some(0), Some(7)] {
+            let mut usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
+            if let Some(cached) = cached {
+                usage["prompt_tokens_details"] = serde_json::json!({"cached_tokens": cached});
+            }
+            let chat = serde_json::json!({"id": "test", "model": "test-model", "usage": usage,
+                "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]});
+            let (response, logged) = non_stream_body_to_responses(
+                UpstreamWireApi::ChatCompletions, chat.to_string().as_bytes(), None,
+            ).unwrap();
+            let logged = logged.unwrap();
+            assert_eq!(logged.cached_tokens_known, cached.is_some());
+            assert_eq!(logged.cached_tokens, cached.unwrap_or(0));
+            assert_eq!(logged.input_tokens, 10 - cached.unwrap_or(0));
+            assert_eq!(logged.output_tokens, 2);
+            assert_eq!(response.pointer("/usage/input_tokens_details/cached_tokens").and_then(Value::as_u64),
+                cached.filter(|&value| value > 0));
+
+            let sse = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{usage}}}\n\ndata: [DONE]\n\n");
+            let (failure, body, _, logged) = forward_fixture_with_prefix_and_delay(
+                &[], &sse, false, UpstreamWireApi::ChatCompletions, Duration::ZERO,
+            ).await;
+            assert_eq!(failure, None);
+            let logged = logged.unwrap();
+            assert_eq!(logged.cached_tokens_known, cached.is_some());
+            assert_eq!(logged.cached_tokens, cached.unwrap_or(0));
+            assert_eq!(logged.input_tokens, 10);
+            assert_eq!(logged.output_tokens, 2);
+            assert_eq!(body.contains("\"cached_tokens\""), cached.is_some_and(|value| value > 0));
+        }
     }
 
     #[tokio::test]
@@ -10949,10 +11947,11 @@ mod proxy_stream_tests {
         .await;
         assert_eq!(failure, None);
         let usage = usage.expect("流式 Anthropic 上游应返回用量");
-        // 普通输入 7，加上缓存读取 50（#3380）。
+        // #3380：Anthropic 形状的总输入含缓存读取（7 + 50）。
         assert_eq!(usage.input_tokens, 57);
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 50);
+        assert!(usage.cached_tokens_known);
     }
 
     #[tokio::test]
@@ -10984,9 +11983,10 @@ mod proxy_stream_tests {
             (UpstreamWireApi::ChatCompletions, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"),
             (UpstreamWireApi::AnthropicMessages, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"),
         ] {
-            let log = super::ProxyRequestLog::begin("POST", "/responses", None, None);
+            let mut log = super::ProxyRequestLog::begin("POST", "/responses", None, None);
+            let live_request_id = log.entry.id.clone();
             let snapshot = || crate::request_log::running_requests().into_iter()
-                .find(|row| row.id == log.entry.id).unwrap();
+                .find(|row| row.id == live_request_id).unwrap();
             let mut first = None;
             super::observe_protocol_proxy_output(&[], &mut first, Some(&log.entry.id));
             assert!(first.is_none());
@@ -11024,10 +12024,8 @@ mod proxy_stream_tests {
             let (sent, observed) = tokio::sync::oneshot::channel();
             let mut sink = NotifyingSink(Some(sent));
             let mut final_usage = None;
-            let mut recovered = false;
-            let mut observed_usage = None;
             let forward = super::forward_protocol_proxy_stream_for_client_with_live_request(
-                &mut sink, &[], response, wire, None, None, false, false, Some(&log.entry.id), &mut final_usage, &mut observed_usage, None, &mut recovered,
+                &mut sink, &[], response, wire, None, None, false, Some(&live_request_id), &mut final_usage, &mut log,
             );
             tokio::pin!(forward);
             send_body.send(()).unwrap();
@@ -11038,10 +12036,10 @@ mod proxy_stream_tests {
             let generating = snapshot();
             assert!(generating.first_token_ms.is_some(), "不能等转发返回才发布首字");
             assert_eq!(generating.phase.as_deref(), Some("generating"));
-            crate::request_log::update_running_first_token(&log.entry.id);
+            crate::request_log::update_running_first_token(&live_request_id);
             assert_eq!(snapshot().first_token_ms, generating.first_token_ms);
             finish_stream.send(()).unwrap();
-            let (_, _, _, first_output_at_ms) = tokio::time::timeout(Duration::from_secs(2), forward)
+            let (_, _, first_output_at_ms) = tokio::time::timeout(Duration::from_secs(2), forward)
                 .await.unwrap().unwrap();
             assert!(first_output_at_ms.is_some());
             upstream.await.unwrap();
@@ -11062,41 +12060,51 @@ mod proxy_stream_tests {
             assert!(!output.contains("event: response.completed"));
             if wire == UpstreamWireApi::ChatCompletions {
                 assert!(output.contains("event: response.failed"));
+                assert!(output.contains("\"code\":\"stream_error\""));
             }
         }
     }
 
     #[tokio::test]
-    async fn codex_gateway_native_stream_disconnect_is_terminal_without_fake_completion() {
-        let prefix = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"preserved\"}\n\n";
-        for truncated in [false, true] {
-            let (failure, output, _, _) = forward_fixture_with_replay_policy(
-                prefix,
-                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"do_not_run\"}}",
-                truncated,
-                UpstreamWireApi::Responses,
-                Duration::ZERO,
-                true,
+    async fn unframed_terminal_requires_clean_http_eof() {
+        for (wire, body) in [
+            (UpstreamWireApi::ChatCompletions, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n"),
+            (UpstreamWireApi::Responses, "event: message\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\r\n"),
+        ] {
+            let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+                &[], body, false, wire, Duration::ZERO,
             ).await;
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(output.matches("\"type\":\"response.completed\"").count(), 1);
+            if wire == UpstreamWireApi::Responses {
+                assert_eq!(output, format!("{body}\r\n"));
+                assert_eq!(usage.unwrap().input_tokens, 12);
+            }
+            let (failure, output) = forward_fixture(body, true, wire).await;
             assert!(failure.is_some());
-            assert!(output.as_bytes().starts_with(prefix));
-            assert_eq!(output.matches("event: response.failed").count(), 1);
-            assert!(output.contains("\"code\":\"invalid_prompt\""));
-            assert!(!output.contains("response.completed"));
-            assert!(!output.contains("do_not_run"));
+            assert!(!output.contains("response.completed"), "{output}");
         }
+    }
 
-        let (failure, output, _, _) = forward_fixture_with_replay_policy(
-            prefix,
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\"}}\n\n",
-            true,
-            UpstreamWireApi::Responses,
-            Duration::ZERO,
-            true,
+    #[tokio::test]
+    async fn chat_stop_preserves_unframed_usage_or_error_at_eof() {
+        let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}";
+        let (failure, output, _, logged) = forward_fixture_with_prefix_and_delay(
+            &[], &format!("{stop}{usage}"), false, UpstreamWireApi::ChatCompletions, Duration::ZERO,
         ).await;
         assert!(failure.is_none());
-        assert!(output.contains("response.completed"));
-        assert!(!output.contains("response.failed"));
+        assert_eq!(logged.unwrap().input_tokens, 12);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"input_tokens\":12"));
+        for tail in ["data: {\"error\":{\"message\":\"failed\"}}", "data: {\"usage\":"] {
+            let (failure, output) = forward_fixture(
+                &format!("{stop}{tail}"), false, UpstreamWireApi::ChatCompletions,
+            ).await;
+            assert!(failure.is_some());
+            assert_eq!(output.matches("event: response.failed").count(), 1);
+            assert!(!output.contains("event: response.completed"));
+        }
     }
 
     #[tokio::test]
@@ -11138,35 +12146,6 @@ mod proxy_stream_tests {
         }
     }
 
-    #[test]
-    fn stream_diagnostic_uses_fixed_causes_without_copying_response_text() {
-        let raw = "sensitive-prompt https://private.example?token=fixture";
-        for (reason, expected) in [
-            ("downstream_cancelled", "downstream_closed"),
-            ("上游在收到响应头后未按时返回模型输出", "first_output_timeout"),
-            ("上游 SSE 响应体传输超时", "body_idle_timeout"),
-            ("上游响应流空闲超时（180 秒没有任何数据）", "body_idle_timeout"),
-            ("原生 Responses 上游在完成事件前结束了响应流", "missing_terminal"),
-            ("上游缺少完成事件", "missing_terminal"),
-            ("原生 Responses 上游返回 response.incomplete", "response_incomplete"),
-            ("原生 Responses 上游返回 response.failed", "upstream_error"),
-            ("error decoding response body https://private.example", "stream_read_error"),
-            (raw, "unclassified"),
-        ] {
-            let log = super::stream_failure_diagnostic("local-1", reason, Some(raw), 200, 3000, Some(38));
-            assert_eq!(log["cause"], expected);
-            assert_eq!(log["firstTokenMs"], 38);
-            assert!(!log.to_string().contains("private.example"));
-            assert!(!log.to_string().contains("sensitive-prompt"));
-        }
-        let log = super::stream_failure_diagnostic(
-            "local-2", raw, Some("codex_cli_continuation_conflict secret"), 409, 90, None,
-        );
-        assert_eq!(log["cause"], "continuation_conflict");
-        assert!(log["firstTokenMs"].is_null());
-        assert!(!log.to_string().contains("secret"));
-    }
-
     #[tokio::test]
     async fn native_responses_clean_http_eof_without_completed_is_diagnosed_without_replay() {
         let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: [DONE]\n\n";
@@ -11177,6 +12156,30 @@ mod proxy_stream_tests {
                 .contains("完成事件")
         );
         assert_eq!(output, body);
+    }
+
+    #[tokio::test]
+    async fn deepseek_native_rewrites_think_across_prefetch_and_http_chunks() {
+        let prefix = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"deepseek-v4.1-flash-1214\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_a\",\"delta\":\"<th"
+        );
+        let body = concat!(
+            "ink>步骤</thi\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_a\",\"delta\":\"nk>回答\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"role\":\"assistant\",\"id\":\"msg_a\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>步骤</think>回答\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":42,\"output_tokens\":5}}}\n\n"
+        );
+        let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+            prefix.as_bytes(), body, false, UpstreamWireApi::Responses, Duration::ZERO,
+        ).await;
+        assert!(failure.is_none());
+        assert_eq!(usage.unwrap().input_tokens,42);
+        assert!(output.contains("response.reasoning_summary_text.delta"));
+        assert!(output.contains("\"delta\":\"步骤\""));
+        assert!(output.contains("\"delta\":\"回答\""));
+        assert!(!output.contains("<th"));
+        assert!(!output.contains("</th"));
     }
 
     #[tokio::test]
@@ -11359,7 +12362,7 @@ mod injection_budget_tests {
         // 每次尝试都卡住：总预算耗尽后必须返回，而不是跑满次数上限（issue #2681）。
         let outcome = run_injection_attempts(
             Duration::from_millis(120),
-            Duration::from_secs(40),
+            Duration::from_millis(35),
             Duration::from_millis(10),
             10,
             |_attempt, _message| {},
@@ -11372,7 +12375,7 @@ mod injection_budget_tests {
 
         assert!(!outcome.ready);
         assert_eq!(outcome.reason, InjectionStopReason::BudgetExhausted);
-        assert_eq!(outcome.attempts, 1, "单次尝试吃光预算后不应再重试");
+        assert!(outcome.attempts >= 2);
         assert!(
             outcome
                 .last_error
@@ -11390,33 +12393,11 @@ mod injection_budget_tests {
     }
 
     #[tokio::test]
-    async fn injection_retries_a_stalled_page_before_the_total_budget_expires() {
-        let outcome = run_injection_attempts(
-            Duration::from_secs(3),
-            Duration::from_millis(80),
-            Duration::from_millis(5),
-            10,
-            |attempt, message| {
-                assert_eq!(attempt, 1);
-                assert!(message.contains("timed out"));
-            },
-            |attempt| async move {
-                if attempt == 1 {
-                    std::future::pending::<()>().await;
-                }
-                Ok(())
-            },
-        ).await;
-        assert!(outcome.ready);
-        assert_eq!(outcome.attempts, 2);
-    }
-
-    #[tokio::test]
     async fn injection_succeeds_on_later_attempt() {
         let mut calls = 0;
         let outcome = run_injection_attempts(
             Duration::from_secs(5),
-            Duration::from_secs(40),
+            Duration::from_millis(50),
             Duration::from_millis(1),
             10,
             |_attempt, _message| {},
@@ -11424,6 +12405,7 @@ mod injection_budget_tests {
                 calls += 1;
                 let attempt = calls;
                 async move {
+                    if attempt == 1 { std::future::pending::<()>().await; }
                     if attempt < 3 {
                         anyhow::bail!("cdp not ready yet");
                     }
@@ -11445,7 +12427,7 @@ mod injection_budget_tests {
 
         let outcome = run_injection_attempts(
             Duration::from_millis(400),
-            Duration::from_secs(40),
+            Duration::from_millis(100),
             Duration::from_millis(1),
             10,
             |attempt, message| {
@@ -11467,6 +12449,110 @@ mod injection_budget_tests {
             "{} 次尝试只应记少量日志，实际 {} 条",
             outcome.attempts,
             logged.len()
+        );
+    }
+
+    #[test]
+    fn macos_open_env_args_passes_no_proxy_and_compat_env_before_args() {
+        let extra = vec![
+            ("CODEX_API_BASE_URL", "https://localhost:8000/backend-api".to_string()),
+        ];
+        let no_proxy = vec![
+            ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
+            ("no_proxy", "localhost,127.0.0.1,::1".to_string()),
+        ];
+        let env_args = super::macos_open_env_args(&extra, &no_proxy);
+        assert_eq!(
+            env_args,
+            vec![
+                "--env",
+                "CODEX_API_BASE_URL=https://localhost:8000/backend-api",
+                "--env",
+                "NO_PROXY=localhost,127.0.0.1,::1",
+                "--env",
+                "no_proxy=localhost,127.0.0.1,::1",
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_debug_launch_restarts_when_running_app_compat_state_mismatches() {
+        assert_eq!(
+            super::select_macos_debug_launch_action_with_compat(true, true, true),
+            super::MacosDebugLaunchAction::ReuseRunningDebugApp
+        );
+        assert_eq!(
+            super::select_macos_debug_launch_action_with_compat(true, true, false),
+            super::MacosDebugLaunchAction::RestartRunningApp
+        );
+        assert_eq!(
+            super::select_macos_debug_launch_action_with_compat(false, false, false),
+            super::MacosDebugLaunchAction::LaunchNew
+        );
+    }
+
+    #[test]
+    fn macos_process_lines_detect_compat_spki_mismatch_on_primary_instance_only() {
+        let app_dir = std::path::Path::new("/Applications/ChatGPT.app");
+        let ps_without_compat = "\
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=9229
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --type=renderer --remote-debugging-port=9229
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --user-data-dir=/tmp/multi --ignore-certificate-errors-spki-list=abc=
+";
+        assert!(!super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_without_compat,
+            Some("--ignore-certificate-errors-spki-list=abc="),
+        ));
+        assert!(super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_without_compat,
+            None,
+        ));
+
+        let ps_with_compat = "\
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=9229 --ignore-certificate-errors-spki-list=abc=
+";
+        assert!(super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_with_compat,
+            Some("--ignore-certificate-errors-spki-list=abc="),
+        ));
+        assert!(!super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_with_compat,
+            Some("--ignore-certificate-errors-spki-list=xyz="),
+        ));
+        assert!(!super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_with_compat,
+            None,
+        ));
+    }
+
+    #[test]
+    fn protocol_proxy_memory_route_skips_redundant_first_hop_reservation_for_gateway() {
+        assert_eq!(
+            super::protocol_proxy_memory_route(&super::ProxyOpener::Legacy, true),
+            None
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(&super::ProxyOpener::Legacy, false),
+            Some(super::proxy_memory::Route::Direct)
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(
+                &super::ProxyOpener::Gateway(crate::tools::ToolId::Codex),
+                false,
+            ),
+            Some(super::proxy_memory::Route::Gateway)
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(
+                &super::ProxyOpener::Gateway(crate::tools::ToolId::Grok),
+                false,
+            ),
+            Some(super::proxy_memory::Route::Gateway)
         );
     }
 }

@@ -111,7 +111,7 @@ fn is_filesystem_root(path: &Path) -> bool {
 ///
 /// 所以先 canonicalize **最深的已存在祖先**，再把剩下还不存在的部分按词法拼回去。
 /// 这样无论路径存在与否，结果都稳定在同一形态；`..` 也在词法阶段消掉。
-fn normalize_for_comparison(path: &Path) -> PathBuf {
+pub(crate) fn normalize_for_comparison(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -162,7 +162,7 @@ fn lexically_normalize(path: &Path) -> PathBuf {
 }
 
 fn default_user_codex_home_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".codex"))
         .unwrap_or_else(|| PathBuf::from(".codex"))
 }

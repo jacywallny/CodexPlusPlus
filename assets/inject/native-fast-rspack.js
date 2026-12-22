@@ -64,16 +64,13 @@
     },
     {
       kind: "queue-explicit-access",
-      // 26.1103 将读取档位的闭包内联进 Promise.all；两种结构分别匹配，合并计数。
+      // 26.1103 将读取档位的闭包内联进 Promise.all；26.1209 在读取 submissionOptions 前增加前置暂停判断；两种结构分别匹配，合并计数。
       patterns: [
         [`let (?<readTier>${id})=async\\(\\)=>\\{`, `\\},\\[${id},${id}\\]=await Promise\\.all\\(\\[\\k<readTier>\\(\\),`, `${id}\\?\\.latestModel\\|\\|null`],
         [`let\\[${id},${id}\\]=await Promise\\.all\\(\\[\\(async\\(\\)=>\\{`, `\\}\\)\\(\\),`, `${id}\\?\\.latestModel\\|\\|null|\\k<conversation>`],
       ].map(([start, end, inherit]) => [
         `function\\((?<manager>${id}),\\{settings:(?<settings>${id}),storage:${id},filesystem:${id},runtime:(?<runtime>${id})\\},(?<readDefault>${id}),${id},${id}\\)\\{`,
-        `return async\\((?<conversation>${id}),(?<message>${id})\\)=>\\{`,
-        // 26.1209 在读取档位前可能要求交互。只识别该完整前缀，保留原始暂停分支。
-        `(?:if\\(${call}\\(\\k<message>\\.context\\)\\)return\\{status:"paused",reason:"interactive-preparation-required"\\};)?`,
-        `let (?<options>${id})=\\k<message>\\.submissionOptions,${id}=\\k<message>\\.context\\.workPermissions,${id}=null!=${id},`,
+        `return async\\((?<conversation>${id}),(?<message>${id})\\)=>\\{(?:if\\([^;{}]{1,200}\\)return\\{status:"paused",reason:(?:"[\\w-]+"|${id}\\.${id})\\};){0,2}let (?<options>${id})=\\k<message>\\.submissionOptions,${id}=\\k<message>\\.context\\.workPermissions,${id}=null!=${id},`,
         `(?<host>${id})=\\k<options>\\?\\.executionHostId\\?\\?\\k<manager>\\.getHostId\\(\\);`,
         `[^]{0,2400}?${start}if\\(null==\\k<options>\\)return \\k<readDefault>\\((?:${inherit})\\);`,
         `if\\(null==\\k<options>\\.serviceTier\\)return null;let\\{account:(?<account>${id})\\}=await \\k<manager>\\.getAccount\\(\\{priority:"critical"\\}\\);`,
@@ -129,9 +126,6 @@
     const namespace = await import(url);
     const modules = namespace.__webpack_require__?.m;
     if (!modules || typeof modules !== "object") throw new Error("rspack-modules-unavailable");
-    // 后台窗口的 100ms 定时器可能被节流到一秒。按实际耗时限制冷启动等待，
-    // 避免缺少 Fast 结构时拖过整次模块准备期限，连已匹配的灰字也无法加载。
-    const deadline = performance.now() + 5_000;
     for (let attempt = 0; ; attempt++) {
       const factories = Object.entries(modules).flatMap(([key, factory]) => {
         if (typeof factory !== "function") return [];
@@ -143,7 +137,7 @@
       // 冷启动时入口已经执行，界面分块仍可能在加载；短暂等待，不执行工厂或触发额外请求。
       if (features.picker && !planPickerFactory(factories)) return factories;
       const planned = features.fast ? planFactories(factories.filter(factory => relevant(factory.source))) : null;
-      if (attempt + 1 >= attempts || performance.now() >= deadline
+      if (attempt + 1 >= attempts
         || !planned || planned.ok || !["incomplete-gates", "invalid-factories"].includes(planned.diagnostics.reason)) return factories;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -225,14 +219,12 @@
     if (fast) rewriters.fast = fast.ok ? "patched" : fast.diagnostics.reason;
     if (features.picker) rewriters.gatewayPicker = picker ? "patched" : "unsupported-picker";
     const patched = [...(fast?.ok ? fast.factories : []), ...(picker ? [picker] : [])];
-    if (!patched.length && !features.predictions) {
-      return { ok: false, modules: [], diagnostics: { reason: fast?.diagnostics.reason ?? "unsupported-picker", rewriters } };
-    }
+    if (!patched.length) return { ok: false, modules: [], diagnostics: { reason: fast?.diagnostics.reason ?? "unsupported-picker", rewriters, matches: fast?.diagnostics.matches } };
     // script[src] 不走 import map；入口的静态依赖会走。依赖的原生 runtime 回调在入口启动前
     // 安装模块表代理，所有后续分块（包括重复工厂）仍由原生注册器处理，不改加载器或模块缓存。
     // 分块求值时先写下自己的地址：页面超时守护据此区分「没拦截到」和「回填了但补丁没执行」。
     const hook = `\nwindow.__codexPlusNativeFastResponseLoaded=${JSON.stringify(url)};\nexport const __rspack_esm_runtime = (__codexPlusRequire) => {
-      ${patched.length ? `const __codexPlusFastFactories={${patched.map(f => f.source.startsWith("function(")
+      const __codexPlusFastFactories={${patched.map(f => f.source.startsWith("function(")
         ? `[${JSON.stringify(f.key)}]:${f.source}` : f.source).join(",")}};
       __codexPlusRequire.m=new Proxy(__codexPlusRequire.m,{
         set(target,key,value,receiver){
@@ -243,7 +235,7 @@
       });
       for(const key of Object.keys(__codexPlusFastFactories)){
         if(Object.prototype.hasOwnProperty.call(__codexPlusRequire.m,key)) __codexPlusRequire.m[key]=__codexPlusRequire.m[key];
-      }` : ""}
+      }
       ${entryModuleSource("", url)}
     };\n`;
     try {

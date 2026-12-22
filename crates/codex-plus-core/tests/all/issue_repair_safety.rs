@@ -91,6 +91,7 @@ fn manual_lookalike_is_not_claimed_and_same_source_id_in_another_database_is_dis
         protocol: RelayProtocol::Responses,
         config_contents: String::new(),
         auth_contents: String::new(),
+        catalog: Default::default(),
     };
     let mut source = CcsProviderSource {
         configured_db_path: String::new(),
@@ -132,6 +133,7 @@ fn legacy_origin_backfill_requires_unique_match_on_both_sides() {
         protocol: RelayProtocol::Responses,
         config_contents: String::new(),
         auth_contents: String::new(),
+        catalog: Default::default(),
     };
     let mut second = first.clone();
     second.source_id = "source-path".into();
@@ -177,6 +179,11 @@ fn publication_fixture() -> (
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     };
     let mut settings = BackendSettings::default();
     settings.active_relay_id = "agg".into();
@@ -509,6 +516,7 @@ fn ccs_stable_source_rename_does_not_duplicate_or_overwrite() {
         protocol: RelayProtocol::Responses,
         config_contents: String::new(),
         auth_contents: String::new(),
+        catalog: Default::default(),
     };
     let mut source = CcsProviderSource {
         configured_db_path: String::new(),

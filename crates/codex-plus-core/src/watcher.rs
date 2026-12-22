@@ -9,6 +9,8 @@ pub use crate::windows_integration::WindowsProcessInfo;
 #[cfg(any(windows, test))]
 mod windows_main_stop;
 #[cfg(windows)]
+pub(crate) use windows_main_stop::{request_takeover_close, session_candidates};
+#[cfg(windows)]
 pub use windows_main_stop::{
     stop_windows_main_codex_processes_and_wait,
     stop_windows_main_codex_processes_excluding_and_wait,
@@ -362,7 +364,7 @@ fn xml_escape(value: &str) -> String {
 
 #[cfg(target_os = "macos")]
 fn macos_launch_agent_path() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| macos_launch_agent_path_at(dirs.home_dir()))
+    crate::user_dirs::BaseDirs::new().map(|dirs| macos_launch_agent_path_at(dirs.home_dir()))
 }
 
 pub fn watcher_is_installed() -> bool {
@@ -393,7 +395,7 @@ pub fn watcher_is_installed() -> bool {
 }
 
 pub fn linux_autostart_path() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| {
+    crate::user_dirs::BaseDirs::new().map(|dirs| {
         dirs.config_dir().join("autostart").join("codex-plus-plus.desktop")
     })
 }
@@ -833,6 +835,8 @@ pub struct MacosDesktopProcess {
     /// 主可执行文件的绝对路径。
     pub executable: String,
     pub bundle_identifier: Option<String>,
+    /// 启动参数里带了 `--remote-debugging-port`（不论哪个端口）。
+    pub has_debug_port: bool,
 }
 
 /// 从 `ps -axo pid=,uid=,lstart=,args=` 的快照里挑出官方 App 主进程。
@@ -892,6 +896,7 @@ pub fn macos_desktop_main_processes_from_snapshot<'a>(
             lstart: process.lstart,
             executable: executable.to_string(),
             bundle_identifier: bundle_identifier(&app_dir),
+            has_debug_port: process.args.contains("--remote-debugging-port"),
         });
     }
     processes.sort_by_key(|process| process.pid);
@@ -951,6 +956,8 @@ pub struct LinuxDesktopProcess {
     pub pid: u32,
     pub lstart: String,
     pub executable: String,
+    /// 启动参数里带了调试端口（不论哪个端口）。
+    pub has_debug_port: bool,
 }
 
 /// 判定参数列表中是否包含合法的 Chrome / Electron 调试端口参数。
@@ -1197,6 +1204,7 @@ pub fn find_linux_codex_desktop_main_processes(
             pid,
             lstart,
             executable,
+            has_debug_port: has_linux_codex_debug_flag(&argv, None),
         });
     }
 
@@ -1243,6 +1251,7 @@ mod desktop_main_process_tests {
             processes[0].executable,
             "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
         );
+        assert!(processes[0].has_debug_port);
     }
 
     /// renderer / gpu / utility 在 `Contents/Frameworks/.../Helpers/` 下；包内
@@ -1366,7 +1375,7 @@ pub fn install_watcher(launcher_path: &Path, _debug_port: u16) -> anyhow::Result
     if !launcher_path.is_file() {
         anyhow::bail!("找不到 Codex++ 可执行文件：{}", launcher_path.display());
     }
-    let home = directories::BaseDirs::new()
+    let home = crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
         .ok_or_else(|| anyhow::anyhow!("无法定位当前用户主目录"))?;
     write_macos_launch_agent_at(&home, launcher_path)?;
@@ -1391,7 +1400,7 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn uninstall_watcher() -> anyhow::Result<()> {
-    let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {
+    let Some(home) = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {
         return Ok(());
     };
     remove_macos_launch_agent_at(&home)?;
@@ -1415,10 +1424,9 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn find_codex_processes() -> Vec<u32> {
-    let processes: Vec<_> = crate::windows_integration::enumerate_processes()
-        .into_iter()
-        .filter(|process| crate::app_paths::is_supported_app_executable_name(&process.exe_file))
-        .collect();
+    let processes = crate::windows_integration::enumerate_processes_matching(
+        crate::app_paths::is_supported_app_executable_name,
+    );
     find_codex_processes_from_snapshot(&processes)
 }
 

@@ -50,6 +50,8 @@ function harness(windowState: Record<string, unknown> = {}) {
           return track(() => domListeners.splice(domListeners.indexOf(entry), 1));
         },
         registerSlot: () => () => {},
+        // 梦皮拓展在 Codex++ 设置页登记「皮肤」分区（96-dream-skin-page.js）。
+        registerSettingsSection: () => () => {},
         setTimeout: () => () => {},
         // 公开的 ctx.onScan：登记到扫描步骤登记处（owner 为拓展 id），卸载时撤销。
         onScan(handler: () => void, options: { phase?: string } = {}) {
@@ -190,10 +192,6 @@ test("粘贴修复读到设置前按启动时注入的开关，读到之后按�
   assert.equal(paste1("word text"), true);
   assert.equal(paste1("x".repeat(20001)), false, "长文本交回 Codex 转附件（#1931）");
   assert.deepEqual(inserted, ["word text", "word text"]);
-  context.document.execCommand = () => false;
-  assert.equal(paste1("native fallback"), false);
-  context.document.execCommand = () => { throw Error("unsupported"); };
-  assert.equal(paste1("native fallback"), false);
 });
 
 test("多行 Markdown 仅交给当前输入框一次，找不到可用控制器时交回原生粘贴", () => {
@@ -317,4 +315,23 @@ test("会话行操作在后端设置返回前不按默认值抢先注册，后�
   (known.window as any).__codexPlusBuiltinExtensionState = { disabled: [], replacedBy: {} };
   api.sync();
   assert.equal(rowActionEvents.filter((e) => e === "register:markdown-export").length, 2, "设置已就绪时热重载内置拓展立即注册");
+});
+
+test("未安装皮肤时不登记扫描，卸载后撤销刷新与心跳，不影响其他拓展 (#3825)", () => {
+  for (const installed of [false, true]) {
+    (globalThis as any).__codexPlusScanSteps = undefined;
+    (globalThis as any).__codexPlusBuiltinInactive = undefined;
+    const { api, known, calls, emit, stepOwners } = harness();
+    if (!installed) known.refreshDreamSkin = undefined;
+    api.sync();
+    assert.equal(stepOwners().has("builtin:dream-skin"), installed);
+    known.codexPlusBackendSettings = { codexAppDreamSkinInstalled: false, codexAppDreamSkinEnabled: false };
+    emit("settings/loaded", { reason: "heartbeat" });
+    calls.length = 0;
+    api.runSteps();
+    emit("settings/loaded", { reason: "heartbeat" });
+    assert.equal(stepOwners().has("builtin:dream-skin"), false);
+    assert.ok(!calls.includes("dream:refresh"));
+    assert.ok(stepOwners().size > 0);
+  }
 });

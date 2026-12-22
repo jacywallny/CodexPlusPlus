@@ -1,93 +1,69 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
+import { action, find, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 
-const text = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-const app = ts.createSourceFile("App.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+test("从设置分类实际打开配置备份和外观，操作不出现在 Agent 启动参数里", () => {
+  const ui = gatewayUI();
+  const entries = ui.settingsNavEntries(true);
+  const calls: string[] = [];
+  const actions = {
+    exportSettings: () => calls.push("export"), importSettings: () => calls.push("import"),
+    setThemePreference: (theme: string) => calls.push(theme),
+  };
+  const settings = (key: string) => {
+    const { route, sections } = entries.find((item: any) => item.key === key);
+    assert.equal(ui.activeSettingsEntry(entries, route, sections), key);
+    return ui.mount(ui.GlobalSettingsScreen, { sections, form: {}, actions })();
+  };
+  const config = settings("config");
+  assert.ok(find(config, p => p.title === "配置文件路径"));
+  action(config, "导出").onClick();
+  action(config, "导入").onClick();
+  const general = settings("general");
+  find(general, p => p.ariaLabel === "界面主题").props.onChange("dark");
+  assert.deepEqual(calls, ["export", "import", "dark"]);
+  const agent = ui.mount(ui.AgentSettingsScreen, { form: { codexExtraArgs: ["--example"] }, actions })();
+  const args = (tree: any) => nodes(tree).find(n => n.props["aria-label"] === "Codex 启动参数");
+  assert.equal(args(agent)?.props.value, "--example");
+  assert.equal(args(config) ?? args(general), undefined);
+  assert.ok(!nodes(agent).some(n => ["界面主题", "配置备份与迁移", "配置文件路径"].includes(n.props.title)));
+});
 
-function functionSource(name: string) {
-  const declaration = app.statements.find(
-    (statement): statement is ts.FunctionDeclaration => ts.isFunctionDeclaration(statement) && statement.name?.text === name,
-  );
-  assert.ok(declaration, `${name} should exist`);
-  return declaration.getText(app);
-}
-
-test("整体设置只放应用级选项，Agent 设置承担工具级选项", () => {
-  const global = functionSource("GlobalSettingsScreen");
-  const agent = functionSource("AgentSettingsScreen");
-
-  for (const copy of ["界面主题", "配置备份与迁移", "配置文件路径"]) {
-    assert.ok(global.includes(`t("${copy}")`), `整体设置应包含 ${copy}`);
+test("齿轮中的 Codex 分类随可用性切换，Agent 标签和全局管理互不侵入", () => {
+  const ui = gatewayUI();
+  const keys = (available: boolean): string[] => ui.settingsNavEntries(available).map((e: any) => e.key);
+  assert.ok(keys(true).includes("codex"));
+  assert.deepEqual(keys(false), keys(true).filter(key => key !== "codex"));
+  assert.ok(!keys(true).includes("computerUse"));
+  assert.equal(ui.routeTool("agentSettings"), "codex");
+  assert.equal(ui.activeSettingsEntry(ui.settingsNavEntries(true), "agentSettings", []), "codex");
+  assert.equal(ui.activeSettingsEntry(ui.settingsNavEntries(true), "settings", ["unknown"]), "general");
+  assert.ok(ui.settingsModeRoutes.has("settings") && ui.settingsModeRoutes.has("agentSettings"));
+  assert.ok(!ui.settingsModeRoutes.has("computerUse"));
+  assert.ok(ui.globalNavigationRoutes.includes("settings") && !ui.globalNavigationRoutes.includes("agentSettings"));
+  assert.ok(ui.managementNavigationRoutes.includes("computerUse"));
+  assert.deepEqual(ui.gatewayNavigationRoutes, ["gateway", "gatewayRouting"]);
+  for (const tool of ["codex", "claude", "claude-desktop", "grok"]) {
+    assert.ok(ui.agentRoutes(tool).every((id: string) => !ui.settingsModeRoutes.has(id) && !ui.globalNavigationRoutes.includes(id)), tool);
   }
-  assert.doesNotMatch(global, /Codex 供应商设置|Codex 启动参数/);
-  for (const action of ["actions.setThemePreference", "actions.exportSettings", "actions.importSettings"]) {
-    assert.ok(global.includes(action), `整体设置应保留 ${action}`);
-    assert.ok(!agent.includes(action), `Agent 设置不应包含 ${action}`);
+});
+
+test("Computer Use 只在 macOS 主侧栏出现，位于 MCP 与会话之间，点击能到达对应页面", () => {
+  for (const userAgent of ["Macintosh; Intel Mac OS X", "Windows NT 10.0", "X11; Linux x86_64"]) {
+    const ui = gatewayUI(undefined, { userAgent });
+    const navigated: string[] = [];
+    const tree = ui.mount(ui.AppSidebar, {
+      route: "home", activeTool: "codex", tools: [{ id: "codex", name: "Codex", switchable: true }],
+      onNavigate: (id: string) => navigated.push(id), codexRun: {}, claudeRun: {},
+    })();
+    const labels = nodes(tree).filter(n => n.props.onClick).map(n => text(n.props.children));
+    if (!userAgent.startsWith("Macintosh")) {
+      assert.ok(!labels.includes("Computer Use"), userAgent);
+      continue;
+    }
+    const i = labels.indexOf("Computer Use");
+    assert.deepEqual(labels.slice(i - 1, i + 2), ["工具与提示词", "Computer Use", "会话"]);
+    action(tree, "Computer Use").onClick();
+    assert.deepEqual(navigated, ["computerUse"]);
   }
-
-  for (const copy of ["Codex 启动参数"]) {
-    assert.ok(agent.includes(`t("${copy}")`), `Agent 设置应包含 ${copy}`);
-  }
-  // 测试模型已删除：「测试供应商」直接用供应商自己的默认模型。
-  assert.doesNotMatch(agent, /供应商测试模型|relayTestModel/);
-});
-
-test("Codex 设置与整体设置都进齿轮的设置模式，不占 Agent 的页签", () => {
-  const sections = text.slice(text.indexOf("const navigationSections"), text.indexOf("const globalNavigationRoutes"));
-  assert.doesNotMatch(sections, /"agentSettings"/);
-  assert.match(text, /const settingsModeRoutes = new Set<Route>\(\["settings", "about", "agentSettings", "maintenance",/);
-
-  const globalNavigation = text.slice(text.indexOf("const globalNavigationRoutes"), text.indexOf("const defaultSettings"));
-  assert.match(globalNavigation, /"settings"/);
-  assert.doesNotMatch(globalNavigation, /"agentSettings"/);
-});
-
-test("设置菜单只属于 Codex，Claude / Grok 不再显示只有跳转按钮的空设置页", () => {
-  assert.match(text, /\{ id: "agentSettings",[^\n]*tool: "codex" \}/);
-  const agent = functionSource("AgentSettingsScreen");
-  assert.doesNotMatch(agent, /没有独立设置项|前往 Grok 配置|前往 Claude 增强/);
-});
-
-test("Computer Use 放在设置模式的 Beta 分组，不再出现在每个 Agent 的菜单里", () => {
-  const sections = text.slice(text.indexOf("const navigationSections"), text.indexOf("const globalNavigationRoutes"));
-  assert.doesNotMatch(sections, /"computerUse"/);
-
-  const globalNavigation = text.slice(text.indexOf("const globalNavigationRoutes"), text.indexOf("const defaultSettings"));
-  assert.match(globalNavigation, /"computerUse"/);
-  // 推荐内容并进了首页（侧栏第一项），「工具」组从 Computer Use 开始；网关自己一组。
-  assert.match(globalNavigation, /const toolNavigationRoutes: Route\[\] = \["computerUse", "agentCollaboration",/);
-  assert.match(globalNavigation, /const gatewayNavigationRoutes: Route\[\] = \["gateway", "gatewayRouting"\]/);
-  const entries = text.slice(text.indexOf("function settingsNavEntries"), text.indexOf("const settingsModeRoutes"));
-  assert.match(entries, /\{ key: "computerUse", label: "Computer Use", icon: MousePointerClick, route: "computerUse", group: "beta"/);
-  assert.match(entries, /entries\.filter\(\(entry\) => routeVisible\(focus, entry\.route\)/);
-  // 只管理 Codex 时不显示：Codex 自带 Computer Use，这一页接入的是其他客户端。
-  assert.match(globalNavigation, /const multiAgentRoutes = new Set<Route>\(\["agentCollaboration", "computerUse"\]\);/);
-});
-
-test("标题：设置模式用分类名，Agent 自己的页面和其余页面都用页面名", () => {
-  const entry = functionSource("App");
-  assert.match(entry, /settingsEntryKey\r?\n\s*\? settingsEntries\.find\(\(entry\) => entry\.key === settingsEntryKey\)\?\.label/);
-  // Agent 自己的页面：Agent 名字在侧栏，标题直接是页面名（概览、内置拓展…）。
-  assert.match(entry, /onAgentPage\r?\n\s*\? routeTitle\(route\)/);
-  assert.match(entry, /<h1 title=\{[^\n]*\}>\{pageTitle\}<\/h1>/);
-  assert.match(entry, /const activeToolName = toolEntries\.find/);
-});
-
-test("只用增强功能：隐藏供应商页面，配置保存成功后才提交模式", () => {
-  const helpers = text.slice(text.indexOf("const multiAgentRoutes"), text.indexOf("function agentFocusDescription"));
-  assert.match(helpers, /const providerRoutes = new Set<Route>\(\["hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewaySettings", "gatewayUsage", "requestLog", "relay", "relayEnvironment", "multiLaunch", "claudeProviders", "claudeDesktopProviders", "agyProviders"\]\);/);
-  assert.match(helpers, /providersHidden\(focus\) && providerRoutes\.has\(routeId\)/);
-  // 侧栏、页签、命令面板都按同一条规则过滤。
-  // 聚合网关整组按模式过滤，一项都不剩时连标题一起隐藏。
-  assert.match(functionSource("AppSidebar"), /const shownGeneral = general\.filter\(\(item\) => routeVisible\(focus, item\.route\)\);/);
-  assert.match(functionSource("AppSidebar"), /\.flatMap\(\(entry\) => visibleRoutes\(focus, entry\.routes\)\)/);
-  assert.match(text, /if \(!item \|\| !routeVisible\(agentFocus, routeId\)\) return null;/);
-  // 启动默认停在网关总览：模式不让看就回落脚页。
-  assert.match(text, /if \(!routeVisible\(agentFocus, route\)\) void navigate\(agentRoutes\(activeTool\)\.find\(\(item\) => routeVisible\(agentFocus, item\)\) \?\? "home"\);/);
-  assert.match(text, /closeAgentFocus = \(mode: FocusMode\) => commitAgentFocusSelection\(mode,/);
-  assert.match(text, /normalizeSettings\(\{ \.\.\.latest\.settings, relayProfilesEnabled: false \}\)/);
-  assert.match(text, /rebaseSettingsEdits\(normalizeSettings\(current\), previous, saved\)/);
-  assert.doesNotMatch(text, /relayOffRequested/);
 });

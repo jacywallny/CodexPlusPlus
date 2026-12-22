@@ -1,13 +1,13 @@
 //! 生图：Agent 发来的 `/images/generations`、`/images/edits` 发给哪家。
 //!
-//! 生图模型不参与聊天，不进 Agent 的模型列表，在「Agent 接入」里按 Agent 单独选：
+//! 生图模型不参与聊天，不进 Agent 的模型列表，在「工具与提示词 → MCP → 生图工具」里按 Agent 单独选：
 //! - 自动（默认）：池里的 ChatGPT 订阅账号优先（后端自己选生图模型，订阅里就能用），
 //!   其次是模型列表里有生图模型的供应商，按池里的顺序每家试一次：这家有请求里写的模型
 //!   （如 Codex 的 `gpt-image-2`）就用它，没有才用这家的第一个生图模型；
 //! - 指定 `<供应商 id>/<模型>`：只发给这一家，请求里的模型名换成它；
 //! - `off`：关闭，生图请求直接报错。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gateway::store::GatewaySettings;
 use crate::settings::RelayProfile;
@@ -15,6 +15,72 @@ use crate::tools::ToolId;
 
 /// 关闭生图时存的值。
 pub const IMAGE_OFF: &str = "off";
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// 生图自定义扩展参数（#3620）：支持新增、删除、启停与值，转发给生图上游时注入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageExtraParam {
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+/// 生图全局设置（#3620）：默认尺寸/比例、自定义扩展参数与 MCP 默认保存目录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImageGenerationConfig {
+    /// 默认尺寸或分辨率档位（如 `1024x1024`、`1536x1024`、`2K`、`4K`）；留空表示第三方回落 `1024x1024`。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_size: String,
+    /// 默认画面比例（如 `1:1`、`16:9`、`9:16`、`4:3`、`3:4`）；留空不主动注入。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_aspect_ratio: String,
+    /// 用户自定义扩展参数，启用的条目转发时注入 JSON 请求体。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_params: Vec<ImageExtraParam>,
+    /// MCP 生图默认保存目录；留空回落 `~/Pictures/Codex++`。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub output_dir: String,
+}
+
+impl ImageGenerationConfig {
+    pub fn is_empty(&self) -> bool {
+        self.default_size.trim().is_empty()
+            && self.default_aspect_ratio.trim().is_empty()
+            && self.extra_params.is_empty()
+            && self.output_dir.trim().is_empty()
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.default_size = self.default_size.trim().to_string();
+        self.default_aspect_ratio = self.default_aspect_ratio.trim().to_string();
+        self.output_dir = self.output_dir.trim().to_string();
+        self.extra_params = self
+            .extra_params
+            .into_iter()
+            .filter_map(|mut item| {
+                let key = item.key.trim().to_string();
+                if key.is_empty()
+                    || key.len() > 128
+                    || key.eq_ignore_ascii_case("model")
+                    || key.eq_ignore_ascii_case("prompt")
+                {
+                    return None;
+                }
+                item.key = key;
+                item.value = item.value.trim().to_string();
+                Some(item)
+            })
+            .collect();
+        self
+    }
+}
 
 /// 生图模型的名字特征。只用来把它们挑出来：不进聊天模型列表、列在生图模型的选项里。
 /// 名字里带 `image` / `imagine` 的（gpt-image-2、grok-imagine-image、qwen-image）都算。
@@ -119,12 +185,10 @@ pub fn targets(
     agent: &ToolId,
     requested: Option<&str>,
 ) -> Result<Vec<ImageTarget>, String> {
-    let scoped = gateway.scoped_to(agent);
-    let gateway = scoped.as_ref();
     let wanted = gateway.image_model_for(agent).trim();
     if wanted.eq_ignore_ascii_case(IMAGE_OFF) {
         return Err(
-            "Codex++ 网关里这个 Agent 的生图已关闭：在「Agent 接入」里选一个生图模型".to_string(),
+            "Codex++ 本地服务里这个 Agent 的生图已关闭：在「工具与提示词 → MCP → 生图工具」中启用".to_string(),
         );
     }
     let target = |option: &ImageOption| {
@@ -159,7 +223,7 @@ pub fn targets(
         }
         if targets.is_empty() {
             return Err(
-                "Codex++ 网关的供应商池里没有能生图的模型：登录一个 ChatGPT 账号，或给供应商加上生图模型（如 gpt-image-1）"
+                "Codex++ 本地服务的共享供应商里没有能生图的模型：登录一个 ChatGPT 账号，或给供应商加上生图模型（如 gpt-image-1）"
                     .to_string(),
             );
         }
@@ -183,7 +247,7 @@ pub fn targets(
             model: (!is_chatgpt_account(&provider.relay)).then(|| model.to_string()),
         }]),
         None => Err(format!(
-            "生图模型 {wanted} 所在的供应商已删除或关闭：在「Agent 接入」里换一个"
+            "生图模型 {wanted} 所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
         )),
     }
 }
@@ -219,6 +283,328 @@ pub fn auto_choice(gateway: &GatewaySettings) -> Option<ImageOption> {
         .find(|option| option.vendor_picks)
         .or(all.first())
         .cloned()
+}
+
+/// OpenAI `gpt-image-*` 专属可选参数：Codex 内置生图工具会默认附带，
+/// 但许多第三方非 OpenAI 生图模型/队列会 400 拒收（#3503）。
+const OPENAI_GPT_IMAGE_ONLY_FIELDS: &[&str] = &[
+    "background",
+    "quality",
+    "output_format",
+    "output_compression",
+    "moderation",
+];
+
+/// 第三方生图接口普遍接受的最小通用字段集，用于上游 400 参数拒收时的兜底重试。
+const UNIVERSAL_IMAGE_FIELDS: &[&str] = &[
+    "model",
+    "prompt",
+    "size",
+    "n",
+    "response_format",
+    "ratio",
+    "aspect_ratio",
+];
+
+/// 判断目标上游与模型是否属于 OpenAI 原生生图家族（保留全部 `gpt-image-*` 扩展参数）。
+fn is_openai_image_target(relay: &RelayProfile, model: Option<&str>) -> bool {
+    if is_chatgpt_account(relay) {
+        return true;
+    }
+    let Some(model) = model else {
+        return false;
+    };
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name.starts_with("gpt-image")
+        || name.starts_with("chatgpt-image")
+        || name.starts_with("dall-e")
+}
+
+// Grok 官方接口用 resolution + aspect_ratio，不能把 OpenAI 的 size 发过去（#3786）。
+// 只匹配实际的官方地址与 Imagine 图片模型，兼容中转仍按其原协议处理。
+fn is_grok_image_target(relay: &RelayProfile, model: Option<&str>) -> bool {
+    let base = if relay.upstream_base_url.trim().is_empty() {
+        relay.base_url.trim()
+    } else {
+        relay.upstream_base_url.trim()
+    };
+    let official = matches!(base.trim_end_matches('/'),
+        super::accounts::GROK_PROXY_BASE | "https://api.x.ai/v1" | "https://api.x.ai");
+    official && model.is_some_and(|model| {
+        let name = model.trim().rsplit('/').next().unwrap_or_default();
+        name == "grok-imagine-image" || name.starts_with("grok-imagine-image-")
+    })
+}
+
+fn grok_image_size(map: &mut serde_json::Map<String, serde_json::Value>, default_size: &str) {
+    use serde_json::Value;
+    let size = map.remove("size");
+    let value = size.as_ref().and_then(Value::as_str).map(str::trim)
+        .filter(|s| is_portable_image_size(s)).unwrap_or(default_size);
+    if let Some(ratio) = map.remove("ratio") {
+        map.entry("aspect_ratio").or_insert(ratio);
+    }
+    let dimensions = value.split_once(['x', 'X', '*']).and_then(|(w, h)| {
+        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+    }).filter(|(w, h)| *w > 0 && *h > 0);
+    let resolution = if let Some((w, h)) = dimensions {
+        // 只映射官方支持的精确宽高比；其他比例由上游选择，不发送无效值。
+        const RATIOS: &[(&str, u64, u64)] = &[
+            ("1:1", 1, 1), ("16:9", 16, 9), ("9:16", 9, 16), ("4:3", 4, 3), ("3:4", 3, 4),
+            ("3:2", 3, 2), ("2:3", 2, 3), ("2:1", 2, 1), ("1:2", 1, 2), ("19.5:9", 39, 18),
+            ("9:19.5", 18, 39), ("20:9", 20, 9), ("9:20", 9, 20), ("21:9", 21, 9), ("5:2", 5, 2),
+        ];
+        if let Some((ratio, _, _)) = RATIOS.iter().find(|(_, x, y)| u64::from(w) * y == u64::from(h) * x) {
+            map.entry("aspect_ratio").or_insert_with(|| Value::from(*ratio));
+        }
+        if w.max(h) >= 2048 { "2k" } else { "1k" }
+    } else if let Some(k) = value.strip_suffix(['k', 'K']).and_then(|k| k.parse::<u32>().ok()) {
+        if k >= 2 { "2k" } else { "1k" }
+    } else {
+        // auto 或缺省时交给上游默认值，不强制正方形。
+        return;
+    };
+    map.entry("resolution").or_insert_with(|| Value::from(resolution));
+}
+
+/// 组装发往生图上游的请求体（不带自定义全局生图配置时的兼容入口）。
+pub fn prepare_request_body(
+    body: &[u8],
+    content_type: &str,
+    relay: &RelayProfile,
+    model: Option<&str>,
+) -> Vec<u8> {
+    prepare_request_body_with_config(
+        body,
+        content_type,
+        relay,
+        model,
+        &ImageGenerationConfig::default(),
+    )
+}
+
+/// 组装发往生图上游的请求体（#3503 / #3568 / #3620）：
+/// - 替换 `model` 字段（若目标显式指定了模型名）；
+/// - 非 OpenAI 生图目标剥离 `gpt-image-*` 专属字段，避免 400 拒收；
+/// - 应用用户配置的默认尺寸（不再把第三方 `size=auto` 写死成 `1024x1024`）、默认比例和启用的自定义扩展参数；
+/// - 单次请求里显式指定的合法尺寸 / 比例 / 字段优先于全局默认值。
+pub fn prepare_request_body_with_config(
+    body: &[u8],
+    content_type: &str,
+    relay: &RelayProfile,
+    model: Option<&str>,
+    config: &ImageGenerationConfig,
+) -> Vec<u8> {
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        return match model {
+            Some(model) => rewrite_model(body, content_type, model),
+            None => body.to_vec(),
+        };
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    let Some(map) = value.as_object_mut() else {
+        return body.to_vec();
+    };
+    if let Some(model) = model {
+        map.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.to_string()),
+        );
+    }
+    let effective_model = model.or_else(|| map.get("model").and_then(serde_json::Value::as_str));
+    let is_openai = is_openai_image_target(relay, effective_model);
+    let is_grok = !is_openai && is_grok_image_target(relay, effective_model);
+    if !is_openai {
+        for field in OPENAI_GPT_IMAGE_ONLY_FIELDS {
+            map.remove(*field);
+        }
+        if is_grok {
+            grok_image_size(map, "");
+        } else {
+            normalize_third_party_size(map, config.default_size.trim());
+        }
+    } else if !config.default_size.trim().is_empty() {
+        apply_default_size_if_auto_or_missing(map, config.default_size.trim());
+    }
+    let default_ratio = config.default_aspect_ratio.trim();
+    if !is_openai
+        && !default_ratio.is_empty()
+        && !map.contains_key("aspect_ratio")
+        && !map.contains_key("ratio")
+    {
+        map.insert(
+            "aspect_ratio".to_string(),
+            serde_json::Value::String(default_ratio.to_string()),
+        );
+    }
+    for param in &config.extra_params {
+        if !param.enabled {
+            continue;
+        }
+        let key = param.key.trim();
+        if key.is_empty()
+            || key.eq_ignore_ascii_case("model")
+            || key.eq_ignore_ascii_case("prompt")
+        {
+            continue;
+        }
+        // 单次请求已显式给出该字段时不覆盖；但 `size: "auto"` 视为未指定，允许自定义参数接管。
+        let existing_is_auto = key == "size"
+            && map
+                .get("size")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+        if !map.contains_key(key) || existing_is_auto {
+            map.insert(key.to_string(), parse_extra_param_value(&param.value));
+        }
+    }
+    if is_grok {
+        // 扩展参数也可能带 size；不得重新引入该字段或盖过本次请求的参数。
+        grok_image_size(map, config.default_size.trim());
+        if let Some(value) = map.get_mut("resolution")
+            && let Some(text) = value.as_str()
+            && (text.eq_ignore_ascii_case("1k") || text.eq_ignore_ascii_case("2k"))
+        {
+            *value = serde_json::Value::String(text.to_ascii_lowercase());
+        }
+    }
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+/// 解析自定义扩展参数的值：优先识别 JSON 布尔 / 数字 / 数组 / 对象，其余按纯字符串透传。
+fn parse_extra_param_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::Value::String(String::new());
+    }
+    if matches!(trimmed, "true" | "false" | "null")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('"')
+        || trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit() || b == b'-')
+    {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return parsed;
+        }
+    }
+    serde_json::Value::String(trimmed.to_string())
+}
+
+/// 第三方生图默认尺寸：几乎所有接口都认的 `宽x高` 写法。
+const THIRD_PARTY_DEFAULT_SIZE: &str = "1024x1024";
+
+/// OpenAI 目标在用户显式配置了默认尺寸时：仅当请求没写 size 或写的是 `auto` 时填入。
+fn apply_default_size_if_auto_or_missing(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    configured_default: &str,
+) {
+    let should_fill = match map.get("size") {
+        None => true,
+        Some(value) => value
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("auto")),
+    };
+    if should_fill {
+        map.insert(
+            "size".to_string(),
+            serde_json::Value::String(configured_default.to_string()),
+        );
+    }
+}
+
+/// Codex 内置生图工具缺省时发 `size: "auto"`，这是 OpenAI 独有的取值，第三方普遍拒收
+/// （如「size has invalid value "auto"; must be one of: 1K, 2K, 3K, 4K, or WIDTHxHEIGHT」，#3568）。
+/// 合法的 `宽x高` 与 `1K`~`8K` 档位原样透传（用户显式要的尺寸）；其余值（auto、空串、非字符串）
+/// 改写成用户配置的默认尺寸（未配置时回落 `1024x1024`）；没带 size 且用户配了默认尺寸时也自动补上（#3620）。
+fn normalize_third_party_size(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    configured_default: &str,
+) {
+    let Some(size) = map.get("size") else {
+        if !configured_default.is_empty() {
+            map.insert(
+                "size".to_string(),
+                serde_json::Value::String(configured_default.to_string()),
+            );
+        }
+        return;
+    };
+    if size.as_str().is_some_and(is_portable_image_size) {
+        return;
+    }
+    let replacement = if configured_default.is_empty() {
+        THIRD_PARTY_DEFAULT_SIZE
+    } else {
+        configured_default
+    };
+    map.insert(
+        "size".to_string(),
+        serde_json::Value::String(replacement.to_string()),
+    );
+}
+
+fn is_portable_image_size(size: &str) -> bool {
+    let size = size.trim();
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if let Some((width, height)) = size.split_once(['x', 'X', '*']) {
+        return digits(width) && digits(height);
+    }
+    size.strip_suffix(['K', 'k']).is_some_and(digits)
+}
+
+/// 判断上游错误是否像「拒绝了某个不支持的可选参数」（如 `background is not supported` / `unknown parameter`）。
+pub fn looks_like_unsupported_param_error(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 400 | 422) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let param_rejected = text.contains("is not supported")
+        || text.contains("unsupported parameter")
+        || text.contains("unknown parameter")
+        || text.contains("unrecognized")
+        || text.contains("extra inputs are not permitted")
+        || text.contains("not allowed");
+    if !param_rejected {
+        return false;
+    }
+    // 排除与请求参数无关的 400（例如模型本身不支持、余额不足等）。
+    !text.contains("insufficient") && !text.contains("quota") && !text.contains("balance")
+}
+
+/// 从 JSON 生图请求体中剥离非通用扩展字段，只保留最小通用字段集；若未发生删减返回 `None`。
+pub fn strip_optional_json_fields(body: &[u8], content_type: &str) -> Option<Vec<u8>> {
+    strip_optional_fields_for_target(body, content_type, None)
+}
+
+pub(super) fn strip_optional_fields_for_target(
+    body: &[u8],
+    content_type: &str,
+    relay: Option<&RelayProfile>,
+) -> Option<Vec<u8>> {
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        return None;
+    }
+    let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let map = value.as_object_mut()?;
+    let before = map.len();
+    let grok = relay.is_some_and(|relay| is_grok_image_target(relay, map.get("model").and_then(|v| v.as_str())));
+    map.retain(|key, _| UNIVERSAL_IMAGE_FIELDS.contains(&key.as_str()) || (grok && key == "resolution"));
+    if map.len() == before {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
 }
 
 /// 请求里的模型名换成选中的生图模型。JSON（generations）改 `model` 字段；multipart（edits）
@@ -329,6 +715,8 @@ mod tests {
 
     fn provider(id: &str, models: &str) -> GatewayProvider {
         GatewayProvider {
+            linked_codex_relay: None,
+            owner: String::new(),
             enabled: true,
             source: String::new(),
             price: None,
@@ -342,6 +730,7 @@ mod tests {
             newapi_access: None,
             subscription_policy: None,
             upstream_meta: Default::default(),
+            upstream_reasoning: None,
             auto_compact: Default::default(),
             model_windows: Default::default(),
             context_window: None,
@@ -355,6 +744,7 @@ mod tests {
                 ..RelayProfile::default()
             },
             extra: Default::default(),
+            credentials: Default::default(),
         }
     }
 
@@ -534,5 +924,233 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("name=\"model\"\r\n\r\nflux-1\r\n--b"));
         assert!(text.contains("cat"));
+    }
+
+    #[test]
+    fn prepare_request_body_strips_openai_fields_for_non_openai_models() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "agnes-ai".into();
+        third_party.base_url = "https://example.com/v1".into();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-image-2",
+            "prompt": "a cute cat",
+            "size": "1024x1024",
+            "ratio": "1:1",
+            "background": "transparent",
+            "quality": "high",
+            "output_format": "png",
+            "output_compression": 80,
+            "moderation": "auto"
+        }))
+        .unwrap();
+
+        let rewritten = prepare_request_body(
+            &body,
+            "application/json",
+            &third_party,
+            Some("agnes-image-2.5-flash"),
+        );
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["model"], "agnes-image-2.5-flash");
+        assert_eq!(value["prompt"], "a cute cat");
+        assert_eq!(value["size"], "1024x1024");
+        assert_eq!(value["ratio"], "1:1");
+        assert!(value.get("background").is_none());
+        assert!(value.get("quality").is_none());
+        assert!(value.get("output_format").is_none());
+        assert!(value.get("output_compression").is_none());
+        assert!(value.get("moderation").is_none());
+
+        // OpenAI 原生生图模型保留这些参数。
+        let kept = prepare_request_body(
+            &body,
+            "application/json",
+            &third_party,
+            Some("gpt-image-1"),
+        );
+        let kept_value: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        assert_eq!(kept_value["model"], "gpt-image-1");
+        assert_eq!(kept_value["background"], "transparent");
+        assert_eq!(kept_value["quality"], "high");
+    }
+
+    #[test]
+    fn grok_imagine_maps_size_only_for_official_targets() {
+        use serde_json::{Value, json};
+        let model = "grok-imagine-image-2.0";
+        let mut relay = provider("custom", model).relay;
+        let prepare = |relay: &RelayProfile, model: &str, body: Value, config: &ImageGenerationConfig| {
+            let result = prepare_request_body_with_config(
+                &serde_json::to_vec(&body).unwrap(), "application/json", relay, Some(model), config,
+            );
+            serde_json::from_slice::<Value>(&result).unwrap()
+        };
+        let defaults = ImageGenerationConfig::default();
+        let input = json!({"prompt":"test", "size":"1536x1024", "quality":"high"});
+        let unchanged = prepare(&relay, model, input.clone(), &defaults);
+        assert_eq!(unchanged["size"], "1536x1024");
+        assert!(unchanged.get("resolution").is_none());
+        relay.base_url = super::super::accounts::GROK_PROXY_BASE.into();
+        relay.auth_contents = json!({"codex_plus_account":"grok"}).to_string();
+        let prepared = prepare(&relay, model, input.clone(), &defaults);
+        assert_eq!(prepared, json!({"model": model, "prompt":"test", "resolution":"1k", "aspect_ratio":"3:2"}));
+        let config = ImageGenerationConfig {
+            default_size: "2K".into(), default_aspect_ratio: "16:9".into(), ..Default::default()
+        };
+        let auto = prepare(&relay, model, json!({"size":"auto"}), &config);
+        assert_eq!(auto["resolution"], "2k");
+        assert_eq!(auto["aspect_ratio"], "16:9");
+        assert!(auto.get("size").is_none());
+        let explicit = prepare(&relay, model, json!({"size":"2048x1024", "aspect_ratio":"9:16", "resolution":"1k"}), &config);
+        assert_eq!(explicit["resolution"], "1k");
+        assert_eq!(explicit["aspect_ratio"], "9:16");
+        let image = prepare(&relay, model, json!({"size":"1024x1536"}), &config);
+        assert_eq!(image["aspect_ratio"], "2:3");
+        let auto = prepare(&relay, model, json!({"size":"auto"}), &defaults);
+        assert!(auto.get("size").is_none() && auto.get("aspect_ratio").is_none());
+        assert_eq!(prepare(&relay, "gpt-image-2", input.clone(), &defaults)["size"], "1536x1024");
+        let extra = br#"{"model":"grok-imagine-image-2.0","prompt":"cat","resolution":"2k","style":"vivid"}"#;
+        let retry = strip_optional_fields_for_target(extra, "application/json", Some(&relay)).unwrap();
+        let stripped: Value = serde_json::from_slice(&retry).unwrap();
+        assert_eq!(stripped["resolution"], "2k");
+        assert!(stripped.get("style").is_none());
+        assert!(strip_optional_fields_for_target(&retry, "application/json", Some(&relay)).is_none());
+        relay.auth_contents.clear();
+        relay.base_url = "https://api.x.ai/v1/".into();
+        let api = prepare(&relay, model, json!({"size":"2048x1024"}), &defaults);
+        assert_eq!(api["resolution"], "2k");
+        assert_eq!(api["aspect_ratio"], "2:1");
+        relay.base_url = "https://api.x.ai.example.com/v1".into();
+        assert_eq!(prepare(&relay, model, input, &defaults)["size"], "1536x1024");
+    }
+
+    #[test]
+    fn third_party_size_auto_becomes_a_portable_default() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "third".into();
+        third_party.base_url = "https://example.com/v1".into();
+        let size_of = |size: serde_json::Value, model: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({"prompt": "cat", "size": size})).unwrap();
+            let out = prepare_request_body(&body, "application/json", &third_party, Some(model));
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()["size"].clone()
+        };
+        assert_eq!(size_of("auto".into(), "seedream-4"), "1024x1024");
+        assert_eq!(size_of("".into(), "seedream-4"), "1024x1024");
+        assert_eq!(size_of(serde_json::Value::Null, "seedream-4"), "1024x1024");
+        // 用户显式指定的合法尺寸原样透传。
+        assert_eq!(size_of("2K".into(), "seedream-4"), "2K");
+        assert_eq!(size_of("1536x1024".into(), "seedream-4"), "1536x1024");
+        // OpenAI 生图模型认 auto，不改。
+        assert_eq!(size_of("auto".into(), "gpt-image-1"), "auto");
+        // 没带 size 的不补。
+        let body = br#"{"prompt":"cat"}"#;
+        let out = prepare_request_body(body, "application/json", &third_party, Some("seedream-4"));
+        assert!(serde_json::from_slice::<serde_json::Value>(&out).unwrap().get("size").is_none());
+    }
+
+    #[test]
+    fn unsupported_param_detection_and_minimal_fallback_work() {
+        assert!(looks_like_unsupported_param_error(
+            400,
+            br#"{"error":{"message":"background is not supported by text image queue","type":"invalid_request"}}"#
+        ));
+        assert!(looks_like_unsupported_param_error(
+            400,
+            br#"{"error":{"message":"Unknown parameter: 'style'"}}"#
+        ));
+        assert!(!looks_like_unsupported_param_error(
+            400,
+            br#"{"error":{"message":"insufficient quota, model is not supported for free tier"}}"#
+        ));
+        assert!(!looks_like_unsupported_param_error(
+            500,
+            br#"{"error":{"message":"background is not supported"}}"#
+        ));
+
+        let with_extra = br#"{"model":"flux-1","prompt":"cat","size":"1024x1024","style":"vivid","user":"u1"}"#;
+        let stripped = strip_optional_json_fields(with_extra, "application/json").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(value["model"], "flux-1");
+        assert_eq!(value["prompt"], "cat");
+        assert_eq!(value["size"], "1024x1024");
+        assert!(value.get("style").is_none());
+        assert!(value.get("user").is_none());
+        // 再次调用无多余字段可删，返回 None 避免重复请求。
+        assert!(strip_optional_json_fields(&stripped, "application/json").is_none());
+    }
+
+    #[test]
+    fn custom_image_config_overrides_default_size_ratio_and_extra_params() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "third".into();
+        third_party.base_url = "https://example.com/v1".into();
+
+        let config = ImageGenerationConfig {
+            default_size: "2K".into(),
+            default_aspect_ratio: "16:9".into(),
+            extra_params: vec![
+                ImageExtraParam {
+                    key: "watermark".into(),
+                    value: "false".into(),
+                    enabled: true,
+                },
+                ImageExtraParam {
+                    key: "steps".into(),
+                    value: "30".into(),
+                    enabled: true,
+                },
+                ImageExtraParam {
+                    key: "disabled_param".into(),
+                    value: "ignored".into(),
+                    enabled: false,
+                },
+                ImageExtraParam {
+                    key: "model".into(),
+                    value: "hijack".into(),
+                    enabled: true,
+                },
+            ],
+            output_dir: String::new(),
+        };
+
+        // size=auto 改为用户配置的 2K，自动注入 aspect_ratio 与启用的自定义参数。
+        let body = serde_json::to_vec(&serde_json::json!({
+            "prompt": "a cyberpunk city",
+            "size": "auto"
+        }))
+        .unwrap();
+        let out = prepare_request_body_with_config(
+            &body,
+            "application/json",
+            &third_party,
+            Some("seedream-4"),
+            &config,
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["model"], "seedream-4");
+        assert_eq!(value["size"], "2K");
+        assert_eq!(value["aspect_ratio"], "16:9");
+        assert_eq!(value["watermark"], false);
+        assert_eq!(value["steps"], 30);
+        assert!(value.get("disabled_param").is_none());
+
+        // 单次请求显式传入尺寸与比例时优先保留单次请求值。
+        let explicit = serde_json::to_vec(&serde_json::json!({
+            "prompt": "portrait",
+            "size": "1536x1024",
+            "aspect_ratio": "3:4"
+        }))
+        .unwrap();
+        let out_explicit = prepare_request_body_with_config(
+            &explicit,
+            "application/json",
+            &third_party,
+            Some("seedream-4"),
+            &config,
+        );
+        let explicit_val: serde_json::Value = serde_json::from_slice(&out_explicit).unwrap();
+        assert_eq!(explicit_val["size"], "1536x1024");
+        assert_eq!(explicit_val["aspect_ratio"], "3:4");
     }
 }

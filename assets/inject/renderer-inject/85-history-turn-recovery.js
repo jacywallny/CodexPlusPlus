@@ -14,81 +14,16 @@
       && !globalThis.__codexPlusBuiltinInactive?.has("history-turn-recovery");
   }
 
-  function historyTurnRecoveryTarget(requireVisibleComposer = false) {
+  function historyTurnRecoveryTarget() {
     if (document.hidden || /[?&]initialRoute=/.test(window.location.search)) return null;
     const ref = currentSessionRef();
     const id = normalizedCodexThreadUuid(ref?.session_id);
     // 原生使用内存路由，地址栏可以一直是 index.html；以侧栏归属与已挂载 composer 交叉核对。
     if (!id || ref.host_id !== "local") return null;
-    const rootSelector = '[data-codex-composer-root][data-composer-placement="thread"]';
-    const markerSelector = `${rootSelector} [data-above-composer-conversation-id]`;
-    const mountedId = (marker) => normalizedCodexThreadUuid(marker?.getAttribute("data-above-composer-conversation-id")?.replace(/^local:/, ""));
-    const marker = requireVisibleComposer
-      ? [...document.querySelectorAll(markerSelector)].find((element) => mountedId(element) === id && element.closest(rootSelector)?.getClientRects().length)
-      : document.querySelector(markerSelector);
-    if (!marker || mountedId(marker) !== id) return null;
+    const marker = document.querySelector('[data-codex-composer-root][data-composer-placement="thread"] [data-above-composer-conversation-id]');
+    const mountedId = marker?.getAttribute("data-above-composer-conversation-id")?.replace(/^local:/, "");
+    if (normalizedCodexThreadUuid(mountedId) !== id) return null;
     return { id, marker };
-  }
-
-  function startCodexPlusHeaderBackupStatus() {
-    window.__codexPlusHeaderBackupStatus?.();
-    let disposed = false;
-    let fetching = false;
-    let indicator = null;
-    let latest = [];
-    const render = () => {
-      const target = historyTurnRecoveryTarget(true);
-      const request = target && latest.find((item) => item.phase === "header_backup"
-        && normalizedCodexThreadUuid(item.threadId) === target.id);
-      if (!request) {
-        indicator?.remove();
-        indicator = null;
-        return;
-      }
-      if (indicator?.parentElement === target.marker && indicator.dataset.requestId === request.id) return;
-      indicator?.remove();
-      indicator = document.createElement("div");
-      indicator.dataset.codexPlusExt = "gateway-header-backup";
-      indicator.dataset.requestId = request.id;
-      indicator.setAttribute("role", "status");
-      indicator.style.cssText = "display:flex;align-items:center;gap:6px;padding:2px 12px 6px;font-size:12px;line-height:16px;color:var(--color-token-text-secondary,currentColor)";
-      // Lucide Wifi，和管理器同一套图标。
-      indicator.innerHTML = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h.01M2 8.82a15 15 0 0 1 20 0M5 12.859a10 10 0 0 1 14 0M8.5 16.429a5 5 0 0 1 7 0"/></svg>';
-      const language = document.documentElement.lang || navigator.language;
-      indicator.append(language.toLowerCase().startsWith("zh") ? "正在切换备用模型…" : "Switching to the backup model…");
-      target.marker.append(indicator);
-    };
-    const refresh = async () => {
-      if (disposed) return;
-      if (!codexPlusBackendSettings.gatewayHeaderBackup?.enabled || !historyTurnRecoveryTarget(true)) {
-        latest = [];
-        render();
-        return;
-      }
-      render();
-      if (fetching) return;
-      fetching = true;
-      try {
-        const result = await withBackendTimeout(postJson("/proxy-status", {}));
-        if (disposed) return;
-        latest = result?.status === "ok" && Array.isArray(result.requests) ? result.requests : [];
-        render();
-      } catch {
-        if (!disposed) {
-          latest = [];
-          render();
-        }
-      } finally {
-        fetching = false;
-      }
-    };
-    const timer = setInterval(refresh, 500);
-    window.__codexPlusHeaderBackupStatus = () => {
-      disposed = true;
-      clearInterval(timer);
-      indicator?.remove();
-    };
-    void refresh();
   }
 
   function historyTurnRecoverySignal(module, source) {
@@ -110,6 +45,15 @@
     const signal = module?.[aliases[0]];
     return signal?.kind === "signal-family" && signal.scope?.__scopeBrand === "AppScope"
       && typeof signal.resolve === "function" && typeof signal.read === "function" ? signal : null;
+  }
+
+  // Codex 26.1201 起（rspack）会话管理器挪到 RPC 另一侧：渲染进程里没有带 `Missing default AppServerManager`
+  // 守卫的 raw manager family，也拿不到 pagination.itemPagination / updateConversationState；
+  // 轮次条目改由原生分页加载（historyMode: "paginated"），RPC 快照里的轮次连 itemsPagination 都没有。
+  // 这里明确停用并报告原因，不再按旧接口去找（也不碰页面）。
+  // 旧版能按前缀找到 app-initial，同步短路，不多等一拍（导航取消依赖同步读取目标会话）。
+  function historyTurnRecoveryMaybeRspack() {
+    return typeof codexRspackRuntime === "function" && !codexAppAssetUrl("app-initial-");
   }
 
   async function discoverHistoryTurnRecoveryApi() {
@@ -142,8 +86,7 @@
         let hook = fiber.memoizedState;
         const scopes = [fiber.memoizedProps?.value];
         for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
-          const state = hook.memoizedState;
-          scopes.push(Array.isArray(state) && Array.isArray(state[1]) ? state[0] : state?.current);
+          scopes.push(Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current);
         }
         for (const scope of scopes) {
           if (scope?.scope !== signal.scope || typeof scope.get !== "function"
@@ -287,6 +230,9 @@
     ledger.flight = state;
     const deadline = Date.now() + 12000;
     try {
+      if (historyTurnRecoveryMaybeRspack() && await codexRspackRuntime().catch(() => null)) {
+        return { ...result, status: "unavailable", reason: "native_history_paginated" };
+      }
       const target = historyTurnRecoveryTarget();
       if (!target) return { ...result, reason: document.hidden ? "window_hidden"
         : /[?&]initialRoute=/.test(window.location.search) ? "unsupported_window" : "no_local_thread" };

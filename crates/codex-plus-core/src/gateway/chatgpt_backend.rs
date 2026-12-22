@@ -168,17 +168,6 @@ pub fn bound_call_id(id: &str) -> String {
 /// 找不到调用的工具输出改成一条说明、`system` 角色改成 `developer`。
 /// `continuation`（WS 增量续接）时调用可能在上一响应里，工具输出保持原样交给上游配对。
 fn adapt_input(input: Vec<Value>, continuation: bool) -> Vec<Value> {
-    if continuation {
-        return input
-            .into_iter()
-            .map(|mut item| {
-                if item.get("role").and_then(Value::as_str) == Some("system") {
-                    item["role"] = json!("developer");
-                }
-                item
-            })
-            .collect();
-    }
     const CALL_TYPES: &[&str] = &[
         "function_call",
         "function_call_output",
@@ -264,7 +253,7 @@ fn adapt_input(input: Vec<Value>, continuation: bool) -> Vec<Value> {
             let want = calls.get(&call_id).copied();
             let paired = want == Some(kind)
                 || (kind == "function_call_output" && want == Some("local_shell_call_output"));
-            if !paired {
+            if !paired && !continuation {
                 object = orphan_output(&object, &call_id);
             }
         }
@@ -363,13 +352,8 @@ pub fn codex_prompt_from_models(value: &Value, model: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 官方请求用的客户端版本（`client_version` 参数、`version` 头、UA）。
-///
-/// 取 `models_cache.json` 的 `client_version` 与本机实际安装的 Codex CLI / Desktop 内置 CLI 版本中较新者，
-/// 且不低于内置基线：旧缓存不能把官方目录限制在旧客户端能看到的模型上（#3178）。
-/// 安装版本从缓存读、不在请求路径上起进程；还没探测到时只按缓存与基线取值。
-pub fn codex_version(codex_home: &Path) -> String {
-    let cached = std::fs::read_to_string(codex_home.join("models_cache.json"))
+fn cached_codex_version(codex_home: &Path) -> Option<String> {
+    std::fs::read_to_string(codex_home.join("models_cache.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| {
@@ -377,10 +361,31 @@ pub fn codex_version(codex_home: &Path) -> String {
                 .get("client_version")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-        });
+        })
+}
+
+/// 官方请求用的客户端版本（`client_version` 参数、`version` 头、UA）。
+///
+/// 取 `models_cache.json` 的 `client_version` 与本机实际安装的 Codex CLI / Desktop 内置 CLI 版本中较新者，
+/// 且不低于内置基线：旧缓存不能把官方目录限制在旧客户端能看到的模型上（#3178）。
+/// 等待冷缓存探测；只有探测确认未找到安装版本时才只按文件缓存与基线取值。
+pub async fn codex_version(codex_home: &Path) -> String {
+    let cached = cached_codex_version(codex_home);
     select_codex_version(
         cached.as_deref(),
-        crate::codex_cli_version::installed_codex_version_cached().as_deref(),
+        crate::codex_cli_version::installed_codex_version().await.as_deref(),
+    )
+}
+
+/// 同 [`codex_version`]，但强制重扫本机已安装的 Codex 版本（跳过 5 分钟扫描缓存）。
+/// 用于用户主动拉取/同步官方模型目录，升级本机 Codex 后立即生效。
+pub async fn codex_version_fresh(codex_home: &Path) -> String {
+    let cached = cached_codex_version(codex_home);
+    select_codex_version(
+        cached.as_deref(),
+        crate::codex_cli_version::refresh_installed_codex_version()
+            .await
+            .as_deref(),
     )
 }
 
@@ -752,14 +757,13 @@ mod tests {
     #[test]
     fn websocket_continuations_keep_previous_response_and_tool_outputs() {
         // WS 增量续接：只带续接 ID 和上一响应里那次调用的结果（#3151 / #3155）。
-        let long_call_id = format!("call_read_{}", "x".repeat(80));
         let continuation = || {
             json!({
                 "model": "gpt-6.1-sol",
                 "instructions": "You are Grok.",
                 "previous_response_id": "resp_with_task",
                 "input": [
-                    { "type": "function_call_output", "call_id": long_call_id, "output": "listing" },
+                    { "type": "function_call_output", "call_id": "call_read", "output": "listing" },
                     { "type": "custom_tool_call_output", "call_id": "call_patch", "output": "done" }
                 ],
                 "temperature": 0.2
@@ -772,7 +776,7 @@ mod tests {
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 2, "前文已有 developer 指令，续接不再插入");
         assert_eq!(input[0]["type"], "function_call_output");
-        assert_eq!(input[0]["call_id"], long_call_id);
+        assert_eq!(input[0]["call_id"], "call_read");
         assert_eq!(input[1]["type"], "custom_tool_call_output");
         assert_eq!(input[1]["call_id"], "call_patch");
         assert_eq!(body["instructions"], "You are Codex.\nOfficial.");
@@ -817,8 +821,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prompts_and_versions_come_from_codex_models_cache() {
+    #[tokio::test]
+    async fn prompts_and_versions_come_from_codex_models_cache() {
         let cache = json!({ "client_version": "0.170.2", "models": [
             { "slug": "gpt-6.1-sol", "model_messages": { "instructions_template": "T" }, "base_instructions": "B" },
             { "slug": "gpt-6-luna", "base_instructions": "B2" }
@@ -836,7 +840,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("models_cache.json"), cache.to_string()).unwrap();
         assert_ne!(
-            crate::codex_cli_version::compare(&codex_version(temp.path()), "0.170.2"),
+            crate::codex_cli_version::compare(&codex_version(temp.path()).await, "0.170.2"),
             Some(std::cmp::Ordering::Less)
         );
         assert_eq!(
@@ -846,8 +850,8 @@ mod tests {
         assert!(codex_user_agent("0.170.2").starts_with("codex_cli_rs/0.170.2 ("));
     }
 
-    #[test]
-    fn obsolete_or_invalid_cache_cannot_downgrade_official_requests() {
+    #[tokio::test]
+    async fn obsolete_or_invalid_cache_cannot_downgrade_official_requests() {
         let builtin = crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION;
         for version in [
             "0.124.0", "0.99.9", "0", "1.2", "1.2.3.4", "9.bad.0", "9.0.0\n", "",
@@ -863,7 +867,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cache = json!({"client_version": "0.124.0"}).to_string();
         std::fs::write(temp.path().join("models_cache.json"), &cache).unwrap();
-        let _ = codex_version(temp.path());
+        let _ = codex_version(temp.path()).await;
         assert_eq!(
             std::fs::read_to_string(temp.path().join("models_cache.json")).unwrap(),
             cache,

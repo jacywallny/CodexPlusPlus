@@ -163,10 +163,10 @@ async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
         next(&mut ws).await;
         let mut terminal = completed("resp_ws_observed", "");
         terminal["response"]["usage"]["input_tokens_details"] = json!({"cached_tokens":2});
-        terminal["response"]["usage"]["output_tokens_details"] = json!({"reasoning_tokens":1});
+        terminal["response"]["service_tier"] = json!("priority");
         send(&mut ws, terminal).await;
     });
-    let Opened { mut response, .. } = open_request(
+    let Opened { mut response, .. } = prepare_request(
         String::new(),
         create(""),
         ClientHeaders::read("GET /gw/codex/v1/responses HTTP/1.1\r\nthread-id: ws-thread\r\n"),
@@ -208,7 +208,8 @@ async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
         (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
         (3, 2, 1)
     );
-    assert_eq!(usage.reasoning_tokens, 1);
+    assert!(usage.cached_tokens_known);
+    assert_eq!(usage.service_tier.as_deref(), Some("priority"));
 }
 
 #[tokio::test]
@@ -276,7 +277,6 @@ async fn continuation_after_auth_change(
             relay: "auth-test".into(),
             model: "test".into(),
             key: None,
-            prompt_cache_key: None,
         }),
     };
     let result = REQUEST

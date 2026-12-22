@@ -3,7 +3,9 @@
 //! 写法参考 [`super::catalog_core`]。文件末尾是几种格式共用的小工具：YAML 二级键的保注释改写、
 //! TOML 表的逐级建立、JSON 值转 TOML 值、dsh 补丁列表的条目读取。
 //!
-//! Antigravity 的 Enterprise Gateway 独立于 Gemini CLI 的 .env。
+//! 没有接入的：Antigravity CLI（agy）。它的 Gemini 端点和 Key 只从启动时的环境变量
+//! （`GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`）读，没有 `.env` 也没有配置项，
+//! 只改文件接不进来。
 
 use std::path::{Path, PathBuf};
 
@@ -14,13 +16,12 @@ use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table};
 use crate::gateway::agents::catalog_core::output_limit;
 use crate::gateway::agents::files::{parse_jsonc, yaml_block};
 use crate::gateway::agents::{
-    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, Wiring, YamlDoc,
-    object_entry,
+    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, PreferenceKind,
+    Preferences, Wiring, YamlDoc, object_entry,
 };
 
 pub static SPECS: &[AgentSpec] = &[
     GEMINI_CLI,
-    super::agy::SPEC,
     GOOSE,
     DSH,
     REASONIX,
@@ -85,6 +86,7 @@ fn write_gemini(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const GEMINI_CLI: AgentSpec = AgentSpec {
     id: "gemini-cli",
+    preferences: Preferences::GEMINI,
     name: "Gemini CLI",
     binary: "gemini",
     wire: AgentWire::Gemini,
@@ -135,7 +137,7 @@ fn write_goose(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
         ("name", json!(PROVIDER_ID)),
         ("engine", json!("openai")),
         ("display_name", json!(PROVIDER_NAME)),
-        ("description", json!("Codex++ 本地网关")),
+        ("description", json!("Codex++ 本地服务")),
         ("api_key_env", json!("")),
         ("base_url", json!(wiring.v1())),
         (
@@ -170,6 +172,7 @@ fn write_goose(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const GOOSE: AgentSpec = AgentSpec {
     id: "goose",
+    preferences: Preferences::ReadOnly,
     name: "Goose",
     binary: "goose",
     wire: AgentWire::Chat,
@@ -185,7 +188,7 @@ pub const GOOSE: AgentSpec = AgentSpec {
 const DSH_KEY_ENV: &str = "CODEXPLUS_GATEWAY_KEY";
 const DSH_BEGIN: &str = "# >>> codex-plus-gateway";
 const DSH_BEGIN_LINE: &str =
-    "# >>> codex-plus-gateway：由 Codex++ 网关写入，断开网关时自动移除，请不要手改";
+    "# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改";
 const DSH_END: &str = "# <<< codex-plus-gateway";
 const DSH_HEAD: &str = "# dsh 的全局补丁层，叠加在每个 profile 的补丁层之上\n";
 
@@ -232,7 +235,7 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let dir = dsh_dir(env);
     let path = dir.join("cordis.patch.yml");
     let before = set.raw(&path)?.clone();
-    let (outside, _) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
+    let (outside, previous) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
     let outside = dsh_outside(&outside, &path)?;
 
     // 用户自己的 llm-pi-ai 配置（dsh 模型页加的供应商）：全局层块外的优先，其次第一个有它的 profile。
@@ -246,8 +249,12 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let user_config = sources
         .iter()
         .find_map(|text| patch_entry_config(text, "llm-pi-ai"));
+    // 上一次接入写下的块：用户手写在我们这条路由上的 retryPolicy 等字段要带过去（#3566）。
+    let previous_config = previous
+        .as_deref()
+        .and_then(|inside| patch_entry_config(inside, "llm-pi-ai"));
 
-    let block = dsh_block(wiring, user_config.as_deref());
+    let block = dsh_block_with(wiring, user_config.as_deref(), previous_config.as_deref());
     let mut text = if before.is_none() {
         DSH_HEAD.to_string()
     } else {
@@ -265,6 +272,23 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         let doc = set.yaml(&credentials)?;
         // 只认 version 1 的布局，别的交给 dsh 自己迁移
         if doc.scalar("version").as_deref() == Some("1") {
+            // yaml_set_child 只会合并块状映射。流式映射的左花括号也可能在注释后的下一行。
+            if let Some(block) = doc.block("refs") {
+                let mut lines = block.lines();
+                let inline = line_value(lines.next().unwrap_or_default());
+                let first = if inline.is_empty() {
+                    lines
+                        .find(|line| is_content(line))
+                        .unwrap_or_default()
+                        .trim_start()
+                } else {
+                    inline.as_str()
+                };
+                // 仅同一行的空映射可直接替换。锚点、别名和标签也可能指向流式映射。
+                if inline != "{}" && first.starts_with(['{', '&', '*', '!']) {
+                    bail!(".credentials.yaml 的 refs 无法安全合并，请先改为按行展开的普通映射再接入 dsh");
+                }
+            }
             yaml_set_child(doc, "refs", DSH_KEY_ENV, Some(&json!(wiring.token)));
         }
     }
@@ -299,17 +323,207 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
     thinking.then_some(Value::Object(efforts))
 }
 
+/// 目录里那个默认档位在 pi-ai 这边可接受的写法，按偏好顺序排（第一个是首选）。
+fn dsh_default_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "high", "low"],
+        "high" => &["high", "medium", "low"],
+        "xhigh" | "max" | "ultra" | "persistent" => &["max", "xhigh", "high", "medium", "low"],
+        _ => &["medium"],
+    }
+}
+
+/// 退档用的顺序：先低后高（省 token），首选档位仍排在最前。
+///
+/// 只在首选档位不是全员公共档时用：压缩这类不带档位的请求不需要思考，退档时取最低的公共
+/// 档；能命中首选档位时走 `dsh_default_effort_candidates`，不受这里的顺序影响。
+fn dsh_fallback_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "low", "high"],
+        "high" => &["high", "low", "medium"],
+        "xhigh" | "max" | "ultra" | "persistent" => &["max", "low", "medium", "high", "xhigh"],
+        _ => &["medium", "low", "high"],
+    }
+}
+
+/// 把一份档位表里的档位名映射成 pi-ai 的写法，供路由级 `reasoning` 使用。
+///
+/// 目录里的档位名（`none` / `low` / `high` / `max` / `ultra`）与 pi-ai 的档位名
+/// （`off` / `low` / `medium` / `high` / `xhigh` / `max`）不是同一套，而且每个模型声明过
+/// 的档位不一定包含默认档：只在表里真有对应档位时才给，否则交给上游默认。
+fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
+    let table = efforts.as_object()?;
+    dsh_default_effort_candidates(level)
+        .iter()
+        .find(|candidate| table.contains_key(**candidate))
+        .map(|candidate| (*candidate).to_string())
+}
+
+/// 路由级 `reasoning` 这个模型是不是也受理。
+///
+/// pi-ai 把路由默认档按模型逐个校验（`getSupportedThinkingLevels`）：声明过档位的模型受理
+/// `off` 和它声明过的那几档，没有档位资料（非推理）的模型只受理 `off`。所以路由默认档取的是
+/// 整条路由的交集，只按主模型一个校验，会把同一条路由上缺这一档的模型写坏。
+fn dsh_route_effort_supported(model: &super::ModelEntry, level: &str) -> bool {
+    if level == "off" {
+        return true;
+    }
+    dsh_reasoning_efforts(&model.reasoning_levels)
+        .is_some_and(|efforts| efforts.get(level).is_some())
+}
+
+/// 生成 DSH `cordis.patch.yml` 的模型显示名（#3444）：
+/// - 常规模型优先用友好显示名（`pretty_model_name`，保留 `<供应商>/` 前缀）；
+/// - 模型组不撞名时原样用组名，避免破坏已有展示；
+/// - 大小写不敏感撞名时自动消歧（例如 `group/glm-5.3-flash` 与裸 `glm-5.3-flash`），
+///   保证每条模型 `name` 唯一，不再被 DSH 选择器折叠。
+fn dsh_model_names(models: &[super::ModelEntry]) -> Vec<String> {
+    let is_group = |id: &str| {
+        id.get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("group/"))
+    };
+    let bases: Vec<String> = models
+        .iter()
+        .map(|model| {
+            let trimmed = model.display_name.trim();
+            if is_group(&model.id) {
+                if trimmed.is_empty() {
+                    model.id.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            } else if !trimmed.is_empty() && trimmed != model.id {
+                trimmed.to_string()
+            } else {
+                crate::gateway::apply::pretty_model_name(&model.id)
+            }
+        })
+        .collect();
+
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut group_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (model, base) in models.iter().zip(&bases) {
+        let key = base.to_ascii_lowercase();
+        *counts.entry(key.clone()).or_insert(0) += 1;
+        if is_group(&model.id) {
+            *group_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(models.len());
+    for (model, base) in models.iter().zip(bases) {
+        let key = base.to_ascii_lowercase();
+        let mut candidate = if counts.get(&key).copied().unwrap_or(0) <= 1 {
+            base.clone()
+        } else if is_group(&model.id) && group_counts.get(&key).copied().unwrap_or(0) == 1 {
+            format!("{base}（模型组）")
+        } else {
+            format!("{base} ({})", model.id)
+        };
+        if !seen.insert(candidate.to_ascii_lowercase()) {
+            let fallback = format!("{base} ({})", model.id);
+            if seen.insert(fallback.to_ascii_lowercase()) {
+                candidate = fallback;
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let numbered = format!("{fallback} #{suffix}");
+                    if seen.insert(numbered.to_ascii_lowercase()) {
+                        candidate = numbered;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+        }
+        resolved.push(candidate);
+    }
+    resolved
+}
+
+#[cfg(test)]
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
+    dsh_block_with(wiring, user_config, None)
+}
+
+/// pi-ai 路由上由 Codex++ 管的字段，每次接入按目录重写。路由上的其它字段（`retryPolicy`、
+/// `streamIdleTimeoutMs`、`defaultInput` 等路由级配置）是用户的，接入时原样保留（#3566）。
+const DSH_MANAGED_ROUTE_KEYS: &[&str] =
+    &["displayName", "apiKeyEnv", "api", "baseURL", "models", "reasoning"];
+
+/// 用户写在我们这条路由上的非托管字段：(键名, 去掉缩进的整段 YAML)。
+/// 块外 / profile 里的配置优先于上一次接入块里的同名字段。
+fn dsh_route_extras(sources: &[Option<&str>]) -> Vec<(String, String)> {
+    let mut extras: Vec<(String, String)> = Vec::new();
+    for source in sources.iter().flatten() {
+        for (key, text) in yaml_grandchild_entries(source, "providers", PROVIDER_ID) {
+            if DSH_MANAGED_ROUTE_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            extras.retain(|(existing, _)| *existing != key);
+            extras.push((key, text));
+        }
+    }
+    extras
+}
+
+/// DSH `@deepseek-ai/dsh-llm-pi-ai` 当前 schema 仅接受的输入模态（#3814）。
+/// 写入 `audio`、`video` 等未收录模态会让整个 `llm-pi-ai` 插件配置校验失败。
+const DSH_SUPPORTED_INPUT_MODALITIES: &[&str] = &["text", "image"];
+
+/// 把目录声明的输入模态裁剪到 DSH `llm-pi-ai` 允许的集合内（#3814）：
+/// - 上游未声明（或全为空白）时保持 #3042 回退「文本+图片」，不把能收图的模型降成纯文本；
+/// - 声明非空时仅保留 `text` / `image`（忽略大小写与首尾空白，并去重保序）；
+/// - 若声明的模态全部不被 DSH 受理（例如仅 `audio` / `video`），回退 `["text"]`，避免写出空数组。
+fn dsh_input_modalities(declared: &[String]) -> Vec<String> {
+    if !declared.iter().any(|modality| !modality.trim().is_empty()) {
+        return vec!["text".to_string(), "image".to_string()];
+    }
+    let mut filtered: Vec<String> = Vec::new();
+    for modality in declared {
+        let normalized = modality.trim().to_ascii_lowercase();
+        if let Some(&supported) = DSH_SUPPORTED_INPUT_MODALITIES
+            .iter()
+            .find(|&&item| item == normalized)
+        {
+            if !filtered.iter().any(|existing| existing == supported) {
+                filtered.push(supported.to_string());
+            }
+        }
+    }
+    if filtered.is_empty() {
+        vec!["text".to_string()]
+    } else {
+        filtered
+    }
+}
+
+fn dsh_block_with(
+    wiring: &Wiring,
+    user_config: Option<&str>,
+    previous_config: Option<&str>,
+) -> String {
+    let display_names = dsh_model_names(&wiring.models);
     let models: Vec<Value> = wiring
         .models
         .iter()
-        .map(|model| {
-            // pi-ai 的模型条目缺 `input` 时只当文本模型，dsh 就不让发图（#3042）。
-            // 网关的 Chat 入站会把 image_url 转成 input_image，图片按各供应商的图片处理设置走，
-            // 与 Codex 侧一样声明可收图。
-            let mut entry = json!({ "id": model.id, "name": model.display_name, "input": ["text", "image"] });
+        .zip(display_names)
+        .map(|(model, name)| {
+            let modalities = dsh_input_modalities(&model.input_modalities);
+            let mut entry = json!({ "id": model.id, "name": name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
+            }
+            // 有真实输出上限就用它，没有才按窗口推算。
+            if let Some(max) = model.max_output_tokens {
+                entry["maxTokens"] = json!(max);
+            } else if let Some(window) = model.context_window {
                 entry["maxTokens"] = json!(output_limit(window));
             }
             // 有档位元数据才写：选择器只给声明过档位的模型显示「推理强度」。
@@ -320,15 +534,57 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
             entry
         })
         .collect();
-    let route = json!({
+    // 默认档位写在路由上（pi-ai 的模型条目没有这个字段）。取主模型声明过的默认档，且必须
+    // 落在路由上每个模型的档位表里——pi-ai 拿路由默认档逐模型校验，路由里只要有一个模型不
+    // 支持它，那个模型的请求就会在发出去之前被拒（压缩这类不带会话档位的请求必踩）。
+    //
+    // 主模型那个档位不是公共档时，退到第一个全员受理的档：档位对不齐的纯推理路由在真实池子
+    // 里是常态，整个不写会让普通会话也一起回落（用户没选档位时请求不带档位，走的就是这个默
+    // 认档）。退档按「先低后高」走，压缩这类请求不需要思考，取最低的公共档就够。退档只退到
+    // 非 off 的档，退不到才不写——写 off 等于给会推理的模型把思考关掉。
+    let route_supports = |level: &str| {
+        wiring
+            .models
+            .iter()
+            .all(|model| dsh_route_effort_supported(model, level))
+    };
+    let main_model = wiring
+        .models
+        .iter()
+        .find(|model| model.id == wiring.default_model);
+    let default_effort = main_model
+        .and_then(|model| {
+            let efforts = dsh_reasoning_efforts(&model.reasoning_levels)?;
+            let level = model.default_reasoning_level.as_deref()?;
+            dsh_default_effort(&efforts, level)
+        })
+        .filter(|level| route_supports(level))
+        .or_else(|| {
+            let level = main_model?.default_reasoning_level.as_deref()?;
+            dsh_fallback_effort_candidates(level)
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != "off")
+                .find(|candidate| route_supports(candidate))
+                .map(|candidate| candidate.to_string())
+        });
+    let mut route = json!({
         "displayName": PROVIDER_NAME,
         "apiKeyEnv": DSH_KEY_ENV,
         "api": "openai-completions",
         "baseURL": wiring.v1(),
         "models": models,
     });
+    if let Some(level) = default_effort {
+        route["reasoning"] = json!(level);
+    }
+    let extras = dsh_route_extras(&[previous_config, user_config]);
     let mut config = YamlDoc::parse(user_config.unwrap_or_default());
     yaml_set_child(&mut config, "providers", PROVIDER_ID, Some(&route));
+    if !extras.is_empty() {
+        let text: String = extras.into_iter().map(|(_, text)| text).collect();
+        yaml_extend_child(&mut config, "providers", PROVIDER_ID, &text);
+    }
 
     let mut out = format!(
         "{DSH_BEGIN_LINE}\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n"
@@ -369,13 +625,23 @@ fn dsh_outside(text: &str, path: &Path) -> anyhow::Result<String> {
     Ok(out)
 }
 
+fn is_dsh_begin(line: &str) -> bool {
+    line.strip_prefix(DSH_BEGIN).is_some_and(|tail| {
+        tail.is_empty() || tail.starts_with(['：', ':']) || tail.starts_with(char::is_whitespace)
+    })
+}
+
 /// 把文本拆成「标记块之外」和「标记块」两部分。
 fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<String>)> {
     let mut outside = String::new();
     let mut block: Option<String> = None;
     let mut inside = false;
     for line in text.split_inclusive('\n') {
-        if !inside && line.starts_with(DSH_BEGIN) {
+        if is_dsh_begin(line) {
+            // 第一块缺尾标记时，下一块的结束标记不能替它闭合，否则会吞掉中间的用户条目。
+            if block.is_some() {
+                bail!("{} 里有重复的 Codex++ 起始标记，无法确认要还原的范围", path.display());
+            }
             inside = true;
             block = Some(line.to_string());
             continue;
@@ -398,7 +664,6 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
     Ok((outside, block))
 }
 
-
 /// 残块里要摘掉的、我们写的两条顶层条目（dsh_block 只写这两条）。
 const DSH_OWNED_ENTRIES: [&str; 2] = ["- id: llm-pi-ai", "- id: agent-default-model"];
 
@@ -408,7 +673,7 @@ fn is_dsh_owned_entry(trimmed: &str) -> bool {
     })
 }
 
-/// 与 `split_marked` 相同，但托管块缺结束标记时不报错，改为「保守摘除」交回调用方
+/// 与 `split_marked` 相同，但缺结束标记或有重复起始标记时，改为「保守摘除」交回调用方
 /// 重写：从每个起始标记（含前面已完整、后面残留的多块情形）起，摘掉首尾标记行和
 /// 我们写的两条顶层条目；遇到第一个其它 id 的顶层条目就停，其后内容（包括残块之后
 /// 用户自己的条目）一律原样保留。写入是原子的（settings::atomic_write），不会留半截
@@ -429,7 +694,7 @@ fn split_marked_repairable(
             let mut stripping = false;
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_end();
-                if line.starts_with(DSH_BEGIN) {
+                if is_dsh_begin(line) {
                     stripping = true;
                     continue;
                 }
@@ -462,6 +727,28 @@ fn split_marked_repairable(
     }
 }
 
+/// 末行注释丢失时，只在拼回原文能匹配上一次写入的整份指纹时允许断开。
+/// 不把修复用的中间内容写入磁盘。旧存档无指纹、用户同时编辑过或还有别的残缺时仍严格拒绝。
+pub(super) fn restore_saved_dsh_patch(
+    path: &Path,
+    saved: &super::files::StashedFile,
+    current: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let before = saved.stash.before.as_deref();
+    if let Some(text) = current
+        && saved.written_hash.is_some()
+        && !text.trim_end().ends_with(DSH_END)
+        && text.lines().any(is_dsh_begin)
+    {
+        let newline = if text.ends_with('\n') { "" } else { "\n" };
+        let repaired = format!("{text}{newline}{DSH_END}\n");
+        if saved.matches_written(&repaired) {
+            return restore_dsh_patch(path, before, Some(&repaired));
+        }
+    }
+    restore_dsh_patch(path, before, current)
+}
+
 /// 断开只撤销网关的标记块，接入期间新增或改写的用户补丁仍保留。
 pub(super) fn restore_dsh_patch(
     path: &Path,
@@ -475,7 +762,11 @@ pub(super) fn restore_dsh_patch(
     let Some(block) = block else {
         return Ok(Some(current.to_string()));
     };
-    let (before_outside, before_block) = split_marked(before.unwrap_or_default(), path)?;
+    let Ok((before_outside, before_block)) = split_marked(before.unwrap_or_default(), path) else {
+        // 接入前已是残块，刷新时只摘过确认归属的条目。当前块完整时从当前文件精确撤掉它，
+        // 保留包括后续编辑在内的全部块外原文，不把旧的残缺托管块再写回去。
+        return Ok(Some(outside));
+    };
     let mut written_outside = if before.is_none() {
         DSH_HEAD.to_string()
     } else {
@@ -585,6 +876,7 @@ fn write_reasonix(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const REASONIX: AgentSpec = AgentSpec {
     id: "reasonix",
+    preferences: Preferences::ReadOnly,
     name: "Reasonix Studio",
     binary: "reasonix",
     wire: AgentWire::Chat,
@@ -596,6 +888,7 @@ pub const REASONIX: AgentSpec = AgentSpec {
 
 pub const DSH: AgentSpec = AgentSpec {
     id: "dsh",
+    preferences: Preferences::ReadOnly,
     name: "DeepSeek Harness",
     binary: "dsh",
     wire: AgentWire::Chat,
@@ -655,6 +948,7 @@ fn write_hermes(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const HERMES: AgentSpec = AgentSpec {
     id: "hermes",
+    preferences: Preferences::ReadOnly,
     name: "Hermes Agent",
     binary: "hermes",
     wire: AgentWire::Chat,
@@ -694,6 +988,7 @@ fn write_morph(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const MISTER_MORPH: AgentSpec = AgentSpec {
     id: "mister-morph",
+    preferences: Preferences::ReadOnly,
     name: "Mister Morph",
     // morph 这个命令名别的工具也在用
     binary: "",
@@ -744,6 +1039,10 @@ fn write_jcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const JCODE: AgentSpec = AgentSpec {
     id: "jcode",
+    preferences: Preferences::Editable {
+        section: Some("display"),
+        fields: &[("theme", PreferenceKind::Text)],
+    },
     name: "jcode",
     binary: "jcode",
     wire: AgentWire::Chat,
@@ -808,6 +1107,7 @@ fn write_empryo(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const EMPRYO: AgentSpec = AgentSpec {
     id: "empryo",
+    preferences: Preferences::ReadOnly,
     name: "Empryo",
     binary: "empryo",
     wire: AgentWire::Chat,
@@ -861,6 +1161,7 @@ fn write_minimax(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const MINIMAX_CODE: AgentSpec = AgentSpec {
     id: "minimax-code",
+    preferences: Preferences::ReadOnly,
     name: "MiniMax Code",
     binary: "mcode",
     wire: AgentWire::Anthropic,
@@ -945,6 +1246,10 @@ fn write_droid(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const DROID: AgentSpec = AgentSpec {
     id: "droid",
+    preferences: Preferences::Editable {
+        section: None,
+        fields: &[("includeCoAuthoredByDroid", PreferenceKind::Bool)],
+    },
     name: "Droid",
     binary: "droid",
     wire: AgentWire::Chat,
@@ -1029,6 +1334,7 @@ fn write_cline(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const CLINE: AgentSpec = AgentSpec {
     id: "cline",
+    preferences: Preferences::ReadOnly,
     name: "Cline",
     binary: "cline",
     wire: AgentWire::Chat,
@@ -1086,6 +1392,7 @@ fn write_qoder_at(path: &Path, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const QODER: AgentSpec = AgentSpec {
     id: "qoder",
+    preferences: Preferences::ReadOnly,
     name: "Qoder CLI",
     binary: "qodercli",
     wire: AgentWire::Chat,
@@ -1098,6 +1405,7 @@ pub const QODER: AgentSpec = AgentSpec {
 
 pub const QODER_CN: AgentSpec = AgentSpec {
     id: "qoder-cn",
+    preferences: Preferences::ReadOnly,
     name: "Qoder CN CLI",
     binary: "qoderclicn",
     wire: AgentWire::Chat,
@@ -1181,6 +1489,7 @@ fn write_grok_app(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const GROK_APP: AgentSpec = AgentSpec {
     id: "grok-app",
+    preferences: Preferences::ReadOnly,
     name: "Grok App",
     binary: "",
     wire: AgentWire::Chat,
@@ -1288,6 +1597,7 @@ fn write_zcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const ZCODE: AgentSpec = AgentSpec {
     id: "zcode",
+    preferences: Preferences::ReadOnly,
     name: "ZCode",
     binary: "",
     wire: AgentWire::Anthropic,
@@ -1473,24 +1783,26 @@ fn workbuddy_ai_path(env: &AgentEnv) -> PathBuf {
 
 pub const WORKBUDDY: AgentSpec = AgentSpec {
     id: "workbuddy",
+    preferences: Preferences::ReadOnly,
     name: "WorkBuddy",
     binary: "",
     wire: AgentWire::Chat,
     detect: |env| workbuddy_path(env).parent().is_some_and(Path::exists),
     config_path: workbuddy_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_path(env), wiring, set),
-    hint: "在 WorkBuddy 的模型选择器里选 Codex++ 的模型；接入后重启 WorkBuddy",
+    hint: "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
     id: "workbuddy-ai",
+    preferences: Preferences::ReadOnly,
     name: "WorkBuddy AI",
     binary: "",
     wire: AgentWire::Chat,
     detect: |env| env.home_path(".workbuddy-ai").exists(),
     config_path: workbuddy_ai_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_ai_path(env), wiring, set),
-    hint: "在 WorkBuddy AI 的模型选择器里选 Codex++ 的模型；接入后重启 WorkBuddy AI",
+    hint: "重启 WorkBuddy AI 后选择 Codex++ 模型。接入只让 WorkBuddy AI 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 fn codebuddy_dir(env: &AgentEnv) -> PathBuf {
@@ -1512,6 +1824,7 @@ fn write_codebuddy(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow
 
 pub const CODEBUDDY: AgentSpec = AgentSpec {
     id: "codebuddy",
+    preferences: Preferences::ReadOnly,
     name: "CodeBuddy",
     binary: "codebuddy",
     wire: AgentWire::Chat,
@@ -1564,6 +1877,7 @@ fn write_atomcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const ATOMCODE: AgentSpec = AgentSpec {
     id: "atomcode",
+    preferences: Preferences::ReadOnly,
     name: "AtomCode",
     binary: "atomcode",
     wire: AgentWire::Chat,
@@ -1654,6 +1968,7 @@ fn write_snow(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
 
 pub const SNOW: AgentSpec = AgentSpec {
     id: "snow",
+    preferences: Preferences::ReadOnly,
     name: "Snow CLI",
     binary: "snow",
     wire: AgentWire::Chat,
@@ -1707,6 +2022,7 @@ fn write_ante(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
 
 pub const ANTE: AgentSpec = AgentSpec {
     id: "ante",
+    preferences: Preferences::ReadOnly,
     name: "Ante",
     binary: "ante",
     wire: AgentWire::Chat,
@@ -1954,6 +2270,96 @@ fn yaml_set_child(doc: &mut YamlDoc, top: &str, child: &str, value: Option<&Valu
     doc.set_block(top, strip_trailing_comments(&out.concat()));
 }
 
+/// YAML 顶层映射 `top` 下二级键 `child`（块状映射）的各个子键：(键名, 去掉缩进后的整段文本)。
+/// 子键后面的列表项、更深的行、空行与注释都算在它那一段里。找不到或不是块状映射时为空。
+fn yaml_grandchild_entries(text: &str, top: &str, child: &str) -> Vec<(String, String)> {
+    let doc = YamlDoc::parse(text);
+    let Some(block) = doc.block(top) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let Some(start) = (1..lines.len()).find(|&index| {
+        let line = lines[index];
+        is_content(line)
+            && leading_spaces(line) > 0
+            && line_key(line.trim_start()).as_deref() == Some(child)
+    }) else {
+        return Vec::new();
+    };
+    if !line_value(lines[start].trim_start()).is_empty() {
+        return Vec::new();
+    }
+    let width = leading_spaces(lines[start]);
+    let body: Vec<&str> = lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| !is_content(line) || leading_spaces(line) > width)
+        .collect();
+    let Some(sub) = body
+        .iter()
+        .find(|line| is_content(line))
+        .map(|line| leading_spaces(line))
+    else {
+        return Vec::new();
+    };
+    let pad = " ".repeat(sub);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in body {
+        if is_content(line)
+            && leading_spaces(line) == sub
+            && !line.trim_start().starts_with('-')
+            && let Some(key) = line_key(line.trim_start())
+        {
+            entries.push((key, String::new()));
+        }
+        if let Some((_, text)) = entries.last_mut() {
+            text.push_str(line.strip_prefix(pad.as_str()).unwrap_or(line.trim_start()));
+        }
+    }
+    for (_, text) in &mut entries {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    entries
+}
+
+/// 在 YAML 顶层映射 `top` 下二级键 `child` 的末尾追加子键文本（`extra` 不带缩进）。
+/// `child` 由 [`yaml_set_child`] 刚写过，是块状映射。
+fn yaml_extend_child(doc: &mut YamlDoc, top: &str, child: &str, extra: &str) {
+    let Some(block) = doc.block(top).map(str::to_string) else {
+        return;
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let Some(start) = (1..lines.len()).find(|&index| {
+        let line = lines[index];
+        is_content(line)
+            && leading_spaces(line) > 0
+            && line_key(line.trim_start()).as_deref() == Some(child)
+    }) else {
+        return;
+    };
+    let width = leading_spaces(lines[start]);
+    let mut last = start;
+    for (index, line) in lines.iter().enumerate().skip(start + 1) {
+        if !is_content(line) {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent > width || (indent == width && line.trim_start().starts_with('-')) {
+            last = index;
+        } else {
+            break;
+        }
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    if !out[last].ends_with('\n') {
+        out[last].push('\n');
+    }
+    out.insert(last + 1, indent_lines(extra, width + 2));
+    doc.set_block(top, strip_trailing_comments(&out.concat()));
+}
+
 /// 补丁列表（顶层数组）里 id 为 `id` 的最后一条的 `config` 子块，去掉 4 格缩进后的文本。
 /// 没有这条、没有 `config` 或 `config` 写成行内形式时为 `None`。
 fn patch_entry_config(text: &str, id: &str) -> Option<String> {
@@ -2020,12 +2426,20 @@ mod tests {
                     display_name: "ds/deepseek-chat".to_string(),
                     context_window: Some(128_000),
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
                     display_name: "group/daily".to_string(),
                     context_window: None,
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
             ],
         }
@@ -2172,6 +2586,48 @@ mod tests {
     }
 
     #[test]
+    fn dsh_rejects_flow_refs_without_changing_credentials() {
+        for refs in [
+            "refs:\n  {\n    other: keep\n  }\n",
+            "refs: # existing\n  # comment\n\n  {other: keep}\n",
+            "refs: {\n  other: keep\n}\n",
+            "refs: {other: keep}\n",
+            "refs:\r\n  # comment\r\n  {other: keep}\r\n",
+            "refs: &existing {other: keep}\n",
+            "refs:\n  !!map {other: keep}\n",
+            "existing: &existing {other: keep}\nrefs: *existing\n",
+        ] {
+            let home = Home::new();
+            let original = format!("version: 1\n{refs}");
+            let path = home.put(".dsh/.credentials.yaml", &original);
+            let mut set = FileSet::new();
+            let err = write_dsh(&home.env, &wiring(DSH.id), &mut set).unwrap_err();
+            assert!(err.to_string().contains("refs"));
+            assert_eq!(set.yaml(&path).unwrap().render(), original);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn dsh_merges_empty_and_block_refs_only_for_v1() {
+        let path = ".dsh/.credentials.yaml";
+        for (refs, sibling) in [("refs: {}\n", ""), ("refs:\n  other: keep\n", "  other: keep\n")] {
+            let home = Home::new();
+            home.put(path, &format!("version: 1\n{refs}"));
+            let files = home.connect(&DSH);
+            assert_eq!(
+                files[path],
+                format!("version: 1\nrefs:\n  CODEXPLUS_GATEWAY_KEY: \"cpx-gw-test\"\n{sibling}")
+            );
+            home.put(path, &files[path]);
+            assert!(!home.connect(&DSH).contains_key(path));
+        }
+        let home = Home::new();
+        home.put(path, "version: 2\nrefs: {other: keep}\n");
+        assert!(!home.connect(&DSH).contains_key(path));
+    }
+
+    #[test]
     fn dsh_writes_home_layer_and_keeps_user_routes() {
         let home = Home::new();
         home.put(
@@ -2204,6 +2660,46 @@ mod tests {
         );
         // profile 自己的补丁层不动
         assert!(!files.contains_key(".dsh/profiles/desktop/cordis.patch.yml"));
+    }
+
+    /// 路由按字段合并（#3566）：用户写在 codexplus 路由上的 retryPolicy 等字段每次接入都保留，
+    /// Codex++ 管的字段（baseURL、models 等）照目录重写，再接入一次内容不变。
+    #[test]
+    fn dsh_keeps_user_fields_on_its_route() {
+        let home = Home::new();
+        let path = home.put(".dsh/cordis.patch.yml", "- id: ui-chat\n  config:\n    usage: compact\n");
+        let first = home.connect(&DSH);
+        let layer = first[".dsh/cordis.patch.yml"].clone();
+        assert!(layer.contains("        displayName:"), "{layer}");
+        let edited = layer.replacen(
+            "        displayName:",
+            "        retryPolicy:\n          maxRetries: 5\n          codes:\n            - TRANSPORT\n        displayName:",
+            1,
+        );
+        std::fs::write(&path, &edited).unwrap();
+        let second = home.connect(&DSH);
+        let rewritten = &second[".dsh/cordis.patch.yml"];
+        assert!(
+            rewritten.contains("        retryPolicy:\n          maxRetries: 5\n          codes:\n            - TRANSPORT\n"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("        baseURL: \"http://127.0.0.1:57321/gw/dsh/v1\"\n"), "{rewritten}");
+        assert_eq!(rewritten.matches("retryPolicy:").count(), 1, "{rewritten}");
+        // 再接入一次：字段还在，内容不再变化。
+        std::fs::write(&path, rewritten).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
+
+        // profile 层里同一条路由上的字段也带上；托管字段以 Codex++ 为准。
+        let profile = Home::new();
+        profile.put(
+            ".dsh/profiles/desktop/cordis.patch.yml",
+            "- id: llm-pi-ai\n  config:\n    providers:\n      codexplus:\n        baseURL: http://old/v1\n        streamIdleTimeoutMs: 90000\n        models:\n          - id: stale\n",
+        );
+        let files = profile.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.contains("        streamIdleTimeoutMs: 90000\n"), "{layer}");
+        assert!(!layer.contains("http://old/v1"), "{layer}");
+        assert!(!layer.contains("id: stale"), "{layer}");
     }
 
     #[test]
@@ -2339,7 +2835,7 @@ mod tests {
             Some(json!({ "max": "max" }))
         );
         // 写出去的写法必须都是网关认得的，不能凭空造词
-        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] {
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
             let Some(efforts) = dsh_reasoning_efforts(&levels(&[level])) else {
                 continue;
             };
@@ -2355,6 +2851,153 @@ mod tests {
         assert_eq!(dsh_reasoning_efforts(&[]), None);
     }
 
+    /// `dsh_block` 按模型资料写能力：`input` 用声明的模态、`maxTokens` 用真实输出上限、
+    /// 默认档位写到路由级 `reasoning` 上。上游没声明时保持旧行为（回退文本+图片、按窗口推算）。
+    #[test]
+    fn dsh_block_maps_declared_capabilities() {
+        let mut model = wiring("dsh");
+        model.models[0].input_modalities = vec!["text".to_string()];
+        model.models[0].max_output_tokens = Some(8_192);
+        model.models[0].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string(), "max".to_string()];
+        model.models[0].default_reasoning_level = Some("max".to_string());
+        // 夹具第二项也要声明，否则它仍按「没声明」回退 text+image，干扰下面的断言。
+        model.models[1].input_modalities = vec!["text".to_string()];
+        // 路由默认档要整条路由都受理，第二项也得有这一档（见 dsh_block_route_effort_needs_every_model）。
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
+        let block = dsh_block(&model, None);
+
+        // 只声明了文本就不再宣称收图（旧行为是硬编码 text+image）。
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(!block.contains("- \"image\""), "纯文本模型不该写 image：{block}");
+        // 有真实输出上限时不再按窗口推算。
+        assert!(block.contains("maxTokens: 8192"), "{block}");
+        // 默认档位写在路由上，且落在模型自己的档位表里。
+        assert!(block.contains("reasoning: \"max\""), "{block}");
+
+        // 目录默认档不在自己的档位表里时，退到整条路由都受理的档（这里 low），不硬写 max。
+        let mut mismatch = wiring("dsh");
+        mismatch.models[0].reasoning_levels = vec!["none".to_string(), "low".to_string()];
+        mismatch.models[0].default_reasoning_level = Some("max".to_string());
+        mismatch.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
+        let mismatch_block = dsh_block(&mismatch, None);
+        assert!(!mismatch_block.contains("reasoning: \"max\""), "{mismatch_block}");
+        assert!(mismatch_block.contains("reasoning: \"low\""), "{mismatch_block}");
+
+        // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
+        let plain = dsh_block(&wiring("dsh"), None);
+        assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// DSH `llm-pi-ai` schema 只接受 `text` 与 `image`（#3814）：目录里的 `audio`、`video`
+    /// 等模态原样写入会导致整个 `llm-pi-ai` 插件配置校验失败（模型列表清空且供应商入口置灰）。
+    #[test]
+    fn dsh_block_filters_unsupported_input_modalities() {
+        let mut model = wiring("dsh");
+        model.models[0].id = "gpt-6.3-astra".to_string();
+        model.models[0].display_name = "gpt-6.3-astra".to_string();
+        model.models[0].input_modalities =
+            vec!["text".to_string(), "image".to_string(), "audio".to_string()];
+        model.models[1].id = "multimodal-future".to_string();
+        model.models[1].display_name = "multimodal-future".to_string();
+        model.models[1].input_modalities = vec![
+            " TEXT ".to_string(),
+            "video".to_string(),
+            "Image".to_string(),
+            "text".to_string(),
+            "audio".to_string(),
+        ];
+
+        let block = dsh_block(&model, None);
+        assert!(block.contains("id: \"gpt-6.3-astra\""), "{block}");
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(block.contains("- \"image\""), "{block}");
+        assert!(!block.contains("- \"audio\""), "DSH 不接受 audio 模态：{block}");
+        assert!(!block.contains("- \"video\""), "DSH 不接受 video 模态：{block}");
+        // 每个模型都只有 text 和 image 两项，共 2 次 text、2 次 image，不出现大小写变体或重复项。
+        assert_eq!(block.matches("- \"text\"").count(), 2, "{block}");
+        assert_eq!(block.matches("- \"image\"").count(), 2, "{block}");
+
+        // 若某模型只声明了 DSH 不支持的模态，回退 ["text"] 避免写出空数组或误报 image。
+        let mut unsupported_only = wiring("dsh");
+        unsupported_only.models[0].input_modalities = vec!["audio".to_string(), "video".to_string()];
+        unsupported_only.models[1].input_modalities = vec!["text".to_string()];
+        let fallback_block = dsh_block(&unsupported_only, None);
+        assert!(!fallback_block.contains("- \"audio\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"video\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"image\""), "{fallback_block}");
+        assert_eq!(fallback_block.matches("- \"text\"").count(), 2, "{fallback_block}");
+        assert!(!fallback_block.contains("input: []"), "{fallback_block}");
+
+        // 上游未声明模态（空数组）时保持既有 text + image 回退行为。
+        let empty_declared = dsh_block(&wiring("dsh"), None);
+        assert_eq!(empty_declared.matches("- \"text\"").count(), 2, "{empty_declared}");
+        assert_eq!(empty_declared.matches("- \"image\"").count(), 2, "{empty_declared}");
+    }
+
+    /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，
+    /// 写进去 dsh 的 pi-ai 适配器会在那个模型上抛 does not support reasoning effort——
+    /// 压缩这类不带会话档位的请求必踩，而且这个错误码不重试、也换不出「继续生成」。
+    /// 默认档不是公共档时按「先低后高」退档（省 token），但不落到 off。
+    #[test]
+    fn dsh_block_route_effort_needs_every_model() {
+        let mut model = wiring("dsh");
+        model.models[0].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        model.models[0].default_reasoning_level = Some("medium".to_string());
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string()];
+
+        // 主模型有 medium，另一个模型没有：先低后高，退到最低的公共档 low。
+        let block = dsh_block(&model, None);
+        assert!(!block.contains("reasoning: \"medium\""), "{block}");
+        assert!(block.contains("reasoning: \"low\""), "{block}");
+
+        // 两个都受理时用主模型自己的默认档，不退。
+        model.models[1].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        assert!(dsh_block(&model, None).contains("reasoning: \"medium\""));
+
+        // 没有 low 可退时退到 high（仍然是全员受理的里最便宜的）。
+        model.models[1].reasoning_levels = vec!["none".to_string(), "high".to_string()];
+        let high = dsh_block(&model, None);
+        assert!(!high.contains("reasoning: \"medium\""), "{high}");
+        assert!(high.contains("reasoning: \"high\""), "{high}");
+
+        // 路由上有没档位资料的模型（非推理，只受理 off）时没有公共档，不写。
+        model.models[1].reasoning_levels = Vec::new();
+        let plain = dsh_block(&model, None);
+        assert!(!plain.contains("reasoning: \"medium\""), "{plain}");
+        assert!(!plain.contains("reasoning: \""), "{plain}");
+    }
+
+    /// 默认档位映射：目录的档位名和 pi-ai 的档位名不是同一套，只在表里真有对应档位时才给。
+    #[test]
+    fn dsh_default_effort_maps_only_present_levels() {
+        let names: Vec<String> = ["none", "low", "high", "max"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let efforts = dsh_reasoning_efforts(&names).unwrap();
+        assert_eq!(dsh_default_effort(&efforts, "max").as_deref(), Some("max"));
+        assert_eq!(dsh_default_effort(&efforts, "ultra").as_deref(), Some("max"));
+        assert_eq!(dsh_default_effort(&efforts, "high").as_deref(), Some("high"));
+        assert_eq!(dsh_default_effort(&efforts, "low").as_deref(), Some("low"));
+        assert_eq!(dsh_default_effort(&efforts, "none").as_deref(), Some("off"));
+        // 表里没有 medium：退到 high，而不是凭空写一个 pi-ai 不认的组合。
+        assert_eq!(dsh_default_effort(&efforts, "medium").as_deref(), Some("high"));
+    }
+
     #[test]
     fn dsh_block_declares_reasoning_efforts_per_model() {
         let mut model = wiring("dsh");
@@ -2367,6 +3010,36 @@ mod tests {
         // 没有档位元数据的模型不写这个字段，选择器就不出现这一行
         let plain = dsh_block(&wiring("dsh"), None);
         assert_eq!(plain.matches("reasoningEfforts").count(), 0, "{plain}");
+    }
+
+    #[test]
+    fn dsh_model_names_prettify_and_disambiguate_group_and_bare_collisions() {
+        let entry = |id: &str, display_name: &str| ModelEntry {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            context_window: None,
+            reasoning_levels: Vec::new(),
+            input_modalities: Vec::new(),
+            supports_reasoning: false,
+            default_reasoning_level: None,
+            max_output_tokens: None,
+        };
+        // #3444：模型组与同名裸模型不能输出相同 name，否则 DSH 选择器会折叠。
+        let models = vec![
+            entry("group/glm-5.3-flash", "glm-5.3-flash"),
+            entry("glm-5.3-flash", "glm-5.3-flash"),
+            entry("rhythm/glm-5.3-flash", "rhythm/glm-5.3-flash"),
+            entry("group/work", "6.1 Sol"),
+        ];
+        let names = dsh_model_names(&models);
+        assert_eq!(names[0], "glm-5.3-flash（模型组）");
+        assert_eq!(names[1], "GLM-5.3-Flash (glm-5.3-flash)");
+        assert_eq!(names[2], "rhythm/GLM-5.3-Flash");
+        // 不撞名的模型组保持原始组名。
+        assert_eq!(names[3], "6.1 Sol");
+        let unique: std::collections::HashSet<String> =
+            names.iter().map(|name| name.to_ascii_lowercase()).collect();
+        assert_eq!(unique.len(), names.len());
     }
 
     #[test]

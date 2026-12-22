@@ -80,6 +80,100 @@ fn disabled_supplier_management_never_repairs_or_routes_live_config() {
 }
 
 #[test]
+fn self_managed_catalog_release_preserves_everything_except_the_explicit_pointer() {
+    use codex_plus_core::relay_config::release_managed_catalog_in_home as release;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("config.toml");
+    let catalog = home.join("model-catalogs/user.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    let data = r#"{"models":[{"slug":"custom-model"}]}"#;
+    std::fs::write(&catalog, data).unwrap();
+    let profile = api("user", "https://custom.example/v1", "fixture-user");
+    write_live(home, &profile);
+    let mut settings = BackendSettings {
+        relay_profiles_enabled: false,
+        active_relay_id: profile.id.clone(),
+        relay_profiles: vec![profile.clone()],
+        ..BackendSettings::default()
+    };
+    let initial = concat!(
+        "# keep my model\r\nmodel = 'gpt-6.3'\r\n",
+        "  'model_catalog_json' = 'model-catalogs/user.json' # catalog\r\n",
+        "[profiles.work]\r\nmodel_catalog_json = 'keep.json'\r\n",
+    );
+    std::fs::write(&config, initial).unwrap();
+    let preview = release(home, &settings, None).unwrap().unwrap();
+    assert_eq!(preview.file, "user.json");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), initial);
+    let apply = |settings: &BackendSettings| release(home, settings, Some(&preview.revision));
+    settings.relay_profiles_enabled = true;
+    assert!(apply(&settings).unwrap().is_none());
+    settings.relay_profiles_enabled = false;
+    std::fs::write(&config, format!("# edited\n{initial}")).unwrap();
+    assert!(apply(&settings).is_err());
+    std::fs::write(&config, initial).unwrap();
+    std::fs::write(&catalog, r#"{"models":[]}"#).unwrap();
+    assert!(apply(&settings).is_err());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), initial);
+    std::fs::write(&catalog, data).unwrap();
+    assert!(apply(&settings).unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), initial.replacen("  'model", "  # 'model", 1));
+    assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), profile.auth_contents);
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), data);
+    assert!(apply(&settings).unwrap().is_none());
+}
+
+#[test]
+fn self_managed_catalog_release_rejects_unowned_paths_and_checks_migrated_content() {
+    use codex_plus_core::relay_config::release_managed_catalog_in_home as release;
+    use sha2::Digest;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("config.toml");
+    let dir = home.join("model-catalogs");
+    let data = r#"{"models":[]}"#;
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let settings = BackendSettings {
+        relay_profiles_enabled: false,
+        active_relay_id: "me".into(),
+        relay_profiles: vec![api("me", "https://example.com/v1", "fixture-me")],
+        ..BackendSettings::default()
+    };
+    let external = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(external.path().join("model-catalogs")).unwrap();
+    let outside = external.path().join("model-catalogs/me.json");
+    std::fs::write(&outside, data).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("me.json")).unwrap();
+    for file in ["other.json", "sub/me.json", "me-context-wrong.json"] {
+        std::fs::write(dir.join(file), data).unwrap();
+    }
+    for path in [
+        outside.to_string_lossy().to_string(),
+        "model-catalogs/other.json".into(),
+        "model-catalogs/sub/me.json".into(),
+        "model-catalogs/me.json".into(),
+        "model-catalogs/me-context-wrong.json".into(),
+        "model-catalogs/../model-catalogs/me.json".into(),
+    ] {
+        let text = format!("model_catalog_json = '{path}'\n");
+        std::fs::write(&config, &text).unwrap();
+        assert!(release(home, &settings, None).unwrap().is_none(), "{path}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    }
+    let migrated = dir.join(format!("me-context-{:x}.json", sha2::Sha256::digest(data)));
+    let text = format!("model_catalog_json = '{}'\n", migrated.display());
+    std::fs::write(&config, &text).unwrap();
+    std::fs::write(&migrated, r#"{"models":[{}]}"#).unwrap();
+    assert!(release(home, &settings, None).unwrap().is_none());
+    std::fs::write(&migrated, data).unwrap();
+    let preview = release(home, &settings, None).unwrap().unwrap();
+    assert!(release(home, &settings, Some(&preview.revision)).unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), format!("# {text}"));
+}
+
+#[test]
 fn unknown_endpoint_drift_refuses_backfill_without_mutating_any_snapshot() {
     for live_key in ["fixture-a", "fixture-b"] {
         let home = tempfile::tempdir().unwrap();
@@ -726,6 +820,172 @@ fn official_api_official_roundtrip_restores_non_auth_profile_and_common_contract
 }
 
 #[test]
+fn official_plain_model_names_do_not_freeze_the_native_catalog() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = RelayProfile {
+        id: "official".into(),
+        relay_mode: RelayMode::Official,
+        config_contents: "model = 'gpt-5.5'\napproval_policy = 'never'\n".into(),
+        model_list: "gpt-5.5\ngpt-6.3-astra".into(),
+        auth_contents: "{}".into(),
+        ..RelayProfile::default()
+    };
+    apply_relay_profile_to_home_with_switch_rules(home.path(), &profile, "").unwrap();
+    let path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    assert!(!config.contains("model_catalog_json"));
+    assert!(config.contains("gpt-5.5"));
+    assert!(config.contains("approval_policy"));
+
+    // 升级旧版时只解除自己生成的目录指针，保留原文件和默认模型。
+    let catalog_dir = home.path().join("model-catalogs");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+    let catalog = catalog_dir.join("official.json");
+    let original = r#"{"models":[{"slug":"gpt-5.5"}]}"#;
+    std::fs::write(&catalog, original).unwrap();
+    std::fs::write(&path, format!("model_catalog_json = 'model-catalogs/official.json'\n{config}")).unwrap();
+    let settings = BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: profile.id.clone(),
+        relay_profiles: vec![profile],
+        ..BackendSettings::default()
+    };
+    let migrate = codex_plus_core::relay_config::migrate_managed_model_catalog_pointer_in_home;
+    assert!(migrate(home.path(), &settings).unwrap());
+    let upgraded = std::fs::read_to_string(&path).unwrap();
+    assert!(!upgraded.contains("model_catalog_json"));
+    assert!(upgraded.contains("gpt-5.5"));
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), original);
+    assert!(!migrate(home.path(), &settings).unwrap());
+}
+
+#[test]
+fn direct_responses_does_not_forward_unmatched_gateway_credentials() {
+    let gateway = "http://127.0.0.1:57321/gw/codex/v1";
+    let mut profile = api("direct", gateway, "fixture-gateway");
+    profile.base_url = "https://relay.example/v1".into();
+    profile.upstream_base_url = profile.base_url.clone();
+    profile.api_key = "fixture-direct".into();
+    for compat in [false, true] {
+        profile.strip_image_generation_tool = compat;
+        let original = profile.clone();
+        assert_eq!(relay_profile_base_url(&profile), gateway);
+        assert!(normalize_relay_profile_for_storage(&mut profile).is_err());
+        assert_eq!(profile, original);
+        let home = tempfile::tempdir().unwrap();
+        assert!(apply_relay_profile_to_home_with_switch_rules(home.path(), &profile, "").is_err());
+        assert!(!home.path().join("config.toml").exists());
+    }
+}
+
+#[test]
+fn explicit_adoption_rejects_our_gateway_but_keeps_a_self_hosted_path() {
+    for (port, managed) in [(57321, true), (65420, false)] {
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}/gw/codex/v1");
+        write_live(home.path(), &api("local", &endpoint, "fixture-local"));
+        let mut profile = api("direct", "https://relay.example/v1", "fixture-direct");
+        let original = profile.clone();
+        let result = backfill_relay_profile_from_home_with_common_and_policy(
+            home.path(), &mut profile, &mut String::new(), RelayBackfillPolicy::AdoptLiveIdentity,
+        );
+        if managed {
+            assert!(result.is_err());
+            assert_eq!(profile, original);
+        } else {
+            result.unwrap();
+            assert_eq!(relay_profile_base_url(&profile), endpoint);
+            assert_eq!(relay_profile_api_key(&profile), "fixture-local");
+        }
+    }
+}
+
+#[test]
+fn saved_direct_gateway_snapshot_restores_only_a_verified_upstream_key() {
+    let gateway = "http://127.0.0.1:57321/gw/codex/v1";
+    let upstream = "https://relay.example/v1";
+    let mut profile = api("direct", upstream, "fixture-direct");
+    normalize_relay_profile_for_storage(&mut profile).unwrap();
+    profile.config_contents = api("direct", gateway, "fixture-local").config_contents;
+    let mut loaded: RelayProfile = serde_json::from_value(serde_json::to_value(profile).unwrap()).unwrap();
+    assert!(loaded.base_url.is_empty() && loaded.api_key.is_empty());
+    let mut invalid = loaded.clone();
+    invalid.api_keys[0].api_key = "cpx-gw-codex-fixture".into();
+    assert_eq!(relay_profile_base_url(&invalid), gateway);
+    assert!(normalize_relay_profile_for_storage(&mut invalid).is_err());
+    normalize_relay_profile_for_storage(&mut loaded).unwrap();
+    assert_eq!(loaded.base_url, upstream);
+    assert_eq!(relay_profile_api_key(&loaded), "fixture-direct");
+    assert!(loaded.config_contents.contains(upstream));
+    assert!(!loaded.config_contents.contains(gateway));
+}
+
+#[test]
+fn self_hosted_loopback_does_not_inherit_a_stale_upstream() {
+    let local = "http://127.0.0.1:65420/v1";
+    let mut profile = api("local", local, "fixture-local");
+    profile.upstream_base_url = "https://stale.example/v1".into();
+    profile.config_contents = format!("openai_base_url = '{local}'\n{}", profile.config_contents);
+    let home = tempfile::tempdir().unwrap();
+    write_live(home.path(), &profile);
+    backfill_relay_profile_from_home_with_common(home.path(), &mut profile, &mut String::new()).unwrap();
+    normalize_relay_profile_for_storage(&mut profile).unwrap();
+    assert_eq!(profile.upstream_base_url, local);
+    assert_eq!(relay_profile_api_key(&profile), "fixture-local");
+    assert!(!profile.config_contents.contains("stale.example"));
+    let config: toml::Value = profile.config_contents.parse().unwrap();
+    assert_eq!(config["openai_base_url"].as_str(), Some(local));
+    assert_eq!(config["model_providers"]["custom"]["base_url"].as_str(), Some(local));
+}
+
+#[test]
+fn openai_identity_uses_the_same_custom_transport_for_endpoint_and_key() {
+    let mut profile = api("direct", "https://relay.example/v1", "fixture-direct");
+    profile.auth_contents.clear();
+    profile.api_key.clear();
+    profile.config_contents = r#"model_provider = "openai"
+[model_providers.previous]
+base_url = "https://previous.example/v1"
+[model_providers.openai]
+experimental_bearer_token = "fixture-stale"
+[model_providers.custom]
+base_url = "https://relay.example/v1"
+experimental_bearer_token = "fixture-direct"
+"#.into();
+    assert_eq!(relay_profile_base_url(&profile), "https://relay.example/v1");
+    assert_eq!(relay_profile_api_key(&profile), "fixture-direct");
+    normalize_relay_profile_for_storage(&mut profile).unwrap();
+    assert!(!profile.config_contents.contains("previous.example"));
+    assert!(!profile.config_contents.contains("fixture-stale"));
+}
+
+#[test]
+fn direct_responses_restores_upstream_only_for_our_gateway_snapshot() {
+    let upstream = "https://relay.example/v1";
+    for (endpoint, managed) in [
+        ("http://127.0.0.1:57321/gw/codex/v1", true),
+        ("https://external.example/gw/codex/v1", false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = api("direct", endpoint, "fixture-direct");
+        profile.base_url = upstream.into();
+        profile.upstream_base_url = upstream.into();
+        profile.config_contents = format!(
+            "openai_base_url = '{endpoint}'\nchatgpt_base_url = '{endpoint}'\n{}",
+            profile.config_contents
+        );
+        apply_relay_profile_to_home_with_switch_rules(home.path(), &profile, "").unwrap();
+        let config: toml::Value = std::fs::read_to_string(home.path().join("config.toml"))
+            .unwrap().parse().unwrap();
+        assert_eq!(config["model_providers"]["custom"]["base_url"].as_str(),
+            Some(if managed { upstream } else { endpoint }));
+        for key in ["openai_base_url", "chatgpt_base_url"] {
+            assert_eq!(config.get(key).and_then(toml::Value::as_str), (!managed).then_some(endpoint));
+        }
+    }
+}
+
+#[test]
 fn official_restore_rebuilds_its_catalog_and_keeps_per_model_limits() {
     let home = tempfile::tempdir().unwrap();
     let mut previous_api = api("api", "https://a.example/v1", "fixture-a");
@@ -817,138 +1077,78 @@ fn pure_official_snapshot_that_sanitizes_to_empty_is_valid() {
 }
 
 #[test]
-fn official_model_name_alone_does_not_freeze_the_account_catalog() {
-    use codex_plus_core::relay_config::{
-        migrate_managed_model_catalog_pointer_in_home, sync_official_profile_on_restart,
-    };
-    let home = tempfile::tempdir().unwrap();
-    let path = home.path().join("config.toml");
-    let read = || std::fs::read_to_string(&path).unwrap().parse::<toml::Value>().unwrap();
-    let profile = RelayProfile {
-        id: "official-home".into(),
+fn official_profile_sanitizes_foreign_openai_and_chatgpt_base_urls_on_backfill_and_apply() {
+    let dirty = r#"openai_base_url = "http://127.0.0.1:3425/backend-api/codex"
+chatgpt_base_url = "https://localhost:57322/backend-api/"
+approval_policy = "never"
+
+[profiles.work]
+openai_base_url = "https://third-party.example/v1"
+chatgpt_base_url = "https://third-party.example/backend-api/"
+sandbox_mode = "workspace-write"
+"#;
+    let sanitized = sanitize_official_profile_config(dirty).unwrap();
+    assert!(sanitized.contains("approval_policy"));
+    assert!(sanitized.contains("sandbox_mode"));
+    assert!(!sanitized.contains("openai_base_url"), "{sanitized}");
+    assert!(!sanitized.contains("chatgpt_base_url"), "{sanitized}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.toml"), dirty).unwrap();
+    std::fs::write(
+        home.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-oauth"}}"#,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT, model_provider TEXT); INSERT INTO threads VALUES ('legacy', 'codex_plus_managed');",
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. 回填纯官方供应商时，不把第三方工具写入的回环地址带进快照。
+    let mut backfilled = RelayProfile {
+        id: "official".to_string(),
         relay_mode: RelayMode::Official,
-        model: "gpt-5.6-sol".into(),
-        model_list: "gpt-5.6-sol".into(),
-        auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"account_id":"fixture","access_token":"fixture-oauth"}}"#.into(),
-        config_contents: "approval_policy = 'on-request'\n".into(),
         ..RelayProfile::default()
     };
-    apply_relay_profile_to_home_with_switch_rules(home.path(), &profile, "").unwrap();
-    assert!(read().get("model_catalog_json").is_none());
-    assert_eq!(read()["approval_policy"].as_str(), Some("on-request"));
-    let settings = BackendSettings {
-        relay_profiles_enabled: true,
-        active_relay_id: profile.id.clone(),
-        relay_profiles: vec![profile.clone()],
-        ..BackendSettings::default()
-    };
-    let dir = home.path().join("model-catalogs");
-    std::fs::create_dir_all(&dir).unwrap();
-    let catalog = dir.join("official-home.json");
-    let data = r#"{"models":[{"slug":"gpt-5.6-sol"}]}"#;
-    std::fs::write(&catalog, data).unwrap();
-    std::fs::write(&path, "model_catalog_json = 'model-catalogs/official-home.json'\n").unwrap();
-    assert!(migrate_managed_model_catalog_pointer_in_home(home.path(), &settings).unwrap());
-    assert!(read().get("model_catalog_json").is_none());
-    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), data);
-    assert!(!migrate_managed_model_catalog_pointer_in_home(home.path(), &settings).unwrap());
-    std::fs::write(home.path().join("external.json"), data).unwrap();
-    std::fs::write(&path, "model_catalog_json = 'external.json'\n").unwrap();
-    assert!(!migrate_managed_model_catalog_pointer_in_home(home.path(), &settings).unwrap());
-    sync_official_profile_on_restart(home.path(), &profile).unwrap();
-    assert_eq!(read()["model_catalog_json"].as_str(), Some("external.json"));
-    let mut selected = settings.clone();
-    selected.relay_profiles[0].model_list = "gpt-5.6-sol\ngpt-5.6-terra".into();
-    apply_relay_profile_to_home_with_switch_rules(home.path(), &selected.relay_profiles[0], "").unwrap();
-    let models: serde_json::Value = serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
-    assert_eq!(models["models"].as_array().unwrap().len(), 2);
-    assert!(!migrate_managed_model_catalog_pointer_in_home(home.path(), &selected).unwrap());
-    assert!(read().get("model_catalog_json").is_some());
-    let custom = RelayProfile {
-        model_list: "gpt-5.6-sol[1M]".into(), ..profile
-    };
-    apply_relay_profile_to_home_with_switch_rules(home.path(), &custom, "").unwrap();
-    assert_eq!(std::path::Path::new(read()["model_catalog_json"].as_str().unwrap()), catalog);
-}
-
-#[test]
-fn switching_from_managed_gateway_preserves_each_direct_identity() {
-    let home = tempfile::tempdir().unwrap();
-    let gateway_url = "http://127.0.0.1:57321/gw/codex/v1";
-    let overrides = format!("openai_base_url = '{gateway_url}/'\nchatgpt_base_url = '{gateway_url}'\n");
-    let auth = r#"{"auth_mode":"chatgpt","tokens":{"account_id":"signed-in","access_token":"fixture"}}"#;
-    let official = RelayProfile {
-        id: "native".into(), relay_mode: RelayMode::Official,
-        config_contents: format!("{overrides}approval_policy = 'on-request'\n"),
-        auth_contents: auth.into(), ..RelayProfile::default()
-    };
-    let url = "https://vendor.example/v1";
-    let mut direct = api("direct", url, "vendor-key");
-    direct.config_contents = format!("{overrides}{}", direct.config_contents.replace(url, gateway_url));
-    let mixed = RelayProfile {
-        id: "mixed".into(), relay_mode: RelayMode::Official, official_mix_api_key: true,
-        auth_contents: auth.into(), ..direct.clone()
-    };
-    let read = || std::fs::read_to_string(home.path().join("config.toml")).unwrap();
-    let login = || serde_json::from_slice::<serde_json::Value>(
-        &std::fs::read(home.path().join("auth.json")).unwrap(),
-    ).unwrap();
-    for profile in [&direct, &mixed, &official, &direct, &official] {
-        apply_relay_profile_to_home_with_switch_rules(home.path(), profile, "").unwrap();
-        let text = read();
-        assert!(!text.contains("/gw/codex/v1"));
-        let config: toml::Value = text.parse().unwrap();
-        if profile.id != "native" {
-            assert!(text.contains(url));
-        } else {
-            assert!(!text.contains("vendor-key"));
-            assert!(config.get("model_provider").is_none());
-        }
-        if profile.official_mix_api_key {
-            assert!(config["openai_base_url"].as_str().unwrap().ends_with("/v1"));
-        } else {
-            assert!(config.get("openai_base_url").is_none());
-        }
-        if profile.relay_mode == RelayMode::Official {
-            assert_eq!(login()["tokens"]["account_id"], "signed-in");
-            assert!(login().get("OPENAI_API_KEY").is_none());
-        } else {
-            assert_eq!(login()["OPENAI_API_KEY"], "vendor-key");
-        }
-    }
-    let unrelated = "http://127.0.0.1:57321/gw/custom/v1";
-    let config = sanitize_official_profile_config(&format!(
-        "openai_base_url = '{unrelated}'\nchatgpt_base_url = 'https://custom.example/backend-api'\n"
-    )).unwrap();
-    assert!(config.contains(unrelated) && config.contains("custom.example"));
-    let mut mismatch = direct.clone();
-    mismatch.auth_contents = r#"{"OPENAI_API_KEY":"different-local-token"}"#.into();
-    assert_ne!(relay_profile_base_url(&mismatch), url);
-    mismatch.auto_review_model = "other-model".into();
-    assert_ne!(relay_profile_base_url(&mismatch), url);
-
-    // 纯 API 保留原生登录时，访问路径仍是 API，不能把 OAuth 登录信息丢掉。
-    let mut native = direct.clone();
-    native.config_contents = native.config_contents.replace(
-        "model_provider = \"custom\"", "model_provider = \"openai\"",
-    );
-    apply_relay_profile_to_home_with_switch_rules(home.path(), &native, "").unwrap();
-    assert_eq!(login()["tokens"]["account_id"], "signed-in");
-    assert_eq!(login()["OPENAI_API_KEY"], "vendor-key");
-    assert!(!read().contains("/gw/codex/v1"));
-
-    let mut previous = api("prior", url, "prior-key");
-    let local = api("gw", gateway_url, "local-only");
-    write_live(home.path(), &local);
     let mut common = String::new();
-    backfill_relay_profile_from_home_with_common(home.path(), &mut previous, &mut common).unwrap();
-    assert_eq!(relay_profile_base_url(&previous), url);
-    assert_eq!(relay_profile_api_key(&previous), "prior-key");
-    assert!(!previous.config_contents.contains("local-only"));
-    assert!(!previous.auth_contents.contains("local-only"));
-    assert!(backfill_relay_profile_from_home_with_common_and_policy(
-        home.path(), &mut previous, &mut common, RelayBackfillPolicy::AdoptLiveIdentity,
-    ).is_err());
-    direct.id = "codex-plus-gateway".into();
-    assert_eq!(relay_profile_base_url(&direct), gateway_url);
+    backfill_relay_profile_from_home_with_common(&home, &mut backfilled, &mut common).unwrap();
+    assert!(
+        !backfilled.config_contents.contains("openai_base_url"),
+        "{}",
+        backfilled.config_contents
+    );
+    assert!(
+        !backfilled.config_contents.contains("chatgpt_base_url"),
+        "{}",
+        backfilled.config_contents
+    );
+    assert!(backfilled.config_contents.contains("approval_policy"));
+
+    // 2. 即使历史 settings.json 里的纯官方快照已经被污染，切换应用时也必须清干净，
+    //    且同步生成的 codex_plus_managed 不能再继承旧的 base_url。
+    let polluted = RelayProfile {
+        id: "official".to_string(),
+        relay_mode: RelayMode::Official,
+        config_contents: dirty.to_string(),
+        auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-oauth"}}"#
+            .to_string(),
+        ..RelayProfile::default()
+    };
+    apply_relay_profile_to_home_with_switch_rules(&home, &polluted, "").unwrap();
+    let live = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!live.contains("openai_base_url"), "{live}");
+    assert!(!live.contains("chatgpt_base_url"), "{live}");
+    assert!(!live.contains("127.0.0.1:3425"), "{live}");
+    assert!(live.contains("approval_policy"), "{live}");
+    let parsed: toml::Value = live.parse().unwrap();
+    let managed = parsed
+        .get("model_providers")
+        .and_then(|providers| providers.get("codex_plus_managed"))
+        .expect("legacy managed alias should remain for historical threads");
+    assert!(managed.get("base_url").is_none(), "{live}");
 }

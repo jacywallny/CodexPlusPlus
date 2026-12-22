@@ -9,7 +9,7 @@ function payload(): GatewayPayload {
     port: 1,
     helperRunning: true,
     pool: [
-      { id: "chatgpt", name: "ChatGPT Pro · 2649340134@qq.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-6.1-sol", "gpt-6.1-terra"], keyCount: 1, enabled: true },
+      { id: "chatgpt", name: "ChatGPT Pro · 1000000001@example.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-6.1-sol", "gpt-6.1-terra"], keyCount: 1, enabled: true },
       { id: "jojo", name: "jojocodemax", baseUrl: "https://jojo.test/v1", protocol: "responses", official: false, models: ["gpt-6.1-sol", "gpt-image-2"], keyCount: 1, enabled: true },
     ],
     groups: [],
@@ -29,7 +29,7 @@ test("模型选择器：多家都有的模型在每家名下固定发给那一�
   assert.deepEqual(byKey["provider:jojo"], ["jojo/gpt-6.1-sol", "gpt-image-2"]);
   assert.deepEqual(byKey.auto, ["gpt-6.1-sol"]);
   const auto = sections.find((section) => section.key === "auto")!;
-  assert.equal(auto.items[0].sub, "ChatGPT Pro · 26****34@qq.com → jojocodemax", "列出按顺序尝试的几家，账号打码");
+  assert.equal(auto.items[0].sub, "ChatGPT Pro · 10****01@example.com → jojocodemax", "列出按顺序尝试的几家，账号打码");
   for (const model of ["chatgpt/gpt-6.1-sol", "jojo/gpt-6.1-sol", "gpt-6.1-sol"]) assert.equal(modelRoutable(payload(), model), true, model);
 });
 
@@ -47,12 +47,6 @@ test("自动组：关了自动建组、或这个自动组被隐藏时，不出�
   assert.deepEqual(sections.find((section) => section.key === "auto")?.items.map((item) => item.model), ["gpt-6.1-sol"]);
   const page = readFileSync(new URL("./GatewayPage.tsx", import.meta.url), "utf8");
   assert.match(page, /"save_gateway_auto_models", \{ enabled: !autoOn \}/, "自动建组开关在路由页");
-});
-
-test("路由页：自动组熔断默认关，在自动建组旁切换独立设置", () => {
-  const page = readFileSync(new URL("./GatewayPage.tsx", import.meta.url), "utf8");
-  assert.match(page, /payload\?\.streamHealthRoutingEnabled === true/);
-  assert.match(page, /"save_gateway_auto_models"[\s\S]*label=\{t\("自动组熔断"\)\}[\s\S]*"save_gateway_stream_health_routing", \{ enabled: !healthRoutingOn \}/);
 });
 
 test("模型按钮：自动切换的模型带「自动」标签与专用图标；Codex 目录侧同样拆开（后端测试覆盖）", () => {

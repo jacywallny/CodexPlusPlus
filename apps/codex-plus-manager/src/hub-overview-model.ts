@@ -1,4 +1,4 @@
-/** 网关总览（Agent → Codex++ → 供应商池）的纯数据整理，页面只负责画。 */
+/** 网关总览（Agent → Codex++ → 共享供应商）的纯数据整理，页面只负责画。 */
 import {
   glanceAgents,
   maskAccountName,
@@ -10,10 +10,9 @@ import {
   type RouteRecordView,
   type UsageCounts,
 } from "./gateway-model.ts";
-import { orderedAgents } from "./gateway-agent-order.ts";
 import { flowAgent, flowStatus, type FlowEntry } from "./request-flow-model.ts";
 
-/** 拓扑图左列的一个 Agent。Codex 没接入网关时走直连模式，不经网关的供应商池。 */
+/** 拓扑图左列的一个 Agent。Codex 没接入网关时走直连模式，不经网关的共享供应商。 */
 export type HubAgentNode = {
   id: string;
   name: string;
@@ -50,14 +49,14 @@ export type HubFeedItem = {
 
 export type CodexSummary = { running: boolean; providerName: string | null };
 
-export function hubAgents(payload: GatewayPayload | null, codex: CodexSummary, order: string[] = []): HubAgentNode[] {
+export function hubAgents(payload: GatewayPayload | null, codex: CodexSummary): HubAgentNode[] {
   const activity = payload?.activity?.agents ?? [];
   // Codex 只出现一次：接入了网关就按网关节点画，否则排第一个、画成直连。
   const codexViaGateway = (payload?.agents ?? []).some((agent) => agent.agent === "codex" && agent.enabled);
   const nodes: HubAgentNode[] = codexViaGateway
     ? []
     : [{ id: "codex", name: "Codex", enabled: false, direct: true, detail: maskAccountName(codex.providerName ?? ""), requests: 0, live: false }];
-  for (const agent of orderedAgents(glanceAgents(payload?.agents), order)) {
+  for (const agent of glanceAgents(payload?.agents)) {
     if (agent.agent === "codex" && !codexViaGateway) continue;
     const binding = payload?.gateway.bindings[agent.agent];
     const stats = activity.find((item) => item.agent === agent.agent);
@@ -86,7 +85,7 @@ export function hubProviders(payload: GatewayPayload | null, callsByProvider: Ma
   }));
 }
 
-/** 供应商池的状态：读取中 / 空池 / 池里有但全部关闭 / 有打开的。总览用它决定右列显示什么。 */
+/** 共享供应商的状态：读取中 / 空池 / 池里有但全部关闭 / 有打开的。总览用它决定右列显示什么。 */
 export function hubPoolState(payload: GatewayPayload | null): "loading" | "empty" | "allOff" | "ready" {
   if (!payload) return "loading";
   if (payload.pool.length === 0) return "empty";

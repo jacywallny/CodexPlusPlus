@@ -10,6 +10,11 @@
    *     下一步建议的「测试连接」走 /stepwise/test。这些路由都不在拓展白名单里。
    *   - 两节由 renderCodexPlusSettingsCatalogSections 跟着清单分组一起生成（带 data-codex-plus-settings-catalog），
    *     清单刷新时一起重建；下载进度、热键、测试结果这些页面状态放在 codexPlusServiceSettingsState。
+   *
+   * 「会话」分组后面接「会话维护」：从管理器「会话 → 修复与维护」复制过来的手动操作（自动修复的开关在清单里，两边共用）。
+   *   - 修复会话索引走 /session-index/repair，最近一次报告读 /session-index/report；两条都不在拓展白名单里。
+   *   - 修复历史会话（按供应商改写归属）和移动会话目录仍只在管理器：后者要 Codex 完全退出才能执行，
+   *     在 Codex 里做不了，这里只给一个打开管理器「会话」页的入口。
    */
   const codexPlusServiceSettingsState = {
     localModel: null,
@@ -25,6 +30,14 @@
     stepwiseTestFailed: false,
     nativeBrowser: null,
     nativeBrowserBusy: false,
+    // 会话维护：report 为 undefined 表示还没读，null 表示读过但从没修过。
+    sessionIndexReport: undefined,
+    sessionIndexReportLoading: false,
+    sessionIndexReportError: "",
+    sessionIndexRepairBusy: false,
+    sessionIndexRepairMessage: "",
+    sessionIndexRepairFailed: false,
+    sessionManagerMessage: "",
   };
 
   // 语音服务预设：只改端点、模型与 provider（默认端点与管理器 dictation-settings.ts 的默认值一致）。
@@ -95,9 +108,125 @@
   }
 
   function renderCodexPlusServiceSelect(attr, value, options, label) {
-    return `<select class="codex-plus-provider-input codex-plus-service-input" ${attr} aria-label="${escapeHtml(label)}">${options
-      .map(([optionValue, optionLabel]) => `<option value="${escapeHtml(optionValue)}"${optionValue === value ? " selected" : ""}>${escapeHtml(optionLabel)}</option>`)
-      .join("")}</select>`;
+    const current = options.find(([optionValue]) => optionValue === value) || options[0] || ["", ""];
+    const icons = typeof codexPlusMenuIcons === "object" && codexPlusMenuIcons ? codexPlusMenuIcons : { chevron: "" };
+    return `<div class="codex-plus-select-menu codex-plus-service-menu"><button type="button" class="codex-plus-menu-trigger" ${attr} data-codex-plus-service-menu="true" data-value="${escapeHtml(current[0])}" data-options="${escapeHtml(JSON.stringify(options))}" data-menu-label="${escapeHtml(label)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(label)}：${escapeHtml(current[1])}"><span class="codex-plus-select-menu-label">${escapeHtml(current[1])}</span>${icons.chevron}</button></div>`;
+  }
+
+  function closeCodexPlusServiceMenu(refocus = false) {
+    if (typeof window?.removeEventListener === "function") {
+      window.removeEventListener("keydown", codexPlusServiceMenuKeydown, true);
+      window.removeEventListener("pointerdown", codexPlusServiceMenuPointerdown, true);
+    }
+    const menu = document.querySelector(".codex-plus-service-menu-popover");
+    if (!menu) return;
+    const trigger = menu.previousElementSibling;
+    menu.remove();
+    trigger?.setAttribute("aria-expanded", "false");
+    if (refocus) trigger?.focus({ preventScroll: true });
+  }
+
+  function codexPlusServiceMenuPointerdown(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest(".codex-plus-service-menu")) return;
+    closeCodexPlusServiceMenu();
+  }
+
+  function codexPlusServiceMenuKeydown(event) {
+    const menu = document.querySelector(".codex-plus-service-menu-popover");
+    if (!menu) return closeCodexPlusServiceMenu();
+    const items = Array.from(menu.querySelectorAll(".codex-plus-menu-item:not(:disabled)"));
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement);
+    let next = null;
+    if (event.key === "ArrowDown") next = items[(index + 1) % items.length];
+    else if (event.key === "ArrowUp") next = items[(index - 1 + items.length) % items.length];
+    else if (event.key === "Home") next = items[0];
+    else if (event.key === "End") next = items[items.length - 1];
+    else if (event.key === "Enter" || event.key === " ") {
+      if (index < 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      chooseCodexPlusServiceMenuItem(items[index]);
+      return;
+    } else if (event.key === "Escape" || event.key === "Tab") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCodexPlusServiceMenu(event.key === "Escape");
+      return;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    next?.focus({ preventScroll: true });
+  }
+
+  function openCodexPlusServiceMenu(trigger) {
+    closeCodexPlusServiceMenu();
+    let options = [];
+    try {
+      options = JSON.parse(trigger.dataset.options || "[]");
+    } catch {}
+    const value = trigger.dataset.value ?? "";
+    const icons = typeof codexPlusMenuIcons === "object" && codexPlusMenuIcons ? codexPlusMenuIcons : { check: "" };
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.insertAdjacentHTML("afterend", `<div class="codex-plus-menu-popover codex-plus-select-menu-popover codex-plus-service-menu-popover" data-codex-plus-ext="builtin-service-settings" role="menu" aria-label="${escapeHtml(trigger.dataset.menuLabel || "")}">${options
+      .map(([optionValue, optionLabel]) => `<button type="button" class="codex-plus-menu-item" role="menuitemradio" aria-checked="${String(optionValue === value)}" data-codex-plus-service-menu-value="${escapeHtml(optionValue)}" title="${escapeHtml(optionLabel)}"><span class="codex-plus-menu-item-label">${escapeHtml(optionLabel)}</span>${optionValue === value ? icons.check : ""}</button>`)
+      .join("")}</div>`);
+    const menu = trigger.nextElementSibling;
+    if (typeof codexPlusPositionMenuPopover === "function") codexPlusPositionMenuPopover(trigger, menu);
+    if (typeof window !== "undefined") {
+      window.addEventListener("keydown", codexPlusServiceMenuKeydown, true);
+      window.addEventListener("pointerdown", codexPlusServiceMenuPointerdown, true);
+    }
+    (menu?.querySelector('[aria-checked="true"]') || menu?.querySelector(".codex-plus-menu-item"))?.focus({ preventScroll: true });
+  }
+
+  function applyCodexPlusDictationPreset(presetKey) {
+    const preset = codexPlusDictationPresets[presetKey];
+    if (preset) {
+      void setCodexPlusDictationFields({ ...preset }, true);
+      return;
+    }
+    if (presetKey === "custom") {
+      const current = codexPlusDictationSettings();
+      const baseUrl = String(current.baseUrl || "").trim();
+      const isSensevoice = current.provider === "sensevoice" || baseUrl === "local://sensevoice";
+      const matchesApiPreset = Object.values(codexPlusDictationPresets)
+        .some((item) => item.provider === "api" && item.baseUrl === baseUrl.replace(/\/+$/, ""));
+      if (!isSensevoice && !matchesApiPreset && current.provider === "api") return;
+      const patch = { provider: "api" };
+      if (isSensevoice) {
+        patch.baseUrl = "";
+        if (current.model === codexPlusDictationPresets.sensevoice.model) patch.model = "";
+      } else if (matchesApiPreset) {
+        patch.baseUrl = "";
+      }
+      void setCodexPlusDictationFields(patch, true);
+    }
+  }
+
+  function chooseCodexPlusServiceMenuItem(item) {
+    const trigger = item.closest(".codex-plus-service-menu-popover")?.previousElementSibling;
+    if (!trigger) return;
+    const value = item.getAttribute("data-codex-plus-service-menu-value") ?? "";
+    const text = item.textContent.trim();
+    const changed = value !== (trigger.dataset.value ?? "");
+    trigger.dataset.value = value;
+    const label = trigger.querySelector(".codex-plus-select-menu-label");
+    if (label) label.textContent = text;
+    trigger.setAttribute("aria-label", `${trigger.dataset.menuLabel || ""}：${text}`);
+    closeCodexPlusServiceMenu(true);
+    if (!changed) return;
+    if (trigger.hasAttribute("data-codex-plus-dictation-preset")) {
+      applyCodexPlusDictationPreset(value);
+      return;
+    }
+    const stepwiseKey = trigger.getAttribute("data-codex-plus-stepwise-select");
+    if (stepwiseKey) {
+      void writeCodexPlusServiceSettings({ [stepwiseKey]: value }, { [stepwiseKey]: value }, "");
+    }
   }
 
   /** Key 输入框：不回显，只显示「已配置」；已配置时给「清除」。 */
@@ -222,7 +351,6 @@
         return names.length ? `${names.join(" / ")} 浏览器可用` : "浏览器状态检测失败";
       }
       case "disconnected": return "浏览器未连接";
-      case "session_required": return "浏览器连接需在使用时确认";
       case "checking": return "正在检测浏览器连接";
       case "unsupported": return "此平台不支持浏览器连接检测";
       default: return "浏览器状态检测失败";
@@ -261,8 +389,7 @@
       lines.push(`${browser.family === "edge" ? "Edge" : "Chrome"} · ${codexPlusBrowserHeaderLabel(browser.headerEnabled ?? null)}${browser.recognized === false ? "（扩展版本未登记）" : ""}`);
     }
     const details = [codexPlusNativeBrowserPatchLabel(compatibility.state)];
-    if (connection.state === "session_required") details.unshift("当前端点要求原生浏览器会话，请在 Codex 发起浏览器操作时确认连接");
-    if (compatibility.detail && compatibility.state !== "restored") details.push(compatibility.detail);
+    if (compatibility.detail) details.push(compatibility.detail);
     if (connection.failedChecks > 0) details.push(`${connection.failedChecks} 个原生连接端点未通过检测`);
     const busy = state.nativeBrowserBusy ? " disabled" : "";
     return `
@@ -299,6 +426,120 @@
     }
   }
 
+  function codexPlusFormatSessionReportTime(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) return "旧版报告未记录时间";
+    return new Date(value).toLocaleString("zh-CN", { hour12: false });
+  }
+
+  /** 最近一次修复报告的一行摘要（和管理器报告卡片的数字一致）。 */
+  function codexPlusSessionIndexReportText(state) {
+    if (state.sessionIndexReportError) return state.sessionIndexReportError;
+    const report = state.sessionIndexReport;
+    if (report === undefined) return "正在读取…";
+    if (!report) return "还没有检查记录。";
+    const count = (value) => Number(value) || 0;
+    return `最后检查：${codexPlusFormatSessionReportTime(report.checkedAtMs)} · 恢复消息 ${count(report.repairedItems)} · 已存在 ${count(report.alreadyPresent)}`
+      + ` · 短暂等待 ${count(report.deferredItems)} · 需核查 ${count(report.skippedItems)}`;
+  }
+
+  function renderCodexPlusSessionMaintenanceSection() {
+    const state = codexPlusServiceSettingsState;
+    const busy = state.sessionIndexRepairBusy;
+    const report = state.sessionIndexReport;
+    const rows = [
+      renderCodexPlusServiceRow(
+        "修复会话索引",
+        "立即检查一次：只恢复有本地原文且能确认位置的消息，不改写会话归属；已打开的会话可能要重新打开才显示。",
+        renderCodexPlusServiceStatus(busy ? "正在检查索引…" : state.sessionIndexRepairMessage, !busy && state.sessionIndexRepairFailed, 'data-codex-plus-session-repair-status="true"')
+          + `<button type="button" class="codex-plus-action-button" data-codex-plus-session-repair="true"${busy ? " disabled" : ""}>${busy ? "正在检查…" : "修复会话索引"}</button>`,
+      ),
+      renderCodexPlusServiceRow("最近一次检查", codexPlusSessionIndexReportText(state), "",
+        ` data-codex-plus-session-report="true" role="${state.sessionIndexReportError ? "alert" : "status"}"`),
+    ];
+    // 中止原因和警告单独成行，和管理器一样按需要处理的问题显示。
+    if (report?.abortedReason) {
+      rows.push(renderCodexPlusServiceRow("修复已中止", String(report.abortedReason), "", ' role="alert"'));
+    }
+    for (const warning of Array.isArray(report?.warnings) ? report.warnings : []) {
+      rows.push(renderCodexPlusServiceRow("修复警告", String(warning), "", ' role="alert"'));
+    }
+    rows.push(renderCodexPlusServiceRow(
+      "修复历史会话与移动会话目录",
+      "按供应商改写会话归属、把会话移到新的项目目录，在管理工具的「会话」页里操作；移动目录前要先完全退出 Codex。",
+      renderCodexPlusServiceStatus(state.sessionManagerMessage, true, 'data-codex-plus-session-manager-status="true"')
+        + `<button type="button" class="codex-plus-action-button" data-codex-plus-session-open-manager="true">在管理工具中打开</button>`,
+    ));
+    return `
+            <section class="codex-plus-settings-section" aria-label="会话维护" data-codex-plus-settings-catalog="section" data-codex-plus-service-section="session-maintenance">
+              <h2 class="codex-plus-settings-section-title">会话维护</h2>
+              <div class="codex-plus-settings-card">${rows.join("")}</div>
+            </section>`;
+  }
+
+  /** 设置页第一次画到「会话维护」时读一次最近的报告；之后靠修复结果更新，不轮询。 */
+  function codexPlusEnsureSessionIndexReportLoaded() {
+    const state = codexPlusServiceSettingsState;
+    if (state.sessionIndexReport !== undefined || state.sessionIndexReportLoading) return;
+    state.sessionIndexReportLoading = true;
+    void Promise.resolve()
+      .then(() => postJson("/session-index/report", {}))
+      .then((result) => {
+        if (result?.status === "ok") {
+          state.sessionIndexReport = result.report && typeof result.report === "object" ? result.report : null;
+          state.sessionIndexReportError = "";
+        } else {
+          state.sessionIndexReportError = result?.message || "读取会话索引修复报告失败";
+        }
+      }, (error) => {
+        state.sessionIndexReportError = error?.message || "读取会话索引修复报告失败";
+      })
+      .then(() => {
+        state.sessionIndexReportLoading = false;
+        refreshCodexPlusServiceSection("session-maintenance");
+      });
+  }
+
+  async function repairCodexPlusSessionIndex() {
+    const state = codexPlusServiceSettingsState;
+    if (state.sessionIndexRepairBusy) return;
+    state.sessionIndexRepairBusy = true;
+    state.sessionIndexRepairMessage = "";
+    refreshCodexPlusServiceSection("session-maintenance");
+    try {
+      const result = await postJson("/session-index/repair", {});
+      if (result?.status === "ok") {
+        if (result.report && typeof result.report === "object") {
+          state.sessionIndexReport = result.report;
+          state.sessionIndexReportError = "";
+        }
+        state.sessionIndexRepairMessage = result.message || "检查完成";
+        state.sessionIndexRepairFailed = false;
+      } else {
+        state.sessionIndexRepairMessage = result?.message || "修复会话索引失败";
+        state.sessionIndexRepairFailed = true;
+      }
+    } catch (error) {
+      state.sessionIndexRepairMessage = error?.message || "修复会话索引失败";
+      state.sessionIndexRepairFailed = true;
+    } finally {
+      state.sessionIndexRepairBusy = false;
+      refreshCodexPlusServiceSection("session-maintenance");
+    }
+  }
+
+  async function openCodexPlusSessionsInManager() {
+    const state = codexPlusServiceSettingsState;
+    let result;
+    try {
+      result = await postJson("/manager/open", { page: "sessions" });
+    } catch (error) {
+      result = { status: "failed", message: error?.message || String(error) };
+    }
+    state.sessionManagerMessage = result?.status === "ok" ? "" : (result?.message || "打开管理工具失败");
+    refreshCodexPlusServiceSection("session-maintenance");
+  }
+
   /** 清单分组后面要接的服务配置节；renderCodexPlusSettingsCatalogSections 按分组 id 调用。 */
   function renderCodexPlusServiceSettingsAfterGroup(groupId) {
     if (groupId === "input") {
@@ -306,6 +547,11 @@
       return renderCodexPlusDictationServiceSection();
     }
     if (groupId === "stepwise") return renderCodexPlusStepwiseServiceSection();
+    if (groupId === "chat") {
+      // 渲染完再读报告：读完要按 data-codex-plus-service-section 找到这一节重画。
+      setTimeout(codexPlusEnsureSessionIndexReportLoaded, 0);
+      return renderCodexPlusSessionMaintenanceSection();
+    }
     if (groupId === "plugins" && codexPlusIsWindowsPlatform) {
       // 第一次渲染时检测一次；之后靠「刷新」按钮，不常驻轮询。
       if (!codexPlusServiceSettingsState.nativeBrowser && !codexPlusServiceSettingsState.nativeBrowserBusy) {
@@ -318,9 +564,11 @@
 
   /** 重建一节；焦点在节内的输入框上时，重建后放回同一个字段。 */
   function refreshCodexPlusServiceSection(section) {
+    closeCodexPlusServiceMenu();
     const render = section === "dictation" ? renderCodexPlusDictationServiceSection
       : section === "native-browser" ? renderCodexPlusNativeBrowserStatusSection
-        : renderCodexPlusStepwiseServiceSection;
+        : section === "session-maintenance" ? renderCodexPlusSessionMaintenanceSection
+          : renderCodexPlusStepwiseServiceSection;
     document.querySelectorAll(`[data-codex-plus-service-section="${section}"]`).forEach((node) => {
       const active = document.activeElement && node.contains(document.activeElement) ? document.activeElement : null;
       const focusAttr = active ? [...active.attributes].find((attr) => attr.name.startsWith("data-codex-plus-")) : null;
@@ -532,9 +780,7 @@
     }
     const presetSelect = target?.closest?.("[data-codex-plus-dictation-preset]");
     if (presetSelect) {
-      const preset = codexPlusDictationPresets[presetSelect.value];
-      // 自定义保留当前输入，只是让用户自己改地址。
-      if (preset) void setCodexPlusDictationFields({ ...preset }, true);
+      applyCodexPlusDictationPreset(presetSelect.dataset?.value ?? presetSelect.value);
       return true;
     }
     const secret = target?.closest?.("[data-codex-plus-dictation-secret], [data-codex-plus-stepwise-secret]");
@@ -562,7 +808,8 @@
     const stepwiseSelect = target?.closest?.("[data-codex-plus-stepwise-select]");
     if (stepwiseSelect) {
       const key = stepwiseSelect.getAttribute("data-codex-plus-stepwise-select");
-      void writeCodexPlusServiceSettings({ [key]: stepwiseSelect.value }, { [key]: stepwiseSelect.value }, "");
+      const value = stepwiseSelect.dataset?.value ?? stepwiseSelect.value;
+      void writeCodexPlusServiceSettings({ [key]: value }, { [key]: value }, "");
       return true;
     }
     return !!target?.closest?.("[data-codex-plus-dictation-hotkey]");
@@ -570,6 +817,17 @@
 
   /** 设置页 click 事件里本节的按钮。处理了返回 true。 */
   function handleCodexPlusServiceSettingsClick(target) {
+    const serviceMenuItem = target?.closest?.(".codex-plus-service-menu-popover .codex-plus-menu-item");
+    if (serviceMenuItem) {
+      chooseCodexPlusServiceMenuItem(serviceMenuItem);
+      return true;
+    }
+    const serviceMenuTrigger = target?.closest?.("[data-codex-plus-service-menu]");
+    if (serviceMenuTrigger) {
+      if (serviceMenuTrigger.getAttribute("aria-expanded") === "true") closeCodexPlusServiceMenu();
+      else openCodexPlusServiceMenu(serviceMenuTrigger);
+      return true;
+    }
     if (target?.closest?.("[data-codex-plus-dictation-hotkey-save]")) {
       if (!codexPlusServiceSettingsState.hotkeyBusy) void saveCodexPlusGlobalHotkey(codexPlusServiceSettingsState.hotkey?.enabled === true);
       return true;
@@ -590,6 +848,14 @@
       void testCodexPlusStepwiseConnection();
       return true;
     }
+    if (target?.closest?.("[data-codex-plus-session-repair]")) {
+      void repairCodexPlusSessionIndex();
+      return true;
+    }
+    if (target?.closest?.("[data-codex-plus-session-open-manager]")) {
+      void openCodexPlusSessionsInManager();
+      return true;
+    }
     const clear = target?.closest?.("[data-codex-plus-dictation-secret-clear], [data-codex-plus-stepwise-secret-clear]");
     if (clear) {
       const dictation = clear.hasAttribute("data-codex-plus-dictation-secret-clear");
@@ -598,7 +864,7 @@
         message: dictation ? "清除后语音输入改用环境变量里的 Key（如果设置了）。" : "清除后下一步建议改用环境变量里的 Key（如果设置了）。",
         options: [{ value: "clear", label: "清除" }],
       })).then((answer) => {
-        if (answer !== "clear") return;
+        if (answer?.value !== "clear") return;
         if (dictation) void setCodexPlusDictationFields({ apiKey: "" }, true);
         else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: false }, { codexAppStepwiseApiKey: "" }, "stepwise");
       });

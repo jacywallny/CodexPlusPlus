@@ -1,5 +1,5 @@
 //! 压缩模型（#3142）：Codex 的上下文压缩请求改发到绑定里单独指定的（通常更便宜、更快的）模型，
-//! 普通对话、工具调用仍走主模型。供应商可单独指定压缩模型或选择跟随主模型。
+//! 普通对话、工具调用仍走主模型。绑定里没填时完全不介入。
 //!
 //! 第一版只在能安全换模型的形态生效，其余照原模型路由：
 //! - Codex 的内联压缩（非 OpenAI 供应商时发的普通 `/responses` 摘要请求）：答复是普通文字摘要，
@@ -39,7 +39,13 @@ pub enum CompactionKind {
 /// 能改发到压缩模型的压缩请求是哪一种；不是压缩请求、或是第一版不支持的形态（旧版
 /// `/responses/compact` 端点）时为 None。
 pub fn compaction_kind(request: &Value, request_path: &str) -> Option<CompactionKind> {
-    if crate::protocol_proxy::is_responses_compact_proxy_path(request_path) {
+    // 记忆请求已按阶段固定目标，历史输入里的压缩触发项不能让它再次改派。
+    if request
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model)
+        || crate::protocol_proxy::is_responses_compact_proxy_path(request_path)
+    {
         return None;
     }
     if crate::protocol_proxy::request_has_compaction_trigger(request) {
@@ -145,6 +151,9 @@ pub fn decide(
     main_plan: &RoutePlan,
     conversation: Option<&str>,
 ) -> Decision {
+    // 路由组按 Agent 各自一份（#2972）。
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let Some(binding) = gateway.active_binding(agent) else {
         return Decision::NotApplicable;
     };
@@ -230,6 +239,10 @@ pub fn decide(
         }
         body["reasoning"]["effort"] = Value::String(effort.to_string());
     }
+    // 改发专用压缩模型时，即使它也曾作为主模型答过同一会话，也不能移用该轮工具。
+    for candidate in plan.candidates.iter_mut().chain(plan.waiting.iter_mut().map(|w| &mut w.candidate)) {
+        candidate.relay.local_compaction_prompt_at_end = false;
+    }
     Decision::Use(CompactionRoute { model, plan, body })
 }
 
@@ -262,7 +275,7 @@ pub async fn open(
     let (model, reason) = match decision {
         Decision::NotApplicable => {
             return Ok((
-                pipeline::open(settings, main_plan, request).await?,
+                Box::pin(pipeline::open(settings, main_plan, request)).await?,
                 Vec::new(),
             ));
         }
@@ -276,12 +289,11 @@ pub async fn open(
                 live_request_id: request.live_request_id,
                 auto_retry: request.auto_retry,
                 is_stream: request.is_stream,
-                allow_header_backup: false,
                 upstream_path: request.upstream_path,
                 client: request.client,
                 queue_timeout: request.queue_timeout,
             };
-            let detail = match pipeline::open(settings, &route.plan, attempt).await {
+            let detail = match Box::pin(pipeline::open(settings, &route.plan, attempt)).await {
                 Ok(outcome) if outcome.upstream.is_success() => {
                     log(agent, &route.model, None, None);
                     return Ok((
@@ -309,7 +321,7 @@ pub async fn open(
     if reason != Fallback::Failed {
         log(agent, &model, Some(reason), None);
     }
-    let outcome = pipeline::open(settings, main_plan, request).await?;
+    let outcome = Box::pin(pipeline::open(settings, main_plan, request)).await?;
     Ok((outcome, vec![fallback_reason(reason, &model)]))
 }
 
@@ -375,7 +387,6 @@ mod tests {
         let mut primary = RelayProfile::default();
         primary.id = "group-a".into();
         primary.name = "Group A".into();
-        primary.relay_mode = crate::settings::RelayMode::PureApi;
         primary.protocol = RelayProtocol::Responses;
         primary.base_url = "https://relay.example/v1".into();
         primary.api_key = "sk-a".into();
@@ -386,7 +397,6 @@ mod tests {
         let mut secondary = RelayProfile::default();
         secondary.id = "group-b".into();
         secondary.name = "Group B".into();
-        secondary.relay_mode = crate::settings::RelayMode::PureApi;
         secondary.protocol = RelayProtocol::ChatCompletions;
         secondary.base_url = "https://relay.example/v1".into();
         secondary.api_key = "sk-b".into();
@@ -394,15 +404,11 @@ mod tests {
         secondary.model_list = "gpt-5-mini\ncheap-chat".into();
 
         let mut gateway = GatewaySettings::default();
-        gateway.auto_models = false;
-        for relay in [primary, secondary] {
-            let provider: GatewayProvider = serde_json::from_value(json!({"relay": relay})).unwrap();
-            gateway.providers.push(provider);
-        }
+        gateway.providers.push(GatewayProvider::new(primary, ""));
+        gateway.providers.push(GatewayProvider::new(secondary, ""));
         let mut binding = AgentBinding::default();
         binding.enabled = true;
-        binding.token = crate::gateway::store::new_client_token(&ToolId::Codex);
-        binding.model = "group-a/gpt-5".into();
+        binding.token = "cpx-gw-test".into();
         binding.compaction_model = "group-b/cheap-chat".into();
         gateway.bindings.insert("codex".into(), binding);
 

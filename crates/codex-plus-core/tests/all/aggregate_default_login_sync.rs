@@ -15,7 +15,7 @@ use codex_plus_core::paths::set_settings_path_for_tests;
 use codex_plus_core::relay_config::apply_relay_profile_to_home_with_switch_rules;
 use codex_plus_core::settings::{
     AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, BackendSettings, RelayMode,
-    RelayProfile, RelaySessionProvider, SettingsStore,
+    RelayProfile, RelaySessionProvider,
 };
 use serde_json::{Value, json};
 
@@ -94,6 +94,11 @@ fn aggregate_profile(sync: bool, default_member: &str) -> AggregateRelayProfile 
         default_relay_id: default_member.to_string(),
         sync_default_member_login: sync,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     }
 }
 
@@ -118,8 +123,6 @@ fn apply_switch(
     aggregate: AggregateRelayProfile,
     live_auth: Option<Value>,
 ) -> (tempfile::TempDir, Value) {
-    let default_member = aggregate.default_relay_id.clone();
-    let sync = aggregate.sync_default_member_login;
     let _serial = crate::common::global_state_lock();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("codex-home");

@@ -22,8 +22,124 @@
     return document.querySelector('[data-app-action-sidebar-section-heading="Projects"]');
   }
 
+  // 断开本地服务后，旧聊天可能仍绑定已消失的 custom。不开全局同步也能通过
+  // 原生分支保留完整历史；不改原会话、不开自动续跑、不替用户发送下一轮。
+  function missingLocalProvider(anchor) {
+    // 冷恢复时原生卡片比 model/list 的最终错误早几秒出现，不能依赖后续有 DOM 变更。
+    const notice = anchor?.closest("aside")?.textContent || "";
+    if (/(模型提供商不可用|Model provider unavailable)/i.test(notice) && /\bcustom\b/.test(notice)) return "custom";
+    const cache = codexModelQueryClient()?.getQueryCache?.();
+    for (const query of cache?.findAll?.({ queryKey: ["models", "list", "local"] }) || []) {
+      if (query.state?.status !== "error" || !query.getObserversCount?.()) continue;
+      const source = query.queryKey[6]?.modelProvider;
+      if (source === "custom" && /model provider [“"']custom[”"'],? which is no longer configured/i.test(query.state.error?.message)) return source;
+    }
+    return "";
+  }
+
+  async function localContinuationPlan(client, threadId, source) {
+    if (await client.getHostId() !== "local") return null;
+    const { thread } = await client.sendRequest("thread/read", { threadId, includeTurns: false });
+    if (thread?.id !== threadId || thread.modelProvider !== source || thread.ephemeral
+        || !["idle", "notLoaded"].includes(thread.status?.type)) return null;
+    const { config } = await client.sendRequest("config/read", { cwd: thread.cwd ?? null, includeLayers: false });
+    const target = config?.model_provider;
+    const model = config?.model;
+    if (!target || target === source || config.model_providers?.[source] || !model) return null;
+    const provider = config.model_providers?.[target];
+    if (!provider && target !== "openai") return null;
+    return { target, model, name: provider?.name || target, cwd: thread.cwd };
+  }
+
+  async function continueLocalChat(button, threadId) {
+    const sameSession = () => {
+      const ref = currentSessionRef();
+      return codexPlusInjectionStillCurrent() && ref.host_id === "local" && ref.session_id === threadId;
+    };
+    const current = () => button.isConnected && button.offsetWidth > 0 && sameSession();
+    const source = missingLocalProvider(button.previousElementSibling);
+    if (!source || !current() || button.disabled) return;
+    button.disabled = true;
+    const changed = codexPlusL("会话或供应商已变化，请重新确认。", "The chat or provider changed. Please check again.");
+    try {
+      const client = await codexPlusAppServerClient("local");
+      const plan = await localContinuationPlan(client, threadId, source);
+      if (!current()) return;
+      if (!plan) return showToast(changed, { type: "warn" });
+      const identity = codexModelSettingsSource(codexPlusBackendSettings);
+      const answer = await codexPlusAsk({
+        title: codexPlusL("使用当前供应商继续？", "Continue with the current provider?"),
+        message: codexPlusL(
+          `新建保留历史的分支，原聊天不变。下次发送时，历史内容可能随请求发给 ${plan.name}（${plan.target} · ${plan.model}）。`,
+          `Create a branch with the chat history, keeping the original intact. Your next message may send this history to ${plan.name} (${plan.target} · ${plan.model}).`),
+        options: [{ value: "fork", label: codexPlusL("新建分支", "Create branch") }],
+      });
+      if (answer?.value !== "fork" || !current()) return;
+      const next = await localContinuationPlan(client, threadId, source);
+      if (!current() || missingLocalProvider(button.previousElementSibling) !== source || identity !== codexModelSettingsSource(codexPlusBackendSettings)
+          || JSON.stringify(next) !== JSON.stringify(plan)) return showToast(changed, { type: "warn" });
+      const result = await client.sendRequest("thread/fork", {
+        threadId, modelProvider: plan.target, model: plan.model, deferGoalContinuation: true,
+      });
+      const id = normalizedCodexThreadUuid(result?.thread?.id);
+      if (!id || id === threadId || result.thread.modelProvider !== plan.target) throw new Error();
+      // 26.1212 不再响应旧的 navigate-to-route 消息。等原生侧栏登记新 ID，
+      // 只点对应的聊天标题；用户切走、侧栏折叠时不抢焦点，也不再次创建分支。
+      void refreshRecentConversationsForHost();
+      for (const delay of [0, 100, 250, 500, 1000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (!sameSession()) return;
+        const row = document.querySelector(`[data-app-action-sidebar-thread-id="local:${id}"]`);
+        const open = row?.querySelector('button[data-interactive-row-button="true"]');
+        if (open?.offsetWidth && sessionRefFromRow(row).host_id === "local") {
+          open.click();
+          return;
+        }
+      }
+      showToast(codexPlusL("分支已创建，请从最近聊天打开。", "Branch created. Open it from recent chats."));
+    } catch {
+      showToast(codexPlusL("未能打开分支，请检查最近聊天及当前供应商。", "Could not open the branch. Check recent chats and the current provider."), { type: "warn" });
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function syncLocalContinuationButton() {
+    // 冷打开显示原生错误卡，热切换则只出现输入框的「重试加载模型」。仅匹配
+    // 当前可见的原生控件，不能从后台标签的错误推断当前会话的供应商。
+    const existing = document.querySelector('[data-codex-plus-ext="builtin-local-continuation"]');
+    const anchor = Array.from(document.querySelectorAll('.thread-composer-column aside button, .thread-composer-column button[data-composer-navigation-target="reasoning"]'))
+      .find(node => /^(在新聊天中继续|Continue in (?:a )?new chat|重试加载模型|Retry loading models)$/i.test(node.textContent.trim()) && node.offsetWidth);
+    const ref = anchor && missingLocalProvider(anchor) ? currentSessionRef() : null;
+    const id = ref?.host_id === "local" && normalizedCodexThreadUuid(ref.session_id);
+    if (id && existing?.dataset.threadId === id && existing.previousElementSibling === anchor
+        && existing.dataset.generation === String(codexPlusBackendGeneration)) return;
+    existing?.remove();
+    if (!id) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = anchor.className;
+    button.dataset.threadId = id;
+    button.dataset.generation = String(codexPlusBackendGeneration);
+    markCodexPlusExtensionNode(button, "builtin-local-continuation");
+    button.textContent = codexPlusL("保留历史继续", "Continue with history");
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void continueLocalChat(button, id);
+    });
+    anchor.after(button);
+  }
+
   async function refreshRecentConversationsForHost() {
     try {
+      // 26.1201+（rspack）：manager 搬进了宿主进程，旧的 refresh-recent-conversations-for-host 消息已没有，
+      // 改调宿主 facade 的 refreshRecentConversations（原生删除、导入后刷新列表也是这一个）。
+      if (typeof codexRspackRuntime === "function" && await codexRspackRuntime()) {
+        const client = await codexPlusAppServerClient("local");
+        await client.refreshRecentConversations();
+        return true;
+      }
       const signals = await loadOptionalCodexAppModule("app-server-manager-signals-");
       const sendRequest = Object.values(signals || {}).find((candidate) => {
         if (typeof candidate !== "function") return false;
@@ -53,19 +169,30 @@
    */
   const codexPlusToastLimit = 3;
   const codexPlusToastLifetimeMs = 10000;
-  const codexPlusToastGapPx = 48;
+  // 位置照 Codex 原生提示（sonner，codex-sonner-toaster）：右上角，标题栏下面，距顶 56px，条与条之间空 8px。
+  const codexPlusToastTopPx = 56;
+  const codexPlusToastGapPx = 8;
 
   /**
-   * 按当前 DOM 顺序重排所有提示的纵向位置。
+   * 按当前 DOM 顺序重排所有提示的纵向位置：最新的在最上面，旧的往下排（和原生一样），按各自实际高度错开。
    *
    * 必须在每次「新增」和「移除」之后都调用：位置只在插入那一刻算的话，一旦有
    * 人被挤掉或超时消失，剩下几条会停在自己的旧层号上，出现空档和重叠。
    */
   function layoutCodexPlusToasts() {
-    document.querySelectorAll(".codex-delete-toast").forEach((node, index) => {
-      node.style.bottom = `${18 + index * codexPlusToastGapPx}px`;
+    let top = codexPlusToastTopPx;
+    Array.from(document.querySelectorAll(".codex-delete-toast")).reverse().forEach((node) => {
+      node.style.top = `${top}px`;
+      top += (node.offsetHeight || 40) + codexPlusToastGapPx;
     });
   }
+
+  /** 提示前面的小图标：成功、警告、失败各一个（Lucide 的 circle-check / triangle-alert / circle-x），info 和不传类型时没有。 */
+  const codexPlusToastIcons = {
+    success: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+    warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+    error: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>',
+  };
 
   /** 移除一条提示并立刻重排剩下的。 */
   function dismissCodexPlusToast(toast) {
@@ -78,7 +205,8 @@
    *
    * `options.type` 取 info / success / warn / error，对应 styles 里的四条配色；
    * 不传则保持原先的默认外观。`options.undoToken` 会追加「撤销」按钮——这是
-   * 内部删除流程用的，拓展一般用不到。
+   * 内部删除流程用的，拓展一般用不到。`options.durationMs` 改显示时长，给带按钮、
+   * 要留时间看完再点的提示用。
    */
   function showToast(message, options = {}) {
     // 兼容旧调用点：老签名是 showToast(message, undoToken)。第二个参数传字符串
@@ -96,14 +224,30 @@
     }
     const toast = document.createElement("div");
     toast.className = "codex-delete-toast";
+    toast.setAttribute("data-codex-plus-ext", "builtin-toast");
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
     if (type) toast.dataset.toastType = type;
-    toast.textContent = message;
+    const icon = codexPlusToastIcons[type === "warning" ? "warn" : type];
+    if (icon) {
+      const mark = document.createElement("span");
+      mark.className = "codex-delete-toast-icon";
+      mark.setAttribute("aria-hidden", "true");
+      mark.innerHTML = icon;
+      toast.appendChild(mark);
+    }
+    const text = document.createElement("span");
+    text.className = "codex-delete-toast-text";
+    text.textContent = typeof codexPlusT === "function" ? codexPlusT(String(message ?? "")) : message;
+    toast.appendChild(text);
     if (undoToken) {
       const undo = document.createElement("button");
-      undo.textContent = "撤销";
+      undo.textContent = typeof codexPlusT === "function" ? codexPlusT("撤销") : "撤销";
       undo.addEventListener("click", async () => {
         const result = await postJson("/undo", { undo_token: undoToken });
-        toast.textContent = result.message || "撤销完成";
+        const undoneMessage = result.message || "撤销完成";
+        text.textContent = typeof codexPlusT === "function" ? codexPlusT(undoneMessage) : undoneMessage;
+        undo.remove();
         if (result.status === "undone") {
           settings.onUndone?.();
           const refreshed = await refreshRecentConversationsForHost();
@@ -112,11 +256,33 @@
         setTimeout(() => dismissCodexPlusToast(toast), 5000);
       });
       toast.appendChild(undo);
+    } else if (settings.actionLabel && typeof settings.onAction === "function") {
+      const action = document.createElement("button");
+      action.textContent = typeof codexPlusT === "function" ? codexPlusT(String(settings.actionLabel)) : settings.actionLabel;
+      action.addEventListener("click", async () => {
+        action.disabled = true;
+        try {
+          await settings.onAction();
+          dismissCodexPlusToast(toast);
+        } catch (error) {
+          showToast(String(error?.message || error), { type: "warn" });
+          action.disabled = false;
+        }
+      });
+      toast.appendChild(action);
     }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "codex-delete-toast-close";
+    close.setAttribute("aria-label", typeof codexPlusT === "function" ? codexPlusT("关闭提示") : "关闭提示");
+    close.textContent = "×";
+    close.addEventListener("click", () => dismissCodexPlusToast(toast));
+    toast.appendChild(close);
     document.body.appendChild(toast);
     // append 之后统一重排：此时这条才进入 DOM，索引才是它真实的层号。
     layoutCodexPlusToasts();
-    setTimeout(() => dismissCodexPlusToast(toast), codexPlusToastLifetimeMs);
+    const lifetime = Number.isFinite(settings.durationMs) && settings.durationMs > 0 ? settings.durationMs : codexPlusToastLifetimeMs;
+    setTimeout(() => dismissCodexPlusToast(toast), lifetime);
     return () => dismissCodexPlusToast(toast);
   }
 
@@ -140,10 +306,14 @@
   }
 
   function confirmDelete(title, hostId = "local", uncreated = false) {
-    document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => node.remove());
+    document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => {
+      node.__codexDeleteConfirmCleanup?.();
+      node.remove();
+    });
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
       overlay.className = "codex-delete-confirm-overlay";
+      overlay.setAttribute("data-codex-plus-ext", "builtin-delete-confirm");
       overlay.innerHTML = `
         <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="删除会话">
           <div class="codex-delete-confirm-title">删除会话</div>
@@ -154,10 +324,24 @@
           </div>
         </div>
       `;
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
+        codexPlusTranslateInjectedSubtree(overlay);
+      }
+      let done = false;
+      const onKeyDown = (event) => {
+        if (event.key === "Escape") finish(false, event);
+      };
+      const cleanup = () => {
+        window.removeEventListener("keydown", onKeyDown, true);
+      };
+      overlay.__codexDeleteConfirmCleanup = cleanup;
       const finish = (value, event) => {
+        if (done) return;
+        done = true;
         event?.preventDefault();
         event?.stopPropagation();
         event?.target?.blur?.();
+        cleanup();
         overlay.remove();
         resolve(value);
       };
@@ -170,9 +354,7 @@
           finish(true, event);
         }
       }, true);
-      overlay.addEventListener("keydown", (event) => {
-        if (event.key === "Escape") finish(false, event);
-      }, true);
+      window.addEventListener("keydown", onKeyDown, true);
       document.body.appendChild(overlay);
       overlay.querySelector("[data-codex-delete-cancel]")?.focus();
     });
@@ -429,16 +611,23 @@
   }
 
   function updateDeleteButtonOffsets() {
-    sessionRows().forEach((row) => {
+    const offsets = sessionRows().filter((row) => row.dataset.codexDeleteRow === "true").map((row) => {
+      let right;
       const hasArchiveConfirm = Array.from(row.querySelectorAll("button")).some((button) => {
-        const rect = button.getBoundingClientRect();
+        if (button.hasAttribute("data-codex-plus-row-action")) return false;
         const label = button.getAttribute("aria-label") || "";
+        if (/^(?:归档对话|置顶对话|Archive (?:chat|thread)|Pin (?:chat|thread))$/i.test(label)) return false;
         const text = (button.textContent || "").trim();
-        if (button.hasAttribute("data-codex-plus-row-action") || label === "归档对话" || label === "置顶对话") return false;
-        return text === "确认" || (text.length > 0 && rect.width > 0 && rect.width <= 36 && rect.x > row.getBoundingClientRect().right - 50);
+        if (!text) return false;
+        if (/^(?:确认|Confirm)$/i.test(text)) return true;
+        const rect = button.getBoundingClientRect();
+        return rect.width > 0 && rect.width <= 36 && rect.x > (right ??= row.getBoundingClientRect().right) - 50;
       });
-      row.classList.toggle("codex-archive-confirm-visible", hasArchiveConfirm);
+      return [row, hasArchiveConfirm];
     });
+    for (const [row, hasArchiveConfirm] of offsets) {
+      row.classList.toggle("codex-archive-confirm-visible", hasArchiveConfirm);
+    }
   }
 
   /**
@@ -454,7 +643,7 @@
     }
   }
 
-  function openDeleteConfirmForRow(row, button, ref, event) {
+  function openDeleteConfirmForRow(row, button, ref, event, archived = false) {
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation?.();
@@ -478,12 +667,12 @@
     const confirmation = sessionDeleteSkipsConfirm(ref.host_id) ? Promise.resolve(true) : confirmDelete(ref.title, ref.host_id);
     return confirmation.then(async (confirmed) => {
       if (!confirmed) return;
-      if (!row.isConnected || !sameDeletedSessionRef(sessionRefFromRow(row), ref)) {
+      if (!row.isConnected || !sameDeletedSessionRef(archived ? archivedRefFromRow(row) : sessionRefFromRow(row), ref)) {
         showToast("会话已变化，请重新选择后删除", null);
         return;
       }
       releaseDeleteFocus(row, button);
-      const requestContext = { wasCurrent: isCurrentSessionRow(row, ref), locationHref: window.location.href };
+      const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
       const result = await postJson("/delete", ref);
       if (result.status === "server_deleted" || result.status === "local_deleted") {
         if (result.session_id && result.session_id !== ref.session_id) {
@@ -503,8 +692,12 @@
           // 也按规范 uuid 记下，侧栏重建出的同一会话照样隐藏（#2671）。
           hiddenRowIds = hideDeletedSessionRows(rawThreadId, ref.session_id);
           const refreshed = await refreshRecentConversationsForHost();
-          // 新版 Codex 已没有重读列表的请求，缓存里仍留着这条会话，只能靠上面的隐藏兜底。
+          // 刷新不可用时缓存里仍留着这条会话，只能靠上面的隐藏兜底。
           if (!refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
+        } else if (archived) {
+          try {
+            await codexPlusFindAppScope()?.queryClient?.invalidateQueries({ queryKey: ["archived-threads", ref.host_id] });
+          } catch { /* 原生归档页下次打开会重新拉取。 */ }
         }
         showToast(navigationNotice || result.message || "删除成功", {
           undoToken: result.undo_token,
@@ -516,8 +709,106 @@
     });
   }
 
+  function remoteMarkdownMessage(item) {
+    // 只导出用户与助手的正文，不把执行记录、推理、图片数据或远端本地路径写入文件。
+    let body = "";
+    if (item.type === "agentMessage") body = item.text;
+    if (item.type === "userMessage") {
+      body = item.content.map((part) => {
+        if (part.type === "text") return part.text;
+        if (part.type === "localImage") return "> Image attachment";
+        if (part.type === "image") {
+          const link = /^https?:\/\/[^<>\s]+$/i.test(part.url) ? `\n[Image link](<${part.url}>)` : "";
+          return `> Image attachment${link}`;
+        }
+        return "";
+      }).filter(Boolean).join("\n\n");
+    }
+    if (!body?.trim()) return "";
+    return `### ${item.type === "userMessage" ? "User" : "Assistant"}\n\n${body.replace(/\r\n?/g, "\n").trimEnd()}`;
+  }
+
+  function remoteMarkdownFilename(title, threadId) {
+    const suffix = `-${threadId}.md`;
+    const cleaned = title.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").replace(/^[ .]+/, "");
+    // 在常见的 255 字节文件名限制内保留完整会话 ID，不截断多字节字符。
+    const prefix = Array.from(cleaned).slice(0, 80).join("");
+    const { read } = new TextEncoder().encodeInto(prefix, new Uint8Array(255 - suffix.length));
+    return (prefix.slice(0, read).replace(/[ .]+$/, "") || "Untitled session") + suffix;
+  }
+
+  async function exportRemoteMarkdown(ref) {
+    const failed = { status: "failed", message: "无法读取远端会话，请检查 SSH 连接后重试" };
+    if (!isSshSessionRef(ref)) return { status: "failed", message: "无法确定会话主机归属，请使用 Codex 原生会话管理" };
+    try {
+      const client = await remoteSessionClient(ref);
+      if (!client) return failed;
+      const threadId = ref.session_id;
+      const paginated = typeof client.supportsPaginatedThreadHistory === "function" && await client.supportsPaginatedThreadHistory();
+      const { thread } = await client.sendRequest("thread/read", { threadId, includeTurns: !paginated });
+      const belongs = value => (value.hostId == null || value.hostId === ref.host_id)
+        && (value.threadId == null || value.threadId === threadId);
+      if (thread?.id !== threadId || !belongs(thread)) return failed;
+      const title = (thread.name || ref.title || "").replace(/\s+/g, " ").trim() || "Untitled session";
+      const messages = [];
+      const messageIds = new Set();
+      const append = (item, turnId) => {
+        if (!belongs(item) || typeof item.type !== "string" || !item.type) return false;
+        if (turnId != null && item.turnId != null && turnId !== item.turnId) return false;
+        if (item.type === "agentMessage" && typeof item.text !== "string") return false;
+        if (item.type === "userMessage" && (!Array.isArray(item.content)
+          || item.content.some(part => part.type === "text" && typeof part.text !== "string"))) return false;
+        const message = remoteMarkdownMessage(item);
+        if (!message) return true;
+        if (paginated && typeof item.id === "string" && item.id) {
+          const key = JSON.stringify([turnId ?? item.turnId, item.id]);
+          if (messageIds.has(key)) return true;
+          messageIds.add(key);
+        }
+        messages.push(message);
+        return true;
+      };
+      if (paginated) {
+        // 新版整段读取可能只返回部分历史。按时间正序逐页取消息，缺页或游标循环时不保存半份文件。
+        const seen = new Set();
+        let cursor = null, limit = 100;
+        for (;;) {
+          let page;
+          try {
+            page = await client.sendRequest("thread/items/list", { threadId, cursor, limit, sortDirection: "asc" });
+          } catch (error) {
+            // 含大段工具输出的页面可能超过原生 RPC 上限，只在这种情况下缩页重读当前游标。
+            if (limit === 1 || !/decoded message length too large/i.test(error?.message)) throw error;
+            limit = Math.max(1, Math.floor(limit / 2));
+            continue;
+          }
+          if (!Array.isArray(page?.data) || !belongs(page)) return failed;
+          if (!page.data.length && (cursor !== null || page.nextCursor != null)) return failed;
+          for (const entry of page.data) {
+            if (!belongs(entry) || !append(entry.item ?? entry, entry.turnId)) return failed;
+          }
+          cursor = page.nextCursor;
+          if (cursor == null) break;
+          if (typeof cursor !== "string" || !cursor || seen.has(cursor)) return failed;
+          seen.add(cursor);
+        }
+      } else {
+        for (const turn of thread.turns) {
+          if (!belongs(turn) || (turn.itemsView && turn.itemsView !== "full")) return failed;
+          for (const item of turn.items) if (!append(item, turn.id)) return failed;
+        }
+      }
+      if (!messages.length) return { status: "failed", message: "未找到可导出的用户或助手消息" };
+      return { status: "exported", filename: remoteMarkdownFilename(title, threadId), markdown: `# ${title}\n\n${messages.join("\n\n")}\n` };
+    } catch {
+      return failed;
+    }
+  }
+
   async function exportMarkdown(ref) {
-    const result = await postJson("/export-markdown", ref);
+    const result = ref.host_id === undefined || ref.host_id === "local"
+      ? await postJson("/export-markdown", ref)
+      : await exportRemoteMarkdown(ref);
     if (result.status === "exported" && result.filename && typeof result.markdown === "string") {
       const saveResult = await saveMarkdown(result.filename, result.markdown);
       if (saveResult?.status === "cancelled") {
@@ -580,7 +871,7 @@
     const handler = (event) => {
       const button = event.target?.closest?.(`.${buttonClass}`);
       const row = button?.closest?.("[data-app-action-sidebar-thread-id]");
-      if (!button || !row) return;
+      if (!button || !row || button.hasAttribute?.("data-codex-archive-row-action")) return;
       const ref = sessionRefFromRow(row);
       openDeleteConfirmForRow(row, button, ref, event);
     };

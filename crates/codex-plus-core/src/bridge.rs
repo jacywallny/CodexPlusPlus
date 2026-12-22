@@ -28,6 +28,23 @@ pub(crate) struct CdpCommandTimeout {
     message_id: u64,
     seconds: u64,
 }
+/// `Runtime.evaluate` 交给页面的脚本抛了异常，或者整段脚本根本解析不了（语法错误，此时一行也没执行）。
+#[derive(Debug, thiserror::Error)]
+#[error("Runtime.evaluate raised an exception: {0}")]
+pub(crate) struct RuntimeEvaluateException(Value);
+
+impl RuntimeEvaluateException {
+    /// 异常的第一行说明（如 `SyntaxError: Unexpected token ';'`），后面的调用栈不要。
+    pub(crate) fn summary(&self) -> &str {
+        let description = self
+            .0
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| self.0.get("text").and_then(Value::as_str))
+            .unwrap_or("renderer exception");
+        description.lines().next().unwrap_or(description)
+    }
+}
 // 25MiB 音频的 base64 与 JSON 封装约 33.4MiB；限制单 frame 和完整 message 的内存上限。
 pub const CDP_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 /// 陈旧会话的 generation 轮询间隔。旧会话只会在"socket 再收到消息"时走到循环顶部的
@@ -48,15 +65,8 @@ static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(100);
 /// 同一目标再次安装 Bridge 时，旧会话会在下一次消息循环中退出并关闭 socket，
 /// 避免多份 CDP 会话同时应答同一个页面请求。不同目标互不影响。
 static NEXT_BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(1);
-static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, BridgeGenerationState>>,
-> =
+static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-struct BridgeGenerationState {
-    id: u64,
-    capture_started: bool,
-}
 
 #[derive(Clone)]
 struct BridgeGeneration {
@@ -80,19 +90,23 @@ fn next_bridge_generation(target: &str) -> BridgeGeneration {
 }
 
 fn publish_bridge_generation(generation: &BridgeGeneration) -> bool {
-    let mut generations = CURRENT_BRIDGE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if generations
-        .get(&generation.target)
-        .is_some_and(|current| current.id >= generation.id)
-    {
-        return false;
+    let previous = {
+        let mut generations = CURRENT_BRIDGE_GENERATIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generations
+            .get(&generation.target)
+            .is_some_and(|current| *current > generation.id)
+        {
+            return false;
+        }
+        generations.insert(generation.target.clone(), generation.id)
+    };
+    if let Some(old_id) = previous {
+        if old_id != generation.id {
+            release_capture_generation(old_id);
+        }
     }
-    generations.insert(
-        generation.target.clone(),
-        BridgeGenerationState { id: generation.id, capture_started: false },
-    );
     true
 }
 
@@ -101,7 +115,7 @@ fn bridge_generation_is_current(generation: &BridgeGeneration) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&generation.target)
-        .is_some_and(|current| current.id == generation.id)
+        .is_some_and(|current| *current == generation.id)
 }
 
 fn release_bridge_generation(generation: &BridgeGeneration) {
@@ -110,10 +124,12 @@ fn release_bridge_generation(generation: &BridgeGeneration) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if generations
         .get(&generation.target)
-        .is_some_and(|current| current.id == generation.id)
+        .is_some_and(|current| *current == generation.id)
     {
         generations.remove(&generation.target);
     }
+    drop(generations);
+    release_capture_generation(generation.id);
 }
 
 pub fn build_bridge_script(binding_name: &str) -> String {
@@ -592,6 +608,9 @@ async fn install_isolated_api_quota_gate_target_url(
         biased;
         _ = shutdown.wait_for(|stop| *stop) => Ok(()),
         result = async {
+            // 先 Page.enable：下面登记的新文档脚本只有本连接启用了 Page 域，页面刷新后才会执行（见 install_bridge）。
+            // 不发的话刷新后的页面里没有额度策略，而这条连接并不会因刷新而断开重装，发送键就一直锁着。
+            session.send_command(next_message_id(), "Page.enable", json!({})).await?;
             session.send_command(next_message_id(), "Runtime.enable", json!({})).await?;
             binding_added = true;
             session.send_command(
@@ -931,57 +950,65 @@ where
     Ok(false)
 }
 
-// 启动与按需捕获共用当前代际的占位，避免两个 Debugger 在同一个断点上竞争。
-fn claim_app_server_client_capture(
-    target: &str,
-    expected_id: Option<u64>,
-) -> Option<BridgeGeneration> {
-    let mut generations = CURRENT_BRIDGE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let current = generations.get_mut(target)?;
-    if current.capture_started || expected_id.is_some_and(|id| id != current.id) {
-        return None;
-    }
-    current.capture_started = true;
-    Some(BridgeGeneration { target: target.to_string(), id: current.id })
+fn spawn_app_server_client_capture(websocket_url: &str, generation: BridgeGeneration) {
+    spawn_app_server_client_capture_with(websocket_url, generation, false, false);
 }
 
-#[cfg(test)]
-#[test]
-fn capture_is_shared_by_startup_and_on_demand_and_scoped_to_current_generation() {
-    let target = "ws://127.0.0.1:0/devtools/page/capture-dedup";
-    let first = next_bridge_generation(target);
-    assert!(publish_bridge_generation(&first));
-    assert!(claim_app_server_client_capture(target, Some(first.id)).is_some());
-    assert!(!request_app_server_client_capture(target));
+/// 同一桥接代际里已启动捕获（无论是桥接启动还是按需请求）的代际号。
+/// 保证同一代际最多开一套 CDP Debugger，避免两套调试器在同一断点上竞争 pause/resume 把渲染页卡死（#3447）。
+static ACTIVE_CAPTURE_GENERATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-    let second = next_bridge_generation(target);
-    assert!(publish_bridge_generation(&second));
-    assert!(claim_app_server_client_capture(target, Some(first.id)).is_none());
-    assert!(claim_app_server_client_capture(target, None).is_some());
-    assert!(claim_app_server_client_capture(target, Some(second.id)).is_none());
-    release_bridge_generation(&first);
-    assert!(!request_app_server_client_capture(target));
-    release_bridge_generation(&second);
-    assert!(!request_app_server_client_capture(target));
+fn try_claim_capture_generation(id: u64) -> bool {
+    ACTIVE_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id)
+}
+
+fn release_capture_generation(id: u64) {
+    ACTIVE_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
 }
 
 /// 拓展挂了 `codex/request` 中间件、而客户端类还没捕获时，由渲染层经内部路由请求补开捕获。
 ///
 /// 平时捕获只在「模型白名单解锁 / 会话删除」开启时于桥接连接那一刻启动；这里复用该页面
-/// 当前的桥接代际，页面重载后循环随代际退出。每个代际最多开一次。返回是否真的新开了。
+/// 当前的桥接代际，页面重载后循环随代际退出。每个代际（含启动捕获与按需捕获）最多开一次。返回是否真的新开了。
 pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
-    let Some(generation) = claim_app_server_client_capture(websocket_url, None) else {
+    let Some(id) = CURRENT_BRIDGE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(websocket_url)
+        .copied()
+    else {
         return false;
     };
-    spawn_app_server_client_capture_task(generation, true);
+    if !try_claim_capture_generation(id) {
+        return false;
+    }
+    let generation = BridgeGeneration {
+        target: websocket_url.to_string(),
+        id,
+    };
+    spawn_app_server_client_capture_with(websocket_url, generation, true, true);
     true
 }
 
-fn spawn_app_server_client_capture_task(generation: BridgeGeneration, already_claimed: bool) {
+fn spawn_app_server_client_capture_with(
+    websocket_url: &str,
+    generation: BridgeGeneration,
+    force: bool,
+    already_claimed: bool,
+) {
+    let websocket_url = websocket_url.to_string();
     tokio::spawn(async move {
-        if let Err(error) = run_app_server_client_capture(generation, already_claimed).await {
+        if let Err(error) =
+            run_app_server_client_capture(&websocket_url, generation, force, already_claimed).await
+        {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.app_server_client_capture_failed",
                 json!({ "message": format!("{error:#}") }),
@@ -991,19 +1018,19 @@ fn spawn_app_server_client_capture_task(generation: BridgeGeneration, already_cl
 }
 
 async fn run_app_server_client_capture(
+    websocket_url: &str,
     generation: BridgeGeneration,
+    force: bool,
     already_claimed: bool,
 ) -> anyhow::Result<()> {
-    if !bridge_generation_is_current(&generation) {
+    // 模型白名单解锁被拓展顶替时按「关」处理（会话删除仍可能需要捕获）。
+    let settings = crate::builtin_takeover::load_effective_settings().unwrap_or_default();
+    if !force && !settings.codex_app_model_whitelist_unlock && !settings.codex_app_session_delete {
         return Ok(());
     }
-    let websocket_url = generation.target.as_str();
-    let settings = crate::builtin_takeover::load_effective_settings().unwrap_or_default();
-    // 开关均关闭时不占用代际，拓展仍可以按需启动。
-    if !already_claimed
-        && ((!settings.codex_app_model_whitelist_unlock && !settings.codex_app_session_delete)
-            || claim_app_server_client_capture(websocket_url, Some(generation.id)).is_none())
-    {
+    // 只有确认要启动捕获时才占住该代际（开关全关时不占位，允许后续拓展按需补开）；
+    // 若已被按需请求抢先占住，则直接退出，避免同一代际叠出两套 Debugger。
+    if !already_claimed && !try_claim_capture_generation(generation.id) {
         return Ok(());
     }
     let socket = connect_cdp_websocket(websocket_url).await?;
@@ -1126,6 +1153,38 @@ fn paused_hit_fingerprint(message: &Value) -> Option<[u8; 32]> {
         .then(|| breakpoint_fingerprint(first))
 }
 
+fn is_cdp_connection_closed_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(ws) = cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+            match ws {
+                tokio_tungstenite::tungstenite::Error::ConnectionClosed
+                | tokio_tungstenite::tungstenite::Error::AlreadyClosed => return true,
+                tokio_tungstenite::tungstenite::Error::Protocol(
+                    tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ) => return true,
+                tokio_tungstenite::tungstenite::Error::Io(io)
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let text = cause.to_string();
+        if text.contains("Connection reset without closing handshake")
+            || text.contains("Trying to work with closed connection")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn capture_app_server_client_at_location<S>(
     session: &mut CdpSession<S>,
     generation: &BridgeGeneration,
@@ -1142,6 +1201,7 @@ where
     <S as futures_util::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = CaptureDebuggerState::default();
+    let mut peer_closed = false;
     let result: anyhow::Result<bool> = async {
         if !enable_app_server_client_capture_debugger(
             session, generation, APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT,
@@ -1168,7 +1228,18 @@ where
                 _ = wait_for_stale_bridge_generation(generation) => break,
             };
             let Ok(message) = message else { break; };
-            let Some(message) = message? else { break; };
+            let message = match message {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) if is_cdp_connection_closed_error(&error) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             if !capture_owns_pause(&message, state.breakpoint_id.as_deref())
                 || !session.current_pause_is_owned(state.breakpoint_id.as_deref()) { continue; }
             let evaluation: anyhow::Result<()> = async {
@@ -1201,6 +1272,11 @@ where
         }
         Ok(captured_once)
     }.await;
+    // 页面/应用关闭导致 CDP WebSocket 已断开时，对端会话已自动释放，不再往关闭的连接发
+    // `Debugger.removeBreakpoint`/`Debugger.disable`，避免误报 `capture_failed`（#3619）。
+    if peer_closed {
+        return result;
+    }
     let cleanup = tokio::time::timeout(
         cleanup_timeout,
         cleanup_capture_debugger(
@@ -1297,15 +1373,15 @@ pub async fn install_bridge(
     let generation = next_bridge_generation(websocket_url);
     session = session.with_generation(generation.clone());
     let mut registered_script_ids = Vec::new();
-    let native_modules_requested = crate::builtin_takeover::load_effective_settings()
-        .is_ok_and(|settings| crate::native_predictions::native_modules_requested(&settings));
 
     let install_result: anyhow::Result<()> = async {
-        if native_modules_requested {
-            session
-                .send_command(next_message_id(), "Page.enable", json!({}))
-                .await?;
-        }
+        // 必须先 Page.enable：下面用 Page.addScriptToEvaluateOnNewDocument 登记的脚本，只有本连接启用了 Page 域，
+        // 页面刷新后才会真的执行（在 Codex 26.11 的 Chromium 158 上实测：不发就不执行）。以前只在开了原生 Fast /
+        // 输入预测时才发，默认设置下页面一刷新 Codex++ 的注入就整个没了，要等看门狗几秒后重新注入；
+        // 拓展的 preload（要赶在 Codex 自己的脚本之前）也因此根本跑不到。
+        session
+            .send_command(next_message_id(), "Page.enable", json!({}))
+            .await?;
         session.send_command(1, "Runtime.enable", json!({})).await?;
         session
             .send_command(2, "Runtime.removeBinding", json!({ "name": binding_name }))
@@ -1323,13 +1399,14 @@ pub async fn install_bridge(
             )
             .await?;
         collect_script_identifier(&response, &mut registered_script_ids);
-        session
+        let response = session
             .send_command(
                 5,
                 "Runtime.evaluate",
                 runtime_evaluate_params(&bridge_script),
             )
             .await?;
+        check_install_evaluation(response, 5)?;
 
         for script in new_document_scripts {
             let message_id = next_message_id();
@@ -1342,13 +1419,14 @@ pub async fn install_bridge(
                 .await?;
             collect_script_identifier(&response, &mut registered_script_ids);
             let message_id = next_message_id();
-            session
+            let response = session
                 .send_command(
                     message_id,
                     "Runtime.evaluate",
                     runtime_evaluate_params(script),
                 )
                 .await?;
+            check_install_evaluation(response, message_id)?;
         }
         Ok(())
     }
@@ -1377,17 +1455,12 @@ pub async fn install_bridge(
         json!({ "generation": generation.id }),
     );
 
-    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "bridge.native_fast_interceptor_failed",
-            json!({ "message": error.to_string() }),
-        );
-    }
-    spawn_app_server_client_capture_task(generation.clone(), false);
-
+    // 拓展的启动请求可以先响应，模块探测在独立的 CDP 连接上进行。
+    let binding_generation = generation.clone();
     let mut pending_calls = FuturesUnordered::new();
     session.enqueue_binding_calls(&mut pending_calls);
     tokio::spawn(async move {
+        let generation = binding_generation;
         loop {
             if !bridge_generation_is_current(&generation) {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1425,6 +1498,25 @@ pub async fn install_bridge(
         release_bridge_generation(&generation);
     });
 
+    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "bridge.native_fast_interceptor_failed",
+            json!({ "message": error.to_string() }),
+        );
+    }
+    if bridge_generation_is_current(&generation) {
+        spawn_app_server_client_capture(websocket_url, generation);
+    }
+
+    Ok(())
+}
+
+// CDP 协议成功时脚本仍可能抛异常。发布新桥接前检查，错误日志不带页面内容或堆栈。
+fn check_install_evaluation(response: Value, message_id: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ensure_runtime_evaluate_succeeded(response).is_ok(),
+        "Runtime.evaluate id {message_id} raised an exception during bridge installation"
+    );
     Ok(())
 }
 
@@ -1961,7 +2053,7 @@ fn ensure_runtime_evaluate_succeeded(response: Value) -> anyhow::Result<Value> {
         .get("result")
         .and_then(|result| result.get("exceptionDetails"))
     {
-        bail!("Runtime.evaluate raised an exception: {exception}");
+        return Err(RuntimeEvaluateException(exception.clone()).into());
     }
     Ok(response)
 }
@@ -2186,7 +2278,7 @@ mod native_quota_lifecycle_tests {
     async fn native_quota_cancellation_during_initialization_closes_session() {
         assert_eq!(
             cancelled_session("Runtime.enable").await,
-            ["Runtime.enable"]
+            ["Page.enable", "Runtime.enable"]
         );
     }
 
@@ -2205,6 +2297,7 @@ mod native_quota_lifecycle_tests {
         assert_eq!(
             commands,
             [
+                "Page.enable",
                 "Runtime.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -2992,5 +3085,71 @@ mod websocket_size_tests {
         assert!(received.is_text());
         assert_eq!(received.len(), payload_bytes);
         sender.await.unwrap();
+    }
+
+    #[test]
+    fn capture_generation_claim_blocks_duplicate_on_demand_debugger() {
+        let target = "ws://127.0.0.1:0/devtools/page/capture-dedup-test";
+        let generation = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&generation));
+        // 模拟桥接启动捕获已占住该代际，后续按需请求必须被拦截，不再叠开第二套 Debugger。
+        assert!(try_claim_capture_generation(generation.id));
+        assert!(!request_app_server_client_capture(target));
+        assert!(!try_claim_capture_generation(generation.id));
+
+        // 释放代际后旧记录被清理，新代际可正常占位。
+        release_bridge_generation(&generation);
+        let next = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&next));
+        assert!(try_claim_capture_generation(next.id));
+        release_bridge_generation(&next);
+    }
+
+    #[tokio::test]
+    async fn capture_session_exits_cleanly_when_peer_resets_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = format!("ws://{address}/devtools/page/capture-peer-reset");
+        let generation = next_bridge_generation(&target);
+        assert!(publish_bridge_generation(&generation));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let reply = match method {
+                    "Debugger.enable" => json!({ "id": id, "result": { "debuggerId": "dbg-1" } }),
+                    "Debugger.setBreakpointByUrl" => {
+                        json!({ "id": id, "result": { "breakpointId": "bp-1" } })
+                    }
+                    other => panic!("对端断开后不应继续发送清理命令: {other}"),
+                };
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                if method == "Debugger.setBreakpointByUrl" {
+                    // 模拟页面/应用直接退出，未经 closing handshake 断开 TCP 连接。
+                    drop(socket);
+                    break;
+                }
+            }
+        });
+        let socket = connect_cdp_websocket(&target).await.unwrap();
+        let mut session = CdpSession::new(socket);
+        let result = capture_app_server_client_at_location(
+            &mut session,
+            &generation,
+            ("app-bundle".to_string(), 1, 24),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        )
+        .await;
+        server.await.unwrap();
+        release_bridge_generation(&generation);
+        assert_eq!(result.unwrap(), false);
     }
 }

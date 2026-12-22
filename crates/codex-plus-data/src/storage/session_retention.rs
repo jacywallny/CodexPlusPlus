@@ -780,7 +780,7 @@ fn prepare(
                 &db,
                 Some(home),
                 &candidate.id,
-                &mut rollouts,
+                &rollouts,
                 DeleteIntent::Retention
             )?
             .is_none(),

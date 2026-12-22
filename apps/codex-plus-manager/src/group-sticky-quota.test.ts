@@ -9,13 +9,18 @@ import {
   memberLabel,
   patternMatches,
   quotaRemaining,
-  currentQuotaValue,
   quotaWindowLabel,
   speedOf,
   type GatewayPayload,
 } from "./gateway-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+
+test("订阅账号编辑页提供手动额度刷新，不提交正在编辑的表单", () => {
+  assert.match(read("CodexPoolEditHost.tsx"), /onRefreshQuota=\{entry\.account === "chatgpt" \? \(\) => \{\s*void run\(`quota:\$\{entry\.id\}`, "refresh_gateway_quota", \{ id: entry\.id \}/);
+  assert.match(read("ProviderFormDialog.tsx"), /<SubscriptionPolicyFields[^\n]*onRefreshQuota=\{onRefreshQuota\}/);
+  assert.match(read("SubscriptionPolicyFields.tsx"), /<button[^>]*onClick=\{onRefreshQuota\} type="button">/);
+});
 
 function payload(): GatewayPayload {
   return {
@@ -56,40 +61,27 @@ test("额度：取最紧的窗口，过了重置时间不能假定恢复；窗�
   assert.equal(formatRemaining(3 * 86_400_000 + 5 * 3_600_000), "3d5h", "每周额度的重置时间写到天");
 });
 
-test("额度等价估算只配同一采样点和有效的当前窗口", () => {
-  const window = { windowMinutes: 300, usedPercent: 30, resetsAtMs: 5000, observedAtMs: 1000 };
-  const quota = { windows: [window], updatedAtMs: 1200 };
-  const estimate = {
-    windowMinutes: 300, toMs: 1000, deltaPercent: 20, observedCostUsd: 10, equivalentFullUsd: 50, remainingUsd: 35,
-    requestCount: 5, unpricedRequests: 0, confidence: "high", basis: "interval",
-  } as const;
-  assert.equal(currentQuotaValue(quota, window, [estimate], 1500), estimate);
-  assert.equal(currentQuotaValue(quota, window, [estimate], 5000), undefined);
-  assert.equal(currentQuotaValue(quota, window, [estimate], 2500, 1), undefined);
-  assert.equal(currentQuotaValue(quota, window, [{ ...estimate, toMs: 1200 }], 1500), undefined);
-  assert.equal(currentQuotaValue(quota, window, [{ ...estimate, windowMinutes: 10080 }], 1500), undefined);
-  assert.equal(currentQuotaValue(quota, window, [{ ...estimate, remainingUsd: Number.NaN }], 1500), undefined);
-  assert.match(read("GatewayProviders.tsx"), /"load_gateway_quota_value", \{ id \}/);
-  assert.match(read("../src-tauri/src/lib.rs"), /gateway_commands::load_gateway_quota_value,/);
-});
-
 test("速度：按供应商和小写模型名查", () => {
   assert.equal(speedOf(payload(), "zen", "Big-Pickle-Free"), 820);
   assert.equal(speedOf(payload(), "openrouter", "x"), null);
 });
 
-test("模型组编辑器：五种模式、三种会话固定、通配符成员；供应商池显示额度并能刷新", () => {
+test("模型组编辑器：五种模式、四种会话固定、通配符成员；共享供应商显示额度并能刷新", () => {
   assert.equal(groupModeLabel("usage"), "额度优先");
   assert.equal(groupModeLabel("fast"), "速度优先");
   assert.equal(groupStickyLabel(undefined), "缓存期内固定", "旧数据没有 sticky 时按默认");
   const page = read("GatewayPage.tsx");
   assert.match(page, /\{ value: "usage", label: t\("额度优先"\) \}/);
   assert.match(page, /\{ value: "fast", label: t\("速度优先"\) \}/);
-  assert.match(page, /const stickies: GroupSticky\[\] = \["cache", "session", "off"\]/);
-  assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel \}\)/);
+  assert.equal(groupStickyLabel("session"), "整个会话固定");
+  assert.equal(groupStickyLabel("sessionPersistent"), "整个会话固定（重启保留）");
+  assert.match(page, /const STICKY_OPTIONS: GroupSticky\[\] = \["cache", "session", "sessionPersistent", "off"\]/);
+  assert.equal(page.match(/STICKY_OPTIONS\.map\(/g)?.length, 2, "组卡片和编辑弹窗共用相同的固定策略");
+  assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel, sharedWith: owner\?\.sharedFrom \? sharedWith : undefined \}\)/);
   assert.match(page, /patternMatches\(payload, member\.model\)/);
   const providers = read("GatewayProviders.tsx");
   assert.match(providers, /"refresh_gateway_quota", \{ id: entry\.id \}/);
-  assert.match(providers, /<QuotaWindows compact/);
+  assert.match(providers, /<ProviderRowReadings entry=\{entry\}/);
+  assert.match(read("ProviderRowReadings.tsx"), /<QuotaWindows compact/);
   assert.match(read("../src-tauri/src/lib.rs"), /gateway_commands::refresh_gateway_quota,/);
 });

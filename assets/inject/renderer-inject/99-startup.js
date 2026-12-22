@@ -2,6 +2,7 @@
   void installCodexForkReadinessFallback();
   installCodexForkStatsigFallback();
   installCodexPlusForceChineseLocale();
+  installCodexPlusPluginCategoryLinks();
   // 打字特效、桌宠（含大肥鱼）由各自的内置拓展装上（syncCodexPlusBuiltinExtensions），这里不再直接调用。
   let codexPlusResizeRafId = 0;
   window.__codexPlusResizeHandler = () => {
@@ -13,14 +14,21 @@
   window.addEventListener("resize", window.__codexPlusResizeHandler);
   window.__codexSessionDeleteObserver?.disconnect();
   window.__codexSessionDeleteObserver = new MutationObserver((mutations) => {
+    // 工作区被直接卸载时可能没有下一页的路由标记。
+    if (window.__codexPlusPageLayoutTargets?.overlay?.isConnected === false) runScanStep(closeCodexPlusPage);
+    // 原生工作区也可能整块替换；新节点的初始属性不会产生属性变更事件。
+    if (mutations.some(({ attributeName, addedNodes }) =>
+      attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page" ||
+      Array.from(addedNodes).some((node) => node.nodeType === 1 &&
+        (node.matches(codexPlusNativeActivePage) ||
+          (node.childElementCount > 0 && node.querySelector(codexPlusNativeActivePage)))))) {
+      runScanStep(installCodexPlusPageNavigationCloseHandler);
+    }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
-    runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
-    // 个人资料菜单是独立浮层，不会触发会话扫描。首次挂载和菜单内容重建时就地更新。
-    if (mutations.some(({ target, type }) => type === "childList" &&
-        (target === document.body || target.closest?.('[role="menu"][aria-labelledby], [data-radix-popper-content-wrapper]')))) {
-      runScanStep(syncCodexPlusProfileLabel);
+    if (!sidebarRowContentOnly(mutations)) {
+      runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
     }
     scheduleScan(mutations);
   });
@@ -38,7 +46,7 @@
       // persisted UUID without replacing the DOM node. Re-scan those rows so the
       // action button and its delete reference are rebuilt from the canonical ID.
       attributes: true,
-      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-rail-home-visit", "data-app-shell-active-page"],
     });
   };
   startSessionDeleteObserver();
@@ -51,14 +59,23 @@
   // 放在 99-tail 收尾之前，确保 IIFE 结束前 window.codexPlus 已经可用——
   // 用户脚本的注入晚于本脚本，不会撞上这个时间点。
   installCodexPlusBuiltinServices();
-  if (document.head) installCodexPlusCommandHandlers();
-  else document.addEventListener("DOMContentLoaded", () => {
-    if (window.__codexPlusRuntimeGeneration === codexPlusRuntimeGeneration) installCodexPlusCommandHandlers();
-  }, { once: true });
+  window.__codexPlusUserScripts.inventoryChanged = codexPlusRuntimeInventoryChanged;
+  window.__codexPlusUserScripts.publishedChanged = () => {
+    const { mine, community } = codexPlusExtensionSources;
+    mine.loading = mine.loaded = community.loaded = false;
+    clearCodexPlusExtensionReadmes();
+    codexPlusRuntimeInventoryChanged();
+    if (codexPlusActiveEntry() === "extensions" && codexPlusExtensionsFilter === "mine") {
+      void loadCodexPlusPublished(true);
+    }
+  };
   window.codexPlus = buildCodexPlusExtensionApi();
+  window.dispatchEvent(new Event("codex-plus-extension-api-ready"));
+  // 同页重复注入：已经在跑的用户脚本还挂在上一代内核上，请求一次重载把它们搬过来（只在不会整页刷新时才做，
+  // 见 91-extension-runtime.js 的 codexPlusRehomeUserScriptsAfterReinjection）。请求是异步发的，这里不等。
+  codexPlusRehomeUserScriptsAfterReinjection();
   // 内置功能挂到拓展内核上（见 96-builtin-extensions.js）。旧版直接挂在 body 上的多开身份提示先摘掉，
   // 现在由内置拓展经 overlay 插槽画。用户脚本注入包下发停用 / 顶替状态后会再调一次。
   document.querySelector('body > #codex-plus-instance-identity[data-codex-plus-ext="instance-identity"]')?.remove();
   window.__codexPlusSyncBuiltinExtensions = syncCodexPlusBuiltinExtensions;
   syncCodexPlusBuiltinExtensions();
-  startCodexPlusHeaderBackupStatus();

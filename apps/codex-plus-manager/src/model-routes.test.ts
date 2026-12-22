@@ -4,12 +4,15 @@ import test from "node:test";
 
 import {
   findRelayModelRouteIssue,
+  imageCompressEnabled,
+  zstdRequestCompressionEnabled,
   modelRouteSaveRequiresRestart,
   PROTOCOL_PROXY_BASE_URL,
   settingsRequireLocalHelper,
   type RelayModelRouteProfile,
   type RelayModelRouteSettings,
 } from "./model-routes.ts";
+import { readAppSource } from "./app-source.test-helper.ts";
 
 function profile(id: string, patch: Partial<RelayModelRouteProfile> = {}): RelayModelRouteProfile {
   return {
@@ -39,7 +42,7 @@ function settings(
 }
 
 test("model route inputs keep focus while editing and label the example placeholder", async () => {
-  const source = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+  const source = readAppSource();
 
   assert.match(source, /key=\{`model-route-\$\{index\}`\}/);
   assert.doesNotMatch(source, /key=\{`\$\{route\.model\}-\$\{index\}`\}/);
@@ -179,4 +182,13 @@ test("disabled provider switching never rewrites live config for a first route",
   ], { relayProfilesEnabled: false });
 
   assert.equal(modelRouteSaveRequiresRestart(before, after, profile("source").baseUrl), false);
+});
+
+
+test("compression flags never enable a local proxy on native official direct mode", () => {
+  const direct = profile("native", { relayMode: "official", imageCompress: "history", zstdRequestCompression: true });
+  assert.equal(imageCompressEnabled(direct), false);
+  assert.equal(zstdRequestCompressionEnabled(direct), false);
+  assert.equal(imageCompressEnabled({ ...direct, officialMixApiKey: true }), true);
+  assert.equal(imageCompressEnabled({ ...direct, officialMixApiKey: true, protocol: "chatCompletions" }), false);
 });

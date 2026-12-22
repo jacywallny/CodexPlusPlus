@@ -4,28 +4,47 @@ use codex_plus_core::dream_skin::{
 use codex_plus_core::settings::{BackendSettings, DreamSkinThemeConfig, SettingsStore};
 
 #[test]
-fn backend_settings_defaults_to_upstream_platform_theme_config() {
+fn backend_settings_default_to_native_appearance_and_neutral_template() {
     let settings = BackendSettings::default();
+    assert!(!settings.codex_app_dream_skin_enabled);
+    assert!(settings.codex_app_dream_skin_image_path.is_empty());
+    assert_eq!(settings.codex_app_dream_skin_theme_config.id, "dream-neutral");
+    assert_eq!(settings.codex_app_dream_skin_theme_config.name, "Dream Skin");
+    assert!(settings.codex_app_dream_skin_theme_config.extra_fields.get("image").is_none());
     let theme = settings.codex_app_dream_skin_theme_config;
 
     assert_eq!(theme.schema_version, 1);
     assert!(theme.style_preset.is_empty());
     assert_eq!(theme.brand_subtitle, "CODEX DREAM SKIN");
     if cfg!(windows) {
-        assert_eq!(theme.id, "preset-arina-hashimoto");
-        assert_eq!(theme.name, "桥本有菜");
         assert_eq!(theme.tagline, "把柔光与玫瑰带进今天的工作台。");
         assert!(theme.colors.is_none());
         assert_eq!(theme.extra_fields["appearance"], "auto");
         assert_eq!(theme.extra_fields["art"]["safeArea"], "left");
     } else {
-        assert_eq!(theme.id, "custom-1784123441349");
-        assert_eq!(theme.name, "Dream Skin");
         assert_eq!(theme.tagline, "把喜欢的画面变成可交互的 Codex 工作台。");
         assert_eq!(theme.colors.as_ref().unwrap().accent, "#E25563");
         assert_eq!(theme.extra_fields["promoSub"], "passion8.cc");
     }
     assert!(!settings.codex_app_dream_skin_paused);
+}
+
+#[test]
+fn legacy_theme_choice_and_custom_media_survive_an_upgrade() {
+    for id in ["preset-arina-hashimoto", "custom-1784123441349", "my-custom"] {
+        let saved = serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinThemeConfig": {"id": id, "name": "Saved", "image": "kept.png"},
+            "codexAppDreamSkinImagePath": "saved/current.png"
+        });
+        let settings: BackendSettings = serde_json::from_value(saved).unwrap();
+        assert!(settings.codex_app_dream_skin_enabled);
+        assert_eq!(settings.codex_app_dream_skin_image_path, "saved/current.png");
+        let config = settings.codex_app_dream_skin_theme_config;
+        assert_eq!(config.id, id);
+        assert_eq!(config.name, "Saved");
+        assert_eq!(config.extra_fields["image"], "kept.png");
+    }
 }
 
 #[test]
@@ -662,4 +681,60 @@ fn dream_skin_api_bootstrap_marks_parts_without_rescanning_on_streaming() {
         !bootstrap.contains("MutationObserver(() => mark())"),
         "observer must filter mutation records before marking"
     );
+}
+
+// #3233：「壁纸透出」存在 Codex++ 设置里，默认不设（跟随主题），手改坏了也不能让设置读不出来。
+#[test]
+fn dream_skin_user_transparency_defaults_unset_and_normalizes() {
+    let settings = BackendSettings::default();
+    assert_eq!(settings.codex_app_dream_skin_user_transparency, None);
+    assert!(
+        serde_json::to_value(&settings).unwrap().get("codexAppDreamSkinUserTransparency").is_none(),
+        "没设时不往 settings.json 写这个键"
+    );
+    for (raw, expected) in [
+        (serde_json::json!(40), Some(40)),
+        (serde_json::json!(37.6), Some(38)),
+        (serde_json::json!(150), Some(100)),
+        (serde_json::json!(-5), Some(0)),
+        (serde_json::json!(null), None),
+        (serde_json::json!("50"), None),
+    ] {
+        let parsed: BackendSettings =
+            serde_json::from_value(serde_json::json!({ "codexAppDreamSkinUserTransparency": raw })).unwrap();
+        assert_eq!(parsed.codex_app_dream_skin_user_transparency, expected, "{raw}");
+    }
+}
+
+#[test]
+fn dream_skin_user_transparency_updates_and_clears_through_settings_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let store = SettingsStore::new(path.clone());
+    let saved = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+
+    let settings = store.update(serde_json::json!({ "codexAppDreamSkinUserTransparency": 45 })).unwrap();
+    assert_eq!(settings.codex_app_dream_skin_user_transparency, Some(45));
+    assert_eq!(saved()["codexAppDreamSkinUserTransparency"], 45);
+    // 不是数字的补丁不动原值；越界数字按 0–100 收。
+    store.update(serde_json::json!({ "codexAppDreamSkinUserTransparency": "abc" })).unwrap();
+    assert_eq!(store.load().unwrap().codex_app_dream_skin_user_transparency, Some(45));
+    store.update(serde_json::json!({ "codexAppDreamSkinUserTransparency": 400 })).unwrap();
+    assert_eq!(store.load().unwrap().codex_app_dream_skin_user_transparency, Some(100));
+    // 别的设置改动不碰它；完整表单保存原样带着它。
+    store.update(serde_json::json!({ "codexAppDreamSkinPaused": true })).unwrap();
+    let mut loaded = store.load().unwrap();
+    assert_eq!(loaded.codex_app_dream_skin_user_transparency, Some(100));
+    loaded.codex_app_dream_skin_paused = false;
+    store.save(&loaded).unwrap();
+    assert_eq!(store.load().unwrap().codex_app_dream_skin_user_transparency, Some(100));
+    // null 清回跟随主题，键从文件里去掉；完整保存 None 也一样清掉，不会被当成未知字段补回。
+    store.update(serde_json::json!({ "codexAppDreamSkinUserTransparency": null })).unwrap();
+    assert_eq!(store.load().unwrap().codex_app_dream_skin_user_transparency, None);
+    assert!(saved().get("codexAppDreamSkinUserTransparency").is_none());
+    store.update(serde_json::json!({ "codexAppDreamSkinUserTransparency": 20 })).unwrap();
+    let mut loaded = store.load().unwrap();
+    loaded.codex_app_dream_skin_user_transparency = None;
+    store.save(&loaded).unwrap();
+    assert!(saved().get("codexAppDreamSkinUserTransparency").is_none());
 }
