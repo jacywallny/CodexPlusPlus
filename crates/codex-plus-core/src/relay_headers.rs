@@ -139,7 +139,10 @@ pub fn apply_with_api_key(
     relay: &RelayProfile,
     api_key: &str,
 ) -> RequestBuilder {
-    if relay.protocol == crate::settings::RelayProtocol::Gemini {
+    if matches!(
+        relay.protocol,
+        crate::settings::RelayProtocol::Gemini | crate::settings::RelayProtocol::GeminiNative
+    ) {
         let api_key = api_key.trim();
         let has_custom_goog_key = relay.custom_headers.iter().any(|header| {
             header.key.trim().eq_ignore_ascii_case(crate::gemini_bridge::GEMINI_API_KEY_HEADER)

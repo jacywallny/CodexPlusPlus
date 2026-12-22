@@ -9,7 +9,7 @@ export type RelayModelRouteProfile = {
   name: string;
   baseUrl: string;
   apiKey: string;
-  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "gemini";
+  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "gemini" | "geminiNative";
   relayMode: "official" | "mixedApi" | "pureApi" | "aggregate";
   officialMixApiKey: boolean;
   noAuth?: boolean;

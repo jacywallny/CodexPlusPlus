@@ -661,7 +661,7 @@ export function RelayScreen({
    *  Anthropic / Gemini 协议只能经本地服务协议转换，任何模式下都回退到共享池创建。 */
   const submitCodexFromAdder = async (draft: ProviderDraft): Promise<"done" | "fallback" | "cancel"> => {
     if (mode === "aggregate") return "fallback";
-    if (draft.protocol === "anthropicMessages" || draft.protocol === "gemini") return "fallback";
+    if (draft.protocol === "anthropicMessages" || draft.protocol === "gemini" || draft.protocol === "geminiNative") return "fallback";
     const keys = draft.keys.split(/[\r\n,]+/).map((item) => item.trim()).filter(Boolean);
     const models = draft.modelList.split(/[\r\n,]+/).map((item) => item.trim()).filter(Boolean);
     const firstModel = draft.model.trim() || models[0] || "";

@@ -31,6 +31,7 @@ impl GatewayProvider {
         }
         match self.relay.protocol {
             // Gemini can also be a normal shared provider. AGY-only entries need an explicit source tag.
+            RelayProtocol::GeminiNative => Some("agy"),
             RelayProtocol::Gemini => None,
             RelayProtocol::Responses | RelayProtocol::ChatCompletions => Some("codex"),
             RelayProtocol::AnthropicMessages => None,

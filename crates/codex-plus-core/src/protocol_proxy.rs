@@ -5809,7 +5809,11 @@ async fn open_responses_proxy_request_once(
         }
         request_trace.relay_id = relay.id.clone();
         request_trace.relay_name = relay.name.clone();
-        request_trace.wire_api = upstream_wire_api_label(wire_api).to_string();
+        request_trace.wire_api = if relay.protocol == RelayProtocol::GeminiNative {
+            "geminiNative".to_string()
+        } else {
+            upstream_wire_api_label(wire_api).to_string()
+        };
         // 别家签发的加密内容（#2777）：只在发往真实上游时处理（网关那一跳由网关自己处理）；
         // 「严格推理历史」的约定是认证失败不降级，开着时不动。
         // 拓展用 gateway.replaces 关掉 builtin:foreign-reasoning 时同样不动：加密项原样发出，拒收也不重发。
@@ -8776,6 +8780,7 @@ async fn upstream_request_parts(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let requested_effort = request_json.pointer("/reasoning/effort").cloned();
     let request_is_stream = request_json
         .get("stream")
         .and_then(Value::as_bool)
@@ -8803,7 +8808,6 @@ async fn upstream_request_parts(
     }
     let compatibility_enabled = relay.request_compatibility_enabled();
     let reasoning_mode = if compatibility_enabled { relay.model_reasoning_parameters(model) } else { "auto" }.to_string();
-    let requested_effort = request_json.pointer("/reasoning/effort").cloned();
     if reasoning_mode == "omit" { strip_reasoning_parameters(&mut request_json); }
     if relay.protocol == RelayProtocol::Responses && relay.strict_responses_reasoning && compatibility_enabled {
         project_strict_reasoning_history(&mut request_json)?;
@@ -8837,6 +8841,12 @@ async fn upstream_request_parts(
         }
         // Responses → Gemini generateContent：模型与流式标志体现在 URL 中。
         RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request(request_json)?,
+        // AGY 原生入口沿用 Chat 中间格式，在真正发往 Gemini 前补入专属档位映射。
+        RelayProtocol::GeminiNative => responses_to_chat_completions_for_relay_with_web_search(
+            request_json,
+            relay,
+            web_search_execution,
+        )?,
     };
     if request_conversion
         && relay.protocol == RelayProtocol::ChatCompletions
@@ -8848,10 +8858,13 @@ async fn upstream_request_parts(
         strip_reasoning_parameters(&mut body);
     } else if request_conversion
         && reasoning_mode == "passthrough"
-        && relay.protocol == RelayProtocol::ChatCompletions
+        && matches!(
+            relay.protocol,
+            RelayProtocol::ChatCompletions | RelayProtocol::GeminiNative
+        )
     {
         strip_reasoning_parameters(&mut body);
-        if let Some(effort) = requested_effort { body["reasoning_effort"] = effort; }
+        if let Some(effort) = requested_effort.as_ref() { body["reasoning_effort"] = effort.clone(); }
     }
     if relay.protocol == RelayProtocol::Responses {
         let legacy_compact_path = is_responses_compact_proxy_path(request_path);
@@ -8996,11 +9009,28 @@ async fn upstream_request_parts(
         }
     }
 
+    if request_conversion && relay.protocol == RelayProtocol::GeminiNative {
+        // AGY 的供应商档位使用原生 Gemini `thinkingLevel`，只在选定上游边界映射；
+        // 路由、会话和目录仍使用不带档位后缀的逻辑模型名。
+        if crate::gemini_native::default_effort(relay, &request_model).is_some()
+            && let Some(effort) = requested_effort.as_ref()
+        {
+            body["reasoning_effort"] = effort.clone();
+        }
+        let wire_model = crate::gemini_native::wire_model(
+            relay,
+            &request_model,
+            body.get("reasoning_effort").and_then(Value::as_str),
+        );
+        body = crate::gemini_native::request(&body, &wire_model);
+    }
+
     let wire_api = match relay.protocol {
         RelayProtocol::Responses => UpstreamWireApi::Responses,
         RelayProtocol::ChatCompletions => UpstreamWireApi::ChatCompletions,
         RelayProtocol::AnthropicMessages => UpstreamWireApi::AnthropicMessages,
         RelayProtocol::Gemini => UpstreamWireApi::Gemini,
+        RelayProtocol::GeminiNative => UpstreamWireApi::Gemini,
     };
     // 官方登录成员没有用户填写的 base_url，固定发往 chatgpt.com 后端。
     let endpoint_base = official_base
@@ -9024,6 +9054,15 @@ async fn upstream_request_parts(
                 &request_model,
                 request_is_stream,
             ),
+            RelayProtocol::GeminiNative => crate::gemini_native::endpoint(
+                endpoint_base,
+                &crate::gemini_native::wire_model(
+                    relay,
+                    &request_model,
+                    requested_effort.as_ref().and_then(Value::as_str),
+                ),
+                request_is_stream,
+            )?,
         },
         body,
         wire_api,

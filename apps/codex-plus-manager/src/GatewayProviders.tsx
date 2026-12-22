@@ -515,6 +515,7 @@ export function ProvidersView({
           agentPicks={<EditAgentPicks busy={busy} entry={editingEntry ?? form.entry} payload={payload} run={run} />}
           busy={busy}
           form={form}
+          poolOwner={form.entry.poolOwner === "agy" ? "agy" : undefined}
           onCancel={closeForm}
           onEditWindows={(models) => setFormWindows(models)}
           onSubmit={(draft) => void saveEdit(draft)}
@@ -790,7 +791,7 @@ export function ProviderAdder({
   const [loggingIn, setLoggingIn] = useState(false);
   const { login, dialog } = useAccountLogin(payload, run, notify, poolOwner);
   const agentPicks = effectiveScope ? null : <AgentPicks onChange={setPicked} payload={payload} picked={picked} />;
-  const defaultProtocol = effectiveScope === "claude" || effectiveScope === "claude-desktop" ? "anthropicMessages" : effectiveScope === "codex" ? "responses" : undefined;
+  const defaultProtocol = effectiveScope === "claude" || effectiveScope === "claude-desktop" ? "anthropicMessages" : effectiveScope === "codex" ? "responses" : effectiveScope === "agy" ? "geminiNative" : undefined;
   const submit = async (draft: ProviderDraft) => {
     if (!form || form.mode === "edit") return;
     if (onSubmitDraft) {
@@ -868,6 +869,7 @@ export function ProviderAdder({
           busy={busy}
           defaultProtocol={defaultProtocol}
           form={form}
+          poolOwner={poolOwner}
           onCancel={() => {
             setForm(null);
             if (startWith === "catalog") setCatalogOpen(true);

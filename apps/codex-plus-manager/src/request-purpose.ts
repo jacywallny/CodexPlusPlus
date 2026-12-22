@@ -39,7 +39,7 @@ export function requestDiagnostic(entry: RequestLogEntry) {
     : reason.includes("客户端提前断开") ? "client_disconnected"
     : isPayloadTooLarge(entry) ? "payload_too_large"
     : entry.stream ? "stream_failed" : "request_failed";
-  const protocol = ["responses", "chatcompletions", "anthropicmessages", "gemini"].find(p => p === entry.wireApi?.toLowerCase());
+  const protocol = ["responses", "chatcompletions", "anthropicmessages", "gemini", "gemininative"].find(p => p === entry.wireApi?.toLowerCase());
   return JSON.stringify({
     status: entry.statusCode, dispatch: requestDispatch(entry), failure, protocol: protocol ?? "unknown",
     stream: !!entry.stream, durationMs: entry.durationMs, firstTokenMs: entry.firstTokenMs ?? null,

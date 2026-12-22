@@ -4,7 +4,7 @@ import type { Notify } from "./gateway-ui";
 import { t } from "./i18n";
 
 const placeholder = "YOUR_API_KEY";
-const wireApis = { responses: "responses", chatCompletions: "chat", anthropicMessages: "anthropic", gemini: "gemini" };
+const wireApis = { responses: "responses", chatCompletions: "chat", anthropicMessages: "anthropic", gemini: "gemini", geminiNative: "geminiNative" };
 
 function parseUrl(value: string) {
   try { return new URL(value); } catch { return null; }

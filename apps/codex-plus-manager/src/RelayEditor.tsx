@@ -2933,7 +2933,7 @@ function RelayProfileEditor({
               <p className="pf-hint">
                 {profile.protocol === "anthropicMessages"
                   ? t("此上游说 Anthropic Messages（/v1/messages）：本地 127.0.0.1:57321 会把请求转成 Anthropic 协议发出，再转回 Responses，需要从 Codex++ 启动 Codex。")
-                  : profile.protocol === "gemini"
+                  : profile.protocol === "gemini" || profile.protocol === "geminiNative"
                     ? t("此上游说 Google Gemini（/v1beta/models/...:streamGenerateContent）：本地 127.0.0.1:57321 会把请求转成 Gemini 原生协议发出，再转回 Responses，需要从 Codex++ 启动 Codex。")
                     : t("此上游会通过本地 127.0.0.1:57321 转成 Responses API，需要从 Codex++ 启动 Codex。")}
               </p>

@@ -44,6 +44,7 @@ export function probeWireLabel(wire: string): string {
   if (wire === "chat") return "Chat Completions";
   if (wire === "anthropic") return "Anthropic Messages";
   if (wire === "gemini") return "Gemini";
+  if (wire === "gemininative") return "Gemini 原生";
   return "Responses";
 }
 

@@ -808,6 +808,7 @@ impl RelayProfile {
             RelayProtocol::ChatCompletions
                 | RelayProtocol::AnthropicMessages
                 | RelayProtocol::Gemini
+                | RelayProtocol::GeminiNative
         )
     }
 

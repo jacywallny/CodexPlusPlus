@@ -1300,6 +1300,11 @@ impl Decoder {
         self.sse.is_finished() || self.failed
     }
 
+    /// 判断上游是否提供了明确的终止原因。Gemini 原生流在 EOF 时也会单独校验此字段。
+    pub(crate) fn has_finish_reason(&self) -> bool {
+        self.finish.is_some()
+    }
+
     /// 还没输出就失败时的 (状态码, 信息)。
     pub fn take_early_error(&mut self) -> Option<(u16, String)> {
         self.early_error.take()

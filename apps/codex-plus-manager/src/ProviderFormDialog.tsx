@@ -59,6 +59,7 @@ const PROTOCOLS: Array<{ id: GatewayProtocol; label: string }> = [
   { id: "responses", label: "Responses" },
   { id: "anthropicMessages", label: "Anthropic" },
   { id: "gemini", label: "Gemini" },
+  { id: "geminiNative", label: "Gemini 原生" },
 ];
 
 export function ProviderFormDialog({
@@ -76,6 +77,7 @@ export function ProviderFormDialog({
   resetCredits,
   submitLabel,
   defaultProtocol,
+  poolOwner,
   renderTabs,
   noEnterAnimation,
 }: {
@@ -101,6 +103,8 @@ export function ProviderFormDialog({
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
   defaultProtocol?: GatewayProtocol;
+  /** 仅 AGY 专属池开放 Gemini 原生协议。 */
+  poolOwner?: "agy";
   /** 统一配置弹窗的顶部标签栏（切换前经 confirmAction 检查未保存修改）。 */
   renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
   /** 在标签之间切换时不重播入场动画。 */
@@ -365,7 +369,7 @@ export function ProviderFormDialog({
               {!subscriptionEditing ? <div className="pf-field">
                 <span>{t("协议")}</span>
                 <div className="pf-seg" role="radiogroup" aria-label={t("协议")}>
-                  {PROTOCOLS.map((item) => (
+                  {PROTOCOLS.filter((item) => poolOwner === "agy" || item.id !== "geminiNative").map((item) => (
                     <button aria-checked={draft.protocol === item.id} data-active={draft.protocol === item.id} key={item.id} onClick={() => update({ protocol: item.id })} role="radio" type="button">
                       {item.label}
                     </button>
@@ -380,7 +384,7 @@ export function ProviderFormDialog({
                 aria-invalid={baseUrlInvalid || undefined}
                 className="pf-mono"
                 onChange={(event) => update({ baseUrl: event.currentTarget.value })}
-                placeholder={draft.protocol === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.example.com/v1"}
+                placeholder={draft.protocol === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : draft.protocol === "geminiNative" ? "https://generativelanguage.googleapis.com/v1beta or https://sub.nanlabapi.top/antigravity" : "https://api.example.com/v1"}
                 value={draft.baseUrl}
               />
             </label>

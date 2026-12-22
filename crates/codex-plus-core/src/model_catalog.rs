@@ -1237,8 +1237,11 @@ async fn fetch_models_payload_from_source(
     source: &ModelSource,
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
-    let mut endpoint = if source.gemini {
-        crate::gemini_bridge::gemini_models_url(&safe_url_for_status(&source.base_url))
+    let safe_base_url = safe_url_for_status(&source.base_url);
+    let mut endpoint = if source.protocol == Some(crate::settings::RelayProtocol::GeminiNative) {
+        crate::gemini_native::models_url(&safe_base_url)
+    } else if source.gemini {
+        crate::gemini_bridge::gemini_models_url(&safe_base_url)
     } else {
         models_endpoint(&source.base_url)
     };
@@ -1510,7 +1513,13 @@ pub async fn fetch_relay_profile_model_ids(
         return fetch_official_login_model_ids(profile).await;
     }
     let source = relay_profile_model_source(profile)?;
-    let endpoint = models_endpoint(&source.base_url);
+    let endpoint = if profile.protocol == crate::settings::RelayProtocol::GeminiNative {
+        crate::gemini_native::models_url(&source.base_url)
+    } else if profile.protocol == crate::settings::RelayProtocol::Gemini {
+        crate::gemini_bridge::gemini_models_url(&source.base_url)
+    } else {
+        models_endpoint(&source.base_url)
+    };
     let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
     let (models, status, payload) =
         fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
@@ -1576,7 +1585,10 @@ fn relay_profile_model_source(profile: &RelayProfile) -> anyhow::Result<ModelSou
         api_key: crate::relay_config::relay_profile_api_key(profile),
         headers: profile.custom_headers.clone(),
         anthropic: profile.protocol == crate::settings::RelayProtocol::AnthropicMessages,
-        gemini: profile.protocol == crate::settings::RelayProtocol::Gemini,
+        gemini: matches!(
+            profile.protocol,
+            crate::settings::RelayProtocol::Gemini | crate::settings::RelayProtocol::GeminiNative
+        ),
         protocol: Some(profile.protocol),
     };
     if source.base_url.is_empty() {
@@ -1752,6 +1764,7 @@ fn usable_endpoint_marks(
         Some(RelayProtocol::ChatCompletions) => &["chat/completions", "images/"],
         Some(RelayProtocol::Responses) => &["responses", "images/"],
         Some(RelayProtocol::AnthropicMessages) => &["messages", "images/"],
+        Some(RelayProtocol::GeminiNative) => &["generatecontent"],
         // Gemini 走自己的 `/v1beta/models` 列表，不用这几个字段；未知来源保持宽松。
         Some(RelayProtocol::Gemini) | None => {
             &["chat/completions", "responses", "messages", "images/"]
@@ -1878,7 +1891,7 @@ fn parse_model_payload(
                             if !methods.is_empty()
                                 && !methods
                                     .iter()
-                                    .any(|m| m.as_str() == Some("generateContent"))
+                                    .any(|m| matches!(m.as_str(), Some("generateContent" | "streamGenerateContent")))
                             {
                                 return None;
                             }

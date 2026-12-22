@@ -15,7 +15,7 @@ export function imageCompressionForProtocol(mode: ImageCompression | undefined, 
 }
 
 /** 开关适用的上游协议（RelayProtocol 的子集）。 */
-export type CompatToggleProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "gemini";
+export type CompatToggleProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "gemini" | "geminiNative";
 
 export type CompatToggleOption = {
   key: CompatToggleKey;
@@ -69,7 +69,7 @@ export const COMPAT_TOGGLE_OPTIONS: CompatToggleOption[] = [
     description: "转发 HTTP JSON 请求体到上游前以 Zstd（Level 3）无损压缩并附带 Content-Encoding: zstd，可减少长上下文上传流量与耗时，也能缓解长会话、切换供应商后因请求体过大导致的上游 HTTP 413；仅对支持 Zstd 的上游（如 Sub2API）开启。遇上游返回 415 不支持时自动回退未压缩重发，不影响 SSE 流式响应与 WebSocket。",
     directNote: "请求改走本地代理。",
     fieldClass: "relay-field-zstd-request-compression",
-    protocols: ["responses", "chatCompletions", "anthropicMessages", "gemini"],
+    protocols: ["responses", "chatCompletions", "anthropicMessages", "gemini", "geminiNative"],
   },
   {
     key: "disableToolSearch",

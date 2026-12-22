@@ -963,6 +963,7 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
+        RelayProtocol::GeminiNative => "gemini",
         RelayProtocol::Gemini => "gemini",
     }
 }

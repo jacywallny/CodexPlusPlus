@@ -705,6 +705,7 @@ pub fn pool_relay_profile(
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
         RelayProtocol::Gemini => "gemini",
+        RelayProtocol::GeminiNative => "geminiNative",
     };
     let request = normalize_request(ProviderImportRequest {
         name: name.to_string(),
@@ -763,6 +764,7 @@ fn relay_protocol(value: &str) -> RelayProtocol {
         "anthropic" | "anthropic_messages" | "anthropic-messages" | "messages" => {
             RelayProtocol::AnthropicMessages
         }
+        "gemininative" | "genai" => RelayProtocol::GeminiNative,
         "gemini" | "google" | "google_gemini" | "google-gemini" => RelayProtocol::Gemini,
         _ => RelayProtocol::Responses,
     }
@@ -889,6 +891,13 @@ fn default_relay_mode() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_gemini_developer_api_from_gemini_native_provider() {
+        assert_eq!(relay_protocol("gemini"), RelayProtocol::Gemini);
+        assert_eq!(relay_protocol("geminiNative"), RelayProtocol::GeminiNative);
+        assert_eq!(relay_protocol("genai"), RelayProtocol::GeminiNative);
+    }
 
     #[test]
     fn parses_codexplusplus_provider_url() {
