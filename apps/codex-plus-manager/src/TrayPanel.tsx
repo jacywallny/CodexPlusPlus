@@ -704,7 +704,7 @@ function TrayLocalUsage({ range, refresh }: { range: UsageRange; refresh: number
       <Stat label={t("输出")} value={formatTokens(totals.output)} />
       <Stat label="Token" value={formatTokens(totals.tokens)} />
     </div> : <p className="tp-cost">{!result ? t("正在读取…")
-      : result.enabled === false ? t("本机用量历史未开启") : t("读取用量失败")}</p>}
+      : result.enabled === false ? (result.message || t("请在「设置 → 拓展权限」开启「本机用量历史」")) : t("读取用量失败")}</p>}
     {ready && (result?.status === "partial" || result?.complete === false)
       ? <p className="tp-cost">{t("仅显示已读取的记录")}</p> : null}
   </Section>;

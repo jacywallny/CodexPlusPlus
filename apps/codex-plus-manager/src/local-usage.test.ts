@@ -30,6 +30,8 @@ test("托盘按 Codex 接入状态展示本机记录，不被其他 Agent 的网
   assert.match(panel, /tab === "flow" \|\| tab === "usage"/);
   assert.match(panel, /showLocalUsage\(payload\?\.agents\)/);
   assert.match(panel, /load_local_usage_history/);
+  assert.match(panel, /result\.enabled === false \? \(result\.message/);
+  assert.doesNotMatch(panel, /usageExecutionDetailEnabled\s*:\s*true/);
 });
 
 test("本机多日用量以实际总量为准，缓存输入不重复计费", () => {

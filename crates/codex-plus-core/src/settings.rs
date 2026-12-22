@@ -1586,6 +1586,9 @@ pub struct BackendSettings {
     /// 避免纯 API / 未登录 ChatGPT 模式下打开 Codex 设置触发高频重连卡死（#3435）。
     #[serde(rename = "codexAppSkipCloudSession", default)]
     pub codex_app_skip_cloud_session: bool,
+    /// 旧版个人开关，仅对纯 API 文件认证的 Windows 实例生效。
+    #[serde(rename = "codexApiOnlyLocalAppServer", default)]
+    pub codex_api_only_local_app_server: bool,
     #[serde(rename = "codexAppPluginMarketplaceUnlock", default = "default_true")]
     pub codex_app_plugin_marketplace_unlock: bool,
     #[serde(rename = "codexAppModelWhitelistUnlock", default = "default_true")]
@@ -2150,6 +2153,7 @@ impl Default for BackendSettings {
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
             codex_app_skip_cloud_session: false,
+            codex_api_only_local_app_server: false,
             codex_app_plugin_marketplace_unlock: true,
             codex_app_model_whitelist_unlock: true,
             codex_app_session_delete: true,
@@ -4245,6 +4249,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppStandaloneQuotaUnlock");
     merge_bool_setting(target, source, "codexAppDisableWorkView");
     merge_bool_setting(target, source, "codexAppSkipCloudSession");
+    merge_bool_setting(target, source, "codexApiOnlyLocalAppServer");
     merge_bool_setting(target, source, "codexAppPluginMarketplaceUnlock");
     merge_bool_setting(target, source, "codexAppModelWhitelistUnlock");
     merge_bool_setting(target, source, "codexAppSessionDelete");

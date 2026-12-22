@@ -1620,7 +1620,16 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
-        let launch_extra_env = codex_launch_env(_settings);
+        let mut launch_extra_env = codex_launch_env(_settings);
+        if cfg!(windows) && _settings.codex_api_only_local_app_server {
+            let home = instance.codex_home.clone().unwrap_or_else(codex_plus_default_codex_home);
+            if has_file_based_api_only_auth(&home) {
+                if !_settings.codex_app_skip_cloud_session {
+                    launch_extra_env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".into()));
+                }
+                launch_extra_env.push(("CODEX_HOME", home.to_string_lossy().into_owned()));
+            }
+        }
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
@@ -3652,6 +3661,7 @@ async fn handle_protocol_proxy_connection_inner(
                 let vlm_failure = error.downcast_ref::<crate::vision::VlmPreprocessError>();
                 let local_limited = error.downcast_ref::<crate::gateway::pipeline::LocalRateLimited>();
                 let retired_model = error.downcast_ref::<crate::gateway::server::RetiredCodexModel>();
+                let header_wait = error.downcast_ref::<crate::gateway::http_wait::HeaderWaitError>();
                 if let Some(mem_err) = error.downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>() {
                     request_log.entry.locally_rejected = true;
                     let error_chain = mem_err.to_string();
@@ -3679,7 +3689,8 @@ async fn handle_protocol_proxy_connection_inner(
                     return Ok(());
                 }
                 let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
-                    || retired_model.is_some()
+                    // 沿用客户端的不可重试响应，避免未知执行结果被作为普通 502 自动再发。
+                    || retired_model.is_some() || header_wait.is_some()
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
                     "400 Bad Request"
                 } else if local_limited.is_some() {
@@ -3697,6 +3708,9 @@ async fn handle_protocol_proxy_connection_inner(
                         .or_else(|| search_unsupported.map(|error| error.response_body()))
                         .or_else(|| file_unsupported.map(|error| error.response_body()))
                         .or_else(|| vlm_failure.map(|error| error.response_body()))
+                        .or_else(|| header_wait.map(|error| serde_json::json!({
+                            "error": { "message": error.to_string(), "type": "gateway_error", "code": error.code() }
+                        })))
                         .or_else(|| retired_model.map(|error| serde_json::json!({
                             "error": { "message": error.to_string(), "type": "invalid_request_error", "code": "model_not_found" }
                         })))
@@ -5924,7 +5938,10 @@ async fn handle_image_proxy_connection(
     } else {
         upstream.content_type.clone()
     };
-    let body = upstream.read_body().await?;
+    let mut body = upstream.read_body().await?;
+    if is_success {
+        body = crate::gateway::images::ensure_openai_image_created(body);
+    }
     write_http_response(stream, &status, &content_type, &body).await?;
     log_helper_response(
         if is_success {
@@ -8070,6 +8087,31 @@ fn codex_plus_default_codex_home() -> PathBuf {
     crate::codex_home::default_codex_home_dir()
 }
 
+fn has_file_based_api_only_auth(home: &Path) -> bool {
+    let Ok(auth) = std::fs::read(home.join("auth.json")) else {
+        return false;
+    };
+    let Ok(auth) = serde_json::from_slice::<serde_json::Value>(&auth) else {
+        return false;
+    };
+    let api_key = auth.get("OPENAI_API_KEY").and_then(serde_json::Value::as_str);
+    let api_mode = auth.get("auth_mode").is_none_or(|mode| {
+        mode.is_null() || mode.as_str().is_some_and(|mode| mode.eq_ignore_ascii_case("apikey"))
+    });
+    if !api_mode || api_key.is_none_or(|key| key.trim().is_empty())
+        || auth.get("tokens").is_some_and(|tokens| !tokens.is_null())
+    {
+        return false;
+    }
+    // With keyring or auto storage, the file alone cannot establish that ChatGPT is signed out.
+    match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(config) => config.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
+            doc.get("cli_auth_credentials_store").is_none_or(|store| store.as_str() == Some("file"))
+        }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 async fn retry_injection(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
     let mut last_error = None;
     for _ in 0..20 {
@@ -9351,6 +9393,31 @@ fn activate_packaged_app_blocking(app_user_model_id: &str, arguments: &str) -> a
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_app_server_requires_api_key_without_chatgpt_auth() {
+        let temp = tempfile::tempdir().unwrap();
+        let auth = temp.path().join("auth.json");
+        assert!(!super::has_file_based_api_only_auth(temp.path()));
+        for fixture in [
+            r#"{"OPENAI_API_KEY":"fixture-key"}"#,
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fixture-key","tokens":null}"#,
+        ] {
+            std::fs::write(&auth, fixture).unwrap();
+            assert!(super::has_file_based_api_only_auth(temp.path()));
+        }
+        for fixture in [
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"fixture-key"}"#,
+            r#"{"OPENAI_API_KEY":"fixture-key","tokens":{"access_token":"fixture-token"}}"#,
+            r#"{"OPENAI_API_KEY":" "}"#,
+        ] {
+            std::fs::write(&auth, fixture).unwrap();
+            assert!(!super::has_file_based_api_only_auth(temp.path()));
+        }
+        std::fs::write(auth, r#"{"OPENAI_API_KEY":"fixture-key"}"#).unwrap();
+        std::fs::write(temp.path().join("config.toml"), "cli_auth_credentials_store = 'keyring'").unwrap();
+        assert!(!super::has_file_based_api_only_auth(temp.path()));
+    }
+
     #[tokio::test]
     async fn stopping_bridge_watchdog_waits_for_its_cleanup_and_is_idempotent() {
         let hooks = super::DefaultLaunchHooks::default();
@@ -10738,6 +10805,69 @@ mod tests {
         assert!(request_line.starts_with("POST /v1/images/generations HTTP/1.1"));
         assert_eq!(upstream_request.body, request_body);
         crate::paths::set_settings_path_for_tests(previous_settings_path);
+    }
+
+    #[tokio::test]
+    async fn helper_backfills_missing_created_for_direct_image_generation_response() {
+        let _settings_guard = crate::paths::settings_path_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let previous_settings_path =
+            crate::paths::set_settings_path_for_tests(Some(settings_path.clone()));
+        let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let settings = serde_json::json!({
+            "relayProfiles": [{
+                "id": "images",
+                "name": "Images",
+                "baseUrl": format!("http://{upstream_addr}/v1"),
+                "upstreamBaseUrl": format!("http://{upstream_addr}/v1"),
+                "apiKey": "sk-test",
+                "protocol": "responses",
+                "relayMode": "mixedApi"
+            }],
+            "activeRelayId": "images"
+        });
+        std::fs::write(settings_path, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await.unwrap();
+            let body = br#"{"data":[{"b64_json":"EEEE"}],"usage":{"total_tokens":3}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            request
+        });
+        let request_body = br#"{"model":"grok-imagine-image","prompt":"draw a cat"}"#;
+        let headers = format!(
+            "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            request_body.len()
+        );
+        let mut request = headers.into_bytes();
+        request.extend_from_slice(request_body);
+
+        let response = send_raw_helper_request(&request).await;
+        let _ = upstream.await.unwrap();
+        crate::paths::set_settings_path_for_tests(previous_settings_path);
+
+        let response_text = String::from_utf8_lossy(&response);
+        assert!(response_text.starts_with("HTTP/1.1 200 OK"), "{response_text}");
+        let body_start = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let parsed: serde_json::Value = serde_json::from_slice(&response[body_start..]).unwrap();
+        assert_eq!(parsed["data"][0]["b64_json"], "EEEE");
+        assert!(
+            parsed["created"].as_u64().is_some_and(|ts| ts > 0),
+            "直连代理生图成功响应缺少 created 时应补齐 Unix 秒整数：{parsed}"
+        );
     }
 
     #[test]

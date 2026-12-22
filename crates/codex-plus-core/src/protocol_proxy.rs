@@ -3224,6 +3224,11 @@ fn is_closed_before_response(error: &reqwest::Error) -> bool {
     false
 }
 
+// 响应头前连接中断时执行结果未知。即使还有候选，也要由网关统一判断，不能在内层重放。
+fn can_fail_over_after_transport_error(has_more: bool, error: &anyhow::Error) -> bool {
+    has_more && !error.is::<crate::gateway::http_wait::HeaderWaitError>()
+}
+
 async fn send_gateway_http_request(
     mut builder: reqwest::RequestBuilder,
     deadline: Option<tokio::time::Instant>,
@@ -6207,14 +6212,14 @@ async fn open_responses_proxy_request_once(
                         "attempt": attempt + 1,
                         "candidateCount": relay_count,
                         "headerTimeoutSeconds": header_timeout.map(|timeout| timeout.as_secs()),
-                        "willFailover": has_more_candidates,
+                        "willFailover": can_fail_over_after_transport_error(has_more_candidates, &error),
                         "error": error_chain(&error)
                     }),
                 );
                 if !strict_aggregate_model {
                     crate::relay_rotation::record_relay_request_failure(&settings);
                 }
-                if has_more_candidates {
+                if can_fail_over_after_transport_error(has_more_candidates, &error) {
                     continue;
                 }
 
@@ -6290,7 +6295,7 @@ async fn open_responses_proxy_request_once(
                             if !strict_aggregate_model {
                                 crate::relay_rotation::record_relay_request_failure(&settings);
                             }
-                            if has_more_candidates {
+                            if can_fail_over_after_transport_error(has_more_candidates, &error) {
                                 continue;
                             }
 
@@ -6510,7 +6515,7 @@ async fn open_responses_proxy_request_once(
                     if !strict_aggregate_model {
                         crate::relay_rotation::record_relay_request_failure(&settings);
                     }
-                    if has_more_candidates {
+                    if can_fail_over_after_transport_error(has_more_candidates, &error) {
                         continue;
                     }
 
@@ -6560,7 +6565,7 @@ async fn open_responses_proxy_request_once(
                     if !strict_aggregate_model {
                         crate::relay_rotation::record_relay_request_failure(&settings);
                     }
-                    if has_more_candidates {
+                    if can_fail_over_after_transport_error(has_more_candidates, &error) {
                         continue;
                     }
 
@@ -6835,7 +6840,7 @@ async fn open_responses_proxy_request_once(
                     if !strict_aggregate_model {
                         crate::relay_rotation::record_relay_request_failure(&settings);
                     }
-                    if has_more_candidates {
+                    if can_fail_over_after_transport_error(has_more_candidates, &error) {
                         continue;
                     }
                     return Err(error).with_context(|| {
@@ -11522,6 +11527,17 @@ mod image_proxy_tests {
     use super::UPSTREAM_IMAGE_HEADER_TIMEOUT;
     use super::is_local_protocol_proxy_base_url;
     use std::time::Duration;
+
+    #[test]
+    fn header_disconnects_remain_terminal_even_with_context_and_another_provider() {
+        use crate::gateway::http_wait::HeaderWaitError;
+        let lost = anyhow::Error::new(HeaderWaitError::Disconnected { provider: "test".into() })
+            .context("upstream failed");
+        assert!(!super::can_fail_over_after_transport_error(true, &lost));
+        let other = anyhow::anyhow!("connection refused before dispatch");
+        assert!(super::can_fail_over_after_transport_error(true, &other));
+        assert!(!super::can_fail_over_after_transport_error(false, &other));
+    }
 
     #[test]
     fn image_requests_allow_ten_minutes_for_response_headers() {

@@ -870,6 +870,19 @@ export function AgentSettingsScreen({
           onToggle={() => onFormChange({ ...form, codexAppSkipCloudSession: !form.codexAppSkipCloudSession })}
         />
       </CxRow>
+      {typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent) && (
+        <CxRow
+          title={t("纯 API 使用本地会话服务")}
+          detail={t("只对未登录 ChatGPT 的 API Key 启动生效。若打开设置时卡住，可开启后从 Codex++ 重启 Codex。")}
+        >
+          <Switch
+            label={t("纯 API 使用本地会话服务")}
+            on={Boolean(form.codexApiOnlyLocalAppServer)}
+            disabled={Boolean(form.codexAppSkipCloudSession)}
+            onToggle={() => onFormChange({ ...form, codexApiOnlyLocalAppServer: !form.codexApiOnlyLocalAppServer })}
+          />
+        </CxRow>
+      )}
       {/* 放在「高级」卡片里，默认收起；填了参数时标题旁显示条数，不用展开也知道有没有设。 */}
       <details className="cx-set-disclosure" open={count > 0 || undefined}>
         <summary>
