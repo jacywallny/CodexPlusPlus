@@ -232,3 +232,5 @@ pub fn windows_enumerate_processes() -> Vec<windows_integration::WindowsProcessI
 fn enter_test_sandbox() {
     test_sandbox::enter();
 }
+
+pub mod project_mcp;
