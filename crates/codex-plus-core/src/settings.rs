@@ -227,6 +227,11 @@ pub struct RelayProfile {
     /// 明确选择严格 Responses 历史契约；默认不改写历史。
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_responses_reasoning: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub merge_tool_search_history: bool,
+    // 旧版分别存储两个图片开关。读取后只写回 imageCompress。
+    #[serde(default, skip_serializing)]
+    pub history_image_compress: bool,
     /// 转发前从请求的 tools 里移除托管生图工具（`image_generation`）及指向它的 tool_choice。
     /// Codex App 会固定带上这个工具，不支持生图的第三方 Responses 上游会整条请求报 403（#228）。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -532,6 +537,8 @@ impl Default for RelayProfile {
             local_compaction_prompt_at_end: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
+            merge_tool_search_history: false,
+            history_image_compress: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             strip_responses_output_encrypted_content: false,
@@ -575,6 +582,18 @@ pub(crate) fn is_copilot_responses_only_model(normalized: &str) -> bool {
 }
 
 impl RelayProfile {
+    pub(crate) fn migrate_history_compression(&mut self) {
+        if std::mem::take(&mut self.history_image_compress) && self.image_compress == ImageCompression::Standard(false) {
+            self.image_compress = ImageCompression::History;
+        }
+    }
+
+    pub(crate) fn merges_tool_search_history(&self) -> bool {
+        self.merge_tool_search_history && self.protocol == RelayProtocol::Responses
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
     /// 按模型解析实际使用的上游协议（#3410、#3712）：
     /// 1. 优先命中 `model_protocols` 中的显式覆盖（含从 Copilot `supported_endpoints` 同步的结果，忽略 `[1M]` 等窗口后缀与大小写）；
     /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的系列自动走 `RelayProtocol::Responses`；
@@ -784,7 +803,7 @@ impl RelayProfile {
         if self.relay_mode == RelayMode::Official && !self.official_mix_api_key {
             return false;
         }
-        if self.protocol == RelayProtocol::Responses && self.strict_responses_reasoning {
+        if self.merges_tool_search_history() || (self.protocol == RelayProtocol::Responses && self.strict_responses_reasoning) {
             return true;
         }
         if !self.model_metadata.contains("codex_plus_reasoning_parameters") {
@@ -2346,6 +2365,8 @@ impl BackendSettings {
                 local_compaction_prompt_at_end: false,
                 trust_upstream_catalog_lite: false,
                 strict_responses_reasoning: false,
+                merge_tool_search_history: false,
+                history_image_compress: false,
                 strip_image_generation_tool: false,
                 strip_responses_image_detail: false,
                 strip_responses_output_encrypted_content: false,
@@ -2430,6 +2451,8 @@ impl BackendSettings {
             local_compaction_prompt_at_end: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
+            merge_tool_search_history: false,
+            history_image_compress: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
             strip_responses_output_encrypted_content: false,
@@ -3489,6 +3512,7 @@ impl SettingsStore {
         let mut raw = self.load_raw_object()?;
         let mut settings = committed_retention_settings(&raw)?;
         // 来源和清理策略只写自己的字段；返回的配置仍按新版重试语义解释。
+        for profile in &mut settings.relay_profiles { profile.migrate_history_compression(); }
         migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         let previous_rules = settings.session_source_rules.clone();
         edit(&mut settings)?;
@@ -3518,6 +3542,7 @@ impl SettingsStore {
                 self.path.display()
             )
         })?;
+        for profile in &mut settings.relay_profiles { profile.migrate_history_compression(); }
         migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         if !settings.session_retention_policies.is_empty() {
             #[derive(Deserialize)]
@@ -4589,7 +4614,10 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         let mut dropped = 0usize;
         for entry in value {
             match serde_json::from_value::<RelayProfile>(entry.clone()) {
-                Ok(profile) => profiles.push(profile),
+                Ok(mut profile) => {
+                    profile.migrate_history_compression();
+                    profiles.push(profile);
+                }
                 Err(_) => dropped += 1,
             }
         }
@@ -4888,6 +4916,8 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "localCompactionPromptAtEnd",
     "trustUpstreamCatalogLite",
     "strictResponsesReasoning",
+    "mergeToolSearchHistory",
+    "historyImageCompress",
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
     "stripResponsesOutputEncryptedContent",
@@ -5020,6 +5050,7 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    for profile in &mut settings.relay_profiles { profile.migrate_history_compression(); }
     migrate_protocol_proxy_auto_retry_attempts(&mut settings);
     settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
         USAGE_HISTORY_MIN_STORAGE_MIB,
@@ -6370,6 +6401,46 @@ mod tests {
         let saved = serde_json::to_value(profile).unwrap();
         assert_eq!(saved["modelRoutes"][0]["targetRelayId"], "relay-b");
         assert_eq!(saved["modelRoutes"][0]["targetModel"], "provider-luna");
+    }
+
+    #[test]
+    fn settings_store_migrates_legacy_image_choice_without_reenabling_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut old = serde_json::to_value(BackendSettings::default()).unwrap();
+        old["relayProfiles"][0]["historyImageCompress"] = json!(true);
+        old["relayProfiles"][0]["imageCompress"] = json!(false);
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.relay_profiles[0].image_compress, ImageCompression::History);
+        loaded.relay_profiles[0].image_compress = ImageCompression::Standard(false);
+        store.save(&loaded).unwrap();
+        assert_eq!(store.load().unwrap().relay_profiles[0].image_compress, ImageCompression::Standard(false));
+    }
+
+    #[test]
+    fn legacy_history_options_roundtrip_and_can_be_disabled() {
+        let mut profile: RelayProfile = serde_json::from_str(
+            r#"{"id":"a","name":"A","relayMode":"pureApi","protocol":"responses","imageCompress":false,"historyImageCompress":true,"mergeToolSearchHistory":true}"#
+        ).unwrap();
+        profile.migrate_history_compression();
+        assert!(profile.merges_tool_search_history());
+        assert!(profile.request_compatibility_enabled());
+        let saved = serde_json::to_value(&profile).unwrap();
+        assert_eq!(saved["imageCompress"], "history");
+        assert!(saved.get("historyImageCompress").is_none());
+        assert_eq!(saved["mergeToolSearchHistory"], true);
+        profile.image_compress = super::ImageCompression::Standard(false);
+        profile.merge_tool_search_history = false;
+        profile.migrate_history_compression();
+        let disabled = serde_json::to_value(&profile).unwrap();
+        assert_eq!(disabled["imageCompress"], false);
+        assert!(disabled.get("mergeToolSearchHistory").is_none());
+        profile.merge_tool_search_history = true;
+        profile.relay_mode = super::RelayMode::Official;
+        profile.official_mix_api_key = false;
+        assert!(!profile.merges_tool_search_history());
     }
 
     #[test]

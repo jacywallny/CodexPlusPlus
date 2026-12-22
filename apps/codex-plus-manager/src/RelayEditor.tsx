@@ -1209,6 +1209,7 @@ function RelayProfileEditor({
     profile.webSearchHistoryCompat,
     profile.localCompactionPromptAtEnd === true,
     profile.trustUpstreamCatalogLite === true,
+    profile.mergeToolSearchHistory === true,
     profile.strictResponsesReasoning === true,
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
@@ -2914,6 +2915,10 @@ function RelayProfileEditor({
                   <label className="switch-row compact relay-switch-row">
                     <input type="checkbox" checked={profile.trustUpstreamCatalogLite === true} onChange={(event) => updateDraft({ trustUpstreamCatalogLite: event.currentTarget.checked })} />
                     <span><strong>{t("保留外部目录的 Lite 声明")}</strong><small>{t("仅在已确认上游支持时启用；保留每个模型的显式声明，不会为全部模型开启 Lite。")}</small></span><ToggleVisual />
+                  </label>
+                  <label className="switch-row compact relay-switch-row">
+                    <input type="checkbox" checked={profile.mergeToolSearchHistory === true} onChange={(event) => updateDraft({ mergeToolSearchHistory: event.currentTarget.checked })} />
+                    <span><strong>{t("合并历史 MCP 工具")}</strong><small>{t("仅当中转明确拒绝重复命名空间时开启。合并工具可能使严格校验历史的上游拒绝续接。")}</small></span><ToggleVisual />
                   </label>
                   <label className="switch-row compact relay-switch-row">
                     <input type="checkbox" checked={profile.strictResponsesReasoning === true} onChange={(event) => updateDraft({ strictResponsesReasoning: event.currentTarget.checked })} />

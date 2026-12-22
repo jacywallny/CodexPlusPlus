@@ -304,6 +304,7 @@ export type RelayProfile = {
   localCompactionPromptAtEnd?: boolean;
   trustUpstreamCatalogLite?: boolean;
   strictResponsesReasoning?: boolean;
+  mergeToolSearchHistory?: boolean;
   /** #228：转发前移除托管生图工具（image_generation），默认关闭。 */
   stripImageGenerationTool?: boolean;
   /** #2870：转发前移除 Responses 图片 `detail`，默认关闭。 */

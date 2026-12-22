@@ -16,6 +16,7 @@ export type RelayModelRouteProfile = {
   webSearchHistoryCompat?: boolean;
   localCompactionPromptAtEnd?: boolean;
   strictResponsesReasoning?: boolean;
+  mergeToolSearchHistory?: boolean;
   stripImageGenerationTool?: boolean;
   stripResponsesImageDetail?: boolean;
   stripResponsesOutputEncryptedContent?: boolean;
@@ -193,8 +194,9 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     );
 }
 
-export function requestCompatibilityEnabled(profile: Pick<RelayModelRouteProfile, "protocol" | "relayMode" | "officialMixApiKey" | "strictResponsesReasoning" | "modelMetadata">): boolean {
+export function requestCompatibilityEnabled(profile: Pick<RelayModelRouteProfile, "protocol" | "relayMode" | "officialMixApiKey" | "mergeToolSearchHistory" | "strictResponsesReasoning" | "modelMetadata">): boolean {
   if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+  if (profile.protocol === "responses" && profile.relayMode !== "aggregate" && profile.mergeToolSearchHistory === true) return true;
   if (profile.protocol === "responses" && profile.strictResponsesReasoning === true) return true;
   if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return false;
   try {

@@ -1916,6 +1916,7 @@ fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String,
             .entry(ToolId::Codex.as_str().to_string())
             .or_insert(legacy_image);
     }
+    for provider in &mut settings.providers { provider.relay.migrate_history_compression(); }
     Ok((settings, snapshots))
 }
 
@@ -2486,6 +2487,24 @@ mod tests {
         let again = store.load().unwrap();
         assert_eq!(again.groups[0].image_input_model, "vision/gpt-6-vision");
         assert!(again.groups[0].extra.is_empty(), "认识的字段不进未知字段");
+    }
+
+    #[test]
+    fn legacy_history_compression_does_not_return_after_disable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gateway.json");
+        std::fs::write(&path, r#"{"providers":[{"relay":{"id":"a","name":"A","imageCompress":false,"historyImageCompress":true,"futureField":7}}]}"#).unwrap();
+        let (mut settings, _) = super::parse_store(&path).unwrap();
+        let relay = &mut settings.providers[0].relay;
+        assert_eq!(relay.image_compress, crate::settings::ImageCompression::History);
+        relay.image_compress = crate::settings::ImageCompression::Standard(false);
+        let mut updated = serde_json::to_value(&settings).unwrap();
+        let old = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        super::preserve_raw_unknowns(&mut updated, &old);
+        let saved = &updated["providers"][0]["relay"];
+        assert_eq!(saved["imageCompress"], false);
+        assert!(saved.get("historyImageCompress").is_none());
+        assert_eq!(saved["futureField"], 7);
     }
 
     #[test]

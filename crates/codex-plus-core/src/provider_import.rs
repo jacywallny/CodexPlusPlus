@@ -669,6 +669,8 @@ fn relay_profile_from_request(
         local_compaction_prompt_at_end: false,
         trust_upstream_catalog_lite: false,
         strict_responses_reasoning: false,
+        merge_tool_search_history: false,
+        history_image_compress: false,
         strip_image_generation_tool: false,
         strip_responses_image_detail: false,
         strip_responses_output_encrypted_content: false,

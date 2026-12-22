@@ -37,6 +37,7 @@ export function localProxyReasons(profile: RelayProfile, legacyProxy = false): s
   if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
   // 后台任务模型改写（auto_review）与严格 Responses 推理兼容都要过本地代理。
   if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
+  if (profile.protocol === "responses" && profile.mergeToolSearchHistory === true) reasons.push("合并历史 MCP 工具");
   if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
   // modelMetadata 给任一模型配了 codex_plus_reasoning_parameters（omit/passthrough）也要走本地代理。
   if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return reasons;

@@ -6071,7 +6071,9 @@ async fn open_responses_proxy_request_once(
         {
             return Ok(extension_rejected_response(&reason)?);
         }
-        if merge_namespaces_for == Some(attempt) && !replaying_tool_request {
+        let merge_history = !via_gateway && wire_api == UpstreamWireApi::Responses
+            && relay.merges_tool_search_history();
+        if (merge_history || merge_namespaces_for == Some(attempt)) && !replaying_tool_request {
             dedupe_responses_tool_search_outputs(&mut upstream_body);
         }
         if crate::gateway::http_wait::HTTP_ATTEMPT.try_with(|scope| scope.is_backup()).unwrap_or(false) {
@@ -6400,7 +6402,7 @@ async fn open_responses_proxy_request_once(
         let inspect_namespaces = status_code == 400
             && wire_api == UpstreamWireApi::Responses
             && !via_gateway
-            && merge_namespaces_for != Some(attempt)
+            && !merge_history && merge_namespaces_for != Some(attempt)
             && has_duplicate_search_namespaces(&upstream_body);
         if (400..500).contains(&status_code)
             && (foreign_compaction_possible || inspect_foreign_reasoning || inspect_namespaces)

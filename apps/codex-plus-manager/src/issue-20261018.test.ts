@@ -19,6 +19,11 @@ test("reasoning modes retain level drafts, round trip and require the helper onl
   const settings = { activeRelayId: "p", relayProfilesEnabled: true, enhancementsEnabled: false, relayProfiles: [profile] };
   assert.equal(settingsRequireLocalHelper(settings), false);
   assert.equal(settingsRequireLocalHelper({ ...settings, relayProfiles: [{ ...profile, modelMetadata: omitted }] }), true);
+  const merge = { ...profile, mergeToolSearchHistory: true };
+  assert.equal(settingsRequireLocalHelper({ ...settings, relayProfiles: [merge] }), true);
+  assert.equal(requestCompatibilityEnabled({ ...merge, protocol: "chatCompletions" }), false);
+  assert.equal(requestCompatibilityEnabled({ ...merge, relayMode: "official" }), false);
+  assert.equal(requestCompatibilityEnabled({ ...merge, relayMode: "aggregate" }), false);
   assert.equal(requestCompatibilityEnabled({ ...profile, strictResponsesReasoning: true }), true);
   assert.equal(requestCompatibilityEnabled({ ...profile, relayMode: "official", strictResponsesReasoning: true }), false);
   // #228：移除托管生图工具只对第三方 Responses 生效，并要求本地代理。
