@@ -6,6 +6,7 @@ use crate::protocol_proxy::{ProxySessionHeaders, UpstreamProxyResponse};
 use crate::request_log::FinalResponseUsage;
 
 /// HTTP 头已写出。只有中间件、末尾事件和连接都正常收尾后，才确认交付。
+#[cfg(test)]
 pub(super) async fn deliver_http_stream(
     stream: &mut tokio::net::TcpStream,
     upstream: &mut UpstreamProxyResponse,
@@ -15,8 +16,21 @@ pub(super) async fn deliver_http_stream(
     foreign_client: bool,
     log: &mut ProxyRequestLog,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
+    deliver_with_slot(stream, upstream, path, request, session_headers, foreign_client, log, None).await
+}
+
+pub(super) async fn deliver_with_slot(
+    stream: &mut tokio::net::TcpStream,
+    upstream: &mut UpstreamProxyResponse,
+    path: &str,
+    request: Option<&Value>,
+    session_headers: ProxySessionHeaders<'_>,
+    foreign_client: bool,
+    log: &mut ProxyRequestLog,
+    slot: Option<&crate::gateway::key_pool::KeySlot>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
     let id = log.entry.id.clone();
-    let mut capture = super::DownstreamCaptureSink { inner: stream, live_request_id: &id };
+    let mut capture = super::DownstreamCaptureSink { inner: stream, live_request_id: &id, slot };
     let mut sink = ExtensionResponseSink::new(&mut capture, path, request).await;
     let mut terminal = None;
     let result = forward_upstream_stream(

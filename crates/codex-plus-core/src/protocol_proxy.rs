@@ -7035,12 +7035,17 @@ async fn open_responses_proxy_request_once(
         // 只在直连中转时启用：经网关转发的请求由网关那一跳处理，官方账号成员不会这样拒收。
         let tool_rejection_watch = !via_gateway && !official_member && tool_retry.can_retry();
         let mut stream_prefix = Vec::new();
+        // 首输出期限和续写由转发层负责，不能先把同一条流读到结束。
+        let forward_native_stream = crate::gateway::http_wait::HTTP_ATTEMPT
+            .try_with(|scope| scope.forward_native_stream())
+            .unwrap_or(false);
         if is_stream
             && (200..300).contains(&status_code)
             && wire_api == UpstreamWireApi::Responses
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
+            && !forward_native_stream
             && auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
             && buffered_mode
         {
@@ -7209,6 +7214,7 @@ async fn open_responses_proxy_request_once(
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
+            && !forward_native_stream
             && (auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
                 || foreign_compaction_stream_watch
                 || foreign_stream_watch
@@ -7486,6 +7492,34 @@ async fn open_responses_proxy_request_once(
                 None,
             ))
             .await;
+        }
+        if settings.gateway_text_continuation_enabled
+            && is_stream
+            && status_code == 200
+            && content_type.starts_with("text/event-stream")
+            && wire_api == UpstreamWireApi::Responses
+            && !official_member
+            && !exec_adapted
+            && !is_compaction_request
+            && !local_compaction_request
+            && !experimental_local_compaction
+            && !via_gateway
+            && !is_local_protocol_proxy_base_url(&endpoint)
+            && forward_native_stream
+            && let Ok(Some(timeout)) = crate::gateway::http_wait::HTTP_ATTEMPT
+                .try_with(|attempt| (!attempt.is_backup()).then(|| attempt.continuation_header_timeout()))
+            && let Some(body) = text_continuation::request_body(&upstream_body)
+            && let Ok(mut builder) = build_responses_upstream_request(
+                &relay, &endpoint, &Value::Null, wire_api, true,
+                original_user_agent, beta_features, session_headers, None,
+            )
+        {
+            for (name, value) in crate::extension_gateway::extension_headers() {
+                builder = builder.header(name, value);
+            }
+            upstream.extensions_mut().insert(text_continuation::Pending::new(
+                builder, body, timeout,
+            ));
         }
         return Ok(UpstreamProxyResponse {
             web_search_context: None,
@@ -20902,6 +20936,8 @@ mod compaction_probe_body_limit_tests {
 }
 #[derive(Default)]
 pub(crate) struct ResponsesSseTransformer {
+    text_prefix: Option<text_continuation::TextPrefix>,
+    model_output: bool,
     inline_reasoning: Option<Box<inline_reasoning::Stream>>,
     buf: Vec<u8>,
     saw_done_marker: bool,
@@ -21283,7 +21319,25 @@ pub fn message_phase_fill_enabled() -> bool {
         .unwrap_or_else(|| MESSAGE_PHASE_FILL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+#[path = "protocol_proxy/text_continuation.rs"]
+pub(crate) mod text_continuation;
+
 impl ResponsesSseTransformer {
+    pub(crate) fn tracking_text_prefix(mut self, enabled: bool) -> Self {
+        self.text_prefix = enabled.then(text_continuation::TextPrefix::default);
+        self
+    }
+
+    pub(crate) fn take_text_prefix(&mut self) -> Option<text_continuation::TextPrefix> {
+        if self.saw_done_marker || !self.buf.is_empty() || self.passthrough_event.is_some() || self.final_response_invalid {
+            return None;
+        }
+        self.text_prefix.take().filter(text_continuation::TextPrefix::recoverable)
+    }
+    pub(crate) fn has_model_output(&self) -> bool {
+        self.model_output
+    }
+
     /// 按原始请求声明的工具形态创建：只有 freeform（custom）的 `apply_patch`
     /// 才需要把被模型包成 JSON 的输入解包回补丁文本。
     pub(crate) fn for_request(request: Option<&Value>) -> Self {
@@ -21414,6 +21468,7 @@ impl ResponsesSseTransformer {
                 if let Some(fill) = self.phase_fill.as_mut() {
                     out.extend(fill.observe("", &event_type, &Value::Null).0);
                 }
+                self.text_prefix = None;
                 self.passthrough_event = Some(event_type);
                 out.append(&mut self.buf);
             }
@@ -21590,6 +21645,12 @@ impl ResponsesSseTransformer {
             return self.normalized_frames(frames);
         }
 
+        if let Some(prefix) = self.text_prefix.as_mut()
+            && !prefix.observe(event_type, &data_json)
+        {
+            self.text_prefix = None;
+        }
+        self.model_output |= responses_event_has_model_output(event_type, &data_json);
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。
         let mut released = Vec::new();
         let mut rewritten_event: Option<Vec<u8>> = None;
@@ -21688,6 +21749,30 @@ impl ResponsesSseTransformer {
 }
 /// 超大事件优先用具体的 event 名。通用 message 信封和只有 data 时，不能把 item、工具结果或
 /// 图片元数据中的嵌套 type 当作流终态，否则可能截断后续事件。
+fn responses_event_has_model_output(event_type: &str, data: &Value) -> bool {
+    let nonempty = |value: Option<&Value>| value.and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+    match event_type {
+        "response.output_text.delta"
+        | "response.refusal.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning_text.delta"
+        | "response.function_call_arguments.delta"
+        | "response.custom_tool_call_input.delta" => nonempty(data.get("delta")),
+        "response.output_text.done" | "response.reasoning_summary_text.done"
+        | "response.reasoning_text.done" => nonempty(data.get("text")),
+        "response.refusal.done" => nonempty(data.get("refusal")),
+        "response.image_generation_call.partial_image" => nonempty(data.get("partial_image_b64")),
+        "response.output_item.done" => {
+            let item = &data["item"];
+            item["type"].as_str().is_some_and(|kind| {
+                is_client_tool_call_item_type(kind) || kind == "image_generation_call"
+            }) || item["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| nonempty(part.get("text")) || nonempty(part.get("refusal")))
+            })
+        }
+        _ => false,
+    }
+}
 fn sse_event_type_from_prefix(prefix: &[u8]) -> String {
     let limit = prefix.len().min(NATIVE_SSE_DIAGNOSTIC_PREFIX_LIMIT);
     let head = String::from_utf8_lossy(&prefix[..limit]);

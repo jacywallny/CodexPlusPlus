@@ -299,10 +299,16 @@ async fn open_candidates(
             .is_none();
     let header_deadline = scoped_http.then(|| http_wait::route_deadline(settings)).flatten();
     // 仅限明确启用的 Codex HTTP 对话，不在探测、记忆、标题和压缩请求中重发。
-    let allow_backup = scoped_http && request.client.is_some() && settings.gateway_header_backup.enabled
+    let codex_chat = scoped_http && request.client.is_some()
         && !super::route::is_codex_title_request(&request.responses_body)
         && !crate::aggregate_catalog::is_aggregate_memory_model(&plan.source_model)
         && plan.source_model != crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL;
+    let stream_controls = codex_chat && (settings.gateway_text_continuation_enabled
+        || settings.gateway_stream_first_output_timeout_secs.is_some_and(|n| n > 0)
+        || settings.gateway_stream_body_idle_timeout_secs.is_some_and(|n| n > 0));
+    let allow_backup = codex_chat && settings.gateway_header_backup.enabled;
+    let allow_replay = codex_chat && settings.gateway_replay_before_headers
+        && !depends_on_upstream_response(&request.responses_body);
     let conversation_seed = conversation_seed(&request);
     let health_routing = scoped_http && settings.gateway_stream_health_routing_enabled
         && plan.group_id.as_deref().is_some_and(|id| id.starts_with(super::route::AUTO_GROUP_PREFIX))
@@ -500,12 +506,13 @@ async fn open_candidates(
                                 settings, candidate, &request, owned_responses_body, has_more, cache_session,
                             ));
                             if scoped_http && (allow_backup || health_routing
+                                || allow_replay || stream_controls
                                 || settings.gateway_stream_header_budget_secs.is_some()
                                 || settings.gateway_provider_stream_header_timeout_secs.contains_key(&candidate.relay.id))
                             {
                                 let scope = HttpAttempt::new(
                                     settings, header_deadline, &candidate.relay, &candidate.upstream_model,
-                                    live_request_id, trace.attempts, queued, true,
+                                    live_request_id, trace.attempts, queued, stream_controls,
                                 );
                                 HTTP_ATTEMPT.scope(scope, opening).await
                             } else {
@@ -553,6 +560,14 @@ async fn open_candidates(
                             busy: Some(busy),
                             slot: Some(slot.take()),
                         });
+                    }
+                    if codex_chat && let GatewayUpstream::Pipeline(opened) = &mut upstream
+                        && opened.is_stream && let Some(body) = opened.response.as_mut()
+                    {
+                        let at = body.extensions().get::<http_wait::HeadersReceived>()
+                            .map(|headers| tokio::time::Instant::from_std(headers.received))
+                            .unwrap_or_else(tokio::time::Instant::now);
+                        body.extensions_mut().insert(http_wait::StreamLimits::new(settings, at));
                     }
                     recorder.step(candidate, "answered", None, upstream.status_code());
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
@@ -645,6 +660,12 @@ async fn open_candidates(
                 }
                 Err(AttemptError::Transport(error)) => {
                     if let Some(wait) = error.downcast_ref::<HeaderWaitError>() {
+                        if allow_replay && matches!(wait, HeaderWaitError::Disconnected { .. }) {
+                            // 仅向客户端报告可重连，网关不再发送一次原始请求。
+                            let reconnect = http_wait::CodexReconnect::ReplayAllowed;
+                            recorder.step(candidate, "transport", Some(reconnect.code()), None);
+                            return Err(reconnect.into());
+                        }
                         recorder.step(candidate, "transport", Some(wait.code()), None);
                         if health_routing && matches!(wait, HeaderWaitError::Timeout { .. } | HeaderWaitError::Disconnected { .. }) {
                             lane_health().lock().unwrap_or_else(|e| e.into_inner())

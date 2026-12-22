@@ -96,6 +96,24 @@ impl HeaderWaitError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamLimits {
+    pub(crate) first: Option<Instant>,
+    pub(crate) idle: Option<Duration>,
+}
+
+impl StreamLimits {
+    pub(super) fn new(settings: &BackendSettings, at: Instant) -> Self {
+        let duration = |secs: Option<u64>| secs.filter(|n| *n > 0)
+            .map(|n| Duration::from_secs(n.min(3600)));
+        Self {
+            first: duration(settings.gateway_stream_first_output_timeout_secs)
+                .map(|limit| at + limit),
+            idle: duration(settings.gateway_stream_body_idle_timeout_secs),
+        }
+    }
+}
+
 pub(crate) struct HttpAttempt {
     request_id: Option<String>,
     candidate: u32,
@@ -366,6 +384,19 @@ pub(crate) struct HttpSend {
 mod transport_tests {
     use super::{HeaderWaitError, transport_error_detail};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn stream_limits_are_optional_and_first_deadline_is_relative_to_headers() {
+        let mut settings = super::BackendSettings::default();
+        let at = tokio::time::Instant::now();
+        let limits = super::StreamLimits::new(&settings, at);
+        assert!(limits.first.is_none() && limits.idle.is_none());
+        settings.gateway_stream_first_output_timeout_secs = Some(17);
+        settings.gateway_stream_body_idle_timeout_secs = Some(45);
+        let limits = super::StreamLimits::new(&settings, at);
+        assert_eq!(limits.first, Some(at + std::time::Duration::from_secs(17)));
+        assert_eq!(limits.idle, Some(std::time::Duration::from_secs(45)));
+    }
 
     #[test]
     fn disabled_global_timeout_pauses_route_and_provider_overrides_without_losing_them() {

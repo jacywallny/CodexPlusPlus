@@ -4130,6 +4130,13 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "gatewayStreamHealthRoutingEnabled");
     merge_bool_setting(target, source, "gatewayTextContinuationEnabled");
     merge_bool_setting(target, source, "gatewayReplayBeforeHeaders");
+    for key in ["gatewayStreamFirstOutputTimeoutSecs", "gatewayStreamBodyIdleTimeoutSecs"] {
+        if let Some(value) = source.get(key)
+            && (value.is_null() || value.as_u64().is_some_and(|n| n <= 3600))
+        {
+            target.insert(key.to_owned(), value.clone());
+        }
+    }
     if let Some(value) = source.get("gatewayHeaderBackup")
         && serde_json::from_value::<GatewayHeaderBackup>(value.clone()).is_ok()
     {

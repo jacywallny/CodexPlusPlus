@@ -183,6 +183,11 @@ export type BackendSettings = WhaleBalanceSettings & {
   upstreamConnectTimeoutSecs: number;
   /** 流式响应相邻数据块之间的空闲超时（秒，30~3600）。 */
   upstreamStreamIdleTimeoutSecs: number;
+  gatewayStreamHealthRoutingEnabled: boolean;
+  gatewayTextContinuationEnabled: boolean;
+  gatewayReplayBeforeHeaders: boolean;
+  gatewayStreamFirstOutputTimeoutSecs: number | null;
+  gatewayStreamBodyIdleTimeoutSecs: number | null;
   codexAppCapacityAutoRetry: boolean;
   codexAppTurnRewind: boolean;
   codexAppStepwiseEnabled: boolean;

@@ -239,6 +239,31 @@ export function SharedServiceSettings({
           value={form.upstreamStreamIdleTimeoutSecs}
         />
       </CxRow>
+      <details className="cx-set-disclosure">
+        <summary>{t("Codex 网关流式请求")}</summary>
+        <CxRow title={t("自动组避开近期断流的线路")} detail={t("仅影响后续可换线路的请求，已绑定上游会话的请求保持原线路。")}>
+          <Switch label={t("断流健康路由")} on={Boolean(form.gatewayStreamHealthRoutingEnabled)}
+            onToggle={() => onFormChange({ ...form, gatewayStreamHealthRoutingEnabled: !form.gatewayStreamHealthRoutingEnabled })} />
+        </CxRow>
+        <CxRow title={t("响应头前断连时允许重发")} detail={t("默认关闭。开启后允许 Codex 客户端重新发送。原请求可能已执行，可能重复计费或重复执行工具。")}>
+          <Switch label={t("响应头前断连时允许重发")} on={Boolean(form.gatewayReplayBeforeHeaders)}
+            onToggle={() => onFormChange({ ...form, gatewayReplayBeforeHeaders: !form.gatewayReplayBeforeHeaders })} />
+        </CxRow>
+        <CxRow title={t("纯文本中断后续写一次")} detail={t("仅限支持的 Responses 文字流。续写会把上下文和已收文字再发给当前供应商，可能额外计费。遇到工具调用、取消或超时不续写。")}>
+          <Switch label={t("纯文本中断后续写一次")} on={Boolean(form.gatewayTextContinuationEnabled)}
+            onToggle={() => onFormChange({ ...form, gatewayTextContinuationEnabled: !form.gatewayTextContinuationEnabled })} />
+        </CxRow>
+        <CxRow title={t("首次有效输出时限")} detail={t("从收到响应头开始计时，心跳不延长时限。填 0 关闭此限制。")}>
+          <ClampedUnitNumberInput ariaLabel={t("首次有效输出时限")} min={0} max={3600} unit={t("秒")}
+            value={form.gatewayStreamFirstOutputTimeoutSecs ?? 0}
+            onCommit={(n) => onFormChange({ ...form, gatewayStreamFirstOutputTimeoutSecs: n || null })} />
+        </CxRow>
+        <CxRow title={t("网关流空闲时限")} detail={t("限制相邻数据块间的等待时间。填 0 沿用上方流式响应空闲超时。")}>
+          <ClampedUnitNumberInput ariaLabel={t("网关流空闲时限")} min={0} max={3600} unit={t("秒")}
+            value={form.gatewayStreamBodyIdleTimeoutSecs ?? 0}
+            onCommit={(n) => onFormChange({ ...form, gatewayStreamBodyIdleTimeoutSecs: n || null })} />
+        </CxRow>
+      </details>
     </>
   );
   if (embedded) {

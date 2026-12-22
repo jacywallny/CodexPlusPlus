@@ -1188,7 +1188,7 @@ pub fn limit_state(key: &KeyRef, limits: KeyLimits, now: Instant) -> KeyLimitSta
 /// 满了返回 None。没设上限时不记任何东西，直接给一个空名额。
 pub fn try_acquire(key: &KeyRef, limits: KeyLimits, now: Instant) -> Option<KeySlot> {
     if limits.is_unlimited() {
-        return Some(KeySlot { held: None });
+        return Some(KeySlot { held: None, rpm: None });
     }
     let id = (key.relay_id.clone(), key.key_id.clone());
     let mut table = usage_lock();
@@ -1200,6 +1200,7 @@ pub fn try_acquire(key: &KeyRef, limits: KeyLimits, now: Instant) -> Option<KeyS
     usage.sent.push_back(now);
     usage.in_flight = usage.in_flight.saturating_add(1);
     Some(KeySlot {
+        rpm: limits.rpm,
         held: Some((id, now)),
     })
 }
@@ -1209,10 +1210,26 @@ pub fn try_acquire(key: &KeyRef, limits: KeyLimits, now: Instant) -> Option<KeyS
 #[derive(Debug)]
 #[must_use = "名额在 drop 时释放，要持有到请求真正结束"]
 pub struct KeySlot {
+    rpm: Option<u32>,
     held: Option<((String, String), Instant)>,
 }
 
 impl KeySlot {
+    pub(crate) fn try_record_additional_send(&self) -> bool {
+        let Some((id, _)) = &self.held else {
+            return true;
+        };
+        let mut table = usage_lock();
+        let usage = table.entry(id.clone()).or_default();
+        let now = Instant::now();
+        usage.prune(now);
+        if self.rpm.is_some_and(|rpm| usage.sent.len() >= rpm as usize) {
+            return false;
+        }
+        usage.sent.push_back(now);
+        true
+    }
+
     /// 请求其实没发出去（例如发之前换 token 失败）：连 RPM 的这一次也退掉。
     pub fn cancel(mut self) {
         if let Some((id, at)) = self.held.take() {
@@ -1874,6 +1891,16 @@ mod tests {
             .into_iter()
             .find(|key| limit_state(&key.key, limits, now) == KeyLimitState::Free)
             .map(|key| key.key.key_id)
+    }
+
+    #[test]
+    fn continuation_uses_another_rpm_slot_without_releasing_the_connection() {
+        let profile = relay("kp-continuation", &[("a", "sk-fixture")]);
+        let key = expand_keys(&profile)[0].key.clone();
+        let slot = try_acquire(&key, limits(Some(2), Some(1)), Instant::now()).unwrap();
+        assert!(slot.try_record_additional_send());
+        assert!(!slot.try_record_additional_send());
+        assert!(try_acquire(&key, limits(None, Some(1)), Instant::now()).is_none());
     }
 
     #[test]
