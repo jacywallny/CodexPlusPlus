@@ -219,7 +219,8 @@ async function copyMcpDeepLink(row: McpRow, notify: Notify) {
 }
 
 /** Codex 走公共配置；其它 Agent 由后端根据注册的配置路径转换格式并在写前备份。 */
-export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers }: {
+export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers }: {
+  codexScope?: (query: string, refresh: number) => ReactNode;
   imageSettingsRequested?: boolean; onImageRequestHandled?: () => void;
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
@@ -231,6 +232,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
   // 插件配置挪到了「Codex 插件」页的「本机配置」；这一页只管 MCP。
   const kind = "mcp" as const;
   const { columns: agents, button: agentSettings } = useAgentColumns("mcp", managementAgents, connectedAgents, busy, onManagementAgentsChange);
+  const [scopeRefresh, setScopeRefresh] = useState(0);
   const canImport = agents.includes("codex");
   // 本页的列偏好不改变读取范围：调整顺序无需重读，也能提示隐藏的同名服务器。
   const remoteAgents = useMemo(
@@ -458,6 +460,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
   const refreshAll = async () => {
     installers?.discover(true);
     await Promise.all([onRefresh(), loadAgents()]);
+    setScopeRefresh((value) => value + 1);
   };
   // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
   // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
@@ -527,6 +530,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
       {agentSettings}
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy || !writable.length || agentsLoading}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
+    {canImport && codexScope?.(query, scopeRefresh)}
     {kind === "mcp" && failedAgents.length ? <CxBanner tone="warn" icon={<TriangleAlert size={16} />} title={t("部分 Agent 的 MCP 配置读取失败")} detail={failedAgents.map((agent) => `${agentLabel(agent)}: ${t(agentErrors[agent] || "")}`).join("\n")}><button className="cx-secondary" type="button" disabled={agentsLoading} onClick={() => void loadAgents()}>{t("重试")}</button></CxBanner> : null}
     {visible.length || deepseekVisible || imageVisible ? <div className="cx-mcp-groups">
       <AgentColumnScroll />

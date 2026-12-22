@@ -40,6 +40,7 @@ import "./ToolPages.css";
 import { BACKEND_SETTINGS_CHANGED_EVENT } from "./settings-events";
 import type { ExtensionHost } from "./extension-host-model";
 import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
+import { CodexMcpScopePanel, type McpScopeChange } from "./CodexEffectiveMcp";
 import { McpPage } from "./ManagementPages";
 import { useSkillInstallers } from "./SkillInstaller";
 import { ProjectSessionPage } from "./ProjectSessionPage";
@@ -1497,6 +1498,28 @@ export function App() {
       if (!silent || !isSuccessStatus(result.status)) showResultNotice(t("MCP&插件"), result, { silentSuccess: true });
     }
     return result;
+  };
+
+  const changeCodexMcpScope = async (request: McpScopeChange) => {
+    const saved = settings?.settings;
+    if (!saved || settingsForm.relayContextConfigContents !== normalizeSettings(saved).relayContextConfigContents) {
+      showNotice("MCP", t("请先保存公共 MCP 配置，再切换范围"), "failed");
+      return false;
+    }
+    const result = await run(() => call<CommandResult<{ relayContextConfigContents: string; settingsRevision: string }>>(
+      "change_codex_mcp_scope", { request, settingsRevision: saved.revision ?? "missing" },
+    ));
+    if (!result || !isSuccessStatus(result.status)) {
+      if (result) showResultNotice("MCP", result);
+      return false;
+    }
+    const update = (latest: BackendSettings) => latest.revision === saved.revision ? normalizeSettings({
+      ...latest, revision: result.settingsRevision, relayContextConfigContents: result.relayContextConfigContents,
+    }) : latest;
+    setSettings((latest) => latest && { ...latest, settings: update(latest.settings) });
+    setSettingsForm(update);
+    await refreshLiveContextEntries(true);
+    return true;
   };
 
   const refreshLogs = async (silent = false) => {
@@ -4381,6 +4404,13 @@ export function App() {
               onManagementAgentsChange={bindingsChanged}
               connected={connectedSkillAgents}
               onSave={(kind, id, body) => actions.applyContextEntry(settingsForm, kind, id, body)}
+              codexScope={(query, refresh) => <CodexMcpScopePanel
+                providerId={settings?.settings.activeRelayId ?? ""}
+                revision={settings?.settings.revision ?? ""}
+                query={query}
+                refresh={refresh}
+                onScopeChange={changeCodexMcpScope}
+              />}
               onDelete={(entry) => actions.applyContextEntry(settingsForm, entry.kind, entry.id, null)}
               onRefresh={async () => { await Promise.all([actions.refreshLiveContextEntries(), actions.refreshRelayFiles()]); }}
               onImport={async (json) => {

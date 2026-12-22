@@ -11969,6 +11969,70 @@ pub fn list_context_entries(
 }
 
 #[tauri::command]
+pub async fn inspect_effective_mcp(cwd: Option<String>) -> CommandResult<Value> {
+    let home = codex_plus_core::relay_config::default_codex_home_dir();
+    let settings = match codex_plus_core::settings::SettingsStore::default().load() {
+        Ok(settings) => settings,
+        Err(_) => return failed("无法读取当前供应商设置", json!({})),
+    };
+    let provider = settings.active_relay_profile();
+    let cwd = match cwd.as_deref() {
+        Some("") => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => codex_plus_core::codex_app_state::single_active_workspace_root(&home),
+    };
+    match codex_plus_core::project_mcp::inspect(
+        &home,
+        cwd,
+        &provider.config_contents,
+    )
+    .await
+    {
+        Ok(report) => ok("已读取 Codex 生效 MCP", json!({ "report": report })),
+        Err(error) => failed(&error.to_string(), json!({})),
+    }
+}
+
+#[tauri::command]
+pub async fn change_codex_mcp_scope(
+    request: codex_plus_core::project_mcp::McpScopeChange,
+    settings_revision: String,
+) -> CommandResult<Value> {
+    use codex_plus_core::{project_mcp, settings::SettingsStore};
+
+    let home = codex_plus_core::relay_config::default_codex_home_dir();
+    let store = SettingsStore::default();
+    let Ok(settings) = store.load() else {
+        return failed("无法读取当前供应商设置", json!({}));
+    };
+    let provider = settings.active_relay_profile();
+    let report = match project_mcp::inspect(&home, request.cwd.clone(), &provider.config_contents).await {
+        Ok(report) => report,
+        Err(error) => return failed(&error.to_string(), json!({})),
+    };
+    let destination = match request.destination.as_ref() {
+        Some(selection) if request.cwd.as_ref() == Some(&selection.cwd) => Some(report.clone()),
+        Some(selection) => match project_mcp::inspect(&home, Some(selection.cwd.clone()), &provider.config_contents).await {
+            Ok(report) => Some(report),
+            Err(error) => return failed(&error.to_string(), json!({})),
+        },
+        None => None,
+    };
+    let Ok(_guard) = relay_switch_mutex().lock() else {
+        return failed("无法获取配置写入锁", json!({}));
+    };
+    if !store.load().is_ok_and(|latest| latest.settings_revision == settings_revision) {
+        return failed("管理器设置已更改，请重载后重试", json!({}));
+    }
+    match project_mcp::change_scope(&home, &store, &request, &report, destination.as_ref()) {
+        Ok((common, revision)) => ok("已保存 MCP 配置", json!({
+            "relayContextConfigContents": common, "settingsRevision": revision,
+        })),
+        Err(error) => failed(&format!("{error:#}"), json!({})),
+    }
+}
+
+#[tauri::command]
 pub fn read_live_context_entries() -> CommandResult<LiveContextEntriesPayload> {
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");

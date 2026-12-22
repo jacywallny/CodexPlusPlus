@@ -785,6 +785,7 @@ pub fn apply_relay_config_to_home_with_session_provider(
     proxy_port: u16,
     session_provider: RelaySessionProvider,
 ) -> anyhow::Result<RelayApplyResult> {
+    validate_live_config_for_profile_apply(home)?;
     let base_url = base_url.trim();
     if base_url.is_empty() {
         anyhow::bail!("中转 Base URL 不能为空");
@@ -807,6 +808,7 @@ pub fn apply_relay_config_to_home_with_session_provider(
     // 保留 live auth.json 里已有的其它凭据（尤其是官方 OAuth `tokens`）：
     // 整体覆盖成只含代理 Key 的 JSON 会清掉登录态，重启后 Codex 退回登录页
     // （issue #1604 / PR #1813 的数据完整性风险）。
+    let updated = preserve_unmanaged_live_context_entries(home, &updated, "")?;
     let auth_contents = auth_contents_with_proxy_key(home, "", bearer_token, None)?;
     let backup_path =
         write_codex_live_atomic(home, Some(&updated), Some(auth_contents.as_bytes()))?;
@@ -885,12 +887,13 @@ pub fn apply_relay_profile_files_to_home_with_context(
     profile: &RelayProfile,
     common_config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    validate_live_config_for_profile_apply(home)?;
     let selected_common = if profile.use_common_config {
         prepare_common_config_for_apply(common_config_contents)?
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = provider_config_without_mcp(&complete_relay_profile_config(profile)?)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
         apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
@@ -1109,13 +1112,34 @@ pub fn apply_relay_profile_with_preservation(
     if !preserve_nonprovider {
         return apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, profile, common, proxy_port);
     }
+    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        validate_live_config_for_profile_apply(home)?;
+    }
     let mut effective = profile.clone();
+    // The inner writer filters template MCPs. Apply the public MCP layer
+    // there, after preserving other live settings on this snapshot.
+    let provider_config = provider_config_without_mcp(&profile.config_contents)?;
+    let selected_common = if profile.use_common_config {
+        let mut common = parse_toml_document(&prepare_common_config_for_apply(common)?)?;
+        common.as_table_mut().remove("mcp_servers");
+        normalize_optional_toml(common)
+    } else {
+        String::new()
+    };
     let config = if profile.use_common_config {
-        merge_common_config_into_config(&profile.config_contents, &prepare_common_config_for_apply(common)?)?
-    } else { profile.config_contents.clone() };
+        merge_common_config_into_config(&provider_config, &selected_common)?
+    } else {
+        provider_config
+    };
     effective.config_contents = preserve_live_nonprovider_settings(home, &config)?;
-    effective.use_common_config = false;
-    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, common, proxy_port)
+    let mut context = DocumentMut::new();
+    if profile.use_common_config
+        && let Some(servers) = parse_toml_document(common)?.get("mcp_servers")
+    {
+        context["mcp_servers"] = servers.clone();
+    }
+    let context = context.to_string();
+    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, &context, proxy_port)
 }
 
 /// 多开实例专用（issue #2794）：把纯 API 供应商整理成「只用供应商 Key」的形态。
@@ -1217,6 +1241,9 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_proxy_port(
     common_config_contents: &str,
     proxy_port: u16,
 ) -> anyhow::Result<RelayApplyResult> {
+    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        validate_live_config_for_profile_apply(home)?;
+    }
     let resolved_profile = crate::native_auth::resolve_profile_credentials(profile)?;
     let profile = &resolved_profile;
     let previous_model = live_root_model(home);
@@ -1254,6 +1281,14 @@ fn live_root_model(home: &Path) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn validate_live_config_for_profile_apply(home: &Path) -> anyhow::Result<()> {
+    let config_path = home.join("config.toml");
+    let live = read_optional_text(&config_path)?;
+    parse_toml_document(&live)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("{} 不是有效 TOML，已保留原文件", config_path.display()))
+}
+
 fn apply_relay_profile_to_home_inner(
     home: &Path,
     profile: &RelayProfile,
@@ -1270,7 +1305,9 @@ fn apply_relay_profile_to_home_inner(
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config_with_proxy_port(profile, proxy_port)?;
+    let profile_config = provider_config_without_mcp(
+        &complete_relay_profile_config_with_proxy_port(profile, proxy_port)?,
+    )?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
         apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
@@ -1335,15 +1372,18 @@ pub fn apply_relay_profile_config_to_home_with_context(
     profile: &RelayProfile,
     common_config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    validate_live_config_for_profile_apply(home)?;
     let selected_common = if profile.use_common_config {
         prepare_common_config_for_apply(common_config_contents)?
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = provider_config_without_mcp(&complete_relay_profile_config(profile)?)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
         apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
+    let config_with_common =
+        preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
         &profile.context_window,
@@ -1405,6 +1445,7 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
     proxy_port: u16,
     session_provider: RelaySessionProvider,
 ) -> anyhow::Result<RelayApplyResult> {
+    validate_live_config_for_profile_apply(home)?;
     let base_url = base_url.trim();
     if base_url.is_empty() {
         anyhow::bail!("中转 Base URL 不能为空");
@@ -1424,6 +1465,7 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
         false,
         session_provider,
     )?;
+    let updated = preserve_unmanaged_live_context_entries(home, &updated, "")?;
     let auth_contents = serde_json::to_string_pretty(&json!({
         "OPENAI_API_KEY": bearer_token
     }))?;
@@ -2912,12 +2954,52 @@ fn preserve_unmanaged_live_context_entries(
     };
     let managed_doc =
         parse_toml_document(&sanitize_common_config_contents(managed_context_config))?;
+    // Provider selection cannot change which project configuration is trusted.
+    for key in ["projects", "project_root_markers"] {
+        match live_doc.get(key) {
+            Some(item) => target_doc[key] = item.clone(),
+            None => { target_doc.as_table_mut().remove(key); }
+        }
+    }
     preserve_unmanaged_context_tables(
         target_doc.as_table_mut(),
         live_doc.as_table(),
         managed_doc.as_table(),
     );
     Ok(normalize_optional_toml(target_doc))
+}
+
+fn provider_config_without_mcp(config: &str) -> anyhow::Result<String> {
+    let mut document = parse_toml_document(config)?;
+    // A provider-only definition written into global config would be merged
+    // into every trusted project, including projects using another transport.
+    if let Some(servers) = document.get_mut("mcp_servers").and_then(Item::as_table_like_mut) {
+        let ids: Vec<_> = servers.iter()
+            .filter(|(id, entry)| !owned_generated_mcp(id, entry))
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        for id in ids {
+            servers.remove(&id);
+        }
+        if servers.is_empty() {
+            document.as_table_mut().remove("mcp_servers");
+        }
+    } else {
+        document.as_table_mut().remove("mcp_servers");
+    }
+    Ok(normalize_optional_toml(document))
+}
+
+fn owned_generated_mcp(id: &str, entry: &Item) -> bool {
+    let Some(args) = entry.get("args").and_then(Item::as_array) else { return false };
+    let flag = args.get(0).and_then(toml_edit::Value::as_str);
+    [
+        crate::agent_collaboration::integration::SPEC,
+        crate::dsh_plugins::SPEC,
+        crate::extension_creator::SPEC,
+    ]
+    .iter()
+    .any(|spec| spec.server_id == id && flag == Some(spec.flag))
 }
 
 fn merge_managed_context_tables(target: &mut toml_edit::Table, managed: &toml_edit::Table) {
@@ -3044,7 +3126,13 @@ fn preserve_unmanaged_context_table(
         if table_name == "skills" && id == SKILLS_CONFIG_KEY {
             continue;
         }
-        if !managed_ids.contains(id) && target_table.get(id).is_none() {
+        let managed_replacement = target_table.get(id).is_some_and(|target| {
+            owned_generated_mcp(id, target) && owned_generated_mcp(id, item)
+        });
+        let user_mcp = table_name == "mcp_servers"
+            && !managed_replacement
+            && item.as_table_like().is_some_and(mcp_server_entry_has_transport);
+        if !managed_ids.contains(id) && (user_mcp || target_table.get(id).is_none()) {
             target_table.insert(id, item.clone());
         }
     }
@@ -4118,7 +4206,8 @@ pub fn preserve_live_app_settings_for_test(home: &Path, config_text: &str) -> an
     preserve_live_app_settings(home, config_text)
 }
 
-fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<String> {    let normalized = normalize_config_text_for_write(config_text);
+fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<String> {
+    let normalized = normalize_config_text_for_write(config_text);
     let mut target_doc = parse_toml_document(&normalized)?;
     remove_unsupported_approval_policies(&mut target_doc);
     let live_text = read_optional_text(&home.join("config.toml"))?;

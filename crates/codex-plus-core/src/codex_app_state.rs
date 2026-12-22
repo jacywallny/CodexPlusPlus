@@ -22,6 +22,66 @@ const WORKSPACE_PATH_ARRAY_KEYS: &[&str] = &["electron-saved-workspace-roots", "
 
 const ACTIVE_WORKSPACE_ROOTS_KEY: &str = "active-workspace-roots";
 
+const RENDERER_OWNER_KEY: &str = "electron-renderer-content-owner";
+const GLOBAL_STATE_DB: &str = ".codex-global-state.sqlite";
+
+/// 根据当前账号的项目选择确定用于配置检查的本地目录。
+pub fn single_active_workspace_root(home: &Path) -> Option<PathBuf> {
+    let database = home.join(GLOBAL_STATE_DB);
+    let state: Map<String, Value> = match database.try_exists().ok()? {
+        true => read_workspace_preferences(&database).ok()?,
+        false => serde_json::from_slice(&fs::read(home.join(GLOBAL_STATE_FILE)).ok()?).ok()?,
+    };
+    let owner = state.get(RENDERER_OWNER_KEY).and_then(Value::as_str).filter(|owner| !owner.is_empty());
+    let preference = |key: &str| match owner {
+        Some(owner) => state.get(&format!("electron-owner-value:{key}:{owner}")),
+        None => state.get(key),
+    };
+    let root = match preference("selected-project") {
+        Some(selection) => {
+            if selection["type"].as_str()? != "local" {
+                return None;
+            }
+            let id = selection["projectId"].as_str()?;
+            let project = state.get("local-projects")?.get(id)?;
+            // 项目检查使用项目列表中的主目录。旧 active-workspace-roots
+            // 可能仍指向上个工作区或此项目的某个附加目录。
+            project["rootPaths"].as_array()?.first()?.as_str()?
+        }
+        None => match preference(ACTIVE_WORKSPACE_ROOTS_KEY)?.as_array()?.as_slice() {
+            [root] => root.as_str()?,
+            _ => return None,
+        },
+    };
+    let root = Path::new(root);
+    (root.is_absolute() && root.is_dir()).then(|| root.to_path_buf())
+}
+
+fn read_workspace_preferences(database: &Path) -> anyhow::Result<Map<String, Value>> {
+    let db = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_millis(150))?;
+    let mut query = db.prepare(
+        "WITH owner AS (
+             SELECT json_extract(value, '$') AS id FROM settings WHERE scope = 'global' AND key = ?1
+         )
+         SELECT key, value FROM settings
+         WHERE scope = 'global' AND (
+             key IN (?1, 'local-projects', 'selected-project', 'active-workspace-roots')
+             OR key = (SELECT 'electron-owner-value:selected-project:' || id FROM owner)
+             OR key = (SELECT 'electron-owner-value:active-workspace-roots:' || id FROM owner)
+         )",
+    )?;
+    let rows = query.query_map([RENDERER_OWNER_KEY], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut state = Map::new();
+    for row in rows {
+        let (key, value) = row?;
+        state.insert(key, serde_json::from_str(&value)?);
+    }
+    Ok(state)
+}
+
 const WORKSPACE_PATH_MAP_KEYS: &[&str] = &["electron-workspace-root-labels"];
 
 const THREAD_STATE_MAP_KEYS: &[&str] = &[

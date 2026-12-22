@@ -149,6 +149,7 @@ mod extension_tool_pipeline;
 mod extension_hooks;
 mod plugin_navigation;
 mod prompt_presets;
+mod project_mcp;
 mod protocol_proxy;
 mod protocol_safety;
 mod provider_page;

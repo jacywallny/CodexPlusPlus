@@ -841,6 +841,8 @@ pub fn run() {
             commands::write_diagnostic_event,
             commands::backfill_relay_profile_from_live,
             commands::list_context_entries,
+            commands::inspect_effective_mcp,
+            commands::change_codex_mcp_scope,
             commands::read_live_context_entries,
             commands::sync_live_context_entries,
             commands::upsert_context_entry,
