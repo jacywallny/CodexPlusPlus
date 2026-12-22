@@ -3594,7 +3594,7 @@ fn parse_version(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_version, pool_owner_source, provider_matches_pool_owner};
+    use super::parse_version;
 
     #[test]
     fn auto_group_views_report_order_customized_independently_from_other_settings() {
@@ -4324,7 +4324,7 @@ pub fn cancel_gateway_login() -> CommandResult<()> {
 mod login_tests {
     use super::{
         LAST_LOGIN_URL, LoginOutcome, cancel_gateway_login, cancellable_login, clear_login_url,
-        login_slot,
+        login_slot, pool_owner_source, provider_matches_pool_owner,
     };
 
     /// 等后台登录任务登记好中止函数。
