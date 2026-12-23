@@ -79,6 +79,57 @@ fn session_queries_list_filter_and_search_read_only() {
 }
 
 #[test]
+fn thread_history_falls_back_to_the_index_containing_the_thread() {
+    let _guard = crate::common::global_state_lock();
+    let home = home_with_threads();
+    let home = home.path();
+    let secondary_dir = home.join("sqlite");
+    fs::create_dir(&secondary_dir).unwrap();
+    let preferred_db = rusqlite::Connection::open(secondary_dir.join("state_5.sqlite")).unwrap();
+    preferred_db
+        .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT);")
+        .unwrap();
+
+    let rollout = home.join("rollout-preferred.jsonl");
+    let event = json!({
+        "type": "event_msg",
+        "payload": {"type": "task_complete", "turn_id": "turn-preferred", "duration_ms": 4200}
+    });
+    fs::write(&rollout, format!("{event}\n")).unwrap();
+    // t-preferred 只在首选库，t-a 只在根目录库，t-b 在两份库中。
+    for id in ["t-preferred", "t-b"] {
+        preferred_db
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, '首选库')",
+                rusqlite::params![id, rollout.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+    }
+    drop(preferred_db);
+
+    for (id, duration_ms) in [("t-a", 1500), ("t-preferred", 4200), ("t-b", 4200)] {
+        let request = json!({
+            "method": "filterEvents",
+            "params": {
+                "id": id,
+                "options": {"types": ["turn/complete"], "limit": 9_007_199_254_740_991_u64}
+            }
+        });
+        let result = route_at(home, &request).unwrap();
+        assert_eq!(result["status"], "ok");
+        let events = result["result"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{id}");
+        assert_eq!(events[0]["data"]["durationMs"], duration_ms, "{id}");
+    }
+
+    let session = call(home, "readSession", &json!("t-a")).unwrap();
+    assert_eq!(session["session"]["title"], "画曲线图");
+    assert_eq!(call(home, "readTitle", &json!("t-b")).unwrap(), "首选库");
+    let error = call(home, "filterEvents", &json!({"id": "missing"})).unwrap_err();
+    assert!(error.to_string().contains("没有找到会话 missing"));
+}
+
+#[test]
 fn read_title_uses_latest_sidebar_name_and_refreshes_after_changes() {
     let _guard = crate::common::global_state_lock();
     let home = home_with_threads();

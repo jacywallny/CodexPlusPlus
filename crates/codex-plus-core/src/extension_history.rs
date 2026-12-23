@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
-use rusqlite::{Connection, OpenFlags, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 
 /// 一页最多取多少条，防止拓展一次把超长会话全拉进页面。
@@ -51,7 +51,10 @@ pub(crate) fn table_columns(connection: &Connection) -> anyhow::Result<Vec<Strin
     Ok(columns)
 }
 
-fn open_thread_db_with_path(home: &Path) -> anyhow::Result<(PathBuf, Connection, Vec<String>)> {
+fn read_thread_databases<T>(
+    home: &Path,
+    mut read: impl FnMut(PathBuf, Connection, Vec<String>) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Option<T>> {
     #[cfg(test)]
     TEST_THREAD_DB_OPENS.with(|count| count.set(count.get() + 1));
     for path in crate::codex_sqlite::codex_session_db_paths_from_home(home) {
@@ -60,17 +63,40 @@ fn open_thread_db_with_path(home: &Path) -> anyhow::Result<(PathBuf, Connection,
         }
         if let Ok(connection) = open_readonly(&path) {
             let columns = table_columns(&connection)?;
-            if columns.iter().any(|column| column == "id") && columns.iter().any(|column| column == "rollout_path") {
-                return Ok((path, connection, columns));
+            if columns.iter().any(|column| column == "id")
+                && columns.iter().any(|column| column == "rollout_path")
+                && let Some(result) = read(path, connection, columns)?
+            {
+                return Ok(Some(result));
             }
         }
     }
-    anyhow::bail!("没有找到 Codex 的会话数据库")
+    Ok(None)
 }
 
 pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, Vec<String>)> {
-    let (_, connection, columns) = open_thread_db_with_path(home)?;
-    Ok((connection, columns))
+    read_thread_databases(home, |_, connection, columns| Ok(Some((connection, columns))))?
+        .context("没有找到 Codex 的会话数据库")
+}
+
+/// 新旧索引可以各自包含独有会话。按 ID 查询时，当前索引没有该会话就继续查下一份。
+fn query_thread_by_id<T>(
+    home: &Path,
+    id: &str,
+    mut query: impl FnMut(&Connection, &[String]) -> rusqlite::Result<T>,
+) -> anyhow::Result<(PathBuf, T)> {
+    let mut has_thread_db = false;
+    read_thread_databases(home, |path, connection, columns| {
+        has_thread_db = true;
+        Ok(query(&connection, &columns).optional()?.map(|row| (path, row)))
+    })?
+    .with_context(|| {
+        if has_thread_db {
+            format!("没有找到会话 {id}")
+        } else {
+            "没有找到 Codex 的会话数据库".to_string()
+        }
+    })
 }
 
 /// 线程表里我们会读的列；旧版本缺的列按空值处理。
@@ -192,11 +218,10 @@ fn filter_sessions(home: &Path, options: &Value) -> anyhow::Result<Value> {
 }
 
 fn find_thread(home: &Path, id: &str) -> anyhow::Result<(Value, Option<PathBuf>)> {
-    let (connection, columns) = thread_db(home)?;
-    let sql = format!("SELECT {} FROM threads WHERE id = ?1", select_list(&columns));
-    let (session, rollout) = connection
-        .query_row(&sql, [id], thread_value)
-        .map_err(|_| anyhow::anyhow!("没有找到会话 {id}"))?;
+    let (_, (session, rollout)) = query_thread_by_id(home, id, |connection, columns| {
+        let sql = format!("SELECT {} FROM threads WHERE id = ?1", select_list(columns));
+        connection.query_row(&sql, [id], thread_value)
+    })?;
     Ok((session, rollout.filter(|path| !path.is_empty()).map(PathBuf::from)))
 }
 
@@ -377,10 +402,9 @@ fn rollout_path_for_thread(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
             return Ok(rollout_path.clone());
         }
     }
-    let (db_path, connection, _) = open_thread_db_with_path(home)?;
-    let rollout: Option<String> = connection
-        .query_row("SELECT rollout_path FROM threads WHERE id = ?1", [id], |row| row.get(0))
-        .map_err(|_| anyhow::anyhow!("没有找到会话 {id}"))?;
+    let (db_path, rollout): (_, Option<String>) = query_thread_by_id(home, id, |connection, _| {
+        connection.query_row("SELECT rollout_path FROM threads WHERE id = ?1", [id], |row| row.get(0))
+    })?;
     let rollout = rollout
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
