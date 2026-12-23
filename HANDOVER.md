@@ -2,10 +2,13 @@
 
 ## Active Work
 
-### 2026-12-23 12:32 个人版 .51 Antigravity 侧栏排版
+### 2026-12-23 13:46 个人版 .51 Antigravity 侧栏排版已发布
 
-- 用户确认目标参考图为「Agent 增强」标题和接入快捷键，Codex 与 Antigravity 同级；AGY 原生账号、AGY 供应商池收在 Antigravity 展开列表。本分支 `codex/antigravity-sidebar-20261223` 从已发布 .50 的 `1d22039c6` 开始，版本元数据更新为 `2.9.9+51`。Codex 启动恢复页面本轮未重命名。
-- 前端类型检查、侧栏专项 43 项、完整管理器测试 3281 通过 / 16 跳过、Vite 构建通过。生产 bundle 仍有既有大块警告。下一步复核完整前端/版本脚本，提交并推送个人 PR，运行 Windows-only 完整 CI，复用同一验证产物发布 .51。不得启动日用 app 或在本机跑 Rust。
+- 按用户参考图将侧栏标题调整为「Agent 增强」，增加接入 Agent 快捷入口；Codex 与 Antigravity 同级，AGY 原生账号与供应商池收进 Antigravity 子导航。原页面和全局搜索入口保留，Codex 启动恢复页未改名。
+- 个人 PR [#4](https://github.com/jacywallny/CodexPlusPlus/pull/4) 已合入。功能提交 `58ec344991cbf556ab3b5dab602fa2e1148bdf22`，main 合并提交 `910e2926aefc5364e65bae8112b2e8ec3ac7e2c6`。前端全量 3281 通过、16 跳过；TypeScript 检查、Vite 构建、版本一致性及 5 项版本脚本测试通过。Vite 有既有的大分块提示。
+- Windows-only 全量构建运行 [51249087814](https://github.com/jacywallny/CodexPlusPlus/actions/runs/51249087814) 成功，Rust 测试未筛选。Linux 和 macOS 作业跳过。PR 检查运行 [51249055059](https://github.com/jacywallny/CodexPlusPlus/actions/runs/51249055059) 重跑成功。产物构建信息、提交 SHA、版本、空测试筛选和 EXE/安装包摘要均已核对。
+- 个人 Windows x64 正式版 [v2.9.9.51](https://github.com/jacywallny/CodexPlusPlus/releases/tag/v2.9.9.51) 于 2026-12-23 13:45（Asia/Shanghai）发布并成为 Latest。发布运行 `51258779307` 复用前述已验证 EXE，产物 `build-info.json` 指向功能提交和构建运行。公开安装包 SHA-256：`b04a38ae632a969f7bc14fb138c767a1f156feb697ee267179ca9046682a1bd0`；便携 ZIP：`404e42ccc42d7bc7a0aa9ec1c5b8f7f9f1e46ea090a08d06f52b082ca04a4144`。已下载公开安装包和 ZIP 并与 `SHA256SUMS.txt` 核对一致。
+- 本轮未安装或启动日用版本，未进行目标模式验收，也未在本机运行 Rust 构建或测试。GitHub Actions 提示部分 action 正迁移 Node.js 24，此提示未阻断构建和发布。
 
 ### 2026-12-22 个人优化全量接入
 - 2026-12-23 10:29（Asia/Shanghai）个人 PR #3 修复管理器同步与断流回归断言后，271a64823 的 Windows 包 51222545370 在隔离环境验证本机用量、授权拦截及断流上限。检查发现 AGY 两页缺少导航，已补侧栏和全局搜索入口并验证 58 项相关测试。该包仅留作验证记录。按[发布核对清单](docs/windows-2.9.9.50-review.md)重新跑 Windows 全量、图像和隔离验证，待来源与校验全部一致后发布。
