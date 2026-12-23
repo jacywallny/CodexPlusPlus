@@ -5993,7 +5993,6 @@ fn save_group_in(
                 model: model.to_string(),
                 weight: member.weight.max(1),
                 disabled,
-                disabled: false,
             });
         }
     }
