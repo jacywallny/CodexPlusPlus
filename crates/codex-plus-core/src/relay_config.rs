@@ -2518,7 +2518,7 @@ pub(crate) fn apply_official_profile_to_home(
     } else {
         profile.config_contents.clone()
     };
-    let mut config = sanitize_official_profile_config(&snapshot)?;
+    let mut config = provider_config_without_mcp(&sanitize_official_profile_config(&snapshot)?)?;
     if root_key_string(&config, "model").is_none()
         && let Some(model) = sanitize_relay_model_name(&profile.model)
     {
@@ -2938,9 +2938,6 @@ fn preserve_unmanaged_live_context_entries(
     managed_context_config: &str,
 ) -> anyhow::Result<String> {
     let live_config = read_optional_text(&home.join("config.toml"))?;
-    if live_config.trim().is_empty() {
-        return Ok(ensure_trailing_newline(config_text.to_string()));
-    }
     let mut target_doc = parse_toml_document(config_text)?;
     // live config.toml 已被上游/人工改坏时，切换供应商不应整次失败（#2478/#2500）：
     // 无法从坏文件里捞用户托管条目，就直接按新配置写出；原文件已在 write_codex_live_atomic

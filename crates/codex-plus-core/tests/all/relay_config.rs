@@ -890,9 +890,8 @@ args = ["--codex-plus-agent-mcp", "--port", "2222"]
     );
 }
 
-/// #3016 默认行为不变：不开「切换时保留」时模板快照里的同 id 条目仍胜出。
 #[test]
-fn unpreserved_apply_keeps_snapshot_mcp_entry() {
+fn unpreserved_apply_keeps_global_mcp_entry() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
         temp.path().join("config.toml"),
@@ -915,10 +914,10 @@ command = "/opt/tools/old/bin"
     apply_relay_profile_with_preservation(temp.path(), &profile, "", 57321, false).unwrap();
     let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
 
-    assert!(updated.contains("/opt/tools/old/bin"), "{updated}");
+    assert!(updated.contains("/opt/tools/new/bin"), "{updated}");
     assert!(
-        !updated.contains("/opt/tools/new/bin"),
-        "未开保留时模板仍胜出：{updated}"
+        !updated.contains("/opt/tools/old/bin"),
+        "未开保留时全局 MCP 仍不能被供应商覆盖：{updated}"
     );
 }
 
@@ -8575,10 +8574,12 @@ fn official_profile_window_without_model_list_keeps_builtin_models() {
 }
 
 #[test]
-fn unparsable_live_config_does_not_block_switching_provider() {
-    // #2478/#2500：live config.toml 被改坏（这里表头缺右括号）时，切换供应商照常写出新配置。
+fn unparsable_live_config_is_not_overwritten_by_provider_apply() {
+    // A provider snapshot cannot reconstruct MCP entries from invalid TOML.
     let temp = tempfile::tempdir().unwrap();
-    std::fs::write(temp.path().join("config.toml"), "model = \"old\"\n[mcp_servers.a\ncommand = \"x\"\n").unwrap();
+    let invalid = "model = \"old\"\n[mcp_servers.a\ncommand = \"x\"\n";
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, invalid).unwrap();
     let profile = RelayProfile {
         id: "relay-a".to_string(),
         name: "Relay A".to_string(),
@@ -8588,10 +8589,9 @@ fn unparsable_live_config_does_not_block_switching_provider() {
         auth_contents: r#"{"OPENAI_API_KEY":"sk-new"}"#.to_string(),
         ..RelayProfile::default()
     };
-    apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
-    let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains("base_url = \"https://relay.example/v1\""), "{config}");
-    assert!(config.parse::<toml_edit::DocumentMut>().is_ok(), "写出的配置必须可解析：{config}");
+    assert!(apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
+    assert!(!temp.path().join("auth.json").exists());
 }
 
 fn responses_profile_with_model(model: &str) -> RelayProfile {
@@ -9078,7 +9078,6 @@ fn issue_2583_profile(mode: RelayMode, snapshot: &str) -> RelayProfile {
 fn issue_2583_assert_live_paths_win(
     home: &std::path::Path,
     config: &str,
-    live_mcp_entry_wins: bool,
 ) {
     let p = |text: &str| issue_2583_paths(home, text);
     let value: toml::Value = config.parse().unwrap();
@@ -9114,18 +9113,9 @@ fn issue_2583_assert_live_paths_win(
     let expected_notify =
         p(r"C:\Users\u\AppData\Local\OpenAI\Codex\runtimes\cua_node\1fb7137c46617d50\bin\codex-computer-use.exe");
     assert_eq!(notify, vec![expected_notify.as_str(), "turn-ended"]);
-    // 用户自己的 MCP 条目：默认仍以快照为准，live 只补缺；
-    // 打开「切换时保留」后（#3016）以 live 为准。
-    if live_mcp_entry_wins {
-        assert_eq!(servers["my_tool"]["command"].as_str(), Some("live-tool"));
-        assert!(servers["my_tool"].get("args").is_none());
-    } else {
-        assert_eq!(servers["my_tool"]["command"].as_str(), Some("snapshot-tool"));
-        assert_eq!(
-            servers["my_tool"]["args"].as_array().unwrap()[0].as_str(),
-            Some("--from-snapshot")
-        );
-    }
+    // 切换供应商只切换路由，不用旧快照覆盖本机工具的命令和参数。
+    assert_eq!(servers["my_tool"]["command"].as_str(), Some("live-tool"));
+    assert!(servers["my_tool"].get("args").is_none());
 }
 
 #[test]
@@ -9139,7 +9129,27 @@ fn apply_pure_api_profile_keeps_live_codex_managed_mcp_paths() {
     apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, "").unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    issue_2583_assert_live_paths_win(temp.path(), &config, false);
+    issue_2583_assert_live_paths_win(temp.path(), &config);
+}
+
+#[test]
+fn first_provider_apply_does_not_import_snapshot_trust_or_global_tools() {
+    for mode in [RelayMode::PureApi, RelayMode::Official] {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = format!(
+            "{STALE_MCP_PROVIDER}\n[projects.example]\ntrust_level = 'trusted'\n[mcp_servers.snapshot_only]\ncommand = 'snapshot-tool'\n"
+        );
+        let mut profile = issue_2583_profile(mode, &snapshot);
+        if profile.relay_mode == RelayMode::Official {
+            profile.api_key.clear();
+            profile.base_url.clear();
+        }
+        apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, "").unwrap();
+        let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+        let doc: toml::Value = config.parse().unwrap();
+        assert!(doc.get("projects").is_none(), "{config}");
+        assert!(!config.contains("snapshot_only"), "{config}");
+    }
 }
 
 #[test]
@@ -9168,7 +9178,8 @@ fn apply_official_profile_keeps_live_codex_managed_mcp_paths() {
         Some(p(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1013.3656.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe").as_str())
     );
     assert!(!config.contains("78fb63cda1a9e2b2"), "{config}");
-    assert_eq!(servers["my_tool"]["command"].as_str(), Some("snapshot-tool"));
+    assert_eq!(servers["my_tool"]["command"].as_str(), Some("live-tool"));
+    assert!(servers["my_tool"].get("args").is_none());
 }
 
 #[test]
@@ -9190,7 +9201,7 @@ fn launcher_preservation_path_keeps_live_codex_managed_mcp_paths() {
     .unwrap();
 
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    issue_2583_assert_live_paths_win(temp.path(), &config, true);
+    issue_2583_assert_live_paths_win(temp.path(), &config);
 }
 
 #[test]
@@ -9408,7 +9419,7 @@ fn stale_codex_managed_mcp_in_snapshot_is_not_written_back() {
     let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
     assert!(!config.contains("cua_repl"), "快照里的旧条目不应写回：\n{config}");
     assert!(!config.contains("stale-home"), "{config}");
-    assert!(config.contains("snapshot-tool"), "{config}");
+    assert!(!config.contains("snapshot-tool"), "不应恢复快照中的全局工具：{config}");
 }
 
 #[test]

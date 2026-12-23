@@ -21747,8 +21747,7 @@ impl ResponsesSseTransformer {
         replace_sse_data_line(event_str, &new_data).into_bytes()
     }
 }
-/// 超大事件优先用具体的 event 名。通用 message 信封和只有 data 时，不能把 item、工具结果或
-/// 图片元数据中的嵌套 type 当作流终态，否则可能截断后续事件。
+
 fn responses_event_has_model_output(event_type: &str, data: &Value) -> bool {
     let nonempty = |value: Option<&Value>| value.and_then(Value::as_str).is_some_and(|text| !text.is_empty());
     match event_type {
@@ -21773,6 +21772,9 @@ fn responses_event_has_model_output(event_type: &str, data: &Value) -> bool {
         _ => false,
     }
 }
+
+/// 超大事件优先用具体的 event 名。通用 message 信封和只有 data 时，不能把 item、工具结果或
+/// 图片元数据中的嵌套 type 当作流终态，否则可能截断后续事件。
 fn sse_event_type_from_prefix(prefix: &[u8]) -> String {
     let limit = prefix.len().min(NATIVE_SSE_DIAGNOSTIC_PREFIX_LIMIT);
     let head = String::from_utf8_lossy(&prefix[..limit]);
