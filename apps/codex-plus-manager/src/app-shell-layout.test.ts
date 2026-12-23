@@ -92,15 +92,15 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   const home = render("home");
   // Computer Use 的平台可见性和顺序由 settings-scope 覆盖。
   const nav = views(home).filter(({ props }) => props["data-nav"] && props["data-nav"] !== "computerUse");
-  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务", "AGY 原生账号", "AGY 供应商池"]);
+  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务"]);
   nav.forEach(({ props }) => props.onClick());
-  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway", "agyNative", "agyProviders"]);
+  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
   assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
   assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyNative", "agyProviders"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
   for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
     usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"],
-    agyNative: ["agyNative"], agyProviders: ["agyProviders"] })) {
+  })) {
     for (const route of pages) {
       const selected = views(render(route)).filter(({ props }) => props["aria-current"]);
       assert.deepEqual(selected.map(({ props }) => props["data-nav"]), [key], route);
@@ -116,6 +116,37 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   assert.match(entry.getText(), /isLocalServiceRoute\(route\) \? <LocalServiceTabs/);
 });
 
+test("Antigravity 与 Codex 同级，AGY 原生账号和供应商池在 Agent 子导航", () => {
+  const { render, calls } = sidebar();
+  const home = render("home");
+  const heading = byClass(home, "cx-side-heading").find((node) => words(node).includes("Agent 增强"));
+  assert.ok(heading);
+  assert.ok(find(heading, (props) => props["data-sidebar-action"] === "add-agent"));
+  const antigravity = byClass(home, "cx-side-agent").map(({ props }) => views(props.children)[0].props).find((props) => props["data-agent"] === "antigravity");
+  assert.ok(antigravity);
+  assert.equal(antigravity.disabled, undefined);
+  assert.equal(antigravity["aria-current"], undefined);
+  find(heading, (props) => props["data-sidebar-action"] === "add-agent").props.onClick();
+  assert.deepEqual(calls, ["gateway"]);
+
+  const native = render("agyNative");
+  const agy = byClass(native, "cx-side-agent").map(({ props }) => views(props.children)[0].props).find((props) => props["data-agent"] === "antigravity");
+  assert.equal(agy["aria-current"], "true");
+  assert.equal(agy["aria-expanded"], true);
+  const agyPages = byClass(native, "cx-side-subnav-wrap").filter(({ props }) => !props.inert)
+    .flatMap((item) => byClass(item, "cx-side-subitem").map(({ props }) => props["data-agent-page"]));
+  assert.deepEqual(agyPages, ["agyNative", "agyProviders"]);
+  const providerPage = byClass(native, "cx-side-subnav-wrap").filter(({ props }) => !props.inert)
+    .flatMap((item) => byClass(item, "cx-side-subitem")).find(({ props }) => props["data-agent-page"] === "agyProviders");
+  providerPage?.props.onClick();
+  assert.deepEqual(calls, ["gateway", "agyProviders"]);
+  agy.onClick();
+  const collapsed = render("agyNative");
+  const collapsedAntigravity = byClass(collapsed, "cx-side-agent").map(({ props }) => views(props.children)[0].props).find((props) => props["data-agent"] === "antigravity");
+  assert.equal(collapsedAntigravity["aria-expanded"], false);
+  assert.equal(byClass(collapsed, "cx-side-subnav-wrap").at(-1)?.props.inert, true);
+});
+
 test("当前 Agent 再点只折叠，切换后展开，收起列表不可聚焦；拓展按宿主隔离", () => {
   const { render, calls, api } = sidebar();
   const buttons = (tree: any) => byClass(tree, "cx-side-agent").map(({ props }) => views(props.children)[0].props);
@@ -125,11 +156,12 @@ test("当前 Agent 再点只折叠，切换后展开，收起列表不可聚焦�
     return lists.filter(({ props }) => !props.inert).flatMap((item) => byClass(item, "cx-side-subitem").map(({ props }) => props["data-agent-page"]));
   };
   const codex = render("relay");
-  assert.equal(buttons(codex).length, 3);
+  assert.equal(buttons(codex).length, 4);
   assert.equal(buttons(codex)[0]["aria-expanded"], true);
   assert.equal(pages(codex)[0], "relay");
   for (const page of ["userScripts", "enhance", "pluginMarket", "weixin", "multiLaunch"]) assert.ok(pages(codex).includes(page), page);
   assert.ok(!pages(codex).includes("claudeExtensions"));
+  assert.equal(buttons(codex)[3]["data-agent"], "antigravity");
   buttons(codex)[0].onClick();
   const closed = render("relay");
   assert.equal(buttons(closed)[0]["aria-expanded"], false);
@@ -157,7 +189,7 @@ test("接入状态点表示接入方式，不随运行进程改变", () => {
   assert.deepEqual(tones(true), []);
   const agent = { agent: "claude", enabled: true };
   api.publishGatewayPayload({ ...gatewayData(), agents: [agent] });
-  for (const running of [false, true]) assert.deepEqual(tones(running), ["direct", "ok", "off"]);
+  for (const running of [false, true]) assert.deepEqual(tones(running), ["direct", "ok", "off", "off"]);
   api.publishGatewayPayload({ ...gatewayData(), agents: [{ ...agent, enabled: false }] });
   assert.deepEqual(tones(false), []);
 });
