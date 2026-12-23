@@ -272,7 +272,9 @@
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const external = officialUsageExternalProviderSession();
+    const external = (profile?.relayMode === "pureApi"
+      && codexPlusBackendSettings.activePureApiUsesExternalProxy === true)
+      || officialUsageExternalProviderSession();
     const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || external;
     const mixed = aggregateMixed || gateway || external || (official && profile?.officialMixApiKey === true);
     const policy = {

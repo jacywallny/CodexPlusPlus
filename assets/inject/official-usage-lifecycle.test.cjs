@@ -65,6 +65,56 @@ test("turning mixed mode off restores raw usage immediately even while refresh h
   assert.equal(f.main.state.data.rate_limit.limit_reached,true);
   assert.equal(f.main.state.data.rate_limit_warning.title,"low");
 });
+test("Team workspace quota banner and draft submission follow the managed API route", () => {
+  const f = fixture();
+  const banner = f.body.append(new f.Element("aside", "Codex 和工作使用额度已用完"));
+  banner.className = "rounded-3xl";
+  const workspaceLimit = {
+    ...usage(),
+    plan_type: "team",
+    additional_rate_limits: [{ limit_name: "fixture-model", rate_limit: { allowed: false, limit_reached: true } }],
+  };
+  f.main.setData(workspaceLimit);
+  // 模拟原生提交判定，分别检查用量锁、空草稿和忙碌状态。只记本地提交，不发送请求。
+  const sent = [];
+  const trySubmit = (draft, busy = false) => {
+    const quota = f.main.state.data;
+    if (draft.trim() && !busy && quota.rate_limit.allowed
+        && quota.additional_rate_limits[0].rate_limit.allowed) sent.push(draft);
+  };
+  const api = f.load();
+  for (const standalone of [false, true]) {
+    api.setBackendSettings({
+      relayProfilesEnabled: true,
+      activeRelayId: "fixture-api",
+      activeRelaySessionProvider: "openai",
+      relayProfiles: [{ id: "fixture-api", relayMode: "pureApi" }],
+      activePureApiUsesExternalProxy: true,
+      codexAppStandaloneQuotaUnlock: standalone,
+    });
+    api.install();
+    assert.equal(banner.display, "none", "workspace banner should be hidden");
+    const before = sent.length;
+    trySubmit("");
+    trySubmit("busy draft", true);
+    assert.equal(sent.length, before);
+    trySubmit("fixture draft");
+    assert.equal(sent.length, before + 1, "a filled draft should submit");
+    assert.equal(f.image.state.data.rate_limit.allowed, false, "image quota is independent");
+  }
+
+  for (const control of [
+    { activePureApiUsesExternalProxy: false },
+    settings(false),
+  ]) {
+    api.setBackendSettings(control);
+    api.install();
+    assert.equal(banner.display, "", "official workspace quota banner should be visible");
+    assert.equal(f.main.state.data, workspaceLimit, "restore the untouched quota response");
+    trySubmit("official route, filled draft");
+    assert.deepEqual(sent, ["fixture draft", "fixture draft"]);
+  }
+});
 test("reinjection retains the last known policy while its settings request is pending",()=>{
   const f=fixture();f.inject(true);const api=f.load();
   f.main.setData(usage());assert.equal(f.main.state.data.rate_limit.allowed,true);

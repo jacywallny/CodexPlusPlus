@@ -8077,6 +8077,37 @@ fn select_model_route(
     }))
 }
 
+pub(crate) fn pure_api_proxy_uses_external_upstreams(
+    settings: &crate::settings::BackendSettings,
+    profile: &crate::settings::RelayProfile,
+) -> bool {
+    let is_external = |relay: &crate::settings::RelayProfile| {
+        if crate::official_login::is_official_login_profile(relay)
+            || relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+            || crate::relay_config::is_managed_relay_transport(relay, &relay.base_url)
+            || validate_upstream(relay).is_err()
+        {
+            return false;
+        }
+        reqwest::Url::parse(relay.base_url.trim()).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|host| {
+                    let host = host.trim_end_matches('.');
+                    !["openai.com", "chatgpt.com"].into_iter().any(|domain| {
+                        host == domain
+                            || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+                    })
+                })
+        })
+    };
+    // 用量缓存是账号级的。有可能选中官方上游的模型时，保留官方额度判断。
+    is_external(profile)
+        && profile.model_routes.iter().all(|route| {
+            select_model_route(settings, route.model.trim())
+                .is_ok_and(|selected| selected.is_some_and(|selected| is_external(&selected.relay)))
+        })
+}
+
 fn aggregate_upstream_model_override(
     settings: &crate::settings::BackendSettings,
     relay: &crate::settings::RelayProfile,

@@ -1736,6 +1736,33 @@ fn managed_openai_base_url() -> String {
     )
 }
 
+pub(crate) fn active_pure_api_uses_external_proxy(
+    home: &Path,
+    settings: &BackendSettings,
+) -> bool {
+    if !settings.relay_profiles_enabled {
+        return false;
+    }
+    let profile = settings.active_relay_profile();
+    if profile.relay_mode != RelayMode::PureApi
+        || profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+    {
+        return false;
+    }
+    let Ok(config) = std::fs::read_to_string(home.join("config.toml")) else {
+        return false;
+    };
+    let Ok(doc) = parse_toml_document(&config) else {
+        return false;
+    };
+    // 保留的会话身份走根级覆盖。仅信任本次运行的协议代理，不认残留表或历史端口。
+    active_provider_id(&doc).as_deref() == Some("openai")
+        && doc.get(OPENAI_BASE_URL_KEY).and_then(Item::as_str).is_some_and(|url| {
+            normalize_relay_endpoint(url) == managed_openai_base_url()
+        })
+        && crate::protocol_proxy::pure_api_proxy_uses_external_upstreams(settings, &profile)
+}
+
 fn update_remote_control_openai_base_url(doc: &mut DocumentMut, enabled: bool) {
     update_remote_control_openai_base_url_with(doc, enabled, managed_openai_base_url());
 }

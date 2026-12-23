@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1564,13 +1564,16 @@ fn settings_payload_value(
     mut settings: BackendSettings,
     codex_app_version: String,
     is_multi_instance: bool,
+    home: &Path,
 ) -> anyhow::Result<Value> {
     let managed_session_connection = managed_session_connection(&settings);
     let active_relay_session_provider = settings.active_relay_session_provider();
     let active_relay_codex_provider = crate::model_catalog::codex_model_provider_for_relay_profile(
-        &crate::relay_config::default_codex_home_dir(),
+        home,
         &settings.active_relay_profile(),
     );
+    let external_pure_api =
+        crate::relay_config::active_pure_api_uses_external_proxy(home, &settings);
     settings.dictation = crate::dictation::effective_settings(&settings);
     let native_fast = crate::native_fast::runtime_settings(&settings);
     let native_predictions = crate::native_predictions::runtime_settings(&settings);
@@ -1645,6 +1648,10 @@ fn settings_payload_value(
         object.insert(
             "activeRelayCodexProvider".to_string(),
             Value::String(active_relay_codex_provider),
+        );
+        object.insert(
+            "activePureApiUsesExternalProxy".to_string(),
+            Value::Bool(external_pure_api),
         );
         object.insert(
             "codexAppVersion".to_string(),
@@ -1893,9 +1900,10 @@ mod dictation_privacy_tests {
 
     #[test]
     fn dictation_settings_bridge_removes_asr_key() {
+        let home = tempfile::tempdir().unwrap();
         let mut settings = BackendSettings::default();
         settings.dictation.api_key = "fake-asr-private-key".to_string();
-        let result = settings_payload_value(settings, String::new(), false).unwrap();
+        let result = settings_payload_value(settings, String::new(), false, home.path()).unwrap();
         assert!(result["dictation"].get("apiKey").is_none());
         assert_eq!(result["dictation"]["apiKeyConfigured"], true);
         assert!(!result.to_string().contains("fake-asr-private-key"));
@@ -1906,11 +1914,12 @@ mod dictation_privacy_tests {
         // Codex 设置页的「下一步建议服务」只拿到「已配置」，Key 本身不回页面。
         let mut settings = BackendSettings::default();
         settings.codex_app_stepwise_api_key = "fake-stepwise-private-key".to_string();
-        let result = settings_payload_value(settings, String::new(), false).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let result = settings_payload_value(settings, String::new(), false, home.path()).unwrap();
         assert!(result.get("codexAppStepwiseApiKey").is_none());
         assert_eq!(result["codexAppStepwiseApiKeyConfigured"], true);
         assert!(!result.to_string().contains("fake-stepwise-private-key"));
-        let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
+        let empty = settings_payload_value(BackendSettings::default(), String::new(), false, home.path()).unwrap();
         assert_eq!(empty["codexAppStepwiseApiKeyConfigured"], false);
     }
 
@@ -1922,7 +1931,8 @@ mod dictation_privacy_tests {
         let mut settings = BackendSettings::default();
         settings.web_search.exa_api_key = EXA_SENTINEL.to_string();
         settings.web_search.tavily_api_key = TAVILY_SENTINEL.to_string();
-        let result = settings_payload_value(settings, String::new(), false).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let result = settings_payload_value(settings, String::new(), false, home.path()).unwrap();
 
         assert!(result["webSearch"].get("exaApiKey").is_none());
         assert!(result["webSearch"].get("tavilyApiKey").is_none());
@@ -1931,7 +1941,7 @@ mod dictation_privacy_tests {
         assert!(!result.to_string().contains(EXA_SENTINEL));
         assert!(!result.to_string().contains(TAVILY_SENTINEL));
 
-        let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
+        let empty = settings_payload_value(BackendSettings::default(), String::new(), false, home.path()).unwrap();
         assert_eq!(empty["webSearch"]["exaApiKeyConfigured"], false);
         assert_eq!(empty["webSearch"]["tavilyApiKeyConfigured"], false);
     }
@@ -1951,22 +1961,109 @@ mod dictation_privacy_tests {
         settings.relay_profiles[0].api_keys = vec![crate::settings::RelayApiKey {
             id: "backup".into(), name: "备用".into(), api_key: "fake-backup-secret".into(),
         }];
-        let result = settings_payload_value(settings, String::new(), false).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let result = settings_payload_value(settings, String::new(), false, home.path()).unwrap();
         assert!(result["relayProfiles"][0].get("apiKeys").is_none());
         assert!(!result.to_string().contains("fake-backup-secret"));
     }
 
     #[test]
     fn settings_bridge_reports_multi_instance_without_enabling_relay_switching() {
+        let home = tempfile::tempdir().unwrap();
         let mut settings = BackendSettings::default();
         settings.relay_profiles_enabled = false;
         for is_multi_instance in [false, true] {
             let result =
-                settings_payload_value(settings.clone(), String::new(), is_multi_instance).unwrap();
+                settings_payload_value(settings.clone(), String::new(), is_multi_instance, home.path()).unwrap();
             assert_eq!(result["codexMultiInstance"], is_multi_instance);
             assert_eq!(result["relayProfilesEnabled"], false);
             assert!(result["managedSessionConnection"].is_null());
         }
+    }
+
+    #[test]
+    fn official_usage_policy_follows_the_live_pure_api_proxy_route() {
+        use crate::settings::{RelayMode, RelayModelRoute, RelayProfile};
+
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        let local_proxy = crate::protocol_proxy::local_responses_proxy_base_url(
+            crate::protocol_proxy::protocol_proxy_port(),
+        );
+        let external_url = "https://relay.example.test/v1";
+        let profile = RelayProfile {
+            id: "byok".into(),
+            relay_mode: RelayMode::PureApi,
+            base_url: external_url.into(),
+            api_key: "fixture-key".into(),
+            config_contents: format!("model_provider = 'openai'\n[model_providers.custom]\nbase_url = '{external_url}'\n"),
+            ..RelayProfile::default()
+        };
+        let official = RelayProfile {
+            id: "official".into(),
+            relay_mode: RelayMode::Official,
+            ..RelayProfile::default()
+        };
+        let mut settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: profile.id.clone(),
+            relay_profiles: vec![profile, official],
+            settings_revision: "same-settings".into(),
+            ..BackendSettings::default()
+        };
+        let payload = |settings: &BackendSettings| {
+            settings_payload_value(settings.clone(), String::new(), false, home.path()).unwrap()
+        };
+        let revision = |settings: &BackendSettings| {
+            backend_status_value(Ok(json!({"status":"ok"})), Ok(settings.clone()), home.path(), false)
+                .unwrap()["settingsRevision"].clone()
+        };
+        let official_config = format!(
+            "model_provider = 'openai'\n[model_providers.custom]\nbase_url = '{external_url}'\n"
+        );
+        std::fs::write(&config, &official_config).unwrap();
+        let official_revision = revision(&settings);
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+
+        // 由运行时配置修复逻辑生成实际的 openai_base_url，并保留 openai 会话身份。
+        assert!(crate::relay_config::ensure_active_protocol_proxy_config_in_home(home.path(), &settings).unwrap());
+        let live_config = std::fs::read_to_string(&config).unwrap();
+        assert!(live_config.contains(&local_proxy));
+        let active = payload(&settings);
+        assert_eq!(active["activeRelaySessionProvider"], "openai");
+        assert_eq!(active["activePureApiUsesExternalProxy"], true);
+        assert_ne!(revision(&settings), official_revision);
+
+        for base_url in [
+            "https://api.openai.com/v1",
+            "https://chatgpt.com/backend-api/codex",
+            "https://chatgpt.com./backend-api/codex",
+            "file:///fake",
+            local_proxy.as_str(),
+        ] {
+            settings.relay_profiles[0].base_url = base_url.into();
+            assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false, "{base_url}");
+        }
+        settings.relay_profiles[0].base_url = external_url.into();
+        settings.relay_profiles[0].model_routes = vec![RelayModelRoute {
+            model: "official-model".into(),
+            target_relay_id: "official".into(),
+            target_model: String::new(),
+        }];
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+        settings.relay_profiles[0].model_routes.clear();
+        settings.active_relay_id = "official".into();
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+        settings.active_relay_id = "byok".into();
+        settings.relay_profiles_enabled = false;
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+        settings.relay_profiles_enabled = true;
+
+        std::fs::write(&config, format!("model_provider = 'custom'\nopenai_base_url = '{local_proxy}'\n")).unwrap();
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+        std::fs::write(&config, official_config).unwrap();
+        assert_eq!(revision(&settings), official_revision);
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
     }
 
     #[test]
@@ -2004,7 +2101,8 @@ mod dictation_privacy_tests {
         settings.enhancements_enabled = false;
         settings.dictation.enabled = true;
         settings.dictation.api_key = "fake-asr-private-key".to_string();
-        let result = settings_payload_value(settings.clone(), String::new(), false).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let result = settings_payload_value(settings.clone(), String::new(), false, home.path()).unwrap();
         assert_eq!(result["dictation"]["enabled"], false);
         assert_eq!(result["dictation"]["apiKeyConfigured"], true);
         assert!(settings.dictation.enabled);
@@ -2018,11 +2116,13 @@ async fn settings_value(
 ) -> anyhow::Result<Value> {
     let settings = result?;
     let codex_app_version = ctx.settings.codex_app_version().await.unwrap_or_default();
-    settings_payload_value(
-        settings,
-        codex_app_version,
-        std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref() == Some(std::ffi::OsStr::new("1")),
-    )
+    let home = ctx.settings.codex_home_dir();
+    let is_multi_instance = std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    tokio::task::spawn_blocking(move || {
+        settings_payload_value(settings, codex_app_version, is_multi_instance, &home)
+    })
+    .await?
 }
 
 fn backend_status_value(
@@ -2044,13 +2144,18 @@ fn backend_status_value(
         let revision = settings
             .as_ref()
             .map(|settings| {
+                let mut revision = settings.settings_revision.clone();
                 // 多开实例的设置独立保存，但 Agent 发布的网关目录仍可更新。
                 if (settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID || is_multi_instance)
                     && let Some(catalog_revision) = crate::model_catalog::gateway_catalog_revision(home)
                 {
-                    return format!("{}:{catalog_revision:016x}", settings.settings_revision);
+                    revision = format!("{revision}:{catalog_revision:016x}");
                 }
-                settings.settings_revision.clone()
+                // 生效的传输覆盖可能在没有设置保存的情况下变化。
+                if crate::relay_config::active_pure_api_uses_external_proxy(home, settings) {
+                    revision.push_str(":external-pure-api-proxy");
+                }
+                revision
             })
             .unwrap_or_default();
         object.insert("settingsRevision".to_string(), Value::from(revision));
