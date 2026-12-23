@@ -253,7 +253,7 @@ fn deleting_the_direct_profile_removes_the_entry_and_its_references() {
         &GroupInput {
             name: "Fast".into(),
             members: vec![
-                GroupMember { model: format!("{id, disabled: false }/model-a"), weight: 1 },
+                GroupMember { model: format!("{id}/model-a"), weight: 1, disabled: false },
                 GroupMember { model: "kimi/kimi-k3".into(), weight: 1, disabled: false },
             ],
             ..GroupInput::default()
@@ -314,7 +314,7 @@ fn existing_copies_turn_into_references_in_place() {
         &fixture.gateway,
         &GroupInput {
             name: "Fast".into(),
-            members: vec![GroupMember { model: format!("{id, disabled: false }/model-a"), weight: 1 }],
+            members: vec![GroupMember { model: format!("{id}/model-a"), weight: 1, disabled: false }],
             ..GroupInput::default()
         },
     )
@@ -507,7 +507,7 @@ fn temporarily_unshareable_profiles_keep_their_link_and_references() {
         &fixture.gateway,
         &GroupInput {
             name: "Fast".into(),
-            members: vec![GroupMember { model: format!("{id, disabled: false }/model-a"), weight: 1 }],
+            members: vec![GroupMember { model: format!("{id}/model-a"), weight: 1, disabled: false }],
             ..GroupInput::default()
         },
     )

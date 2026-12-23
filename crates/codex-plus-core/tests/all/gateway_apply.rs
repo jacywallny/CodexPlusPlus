@@ -4438,9 +4438,9 @@ fn gateway_catalog_includes_declared_models_with_provider_metadata() {
         &GroupInput {
             name: "Daily".into(),
             members: vec![GroupMember {
-                model: format!("{id,
-                disabled: false,}/claude-opus-5-5"),
+                model: format!("{id}/claude-opus-5-5"),
                 weight: 1,
+                disabled: false,
             }],
             ..GroupInput::default()
         },
@@ -4539,14 +4539,14 @@ fn gateway_declared_fallback_keeps_member_search_tool_restrictions() {
             name: "Fallback".into(),
             members: vec![
                 GroupMember {
-                    model: format!("{first,
-                    disabled: false,}/deepseek-v4-pro"),
+                    model: format!("{first}/deepseek-v4-pro"),
                     weight: 1,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("{second,
-                    disabled: false,}/kimi-k3"),
+                    model: format!("{second}/kimi-k3"),
                     weight: 1,
+                    disabled: false,
                 },
             ],
             ..GroupInput::default()
@@ -4622,8 +4622,8 @@ fn gateway_declared_fallback_keeps_model_capability_restrictions() {
         &GroupInput {
             name: "Fallback".into(),
             members: vec![
-                GroupMember { model: format!("{first, disabled: false }/deepseek-v4-pro"), weight: 1 },
-                GroupMember { model: format!("{second, disabled: false }/other-model"), weight: 1 },
+                GroupMember { model: format!("{first}/deepseek-v4-pro"), weight: 1, disabled: false },
+                GroupMember { model: format!("{second}/other-model"), weight: 1, disabled: false },
             ],
             ..GroupInput::default()
         },
@@ -4711,8 +4711,8 @@ fn gateway_catalog_forwards_declared_image_input_capability() {
         &GroupInput {
             name: "Mixed".into(),
             members: vec![
-                GroupMember { model: format!("{ark, disabled: false }/ark-vision"), weight: 1 },
-                GroupMember { model: format!("{ark, disabled: false }/ark-text"), weight: 1 },
+                GroupMember { model: format!("{ark}/ark-vision"), weight: 1, disabled: false },
+                GroupMember { model: format!("{ark}/ark-text"), weight: 1, disabled: false },
             ],
             ..GroupInput::default()
         },
@@ -4801,8 +4801,8 @@ fn gateway_catalog_opens_image_input_for_groups_with_image_model() {
     )
     .unwrap();
     let text_members = vec![
-        GroupMember { model: format!("{ark, disabled: false }/ark-text"), weight: 1 },
-        GroupMember { model: format!("{ark, disabled: false }/ark-text-2"), weight: 1 },
+        GroupMember { model: format!("{ark}/ark-text"), weight: 1, disabled: false },
+        GroupMember { model: format!("{ark}/ark-text-2"), weight: 1, disabled: false },
     ];
     let (_, plain) = save_group(
         &ctx.gateway,
@@ -5138,9 +5138,9 @@ fn gateway_catalog_refresh_follows_model_sync_and_pool_changes() {
         &GroupInput {
             name: "Synced".into(),
             members: vec![GroupMember {
-                model: format!("{second,
-                disabled: false,}/synced-*"),
+                model: format!("{second}/synced-*"),
                 weight: 1,
+                disabled: false,
             }],
             ..GroupInput::default()
         },
@@ -5161,9 +5161,9 @@ fn gateway_catalog_refresh_follows_model_sync_and_pool_changes() {
             id: group.clone(),
             name: "Renamed".into(),
             members: vec![GroupMember {
-                model: format!("{first,
-                disabled: false,}/deepseek-v4-flash"),
+                model: format!("{first}/deepseek-v4-flash"),
                 weight: 1,
+                disabled: false,
             }],
             ..GroupInput::default()
         },
@@ -5236,9 +5236,9 @@ fn codex_gateway_directory_snapshot_matches_published_catalog_without_connection
         &GroupInput {
             name: "Shared models".into(),
             members: vec![GroupMember {
-                model: format!("{provider_id,
-                disabled: false,}/new-model"),
+                model: format!("{provider_id}/new-model"),
                 weight: 1,
+                disabled: false,
             }],
             ..GroupInput::default()
         },
@@ -6783,14 +6783,14 @@ fn codex_gateway_preserves_multi_agent_v1_narrows_groups_and_gates_feature_flag(
                 mode: codex_plus_core::gateway::store::GroupMode::InOrder,
                 members: vec![
                     codex_plus_core::gateway::store::GroupMember {
-                        model: format!("{relay_b_id,
-                        disabled: false,}/gpt-b-only"),
+                        model: format!("{relay_b_id}/gpt-b-only"),
                         weight: 1,
+                        disabled: false,
                     },
                     codex_plus_core::gateway::store::GroupMember {
-                        model: format!("{relay_c_id,
-                        disabled: false,}/gpt-c-only"),
+                        model: format!("{relay_c_id}/gpt-c-only"),
                         weight: 1,
+                        disabled: false,
                     },
                 ],
                 ..Default::default()
@@ -7537,9 +7537,9 @@ fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
             name: "本地分组".into(),
             mode: GroupMode::InOrder,
             members: vec![GroupMember {
-                model: format!("{local_id,
-                disabled: false,}/model-name"),
+                model: format!("{local_id}/model-name"),
                 weight: 1,
+                disabled: false,
             }],
             ..GroupInput::default()
         },
@@ -7631,9 +7631,9 @@ fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
             name: "改名后的组".into(),
             mode: GroupMode::InOrder,
             members: vec![GroupMember {
-                model: format!("{local_id,
-                disabled: false,}/model-name"),
+                model: format!("{local_id}/model-name"),
                 weight: 1,
+                disabled: false,
             }],
             ..GroupInput::default()
         },
@@ -7674,9 +7674,9 @@ fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
             name: "改名后的组".into(),
             mode: GroupMode::InOrder,
             members: vec![GroupMember {
-                model: format!("{local_id,
-                disabled: false,}/model-name"),
+                model: format!("{local_id}/model-name"),
                 weight: 1,
+                disabled: false,
             }],
             disabled: Some(true),
             ..GroupInput::default()
@@ -7761,8 +7761,8 @@ fn gateway_catalog_disables_image_detail_original_for_unknown_models_and_strip_t
         &GroupInput {
             name: "VisionGroup".into(),
             members: vec![
-                GroupMember { model: format!("{og, disabled: false }/kimi-k2.5"), weight: 1 },
-                GroupMember { model: format!("{strict, disabled: false }/kimi-k2.5"), weight: 1 },
+                GroupMember { model: format!("{og}/kimi-k2.5"), weight: 1, disabled: false },
+                GroupMember { model: format!("{strict}/kimi-k2.5"), weight: 1, disabled: false },
             ],
             ..GroupInput::default()
         },

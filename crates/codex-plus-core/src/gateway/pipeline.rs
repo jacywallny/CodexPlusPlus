@@ -2010,8 +2010,8 @@ mod stream_watch_tests {
             id: "mem-short-circuit".into(),
             name: "mem-short-circuit".into(),
             members: vec![
-                GroupMember { model: format!("{primary_id, disabled: false }/m"), weight: 1 },
-                GroupMember { model: format!("{backup_id, disabled: false }/m"), weight: 1 },
+                GroupMember { model: format!("{primary_id}/m"), weight: 1, disabled: false },
+                GroupMember { model: format!("{backup_id}/m"), weight: 1, disabled: false },
             ],
             ..Default::default()
         });

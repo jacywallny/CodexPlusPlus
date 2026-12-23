@@ -764,9 +764,9 @@ fn dsh_cordis_patch_disambiguates_same_named_group_and_bare_model_on_disk() {
             mode: GroupMode::InOrder,
             sticky: GroupSticky::Cache,
             members: vec![GroupMember {
-                model: format!("{zhipu_id,
-                disabled: false,}/glm-5.3-flash"),
+                model: format!("{zhipu_id}/glm-5.3-flash"),
                 weight: 1,
+                disabled: false,
             }],
             disabled: None,
             hide_members: false,

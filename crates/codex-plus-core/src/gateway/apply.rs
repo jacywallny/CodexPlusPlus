@@ -4397,9 +4397,9 @@ pub fn import_codex_aggregate(
             continue;
         }
         members.push(GroupMember {
-            model: format!("{provider_id,
-            disabled: false,}/{model}"),
+            model: format!("{provider_id}/{model}"),
             weight: member.weight.max(1),
+            disabled: false,
         });
     }
     if !aggregate.routes.is_empty() {
@@ -5993,6 +5993,7 @@ fn save_group_in(
                 model: model.to_string(),
                 weight: member.weight.max(1),
                 disabled,
+                disabled: false,
             });
         }
     }

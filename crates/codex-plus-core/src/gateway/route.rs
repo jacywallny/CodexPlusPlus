@@ -245,8 +245,7 @@ fn build_auto_group(
     let members = matching
         .into_iter()
         .map(|(relay, _)| GroupMember {
-            model: format!("{,
-            disabled: false,}/{model}", relay.id),
+            model: format!("{}/{model}", relay.id),
             weight: auto_group_member_weight(settings, &relay.id),
             disabled: settings.disabled_members.iter().any(|id| id == &relay.id),
         })
@@ -389,8 +388,7 @@ pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
         let members = matching
             .into_iter()
             .map(|relay| GroupMember {
-                model: format!("{,
-                disabled: false,}/{model}", relay.id),
+                model: format!("{}/{model}", relay.id),
                 weight: auto_group_member_weight(settings, &relay.id),
                 disabled: settings.disabled_members.iter().any(|id| id == &relay.id),
             })
@@ -6615,19 +6613,19 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wq-sub-a/{model,
-                    disabled: false,}"),
+                    model: format!("wq-sub-a/{model}"),
                     weight: 3,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wq-sub-b/{model,
-                    disabled: false,}"),
+                    model: format!("wq-sub-b/{model}"),
                     weight: 1,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wq-sub-c/{model,
-                    disabled: false,}"),
+                    model: format!("wq-sub-c/{model}"),
                     weight: 3,
+                    disabled: false,
                 },
             ],
         )];
@@ -6818,14 +6816,14 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wb-stop/{model,
-                    disabled: false,}"),
+                    model: format!("wb-stop/{model}"),
                     weight: 3,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wb-ok/{model,
-                    disabled: false,}"),
+                    model: format!("wb-ok/{model}"),
                     weight: 1,
+                    disabled: false,
                 },
             ],
         )];
@@ -6845,19 +6843,19 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wb-next/{model,
-                    disabled: false,}"),
+                    model: format!("wb-next/{model}"),
                     weight: 3,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wb-ok/{model,
-                    disabled: false,}"),
+                    model: format!("wb-ok/{model}"),
                     weight: 1,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wb-api/{model,
-                    disabled: false,}"),
+                    model: format!("wb-api/{model}"),
                     weight: 1,
+                    disabled: false,
                 },
             ],
         )];
@@ -6883,19 +6881,19 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wb-fb/{model,
-                    disabled: false,}"),
+                    model: format!("wb-fb/{model}"),
                     weight: 3,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wb-ok/{model,
-                    disabled: false,}"),
+                    model: format!("wb-ok/{model}"),
                     weight: 1,
+                    disabled: false,
                 },
                 GroupMember {
-                    model: format!("wb-api/{model,
-                    disabled: false,}"),
+                    model: format!("wb-api/{model}"),
                     weight: 3,
+                    disabled: false,
                 },
             ],
         )];

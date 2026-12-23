@@ -826,7 +826,6 @@ impl RelayProfile {
             self.protocol,
             RelayProtocol::ChatCompletions
                 | RelayProtocol::AnthropicMessages
-                | RelayProtocol::Gemini
                 | RelayProtocol::GeminiNative
         )
     }

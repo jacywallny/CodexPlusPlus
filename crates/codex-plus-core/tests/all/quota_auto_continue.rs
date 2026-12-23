@@ -62,9 +62,9 @@ fn gateway_with_relays(relays: Vec<RelayProfile>, mode: GroupMode) -> GatewaySet
     let members = relays
         .iter()
         .map(|relay| GroupMember {
-            model: format!("{,
-            disabled: false,}/gpt-5.4", relay.id),
+            model: format!("{}/gpt-5.4", relay.id),
             weight: 1,
+            disabled: false,
         })
         .collect::<Vec<_>>();
     for relay in relays {

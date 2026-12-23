@@ -129,9 +129,9 @@ async fn dynamic_route_advances_rotation_once_per_request() {
         mode: GroupMode::Rotate,
         members: ["model-a", "model-b"]
             .map(|model| GroupMember {
-                model: format!("dyn-rotate/{model,
-                disabled: false,}"),
+                model: format!("dyn-rotate/{model}"),
                 weight: 1,
+                disabled: false,
             })
             .into(),
         ..GatewayGroup::default()
