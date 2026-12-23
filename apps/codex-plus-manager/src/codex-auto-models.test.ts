@@ -46,7 +46,7 @@ test("自动组：关了自动建组、或这个自动组被隐藏时，不出�
   assert.deepEqual(sections.find((section) => section.key === "provider:chatgpt")?.items.map((item) => item.model), ["gpt-6.1-terra"]);
   assert.deepEqual(sections.find((section) => section.key === "auto")?.items.map((item) => item.model), ["gpt-6.1-sol"]);
   const page = readFileSync(new URL("./GatewayPage.tsx", import.meta.url), "utf8");
-  assert.match(page, /"save_gateway_auto_models", \{ enabled: !autoOn \}/, "自动建组开关在路由页");
+  assert.match(page, /"save_gateway_auto_models", \{ enabled: !autoOn(?:, agent)? \}/, "自动建组开关在路由页");
 });
 
 test("模型按钮：自动切换的模型带「自动」标签与专用图标；Codex 目录侧同样拆开（后端测试覆盖）", () => {

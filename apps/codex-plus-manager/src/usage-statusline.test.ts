@@ -50,6 +50,7 @@ const sandboxSource = [
   declaration("codexPlusUsageDecodeRate"),
   declaration("codexPlusUsageCallRate"),
   declaration("codexPlusUsageFirstTokenMs"),
+  declaration("codexPlusUsageTurnFirstTokenMs"),
   declaration("codexPlusUsageFormatNumber"),
   declaration("codexPlusUsageText"),
   declaration("codexPlusUsageRate"),
@@ -87,6 +88,8 @@ type Sandbox = {
   codexPlusUsageSnapshot: (source: unknown) => {
     speed: number | null;
     decodeSpeed: number | null;
+    firstTokenMs: number | null;
+    firstTokenSource: "turn" | "request" | null;
     callTps: number | null;
     outputThroughput: number | null;
     cache: number | null;
@@ -845,7 +848,7 @@ function lifecycle() {
       "codexPlusUsageDecodeSampleLimit", "codexPlusUsageFirstTokenSampleLimit", "codexPlusUsageMinTimingWindowMs",
       "codexPlusUsageMaxPlausibleTps", "codexPlusUsageTimingSampleIsPlausible",
       "codexPlusUsageDecodeRate", "codexPlusUsageCallRate",
-      "codexPlusUsageFirstTokenMs", "codexPlusUsageRate", "codexPlusUsageTurnCache", "codexPlusUsageSnapshot",
+      "codexPlusUsageFirstTokenMs", "codexPlusUsageTurnFirstTokenMs", "codexPlusUsageRate", "codexPlusUsageTurnCache", "codexPlusUsageSnapshot",
       "codexPlusUsageHide", "codexPlusUsageShow", "codexPlusUsageSyncPlacement", "codexPlusUsageSlotHost", "codexPlusUsageNodePlaced",
       "codexPlusUsageDiagnosticLimit", "codexPlusUsageDiagnoseOnce", "codexPlusUsageNoteDataGaps",
       "codexPlusUsageRemember", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",

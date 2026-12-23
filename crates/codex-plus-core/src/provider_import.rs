@@ -706,7 +706,6 @@ pub fn pool_relay_profile(
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
-        RelayProtocol::Gemini => "gemini",
         RelayProtocol::GeminiNative => "geminiNative",
     };
     let request = normalize_request(ProviderImportRequest {
@@ -766,8 +765,9 @@ fn relay_protocol(value: &str) -> RelayProtocol {
         "anthropic" | "anthropic_messages" | "anthropic-messages" | "messages" => {
             RelayProtocol::AnthropicMessages
         }
-        "gemininative" | "genai" => RelayProtocol::GeminiNative,
-        "gemini" | "google" | "google_gemini" | "google-gemini" => RelayProtocol::Gemini,
+        "gemininative" | "genai" | "gemini" | "google" | "google_gemini" | "google-gemini" => {
+            RelayProtocol::GeminiNative
+        }
         _ => RelayProtocol::Responses,
     }
 }
@@ -907,8 +907,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn distinguishes_gemini_developer_api_from_gemini_native_provider() {
-        assert_eq!(relay_protocol("gemini"), RelayProtocol::Gemini);
+    fn maps_all_gemini_aliases_to_unified_gemini_protocol() {
+        assert_eq!(relay_protocol("gemini"), RelayProtocol::GeminiNative);
+        assert_eq!(relay_protocol("google"), RelayProtocol::GeminiNative);
         assert_eq!(relay_protocol("geminiNative"), RelayProtocol::GeminiNative);
         assert_eq!(relay_protocol("genai"), RelayProtocol::GeminiNative);
     }

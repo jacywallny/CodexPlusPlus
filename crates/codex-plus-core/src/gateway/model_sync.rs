@@ -308,6 +308,7 @@ async fn check_provider_tracking(
                     &discovered_protocols,
                 );
             }
+            let upstream = logical_models(provider, &upstream);
             let diff = diff_models(
                 &crate::gateway::route::relay_models(&provider.relay),
                 &upstream,
@@ -317,6 +318,35 @@ async fn check_provider_tracking(
             (diff, reasoning_changed)
         }))
     })?;
+    result
+}
+
+/// 仅对受管 AGY 预设（如 NaNLab AGY）把带思考档位后缀的模型折叠成逻辑系列名，
+/// 避免后台模型检查把已折叠的系列误判为「上游已下架」。
+fn logical_models(
+    provider: &crate::gateway::store::GatewayProvider,
+    ids: &[String],
+) -> Vec<String> {
+    let relay = &provider.relay;
+    if relay.protocol != crate::settings::RelayProtocol::GeminiNative
+        || !(provider.source == "preset:nanlab-agy"
+            || provider.source == "agy:preset:nanlab-agy"
+            || relay.model_metadata.contains(r#""codex_plus_agy""#)
+            || relay.base_url.trim_end_matches('/') == "https://sub.nanlabapi.top/antigravity")
+    {
+        return ids.to_vec();
+    }
+    let mut result = Vec::new();
+    for id in ids {
+        let logical = if crate::gemini_native::tier(id).is_some() {
+            id.rsplit_once('-').map(|(base, _)| base).unwrap_or(id.as_str())
+        } else {
+            id.as_str()
+        };
+        if !result.iter().any(|known: &String| known == logical) {
+            result.push(logical.to_string());
+        }
+    }
     result
 }
 
@@ -370,6 +400,7 @@ pub fn preview_upstream_sync(
     let provider = gateway
         .provider(id)
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
+    let upstream = logical_models(provider, &upstream);
     let current = crate::gateway::route::relay_models(&provider.relay);
     let diff = diff_models(&current, &upstream);
     let mut added: Vec<String> = Vec::new();
@@ -501,6 +532,7 @@ pub fn sync_upstream_models(
             bail!("供应商不存在：{id}");
         };
         crate::gateway::codex_link::ensure_unlinked(provider)?;
+        let upstream = logical_models(provider, &upstream);
         let diff = diff_models(
             &crate::gateway::route::relay_models(&provider.relay),
             &upstream,

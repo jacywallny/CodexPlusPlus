@@ -181,7 +181,7 @@ fn protocol_of(api: &str) -> Option<RelayProtocol> {
         "responses" => Some(RelayProtocol::Responses),
         "chat" => Some(RelayProtocol::ChatCompletions),
         "anthropic" => Some(RelayProtocol::AnthropicMessages),
-        "gemini" => Some(RelayProtocol::Gemini),
+        "gemini" => Some(RelayProtocol::GeminiNative),
         _ => None,
     }
 }
@@ -193,8 +193,8 @@ fn protocol_of(api: &str) -> Option<RelayProtocol> {
 /// OpenAI 两种协议只写到域名时补上 `/v1`（直连供应商的地址原样写进 Codex 配置，Codex 只在后面接 `/responses`），
 /// 已经带路径的（`…/api/v4`）不动。
 fn normalize_base_url(url: &str, protocol: RelayProtocol) -> String {
-    if protocol == RelayProtocol::Gemini {
-        return crate::gemini_bridge::normalize_gemini_base_url(url);
+    if protocol == RelayProtocol::GeminiNative {
+        return crate::gemini_native::normalize_gemini_base_url(url);
     }
     let mut base = url.trim().trim_end_matches('/');
     for suffix in ["/chat/completions", "/responses", "/v1/messages", "/messages"] {

@@ -807,6 +807,7 @@ mod tests {
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
+                agy_efforts: Default::default(),
             },
             "custom",
             None,

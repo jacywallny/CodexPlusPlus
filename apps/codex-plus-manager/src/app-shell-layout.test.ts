@@ -135,7 +135,7 @@ test("Antigravity 与 Codex 同级，AGY 原生账号和供应商池在 Agent �
   assert.equal(agy["aria-expanded"], true);
   const agyPages = byClass(native, "cx-side-subnav-wrap").filter(({ props }) => !props.inert)
     .flatMap((item) => byClass(item, "cx-side-subitem").map(({ props }) => props["data-agent-page"]));
-  assert.deepEqual(agyPages, ["agyNative", "agyProviders"]);
+  assert.deepEqual(agyPages, ["agyProviders", "agyNative"]);
   const providerPage = byClass(native, "cx-side-subnav-wrap").filter(({ props }) => !props.inert)
     .flatMap((item) => byClass(item, "cx-side-subitem")).find(({ props }) => props["data-agent-page"] === "agyProviders");
   providerPage?.props.onClick();

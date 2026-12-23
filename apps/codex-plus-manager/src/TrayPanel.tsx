@@ -888,7 +888,7 @@ function GatewayTab({
 
       <Section title={t("各 Agent 用的模型")}>
         <div className="tp-card tp-list">
-          {glanceAgents(payload?.agents).map((agent) => (
+          {glanceAgents(payload?.agents).filter((agent) => agent.enabled).map((agent) => (
             <PanelAgentRow agent={agent} key={agent.agent} onRun={run} payload={payload} onAddDirectProvider={() => void onOpenRoute("addDirectProvider")} />
           ))}
         </div>

@@ -377,6 +377,7 @@ fn seed_device_a(state_dir: &Path, settings_path: &Path) {
         members: vec![GroupMember {
             model: "gw-openai/gpt-5.4".to_string(),
             weight: 1,
+            disabled: false,
         }],
         ..GatewayGroup::default()
     });

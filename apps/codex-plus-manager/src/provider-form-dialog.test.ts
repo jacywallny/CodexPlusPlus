@@ -6,6 +6,7 @@ import ts from "typescript";
 import * as gateway from "./gateway-model.ts";
 import * as forms from "./provider-form-model.ts";
 import * as headers from "./relay-headers.ts";
+import * as modelEfforts from "./model-efforts.ts";
 import * as sync from "./provider-sync-model.ts";
 import * as policies from "./subscription-policy.ts";
 
@@ -86,6 +87,7 @@ function harness(official = true, configured = true, customHeaders?: Array<{ key
     "./ProviderFormDialog.css": {},
     "./NativeAuthControls.css": {},
     "./relay-headers": headers,
+    "./model-efforts": modelEfforts,
   };
   const load = (filename: string) => {
     const exports: Record<string, any> = {};
@@ -291,6 +293,7 @@ test("新建自定义供应商初始不弹红字报错，兼容选项和自定�
     "./ProviderFormDialog.css": {},
     "./NativeAuthControls.css": {},
     "./relay-headers": headers,
+    "./model-efforts": modelEfforts,
   };
   const load = (filename: string) => {
     const exports: Record<string, any> = {};

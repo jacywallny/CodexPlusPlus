@@ -964,7 +964,6 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
         RelayProtocol::GeminiNative => "gemini",
-        RelayProtocol::Gemini => "gemini",
     }
 }
 
@@ -972,7 +971,6 @@ fn wire_label(wire: UpstreamWireApi) -> &'static str {
     match wire {
         UpstreamWireApi::ChatCompletions => "chat",
         UpstreamWireApi::AnthropicMessages => "anthropic",
-        UpstreamWireApi::Gemini => "gemini",
         _ => "responses",
     }
 }

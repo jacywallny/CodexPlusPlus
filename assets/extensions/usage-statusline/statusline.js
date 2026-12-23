@@ -97,6 +97,8 @@
       ? {
         speed: (value) => `${value} tok/s`,
         ttft: (value) => `首 token ${value}`,
+        turnTtftTitle: (value) => `首 token 延迟 ${value}（本会话最近有计时的已完成回合，来自 Codex）`,
+        noTtft: "暂无首 token 计时。直连时请等待 Codex 写入回合完成记录。",
         cache: (value) => `缓存命中 ${value}`,
         context: (value) => value,
         turnUsage: (value) => `${value} tokens`,
@@ -122,6 +124,8 @@
       : {
         speed: (value) => `${value} tok/s`,
         ttft: (value) => `first token ${value}`,
+        turnTtftTitle: (value) => `First-token latency ${value} (latest completed turn with native Codex timing in this thread)`,
+        noTtft: "No timing available yet. Direct connections need a completed turn with native Codex timing.",
         cache: (value) => `cache hit ${value}`,
         context: (value) => value,
         turnUsage: (value) => `${value} tokens`,
@@ -742,6 +746,11 @@
     return seconds > 0 ? tokens / seconds : null;
   }
 
+  function codexPlusUsageTurnFirstTokenMs(events) {
+    return events.findLast((event) => Number.isSafeInteger(event?.time_to_first_token_ms)
+      && event.time_to_first_token_ms >= 0)?.time_to_first_token_ms;
+  }
+
   function codexPlusUsageSnapshot(source) {
     const bundle = Array.isArray(source) ? { events: source } : source && typeof source === "object" ? source : {};
     const events = Array.isArray(bundle.events) ? bundle.events : [];
@@ -749,10 +758,14 @@
     const latest = events[events.length - 1];
     const observedAt = Date.parse(latest.t);
     const outputThroughput = codexPlusUsageRate(events);
+    const requestMs = codexPlusUsageFirstTokenMs(bundle.requests, String(bundle.threadId || latest.thread_id || ""));
+    const turnMs = codexPlusUsageTurnFirstTokenMs(events) ?? bundle.lastTurnFirstTokenMs;
+    const hasTurnMs = Number.isSafeInteger(turnMs) && turnMs >= 0;
     return {
       speed: outputThroughput,
       decodeSpeed: codexPlusUsageDecodeRate(bundle.requests, String(bundle.threadId || latest.thread_id || "")),
-      firstTokenMs: codexPlusUsageFirstTokenMs(bundle.requests, String(bundle.threadId || latest.thread_id || "")),
+      firstTokenMs: requestMs ?? (hasTurnMs ? turnMs : null),
+      firstTokenSource: requestMs != null ? "request" : hasTurnMs ? "turn" : null,
       callTps: codexPlusUsageCallRate(bundle.requests, String(bundle.threadId || latest.thread_id || "")),
       outputThroughput,
       cache: codexPlusUsageTurnCache(events),
@@ -801,7 +814,7 @@
     const stale = snapshot?.stale === true;
     const contextWindow = snapshot?.modelContextWindow || 0;
     // 指纹一样就不写 DOM：每秒一次无意义赋值会让 Codex 的 MutationObserver 空转。
-    const fingerprint = [speed, speedDisplay.source, firstToken, callTps, outputThroughput, cache, context, stale, contextWindow].join("|");
+    const fingerprint = [speed, speedDisplay.source, firstToken, snapshot?.firstTokenSource, callTps, outputThroughput, cache, context, stale, contextWindow].join("|");
     if (fingerprint === codexPlusUsageState.lastFingerprint) return;
     codexPlusUsageState.lastFingerprint = fingerprint;
 
@@ -816,7 +829,8 @@
     node.dataset.stale = String(stale);
     node.setAttribute("title", [
       speedTitle,
-      text.ttftTitle(firstToken === "--" ? "--" : firstToken.replace(/s$/, "")),
+      firstToken === "--" ? text.noTtft : snapshot?.firstTokenSource === "turn"
+        ? text.turnTtftTitle(firstToken) : text.ttftTitle(firstToken.replace(/s$/, "")),
       callTps == null ? "" : text.callTitle(format(callTps)),
       outputThroughput == null || speedFromThroughput ? "" : text.throughputTitle(format(outputThroughput)),
       text.cacheTitle(format(cache)),
@@ -1087,7 +1101,9 @@
       ? previous.requests
       : incomingRequests;
     codexPlusUsageState.cache.delete(threadId);
-    codexPlusUsageState.cache.set(threadId, { ...bundle, requests, events: bundle.events.slice(-24) });
+    // 长回合可能将上一轮挤出尾部窗口。仅沿用同一会话的原生计时，绝不借用其他会话。
+    const lastTurnFirstTokenMs = codexPlusUsageTurnFirstTokenMs(bundle.events) ?? previous?.lastTurnFirstTokenMs;
+    codexPlusUsageState.cache.set(threadId, { ...bundle, requests, lastTurnFirstTokenMs, events: bundle.events.slice(-24) });
     if (codexPlusUsageState.cache.size > 32) {
       codexPlusUsageState.cache.delete(codexPlusUsageState.cache.keys().next().value);
     }

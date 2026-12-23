@@ -354,8 +354,7 @@ function providerImportWireApiLabel(value: string): string {
   if (normalized === "anthropic" || normalized === "anthropic_messages" || normalized === "anthropic-messages" || normalized === "messages") {
     return "Anthropic Messages";
   }
-  if (normalized === "gemininative" || normalized === "genai") return "Gemini 原生";
-  if (normalized === "gemini" || normalized === "google" || normalized === "google_gemini" || normalized === "google-gemini") {
+  if (normalized === "gemininative" || normalized === "genai" || normalized === "gemini" || normalized === "google" || normalized === "google_gemini" || normalized === "google-gemini") {
     return "Gemini";
   }
   return "Responses";

@@ -2730,6 +2730,8 @@ export const EN_PLAIN: Record<string, string> = {
   "正在停止": "Stopping",
   "已停止": "Stopped",
   "重新登录": "Sign in again",
+  "需验证账号": "Account verification required",
+  "请先在 Google 官方页面完成账号验证，再重新登录此订阅。验证前已暂停使用该账号。": "Please complete account verification on Google's official page, then sign in to this subscription again. The account is paused until verified.",
   "扫码登录": "QR login",
   "停止": "Stop",
   "启动": "Start",

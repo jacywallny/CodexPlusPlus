@@ -88,8 +88,8 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "agentCache", get label() { return t("AI Agent 缓存清理"); }, icon: Trash2 },
   // 跨客户端协作属于应用级能力，各工具下共用同一组任务。
   { id: "agentCollaboration", get label() { return t("Agent 协作"); }, icon: GitBranch },
-  { id: "agyNative", get label() { return t("AGY 原生账号"); }, icon: Cable },
-  { id: "agyProviders", get label() { return t("AGY 供应商池"); }, icon: Server },
+  { id: "agyProviders", get label() { return t("连接与供应商"); }, icon: Cable },
+  { id: "agyNative", get label() { return t("原生账号"); }, icon: Server },
   { id: "computerUse", get label() { return t("Computer Use"); }, icon: MousePointerClick },
   // 远程控制：在浏览器或手机上操控 Codex 的会话。和「微信连接」同是「在手机上用 Codex」，挂在侧栏 Codex 下面、紧跟微信连接。
   { id: "remoteControl", get label() { return t("远程控制"); }, icon: Smartphone, tool: "codex" },

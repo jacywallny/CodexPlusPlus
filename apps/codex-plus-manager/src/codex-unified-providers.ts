@@ -21,9 +21,10 @@ export function buildCodexUnifiedProviders(
     activeOfficialExternalId?: string | null;
   },
 ): CodexUnifiedProvider[] {
+  const nonAgyEntries = entries.filter((entry) => entry.poolOwner !== "agy");
   const byRelayId = new Map<string, GatewayPoolEntry>();
-  const hasChatgptAccount = entries.some((entry) => entry.account === "chatgpt");
-  for (const entry of entries) {
+  const hasChatgptAccount = nonAgyEntries.some((entry) => entry.account === "chatgpt");
+  for (const entry of nonAgyEntries) {
     const relayId = entry.linkedCodexRelay ?? (entry.source?.startsWith("codex:") ? entry.source.slice(6) : null);
     if (relayId && !byRelayId.has(relayId)) byRelayId.set(relayId, entry);
   }
@@ -44,7 +45,7 @@ export function buildCodexUnifiedProviders(
       poolEntry,
     });
   }
-  for (const entry of entries) {
+  for (const entry of nonAgyEntries) {
     if (matchedPoolIds.has(entry.id)) continue;
     result.push({
       key: `pool:${entry.id}`,

@@ -654,6 +654,8 @@ pub struct GroupMember {
     pub model: String,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
 }
 
 fn default_weight() -> u32 {
@@ -725,6 +727,9 @@ pub struct AutoGroupSettings {
     /// 各成员（键为供应商 id）的自定义权重；未记录或为 1 时使用默认权重 1。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_weights: BTreeMap<String, u32>,
+    /// 单独停用的成员（供应商 id 列表）；停用后仍显示在组内但不参与选路。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_members: Vec<String>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -1147,6 +1152,12 @@ pub struct GatewaySettings {
     /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着共享供应商自动变化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_groups: BTreeMap<String, AutoGroupSettings>,
+    /// 各 Agent 独立的自动组设置（键是 Agent id，内层键是小写模型名）。未单独配置时沿用全局 `auto_groups`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_auto_groups: BTreeMap<String, BTreeMap<String, AutoGroupSettings>>,
+    /// 各 Agent 独立的自动建组总开关（键是 Agent id）。未单独配置时沿用全局 `auto_models`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_auto_models: BTreeMap<String, bool>,
     /// 收藏的模型（管理器模型下拉里点的星标）：写给 Codex 的模型目录时标出来，Codex 的选择器里也显示星标。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
@@ -1253,6 +1264,8 @@ impl Default for GatewaySettings {
             responses_websocket: false,
             agy_local_title: false,
             auto_groups: BTreeMap::new(),
+            agent_auto_groups: BTreeMap::new(),
+            agent_auto_models: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
             codex_image_disabled: false,
@@ -1331,13 +1344,44 @@ impl GatewaySettings {
         self.agent_groups.contains_key(group_owner(agent))
     }
 
+    pub fn auto_groups_for(&self, agent: &str) -> &BTreeMap<String, AutoGroupSettings> {
+        self.agent_auto_groups
+            .get(group_owner(agent))
+            .unwrap_or(&self.auto_groups)
+    }
+
+    pub fn auto_groups_mut_for(&mut self, agent: Option<&str>) -> &mut BTreeMap<String, AutoGroupSettings> {
+        match agent.map(str::trim).filter(|agent| !agent.is_empty()) {
+            None => &mut self.auto_groups,
+            Some(agent) => {
+                let owner = group_owner(agent);
+                let baseline = &self.auto_groups;
+                self.agent_auto_groups
+                    .entry(owner.to_string())
+                    .or_insert_with(|| baseline.clone())
+            }
+        }
+    }
+
+    pub fn auto_models_for(&self, agent: &str) -> bool {
+        self.agent_auto_models
+            .get(group_owner(agent))
+            .copied()
+            .unwrap_or(self.auto_models)
+    }
+
     fn needs_group_scope(&self, name: &str) -> bool {
         if self.needs_provider_scope(name) {
             return true;
         }
         match &self.group_scope {
             Some(scope) => scope.agent != name,
-            None => self.agent_groups.contains_key(name) || self.incoming_groups(name).next().is_some(),
+            None => {
+                self.agent_groups.contains_key(name)
+                    || self.agent_auto_groups.contains_key(name)
+                    || self.agent_auto_models.contains_key(name)
+                    || self.incoming_groups(name).next().is_some()
+            }
         }
     }
 
@@ -1359,11 +1403,15 @@ impl GatewaySettings {
             return self;
         }
         let groups = self.groups_for(name).into_owned();
+        let auto_groups = self.auto_groups_for(name).clone();
+        let auto_models = self.auto_models_for(name);
         let shared = match self.group_scope.take() {
             Some(scope) => scope.shared,
             None => std::mem::take(&mut self.groups),
         };
         self.groups = groups;
+        self.auto_groups = auto_groups;
+        self.auto_models = auto_models;
         self.group_scope = Some(GroupScope {
             agent: name.to_string(),
             shared,
@@ -1593,7 +1641,7 @@ impl GatewaySettings {
                 protocol: match provider.protocol.as_str() {
                     "chat" => crate::settings::RelayProtocol::ChatCompletions,
                     "anthropic" => crate::settings::RelayProtocol::AnthropicMessages,
-                    "gemini" => crate::settings::RelayProtocol::Gemini,
+                    "gemini" => crate::settings::RelayProtocol::GeminiNative,
                     _ => crate::settings::RelayProtocol::Responses,
                 },
                 model: provider.models.first().cloned().unwrap_or_default(),
@@ -1643,7 +1691,7 @@ fn discovered_extension_models(provider: &crate::user_scripts::ExtensionProvider
                 protocol: match provider.protocol.as_str() {
                     "chat" => crate::settings::RelayProtocol::ChatCompletions,
                     "anthropic" => crate::settings::RelayProtocol::AnthropicMessages,
-                    "gemini" => crate::settings::RelayProtocol::Gemini,
+                    "gemini" => crate::settings::RelayProtocol::GeminiNative,
                     _ => crate::settings::RelayProtocol::Responses,
                 },
                 ..RelayProfile::default()
@@ -1919,8 +1967,114 @@ fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String,
             .entry(ToolId::Codex.as_str().to_string())
             .or_insert(legacy_image);
     }
+    migrate_legacy_v49_settings(&mut settings);
     for provider in &mut settings.providers { provider.relay.migrate_history_compression(); }
     Ok((settings, snapshots))
+}
+
+fn migrate_auto_group_legacy_members(entry: &mut AutoGroupSettings) {
+    let Some(Value::Array(items)) = entry.extra.remove("members") else {
+        return;
+    };
+    let mut order = Vec::new();
+    for item in items {
+        let Some(model) = item.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        let provider_id = model.split('/').next().unwrap_or(model).trim();
+        if provider_id.is_empty() {
+            continue;
+        }
+        if !order.iter().any(|id: &String| id == provider_id) {
+            order.push(provider_id.to_string());
+        }
+        if let Some(weight) = item.get("weight").and_then(Value::as_u64)
+            && weight > 1
+        {
+            entry
+                .member_weights
+                .entry(provider_id.to_string())
+                .or_insert(weight as u32);
+        }
+        if item.get("disabled").and_then(Value::as_bool) == Some(true)
+            && !entry.disabled_members.iter().any(|id| id == provider_id)
+        {
+            entry.disabled_members.push(provider_id.to_string());
+        }
+    }
+    if entry.member_order.is_empty() && !order.is_empty() {
+        entry.member_order = order;
+    }
+}
+
+fn migrate_legacy_v49_settings(settings: &mut GatewaySettings) {
+    for entry in settings.auto_groups.values_mut() {
+        migrate_auto_group_legacy_members(entry);
+    }
+    for map in settings.agent_auto_groups.values_mut() {
+        for entry in map.values_mut() {
+            migrate_auto_group_legacy_members(entry);
+        }
+    }
+    if let Some(Value::Object(routes)) = settings.extra.remove("agentRoutes") {
+        for (agent_id, route_val) in routes {
+            let owner = group_owner(&agent_id).to_string();
+            let removed: Vec<String> = route_val
+                .get("removed")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let custom_groups: Vec<GatewayGroup> = route_val
+                .get("groups")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if (!custom_groups.is_empty() || !removed.is_empty())
+                && !settings.agent_groups.contains_key(&owner)
+            {
+                let mut merged: Vec<GatewayGroup> = settings
+                    .groups
+                    .iter()
+                    .filter(|group| !removed.iter().any(|id| id == &group.id))
+                    .cloned()
+                    .collect();
+                for group in custom_groups {
+                    if let Some(existing) = merged.iter_mut().find(|g| g.id == group.id) {
+                        *existing = group;
+                    } else {
+                        merged.push(group);
+                    }
+                }
+                settings.agent_groups.insert(owner.clone(), merged);
+            }
+            if let Some(raw_auto) = route_val.get("autoGroups")
+                && let Ok(mut auto_map) =
+                    serde_json::from_value::<BTreeMap<String, AutoGroupSettings>>(raw_auto.clone())
+            {
+                for entry in auto_map.values_mut() {
+                    migrate_auto_group_legacy_members(entry);
+                }
+                let target = settings
+                    .agent_auto_groups
+                    .entry(owner.clone())
+                    .or_default();
+                for (key, val) in auto_map {
+                    target.entry(key).or_insert(val);
+                }
+            }
+            if let Some(auto_models) = route_val.get("autoModels").and_then(Value::as_bool) {
+                settings
+                    .agent_auto_models
+                    .entry(owner)
+                    .or_insert(auto_models);
+            }
+        }
+    }
+    if let Some(Value::Object(archived)) = settings.extra.remove("archivedProviderPrices") {
+        for (provider_id, val) in archived {
+            if let Ok(prices) = serde_json::from_value::<ProviderPriceArchive>(val) {
+                settings.forgotten_prices.entry(provider_id).or_insert(prices);
+            }
+        }
+    }
 }
 
 fn normalize_providers(settings: &mut GatewaySettings) -> bool {
@@ -1930,6 +2084,9 @@ fn normalize_providers(settings: &mut GatewaySettings) -> bool {
         let mut normalized = provider.relay.clone();
         if crate::relay_config::normalize_relay_profile_for_storage(&mut normalized).is_ok() {
             provider.relay = normalized;
+        }
+        if matches!(provider.source.as_str(), "preset:nanlab-agy" | "agy:preset:nanlab-agy") {
+            let _ = crate::gemini_native::collapse_preset(&mut provider.relay);
         }
         crate::gateway::opencode::normalize_deepseek_reasoning_metadata(&mut provider.relay);
         crate::gateway::opencode::normalize_hy4_reasoning_metadata(&mut provider.relay);

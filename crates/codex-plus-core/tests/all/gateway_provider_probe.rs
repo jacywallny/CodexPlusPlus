@@ -264,7 +264,7 @@ async fn successful_probe_reports_only_the_tested_key_and_model_cooldown() {
 async fn explicit_gemini_retest_only_recovers_the_tested_rate_limit_after_a_complete_reply() {
     let (listener, base) = listen().await;
     let (_temp, store, id) = setup(input(
-        "Gemini Rate Recovery", base, RelayProtocol::Gemini, &[KEY_A, KEY_B],
+        "Gemini Rate Recovery", base, RelayProtocol::GeminiNative, &[KEY_A, KEY_B],
     ));
     let gateway = gateway(&store);
     let keys = key_pool::expand_keys(&gateway.provider(&id).unwrap().relay);

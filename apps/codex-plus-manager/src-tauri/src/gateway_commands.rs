@@ -174,6 +174,10 @@ pub struct AgentGroupsView {
     /// 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因（「未接入该 Agent」「供应商已关闭」等）。
     /// 成员留在组里，只是不参与调用；供应商恢复后自动可用。
     pub unavailable: std::collections::BTreeMap<String, String>,
+    /// 这个 Agent 专属池生成的自动组（与其它 Agent 完全隔离）。
+    pub auto_groups: Vec<AutoGroupView>,
+    /// 这个 Agent 独立的自动建组开关。
+    pub auto_models: bool,
 }
 
 /// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置 + 是否存有自定义成员顺序。
@@ -237,6 +241,15 @@ pub struct GatewayPayload {
     pub codex_proxy_pending: bool,
     /// Codex 旧版供应商配置总开关；网关接入 Codex 时也受此保护。
     pub relay_profiles_enabled: bool,
+    pub stream_health_routing_enabled: bool,
+    pub text_continuation_enabled: bool,
+    pub header_backup: codex_plus_core::settings::GatewayHeaderBackup,
+    pub replay_before_headers: bool,
+    pub stream_header_timeout_secs: Option<u64>,
+    pub stream_header_budget_secs: Option<u64>,
+    pub provider_stream_header_timeout_secs: BTreeMap<String, u64>,
+    pub stream_first_output_timeout_secs: Option<u64>,
+    pub stream_body_idle_timeout_secs: Option<u64>,
     pub pool: Vec<GatewayPoolEntry>,
     /// 共用的那份路由组（还没单独配置的 Agent 沿用它）。
     pub groups: Vec<GatewayGroup>,
@@ -525,6 +538,8 @@ fn agent_group_views(
                 groups,
                 shared_from,
                 unavailable,
+                auto_groups: auto_group_views(&scoped),
+                auto_models: scoped.auto_models,
             }
         })
         .collect();
@@ -711,6 +726,23 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         helper_running,
         codex_proxy_pending,
         relay_profiles_enabled: settings.relay_profiles_enabled,
+        stream_health_routing_enabled: settings.gateway_stream_health_routing_enabled,
+        text_continuation_enabled: settings.gateway_text_continuation_enabled,
+        header_backup: settings.gateway_header_backup.clone(),
+        replay_before_headers: settings.gateway_replay_before_headers,
+        stream_header_timeout_secs: settings
+            .upstream_stream_header_timeout_secs
+            .map(codex_plus_core::settings::clamp_upstream_header_timeout_secs),
+        stream_header_budget_secs: settings
+            .gateway_stream_header_budget_secs
+            .map(|value| value.clamp(1, codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS)),
+        provider_stream_header_timeout_secs: settings
+            .gateway_provider_stream_header_timeout_secs
+            .iter()
+            .map(|(id, value)| (id.clone(), (*value).clamp(1, codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS)))
+            .collect(),
+        stream_first_output_timeout_secs: settings.gateway_stream_first_output_timeout_secs,
+        stream_body_idle_timeout_secs: settings.gateway_stream_body_idle_timeout_secs,
         pool,
         groups,
         agent_groups,
@@ -1948,9 +1980,18 @@ pub fn save_gateway_subscription_reset_priority(
 
 /// 「多家自动切换」开关：多家都有的模型额外列一份按顺序自动切换的入口。改完重写开着的 Agent 配置。
 #[tauri::command]
-pub fn save_gateway_auto_models(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+pub fn save_gateway_auto_models(
+    enabled: bool,
+    agent: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
     let result = GatewayStore::default().update(|gateway| {
-        gateway.auto_models = enabled;
+        match agent.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(agent_id) => {
+                let owner = codex_plus_core::gateway::store::group_owner(agent_id).to_string();
+                gateway.agent_auto_models.insert(owner, enabled);
+            }
+            None => gateway.auto_models = enabled,
+        }
         Ok(())
     });
     respond(
@@ -1975,6 +2016,84 @@ pub fn save_gateway_local_login_discovery(enabled: bool) -> CommandResult<Option
         Ok(())
     });
     respond("网关选项已保存。", "保存网关选项失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_stream_health_routing(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = SettingsStore::default().update(json!({"gatewayStreamHealthRoutingEnabled": enabled}));
+    respond("断流健康路由设置已保存。", "保存断流健康路由设置失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_text_continuation(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = SettingsStore::default().update(json!({"gatewayTextContinuationEnabled": enabled}));
+    respond("纯文本续写设置已保存。", "保存纯文本续写设置失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_replay_before_headers(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = SettingsStore::default().update(json!({"gatewayReplayBeforeHeaders": enabled}));
+    respond("断连重发设置已保存。", "保存断连重发设置失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_header_backup(
+    backup: codex_plus_core::settings::GatewayHeaderBackup,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| {
+        let gateway = GatewayStore::default().load()?.with_extension_providers();
+        if backup.enabled {
+            anyhow::ensure!(
+                codex_plus_core::gateway::header_backup::target_available(&gateway, &backup),
+                "请选择可用的备用供应商和聊天模型"
+            );
+        }
+        SettingsStore::default().update(json!({"gatewayHeaderBackup": backup}))
+    })();
+    respond("备用模型已保存。", "保存备用模型失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_header_timeout(
+    scope: String,
+    provider_id: Option<String>,
+    seconds: Option<u64>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| {
+        let minimum = if scope == "default" { 120 } else { 1 };
+        let allow_zero = matches!(scope.as_str(), "default" | "firstOutput" | "bodyIdle");
+        anyhow::ensure!(
+            seconds.is_none_or(|seconds| (allow_zero && seconds == 0)
+                || (minimum..=codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)),
+            "请输入 {minimum}–86400 秒，或留空恢复默认值"
+        );
+        let store = SettingsStore::default();
+        let patch = match scope.as_str() {
+            "default" => json!({"upstreamStreamHeaderTimeoutSecs": seconds}),
+            "budget" => json!({"gatewayStreamHeaderBudgetSecs": seconds}),
+            "firstOutput" => json!({"gatewayStreamFirstOutputTimeoutSecs": seconds.filter(|&v| v > 0)}),
+            "bodyIdle" => json!({"gatewayStreamBodyIdleTimeoutSecs": seconds.filter(|&v| v > 0)}),
+            "provider" => {
+                let id = provider_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("请选择供应商"))?;
+                let settings = store.load()?;
+                let mut overrides = settings.gateway_provider_stream_header_timeout_secs;
+                if let Some(value) = seconds {
+                    overrides.insert(id, value);
+                } else {
+                    overrides.remove(&id);
+                }
+                json!({
+                    "revision": settings.settings_revision,
+                    "gatewayProviderStreamHeaderTimeoutSecs": overrides,
+                })
+            }
+            _ => anyhow::bail!("未知的响应头预算设置"),
+        };
+        store.update(patch)
+    })();
+    respond("响应头预算已保存。", "保存响应头预算失败", result)
 }
 
 /// 只更新本地网关的 AGY 标题规则，下一个请求直接读取，无需重写任何客户端配置。
@@ -2242,12 +2361,14 @@ pub struct AutoGroupInput {
 pub fn save_gateway_auto_group(
     model: String,
     settings: AutoGroupInput,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "自动组已保存。",
         "自动组更新未完全完成",
-        refresh_group_agents(apply::save_auto_group_with_hidden(
+        refresh_group_agents(apply::save_auto_group_with_hidden_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &model,
             settings.settings,
             settings.hidden,
@@ -2259,12 +2380,14 @@ pub fn save_gateway_auto_group(
 pub fn save_gateway_auto_group_settings(
     model: String,
     settings: apply::AutoGroupSettingsInput,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "自动组已保存。",
         "自动组更新未完全完成",
-        refresh_group_agents(apply::save_auto_group_settings(
+        refresh_group_agents(apply::save_auto_group_settings_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &model,
             &settings,
         )),
@@ -2275,12 +2398,14 @@ pub fn save_gateway_auto_group_settings(
 pub fn reorder_gateway_auto_group_members(
     model: String,
     models: Vec<String>,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "成员顺序已保存。",
         "保存成员顺序失败",
-        refresh_agents(apply::reorder_auto_group_members(
+        refresh_agents(apply::reorder_auto_group_members_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &model,
             &models,
         )),
@@ -2288,12 +2413,15 @@ pub fn reorder_gateway_auto_group_members(
 }
 
 #[tauri::command]
-pub fn sync_gateway_auto_groups_to_provider_order() -> CommandResult<Option<GatewayPayload>> {
+pub fn sync_gateway_auto_groups_to_provider_order(
+    agent: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
     respond(
-        "自动组顺序已按共享供应商同步。",
+        "自动组顺序已按供应商顺序同步。",
         "同步自动组顺序失败",
-        refresh_agents(apply::sync_auto_groups_to_provider_order(
+        refresh_agents(apply::sync_auto_groups_to_provider_order_for(
             &GatewayStore::default(),
+            agent.as_deref(),
         )),
     )
 }
@@ -2302,12 +2430,14 @@ pub fn sync_gateway_auto_groups_to_provider_order() -> CommandResult<Option<Gate
 pub fn set_gateway_auto_group_enabled(
     model: String,
     enabled: bool,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "自动组已保存。",
         "自动组更新未完全完成",
-        refresh_group_agents(apply::set_auto_group_enabled(
+        refresh_group_agents(apply::set_auto_group_enabled_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &model,
             enabled,
         )),
@@ -2388,7 +2518,16 @@ fn create_gateway_provider_blocking(
     pool_owner: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let name = input.name.trim().to_string();
-    let source = pool_owner_source(&source, pool_owner.as_deref());
+    let source = if pool_owner.is_none()
+        && input.protocol == codex_plus_core::settings::RelayProtocol::GeminiNative
+        && !source.starts_with("agy:")
+        && !source.starts_with("shared:")
+        && !source.starts_with("preset:nanlab-agy")
+    {
+        format!("shared:{source}")
+    } else {
+        pool_owner_source(&source, pool_owner.as_deref())
+    };
     respond(
         &format!("已添加「{name}」，接入的 Agent 现在能用它的模型了。"),
         "添加供应商失败",
@@ -3332,6 +3471,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
+        agy_efforts: Default::default(),
     };
     let source = pool_owner_source(&format!("opencode:{id}"), pool_owner);
     apply::create_provider_owned(

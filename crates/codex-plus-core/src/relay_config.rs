@@ -1531,9 +1531,6 @@ pub async fn test_relay_profile(
         RelayProtocol::AnthropicMessages => {
             crate::anthropic_bridge::anthropic_messages_url(base_url)
         }
-        RelayProtocol::Gemini => {
-            crate::gemini_bridge::gemini_generate_url(base_url, test_model, false)
-        }
         RelayProtocol::GeminiNative => {
             crate::gemini_native::endpoint(base_url, test_model, false)?
         }
@@ -1551,10 +1548,7 @@ pub async fn test_relay_profile(
     let complete_endpoint = ["/responses", "/chat/completions", "/messages", ":generatecontent", ":streamgeneratecontent"].iter()
         .any(|suffix| base_url.trim_end_matches('#').to_ascii_lowercase().ends_with(suffix));
     if http_status == 404
-        && !matches!(
-            profile.protocol,
-            RelayProtocol::Gemini | RelayProtocol::GeminiNative
-        )
+        && profile.protocol != RelayProtocol::GeminiNative
         && !base_url.ends_with("/v1")
         && !base_url.ends_with('#')
         && !complete_endpoint
@@ -1566,10 +1560,7 @@ pub async fn test_relay_profile(
             RelayProtocol::AnthropicMessages => {
                 crate::anthropic_bridge::anthropic_messages_url(&v1_url)
             }
-            RelayProtocol::Gemini => {
-                crate::gemini_bridge::gemini_generate_url(&v1_url, test_model, false)
-            }
-            RelayProtocol::GeminiNative => unreachable!("Gemini native does not retry with /v1"),
+            RelayProtocol::GeminiNative => unreachable!("Gemini does not retry with /v1"),
         };
         let v1_response = relay_test_request(&client, &v1_endpoint, profile, api_key, &payload)
             .send()
@@ -1638,22 +1629,15 @@ pub fn validate_relay_test_response(protocol: RelayProtocol, status: u16, text: 
                 _ => return failed(),
             }
         },
-        RelayProtocol::Gemini => {
+        RelayProtocol::GeminiNative => {
             let root = value.get("response").filter(|v| v.is_object()).unwrap_or(&value);
             let Some(candidates) = root.get("candidates").and_then(Value::as_array).filter(|v| !v.is_empty()) else { return failed(); };
             match candidates[0].get("finishReason").and_then(Value::as_str) {
                 Some("STOP" | "MAX_TOKENS") => "completed",
                 Some("SAFETY" | "RECITATION" | "OTHER") => "incomplete",
-                // 部分 Gemini 兼容网关在短响应里省略 finishReason 但返回了 content.parts。
                 None if candidates[0].pointer("/content/parts").and_then(Value::as_array).is_some() => "completed",
                 _ => return failed(),
             }
-        },
-        RelayProtocol::GeminiNative => match value.pointer("/candidates/0/finishReason").and_then(Value::as_str) {
-            Some("STOP" | "MAX_TOKENS") => "completed",
-            Some("SAFETY" | "RECITATION" | "OTHER") => "incomplete",
-            None if value.pointer("/candidates/0/content/parts").and_then(Value::as_array).is_some() => "completed",
-            _ => return failed(),
         },
     };
     (true, state.to_string())
@@ -1699,14 +1683,6 @@ fn relay_profile_test_payload(protocol: RelayProtocol, model: &str) -> Value {
             ],
             "max_tokens": 16
         }),
-        RelayProtocol::Gemini => serde_json::json!({
-            "contents": [
-                { "role": "user", "parts": [{ "text": "hi" }] }
-            ],
-            "generationConfig": {
-                "maxOutputTokens": 16
-            }
-        }),
         RelayProtocol::GeminiNative => crate::gemini_native::request(&serde_json::json!({
             "model": model,
             "messages": [{ "role": "user", "content": "hi" }],
@@ -1721,7 +1697,6 @@ fn codex_base_url_for_protocol(base_url: &str, protocol: RelayProtocol, proxy_po
         // 需要协议转换的上游一律让 Codex 连本机代理，由代理决定真实上游协议。
         RelayProtocol::ChatCompletions
         | RelayProtocol::AnthropicMessages
-        | RelayProtocol::Gemini
         | RelayProtocol::GeminiNative => {
             crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
         }

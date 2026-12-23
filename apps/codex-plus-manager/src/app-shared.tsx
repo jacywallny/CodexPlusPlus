@@ -911,8 +911,7 @@ function normalizeStepwiseGenerationMode(value: StepwiseGenerationMode | undefin
 export function relayProtocolShortLabel(protocol: RelayProtocol): string {
   if (protocol === "chatCompletions") return "Chat Completions";
   if (protocol === "anthropicMessages") return "Anthropic";
-  if (protocol === "gemini") return "Gemini";
-  if (protocol === "geminiNative") return "Gemini 原生";
+  if (protocol === "geminiNative") return "Gemini";
   return "Responses";
 }
 
@@ -926,8 +925,7 @@ export function relayProfileTagTone(profile: RelayProfile): string {
 export function relayProtocolLabel(protocol: RelayProtocol): string {
   if (protocol === "chatCompletions") return t("Chat Completions 转 Responses");
   if (protocol === "anthropicMessages") return t("Anthropic Messages 转 Responses");
-  if (protocol === "gemini") return t("Gemini 转 Responses");
-  if (protocol === "geminiNative") return t("Gemini 原生转 Responses");
+  if (protocol === "geminiNative") return t("Gemini 转 Responses");
   return "Responses API";
 }
 

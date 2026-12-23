@@ -1806,11 +1806,6 @@ pub fn normalize_non_stream_body_for_compaction(
             let chat = anthropic_message_to_chat_completion(message)?;
             Ok(serde_json::to_vec(&chat)?)
         }
-        crate::protocol_proxy::UpstreamWireApi::Gemini => {
-            let response: Value = serde_json::from_slice(body)?;
-            let chat = crate::gemini_bridge::gemini_response_to_chat_completion(response)?;
-            Ok(serde_json::to_vec(&chat)?)
-        }
         _ => Ok(body.to_vec()),
     }
 }

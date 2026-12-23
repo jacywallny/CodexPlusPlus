@@ -23,6 +23,7 @@ import {
   usableResetCardCount,
 } from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
+import { modelFamilies } from "./model-efforts";
 import { intlLocale, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
@@ -347,7 +348,7 @@ export function ProvidersView({
   poolOwner?: "agy";
 }) {
   const pool = providersForPoolOwner(payload?.pool ?? [], poolOwner);
-  const viewPayload = payload && poolOwner ? { ...payload, pool } : payload;
+  const viewPayload = payload ? { ...payload, pool } : payload;
   // 搜索词、展开的那一家、「已关闭」折叠状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("providers.query", "");
   // 从别的页跳过来指定了供应商：展开那一家并滚到它。读完就清掉。
@@ -919,7 +920,8 @@ function PoolRow({
   const status = memberStatus(payload, entry.id);
   const failures = (payload?.health.keys ?? []).filter((key) => key.relayId === entry.id && key.state !== "ok");
   const breaker = payload?.health.providers.some((item) => item.relayId === entry.id && item.breakerOpen);
-  const tone = !enabled ? "off" : status.state === "cooling" ? "error" : "on";
+  const verification = entry.account === "sub:antigravity" && Boolean(entry.subscriptionBlockReason);
+  const tone = !enabled ? "off" : verification || status.state === "cooling" ? "error" : "on";
   // 倍率 / 余额显示在名字下面（ProviderRowReadings，同一个缓存键、同一次查询）；这里只用来判断访问令牌、给刷新入口。
   const billing = useRelayBillingProbe(
     relayBillingGatewayCacheKey(entry),
@@ -942,12 +944,13 @@ function PoolRow({
   const [modelsOpen, setModelsOpen] = useState<"edit" | "sync" | null>(null);
   // 窗口 / 思考等级弹窗：「sync」时打开就展开「从上游同步」。
   const [windowsOpen, setWindowsOpen] = useState<"edit" | "sync" | null>(null);
-  // 生图模型单独一行，「模型」里只列能聊天的。
+  // 生图模型单独一行，「模型」里只列能聊天的，按思考档位家族合并显示不散乱。
   const imageModels = entry.imageModels ?? [];
   const chatModels = entry.models.filter((model) => !imageModels.some((image) => image.toLowerCase() === model.toLowerCase()));
+  const chatFamilies = useMemo(() => modelFamilies(chatModels), [chatModels]);
   const [allModels, setAllModels] = useState(false);
-  const modelsCollapsible = chatModels.length > MODEL_CHIP_COLLAPSE;
-  const shownModels = modelsCollapsible && !allModels ? chatModels.slice(0, MODEL_CHIP_PREVIEW) : chatModels;
+  const modelsCollapsible = chatFamilies.length > MODEL_CHIP_COLLAPSE;
+  const shownFamilies = modelsCollapsible && !allModels ? chatFamilies.slice(0, MODEL_CHIP_PREVIEW) : chatFamilies;
   const [reasoningOpen, setReasoningOpen] = useState<"edit" | "sync" | null>(null);
   // 「测试」弹窗：null 时用当前选中的 Key，给了标识就只用那个 Key；undefined 表示没打开。
   const [testKey, setTestKey] = useState<string | null | undefined>(undefined);
@@ -966,7 +969,7 @@ function PoolRow({
     if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
     setWindowsOpen(null);
   };
-  const newModels = entry.upstreamNew?.length ?? 0;
+  const newModels = useMemo(() => modelFamilies(entry.upstreamNew ?? []).length, [entry.upstreamNew]);
   const saveModels = async (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => {
     // 同步勾选的改动先按同步写（被删模型的价格、窗口、思考等级一并清掉），再写最终列表和默认模型。
     if (sync && !(await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove: sync.remove, add: sync.add }, t("从上游同步"), true))) return;
@@ -1022,8 +1025,9 @@ function PoolRow({
           <i className="gw-dot" data-tone={tone} />
           {/* 套餐、倍率、余额都在名字下面那几行（ProviderRowReadings），右边只放状态和刷新入口，不重复。 */}
           {!enabled ? t("已关闭")
+            : verification ? t("需验证账号")
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
-            : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? t("可用") : <MemberStatusLabel status={status} />}
+            : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? (entry.account === "sub:antigravity" ? t("已登录") : t("可用")) : <MemberStatusLabel status={status} />}
           {enabled && (billing.probe || vendorBalance.balance) ? (
             // 和「重新识别」同一种隐形按钮：悬停这一行才出现，不挤动「● 可用」。
             <RelayBillingRefreshButton
@@ -1067,6 +1071,13 @@ function PoolRow({
       </div>
       {expanded ? (
         <div className="gw-agent-detail gw-pool-detail">
+          {verification ? (
+            <div className="gw-detail-row" role="alert">
+              <span className="gw-detail-label">{t("需验证账号")}</span>
+              <span className="gw-detail-value">{t("请先在 Google 官方页面完成账号验证，再重新登录此订阅。验证前已暂停使用该账号。")}</span>
+              <button className="cx-secondary" disabled={busy !== null || loggingIn} onClick={onRelogin} type="button">{t("重新登录")}</button>
+            </div>
+          ) : null}
           {linked ? (
             <div className="gw-detail-row">
               <span className="gw-detail-label">{t("来源")}</span>
@@ -1077,13 +1088,21 @@ function PoolRow({
           ) : null}
           {/* 模型单独一块：标题行带数量和操作，下面是模型名标签（Agent 里的完整名「供应商/模型」在悬停提示里）。 */}
           <div className="gw-detail-row gw-detail-models">
-            <span className="gw-detail-label">{t("模型")}<span className="gw-detail-count">{chatModels.length}</span></span>
+            <span className="gw-detail-label">{t("模型")}<span className="gw-detail-count">{chatFamilies.length}</span></span>
             <div className="gw-detail-value gw-chip-row">
-              {shownModels.map((model) => <code className="gw-chip" key={model} title={`${entry.id}/${model}`}>{model}</code>)}
+              {shownFamilies.map((family) => family.members.length > 1 ? (
+                <code className="gw-chip" key={family.name} title={family.members.map((m) => `${entry.id}/${m.id}`).join("\n")}>
+                  {family.name} ({family.members.map((m) => m.level).filter(Boolean).join(" / ")})
+                </code>
+              ) : (
+                <code className="gw-chip" key={family.members[0].id} title={`${entry.id}/${family.members[0].id}`}>
+                  {family.members[0].id}
+                </code>
+              ))}
               {chatModels.length === 0 ? <span className="gw-muted">{t("未配置模型")}</span> : null}
               {modelsCollapsible ? (
                 <button className="gw-text-button" onClick={() => setAllModels(!allModels)} type="button">
-                  {allModels ? t("收起") : tf("显示全部 {0} 个模型", [chatModels.length])}
+                  {allModels ? t("收起") : tf("显示全部 {0} 个模型", [chatFamilies.length])}
                 </button>
               ) : null}
             </div>
@@ -1493,7 +1512,10 @@ function ProviderCatalog({
   const [category, setCategory] = useState<string>("all");
   const [importing, setImporting] = useState(false);
   const sponsors = useSponsorPresets();
-  const presets = useMemo(() => gatewayPresets(sponsors), [sponsors]);
+  const presets = useMemo(
+    () => gatewayPresets(sponsors).filter((preset) => (poolOwner === "agy" ? true : preset.key !== "nanlab-agy")),
+    [sponsors, poolOwner],
+  );
   const needle = query.trim().toLowerCase();
   const hit = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle));
   const presetItems = (section: PresetSection): CatalogItem[] => presets

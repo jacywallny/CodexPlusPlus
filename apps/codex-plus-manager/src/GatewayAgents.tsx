@@ -83,7 +83,7 @@ type ClaudeLocalRunStatus = {
 };
 
 /** 主列表里的 Agent：Codex++ 专注做增强的这几个，其余通用 Agent 算实验。 */
-const CORE_AGENTS = new Set<string>(["codex", "claude", "claude-desktop", "grok"]);
+const CORE_AGENTS = new Set<string>(["codex", "claude", "claude-desktop", "grok", "agy"]);
 
 export function AgentsView({
   payload,

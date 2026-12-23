@@ -36,6 +36,7 @@ fn member(model: &str) -> GroupMember {
     GroupMember {
         model: model.to_string(),
         weight: 1,
+    disabled: false,
     }
 }
 

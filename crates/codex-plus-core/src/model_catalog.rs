@@ -1238,10 +1238,8 @@ async fn fetch_models_payload_from_source(
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
     let safe_base_url = safe_url_for_status(&source.base_url);
-    let mut endpoint = if source.protocol == Some(crate::settings::RelayProtocol::GeminiNative) {
+    let mut endpoint = if source.gemini || source.protocol == Some(crate::settings::RelayProtocol::GeminiNative) {
         crate::gemini_native::models_url(&safe_base_url)
-    } else if source.gemini {
-        crate::gemini_bridge::gemini_models_url(&safe_base_url)
     } else {
         models_endpoint(&source.base_url)
     };
@@ -1280,10 +1278,10 @@ async fn fetch_models_payload_from_source(
     }
     if source.gemini {
         if !source.api_key.is_empty()
-            && !has_header(crate::gemini_bridge::GEMINI_API_KEY_HEADER)
+            && !has_header(crate::gemini_native::GEMINI_API_KEY_HEADER)
             && !crate::relay_headers::has_authorization(&source.headers)
         {
-            request = request.header(crate::gemini_bridge::GEMINI_API_KEY_HEADER, &source.api_key);
+            request = request.header(crate::gemini_native::GEMINI_API_KEY_HEADER, &source.api_key);
         }
     }
     if source.anthropic {
@@ -1515,8 +1513,6 @@ pub async fn fetch_relay_profile_model_ids(
     let source = relay_profile_model_source(profile)?;
     let endpoint = if profile.protocol == crate::settings::RelayProtocol::GeminiNative {
         crate::gemini_native::models_url(&source.base_url)
-    } else if profile.protocol == crate::settings::RelayProtocol::Gemini {
-        crate::gemini_bridge::gemini_models_url(&source.base_url)
     } else {
         models_endpoint(&source.base_url)
     };
@@ -1585,10 +1581,7 @@ fn relay_profile_model_source(profile: &RelayProfile) -> anyhow::Result<ModelSou
         api_key: crate::relay_config::relay_profile_api_key(profile),
         headers: profile.custom_headers.clone(),
         anthropic: profile.protocol == crate::settings::RelayProtocol::AnthropicMessages,
-        gemini: matches!(
-            profile.protocol,
-            crate::settings::RelayProtocol::Gemini | crate::settings::RelayProtocol::GeminiNative
-        ),
+        gemini: profile.protocol == crate::settings::RelayProtocol::GeminiNative,
         protocol: Some(profile.protocol),
     };
     if source.base_url.is_empty() {
@@ -1765,8 +1758,7 @@ fn usable_endpoint_marks(
         Some(RelayProtocol::Responses) => &["responses", "images/"],
         Some(RelayProtocol::AnthropicMessages) => &["messages", "images/"],
         Some(RelayProtocol::GeminiNative) => &["generatecontent"],
-        // Gemini 走自己的 `/v1beta/models` 列表，不用这几个字段；未知来源保持宽松。
-        Some(RelayProtocol::Gemini) | None => {
+        None => {
             &["chat/completions", "responses", "messages", "images/"]
         }
     }

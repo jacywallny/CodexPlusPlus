@@ -3916,16 +3916,12 @@ async fn handle_protocol_proxy_connection_inner(
             );
             let is_anthropic_upstream =
                 upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::AnthropicMessages;
-            let is_gemini_upstream =
-                upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini;
             if upstream.wire_api != crate::protocol_proxy::UpstreamWireApi::Responses {
                 converter = converter.with_chat_upstream();
             }
-            // Anthropic / Gemini 事件流先落成 chat 事件流，再进既有的 chat 压缩聚合器。
+            // Anthropic 事件流先落成 chat 事件流，再进既有的 chat 压缩聚合器。
             let mut anthropic_bridge = is_anthropic_upstream
                 .then(crate::anthropic_bridge::AnthropicSseToChatSse::default);
-            let mut gemini_bridge = is_gemini_upstream
-                .then(crate::gemini_bridge::GeminiSseToChatSse::default);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
             let idle_timeout = upstream_stream_idle_timeout();
             let mut stream_error = None;
@@ -3939,8 +3935,6 @@ async fn handle_protocol_proxy_connection_inner(
                 match chunk {
                     Ok(bytes) => {
                         let payload = if let Some(bridge) = anthropic_bridge.as_mut() {
-                            bridge.push_bytes(&bytes)
-                        } else if let Some(bridge) = gemini_bridge.as_mut() {
                             bridge.push_bytes(&bytes)
                         } else {
                             bytes.to_vec()
@@ -3961,13 +3955,6 @@ async fn handle_protocol_proxy_connection_inner(
                 converter.push_upstream_bytes(&tail);
                 if !bridge.has_successful_compaction_completion() {
                     converter.fail("Anthropic 压缩流缺少正常 message_stop".to_string(), Some("compaction_incomplete".to_string()));
-                }
-            }
-            if let Some(bridge) = gemini_bridge.as_mut() {
-                let tail = bridge.finish();
-                converter.push_upstream_bytes(&tail);
-                if !bridge.has_successful_compaction_completion() {
-                    converter.fail("Gemini 压缩流缺少正常 STOP 结束标记".to_string(), Some("compaction_incomplete".to_string()));
                 }
             }
             // bridge.finish() may report a generic missing-terminal-event failure. Keep the
@@ -4130,7 +4117,6 @@ async fn handle_protocol_proxy_connection_inner(
         if matches!(
             upstream.wire_api,
             crate::protocol_proxy::UpstreamWireApi::AnthropicMessages
-                | crate::protocol_proxy::UpstreamWireApi::Gemini
         ) {
             let original: serde_json::Value = serde_json::from_slice(&upstream_body)?;
             if let Err(error) = crate::protocol_proxy::validate_compaction_json_completion(&original, upstream.wire_api) {
@@ -4279,11 +4265,6 @@ pub(crate) fn non_stream_body_to_responses(
             (
                 crate::anthropic_bridge::anthropic_message_to_chat_completion(upstream_json)?,
                 blocks,
-            )
-        } else if wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini {
-            (
-                crate::gemini_bridge::gemini_response_to_chat_completion(upstream_json)?,
-                Vec::new(),
             )
         } else {
             (upstream_json, Vec::new())
@@ -6685,72 +6666,6 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         }
         // Anthropic 的 `message_stop` 就是完成事件；缺它说明流被掐断，
         // 已发出的文本和工具增量不能自动重放。
-        if !converter.has_terminal_event() {
-            let failed = converter.fail(
-                STREAM_CUT_MESSAGE.to_string(),
-                Some("stream_incomplete".to_string()),
-            );
-            request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
-            stream.send(&failed).await?;
-            return Ok((
-                Some("上游缺少完成事件".to_string()),
-                None,
-                first_output_at_ms,
-            ));
-        }
-        let tail = converter.finish();
-        request_log.entry.usage = converter.request_usage();
-        stream.send(&tail).await?;
-        return Ok((None, None, first_output_at_ms));
-    }
-    if wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini {
-        // Gemini SSE → chat SSE → Responses SSE，终端事件语义与 Anthropic / chat 一致。
-        let mut converter = request
-            .map(crate::gemini_bridge::GeminiSseToResponsesConverter::with_request)
-            .unwrap_or_default();
-        while let Some(chunk) = next_upstream_chunk_cancellable(
-            &mut chunks,
-            idle_timeout,
-            live_request_id,
-        )
-        .await
-        {
-            match chunk {
-                Ok(bytes) => {
-                    observe_protocol_proxy_output(
-                        &bytes, &mut first_output_at_ms, live_request_id,
-                    );
-                    let converted = converter.push_bytes(&bytes);
-                    request_log.entry.usage = converter.request_usage();
-                    if converter.has_failed() {
-                        request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
-                    }
-                    if !converted.is_empty() {
-                        stream.send(&converted).await?;
-                    }
-                    if converter.has_failed() {
-                        return Ok((
-                            Some("上游返回了流式错误事件".to_string()),
-                            None,
-                            first_output_at_ms,
-                        ));
-                    }
-                }
-                Err(reason) => {
-                    let failed = converter.fail(
-                        "上游响应流读取失败".to_string(),
-                        Some("stream_error".to_string()),
-                    );
-                    request_log.record_stream(Some(&reason), converter.request_usage(), None);
-                    stream.send(&failed).await?;
-                    return Ok((
-                        Some(reason),
-                        None,
-                        first_output_at_ms,
-                    ));
-                }
-            }
-        }
         if !converter.has_terminal_event() {
             let failed = converter.fail(
                 STREAM_CUT_MESSAGE.to_string(),

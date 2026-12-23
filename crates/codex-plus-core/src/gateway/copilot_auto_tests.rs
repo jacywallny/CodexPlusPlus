@@ -247,6 +247,7 @@ async fn fusion_as_second_provider_follows_real_quota_error_and_only_uses_author
         .map(|model| GroupMember {
             model: model.into(),
             weight: 1,
+            disabled: false,
         })
         .to_vec(),
         ..Default::default()

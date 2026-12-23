@@ -94,7 +94,7 @@ test("不向账号开放导入或 Files，拒绝多 Key、空 Key、请求头与
   for (const patch of [{ account: "chatgpt" }, { official: true }]) {
     assert.doesNotMatch(text(list(ui, { ...saved, ...patch }).row), /Files API|复制导入链接/);
   }
-  assert.doesNotMatch(text(list(ui, { ...saved, protocol: "gemini" }).row), /Files API/);
+  assert.doesNotMatch(text(list(ui, { ...saved, protocol: "geminiNative" }).row), /Files API/);
   function disabled(patch: Partial<GatewayPoolEntry>) {
     const current = { ...saved, ...patch };
     const { row, host } = list(ui, current);

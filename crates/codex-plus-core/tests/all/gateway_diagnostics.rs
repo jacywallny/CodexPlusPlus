@@ -65,6 +65,7 @@ fn fixture_with_source(source: &str) -> Fixture {
             local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
+            agy_efforts: Default::default(),
         },
         source,
         None,

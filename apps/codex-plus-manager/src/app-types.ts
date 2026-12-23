@@ -409,7 +409,7 @@ export type RelayContextSelection = {
   plugins: string[];
 };
 
-export type RelayProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "gemini" | "geminiNative";
+export type RelayProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "geminiNative";
 export type StepwiseProtocol = "auto" | "chat_completions" | "responses" | "anthropic_messages";
 export type StepwiseGenerationMode = "auto" | "manual";
 export type RelayMode = "official" | "mixedApi" | "pureApi" | "aggregate";

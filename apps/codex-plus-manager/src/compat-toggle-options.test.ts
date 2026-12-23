@@ -18,7 +18,7 @@ test("Responses 供应商显示全部兼容开关", () => {
 
 test("Anthropic Messages / Gemini 只显示通用传输开关（Zstd），不显示 Responses 专属兼容开关", () => {
   assert.deepEqual(visibleCompatToggleOptions("anthropicMessages").map((option) => option.key), ["zstdRequestCompression"]);
-  assert.deepEqual(visibleCompatToggleOptions("gemini").map((option) => option.key), ["zstdRequestCompression"]);
+  assert.deepEqual(visibleCompatToggleOptions("geminiNative").map((option) => option.key), ["zstdRequestCompression"]);
 });
 
 test("不传协议时保持旧行为，返回全部开关", () => {

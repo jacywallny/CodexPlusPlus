@@ -13,7 +13,7 @@ fn direct_wiring(provider: &GatewayProvider) -> anyhow::Result<Wiring> {
     ensure!(provider.available_to("agy") && provider.enabled && relay.protocol == RelayProtocol::GeminiNative
         && relay.relay_mode == RelayMode::PureApi && !relay.uses_no_auth()
         && crate::gateway::accounts::relay_account_kind(relay).is_none(),
-        "直连需要已启用的 Gemini 原生 API Key 供应商");
+        "直连需要已启用的 Gemini API Key 供应商");
     ensure!(relay.custom_headers.is_empty() && provider.proxy.trim().is_empty(),
         "自定义请求头或供应商独立代理需要使用网关");
     let token = relay.selected_api_key().map(|k| k.api_key.trim()).filter(|s| !s.is_empty())

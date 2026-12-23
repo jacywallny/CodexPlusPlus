@@ -71,7 +71,11 @@ export type GatewaySettings = {
   /** 多家都有的模型额外列一份「自动」（按顺序在各家之间切换）。默认关。 */
   autoModels?: boolean;
   /** 自动组上已保存的自定义设置（键是小写模型名）；仅在后端有保存记录时出现。 */
-  autoGroups?: Record<string, { memberOrder?: string[] }>;
+  autoGroups?: Record<string, { memberOrder?: string[]; disabledMembers?: string[] }>;
+  /** 按 Agent 独立保存的自动组自定义设置。 */
+  agentAutoGroups?: Record<string, Record<string, { memberOrder?: string[]; disabledMembers?: string[] }>>;
+  /** 按 Agent 独立保存的自动建组开关。 */
+  agentAutoModels?: Record<string, boolean>;
   /** 多家都有的模型在 Codex 里名字后面带不带「（供应商）」（旧版后端没有，视为带）。 */
   modelSuffix?: boolean;
   /** 发现本机已登录的订阅账号，供应商页提示导入（旧版后端没有，视为关）。 */
@@ -121,7 +125,7 @@ export type GatewayPoolEntry = {
   id: string;
   name: string;
   baseUrl: string;
-  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "gemini" | "geminiNative";
+  protocol: "responses" | "chatCompletions" | "anthropicMessages" | "geminiNative";
   official: boolean;
   models: string[];
   keyCount: number;
@@ -210,10 +214,12 @@ export type GatewayPoolEntry = {
 
 /** Filter a pool view without changing the shared payload consumed by other Agent pages. */
 export function providersForPoolOwner(
-  providers: GatewayPoolEntry[],
-  owner?: "agy",
+  providers: GatewayPoolEntry[] | undefined | null,
+  owner?: "agy" | "codex",
 ): GatewayPoolEntry[] {
-  return owner ? providers.filter((provider) => provider.poolOwner === owner) : providers;
+  if (!Array.isArray(providers)) return [];
+  if (owner === "agy") return providers.filter((provider) => provider.poolOwner === "agy");
+  return providers.filter((provider) => provider.poolOwner !== "agy");
 }
 
 /** 一家里多个 Key / 账号的分法。 */
@@ -285,7 +291,7 @@ export type ProviderPrice = {
   fastOutput?: number | null;
 };
 
-export type GroupMember = { model: string; weight: number };
+export type GroupMember = { model: string; weight: number; disabled?: boolean };
 export type GatewayGroupEntry = {
   id: string;
   /** 源组显式选中的接收端，不含源 Agent 自己。 */
@@ -316,6 +322,10 @@ export type AgentGroupsView = {
   /** 接收到的组 id → 源 Agent。旧后端没有此字段。 */
   sharedFrom?: Record<string, string>;
   groups: GatewayGroupEntry[];
+  /** 这个 Agent 自己独立的自动组（旧版后端没有此字段时回退到全局 autoGroups）。 */
+  autoGroups?: AutoGroupEntry[];
+  /** 这个 Agent 自己独立的自动建组开关。 */
+  autoModels?: boolean;
   /** 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因。成员保留，只是不参与调用。 */
   unavailable: Record<string, string>;
 };
@@ -336,8 +346,8 @@ export function groupShareConflict(
   }
 }
 
-export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
-  return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+export function canReorderGroupMembers({ mode, members }: GroupOrder, auto = false): boolean {
+  return members.length > 1 && (Boolean(auto) || mode === "inOrder" || mode === "rotate");
 }
 
 /** 成员的稳定标识（React key、拖动 id）：第一次出现用模型名，旧数据里重复的成员加上第几次出现。 */
@@ -351,8 +361,8 @@ export function groupMemberKeys(members: readonly { model: string }[]): string[]
 }
 
 /** `active` / `over` 是 {@link groupMemberKeys} 给的标识；返回移位后的成员模型名列表，没有有效移位时返回 null。 */
-export function groupMemberDropOrder(group: GroupOrder, active: string, over: string | null): string[] | null {
-  if (!canReorderGroupMembers(group) || !over || active === over) return null;
+export function groupMemberDropOrder(group: GroupOrder, active: string, over: string | null, auto = false): string[] | null {
+  if (!canReorderGroupMembers(group, auto) || !over || active === over) return null;
   const keys = groupMemberKeys(group.members);
   const from = keys.indexOf(active);
   const to = keys.indexOf(over);
@@ -383,16 +393,20 @@ export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: 
  * `visible` 是当前界面显示的自动组中有独立顺序的数量；`inactive` 是后端仍存有 `memberOrder`、
  * 但当前因可用供应商不足两家而未显示的历史模型记录数；`total = visible + inactive`。
  */
-export function autoGroupOrderSyncScope(payload: GatewayPayload | null): { visible: number; inactive: number; total: number } {
+export function autoGroupOrderSyncScope(payload: GatewayPayload | null, agent?: string): { visible: number; inactive: number; total: number } {
   if (!payload) return { visible: 0, inactive: 0, total: 0 };
+  const owner = agent ? groupOwner(agent) : null;
+  const view = owner ? payload.agentGroups?.find((item) => item.agent === owner) : undefined;
+  const autoGroups = view?.autoGroups ?? payload.autoGroups ?? [];
+  const stored = (owner && payload.gateway.agentAutoGroups?.[owner]) || payload.gateway.autoGroups || {};
   const visibleKeys = new Set<string>();
   let visible = 0;
-  for (const group of payload.autoGroups ?? []) {
+  for (const group of autoGroups) {
     visibleKeys.add(group.name.toLowerCase());
     if (group.orderCustomized) visible += 1;
   }
   let inactive = 0;
-  for (const [key, settings] of Object.entries(payload.gateway.autoGroups ?? {})) {
+  for (const [key, settings] of Object.entries(stored)) {
     if (visibleKeys.has(key.toLowerCase())) continue;
     if (Array.isArray(settings?.memberOrder) && settings.memberOrder.length > 0) inactive += 1;
   }
@@ -743,6 +757,24 @@ export type GatewayPayload = {
   codexOfficial?: Array<{ id: string; name: string }>;
   /** 自动组（旧版后端没有这个字段）。 */
   autoGroups?: AutoGroupEntry[];
+  /** Codex HTTP 自动组断流熔断开关。 */
+  streamHealthRoutingEnabled?: boolean;
+  /** 纯文本断流后自动续写开关。 */
+  textContinuationEnabled?: boolean;
+  /** 响应头超时后切换备用模型配置。 */
+  headerBackup?: { enabled: boolean; providerId: string; model: string };
+  /** 允许响应头前断连后重发开关。 */
+  replayBeforeHeaders?: boolean;
+  /** 默认响应头等待（秒）；0 表示不限时，null/undefined 表示默认。 */
+  streamHeaderTimeoutSecs?: number | null;
+  /** 响应头总预算（秒）。 */
+  streamHeaderBudgetSecs?: number | null;
+  /** 逐供应商响应头等待（秒）。 */
+  providerStreamHeaderTimeoutSecs?: Record<string, number>;
+  /** 首次有效输出时限（秒）。 */
+  streamFirstOutputTimeoutSecs?: number | null;
+  /** 网关流空闲时限（秒）。 */
+  streamBodyIdleTimeoutSecs?: number | null;
   /** 「生图模型」能选的：ChatGPT 订阅账号和各家的生图模型（旧版后端没有）。 */
   imageOptions?: ImageOption[];
   /** 生图选「自动」时先用的那一项。 */
@@ -1008,12 +1040,18 @@ const agentPayloads = new WeakMap<GatewayPayload, Map<string, GatewayPayload>>()
  */
 export function payloadForAgent(payload: GatewayPayload | null, agent: string): GatewayPayload | null {
   if (!payload) return payload;
+  const owner = groupOwner(agent);
+  const view = payload.agentGroups?.find((item) => item.agent === owner);
   const groups = groupsForAgent(payload, agent);
-  if (groups === payload.groups) return payload;
+  const autoGroups = view?.autoGroups ?? payload.autoGroups;
+  const sourcePool = payload.pool ?? [];
+  const pool = providersForPoolOwner(sourcePool, owner === "agy" ? "agy" : "codex");
+  const samePool = pool.length === sourcePool.length && pool.every((entry, index) => entry === sourcePool[index]);
+  if (groups === payload.groups && autoGroups === payload.autoGroups && samePool) return payload;
   let cache = agentPayloads.get(payload);
   if (!cache) agentPayloads.set(payload, (cache = new Map()));
   let scoped = cache.get(agent);
-  if (!scoped) cache.set(agent, (scoped = { ...payload, groups }));
+  if (!scoped) cache.set(agent, (scoped = { ...payload, groups, autoGroups, pool }));
   return scoped;
 }
 
@@ -1152,7 +1190,7 @@ export function protocolLabel(protocol: GatewayPoolEntry["protocol"]): string {
       return "Chat";
     case "anthropicMessages":
       return "Anthropic";
-    case "gemini":
+    case "geminiNative":
       return "Gemini";
     default:
       return "Responses";
@@ -1824,11 +1862,28 @@ const GATEWAY_EXTRA_PRESETS: GatewayPreset[] = [
     key: "google-gemini",
     name: "Google Gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    protocol: "gemini",
+    protocol: "geminiNative",
     model: "gemini-2.5-pro",
     modelList: ["gemini-2.5-pro", "gemini-2.5-flash"],
     section: "vendor",
     apiKeyUrl: "https://aistudio.google.com/apikey",
+  },
+  {
+    key: "nanlab-agy",
+    name: "NaNLab AGY",
+    baseUrl: "https://sub.nanlabapi.top/antigravity",
+    protocol: "geminiNative",
+    model: "gemini-4-neon",
+    modelList: [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-4-hydrogen",
+      "gemini-3.1-pro-high",
+      "gemini-3.1-pro-low",
+      "gemini-3-flash",
+    ],
+    section: "relay",
+    apiKeyUrl: "https://readme.nanlabapi.top/integrations/agy-desktop.html",
   },
   {
     key: "xai",

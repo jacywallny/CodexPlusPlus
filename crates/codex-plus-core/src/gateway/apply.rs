@@ -4126,6 +4126,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
+        agy_efforts: Default::default(),
     }, Vec::new())?;
     if bearer {
         profile.anthropic_auth_header =
@@ -4190,6 +4191,7 @@ pub fn copy_grok_profile(
         local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
+        agy_efforts: Default::default(),
     }, Vec::new())?;
     if !windows.is_empty() {
         relay.model_windows = serde_json::to_string(&windows)?;
@@ -4395,7 +4397,8 @@ pub fn import_codex_aggregate(
             continue;
         }
         members.push(GroupMember {
-            model: format!("{provider_id}/{model}"),
+            model: format!("{provider_id,
+            disabled: false,}/{model}"),
             weight: member.weight.max(1),
         });
     }
@@ -4528,6 +4531,9 @@ pub struct ProviderInput {
     /// 自定义请求头（#3075）；不传表示不改（编辑时保留原来的）。敏感头没改时回传 `keep`。
     #[serde(default)]
     pub custom_headers: Option<Vec<crate::gateway::provider_headers::ProviderHeaderInput>>,
+    /// AGY 专属模型默认思考档位（如 NaNLab AGY 的 Neon/Carbon/Hydrogen/Helium）。
+    #[serde(default)]
+    pub agy_efforts: BTreeMap<String, String>,
 }
 
 fn clean_multi_agent(value: &str) -> String {
@@ -4624,6 +4630,7 @@ fn build_relay(
             .collect();
         relay.active_api_key_id = "key-1".to_string();
     }
+    crate::gemini_native::configure(&mut relay, &input.agy_efforts)?;
     crate::relay_config::normalize_relay_profile_for_storage(&mut relay)?;
     Ok(relay)
 }
@@ -5756,6 +5763,8 @@ pub struct GroupSettingsInput {
     pub sticky: Option<GroupSticky>,
     pub hide_members: Option<bool>,
     pub pick: Option<String>,
+    /// 局部切换组成员启停状态（键为成员 model 字符串，true = 停用）。
+    pub member_disabled: Option<BTreeMap<String, bool>>,
 }
 
 /// 只更新卡片改动的字段，保留最新成员顺序和编辑器设置。
@@ -5785,6 +5794,13 @@ pub fn save_group_settings_for(
         }
         if let Some(pick) = &input.pick {
             group.pick = pick.trim().to_string();
+        }
+        if let Some(disabled_map) = &input.member_disabled {
+            for member in &mut group.members {
+                if let Some(&disabled) = disabled_map.get(&member.model) {
+                    member.disabled = disabled;
+                }
+            }
         }
         Ok(())
     })?;
@@ -5959,6 +5975,9 @@ fn save_group_in(
         input.id.trim().to_string()
     };
     let own = format!("{GROUP_MODEL_PREFIX}{id}");
+    let owner = agent.map(str::trim).filter(|id| !id.is_empty()).map(group_owner);
+    let groups = owner.and_then(|id| gateway.agent_groups.get(id)).unwrap_or(&gateway.groups);
+    let existing = groups.iter().find(|known| known.id == id);
     let mut members: Vec<GroupMember> = Vec::new();
     for member in &input.members {
         let model = member.model.trim();
@@ -5966,18 +5985,20 @@ fn save_group_in(
             continue;
         }
         if !members.iter().any(|known| known.model == model) {
+            let disabled = member.disabled
+                || existing.is_some_and(|g| {
+                    g.members.iter().any(|m| m.model == model && m.disabled)
+                });
             members.push(GroupMember {
                 model: model.to_string(),
                 weight: member.weight.max(1),
+                disabled,
             });
         }
     }
     if members.is_empty() {
         bail!("模型组至少要有一个成员");
     }
-    let owner = agent.map(str::trim).filter(|id| !id.is_empty()).map(group_owner);
-    let groups = owner.and_then(|id| gateway.agent_groups.get(id)).unwrap_or(&gateway.groups);
-    let existing = groups.iter().find(|known| known.id == id);
     let shared_with = match &input.shared_with {
         Some(targets) => group_share_targets(owner, targets)?,
         None => existing.map(|group| group.shared_with.clone()).unwrap_or_default(),
@@ -6045,6 +6066,8 @@ pub struct AutoGroupSettingsInput {
     /// 局部更新指定成员（键为 `<供应商 id>/<模型>` 或 `<供应商 id>`）的权重；
     /// 省略时沿用已有权重，传入 `<= 1` 时回到默认权重 1。
     pub member_weights: Option<BTreeMap<String, u32>>,
+    /// 局部切换指定成员的启停状态（true = 停用）。
+    pub member_disabled: Option<BTreeMap<String, bool>>,
 }
 
 /// 将自动组成员权重键（`<供应商 id>/<模型>` 或 `<供应商 id>`）归一化为供应商 id。
@@ -6092,12 +6115,25 @@ pub fn save_auto_group_settings(
     model: &str,
     input: &AutoGroupSettingsInput,
 ) -> anyhow::Result<GatewaySettings> {
+    save_auto_group_settings_for(store, None, model, input)
+}
+
+pub fn save_auto_group_settings_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    model: &str,
+    input: &AutoGroupSettingsInput,
+) -> anyhow::Result<GatewaySettings> {
     let key = model.trim().to_ascii_lowercase();
     if key.is_empty() {
         bail!("没有指定自动组的模型");
     }
     let (gateway, ()) = store.update(|gateway| {
-        let mut settings = gateway.auto_groups.get(&key).cloned().unwrap_or_default();
+        let mut settings = gateway
+            .auto_groups_mut_for(agent)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
         if let Some(mode) = input.mode {
             settings.mode = mode;
         }
@@ -6113,10 +6149,25 @@ pub fn save_auto_group_settings(
         if let Some(weights) = &input.member_weights {
             apply_auto_group_member_weights(gateway, &mut settings.member_weights, weights);
         }
+        if let Some(disabled_map) = &input.member_disabled {
+            for (raw_key, &disabled) in disabled_map {
+                let Some(provider_id) = auto_group_member_provider_id(gateway, raw_key) else {
+                    continue;
+                };
+                if disabled {
+                    if !settings.disabled_members.iter().any(|id| id == &provider_id) {
+                        settings.disabled_members.push(provider_id);
+                    }
+                } else {
+                    settings.disabled_members.retain(|id| id != &provider_id);
+                }
+            }
+        }
+        let target = gateway.auto_groups_mut_for(agent);
         if settings == AutoGroupSettings::default() {
-            gateway.auto_groups.remove(&key);
+            target.remove(&key);
         } else {
-            gateway.auto_groups.insert(key.clone(), settings);
+            target.insert(key.clone(), settings);
         }
         Ok(())
     })?;
@@ -6130,41 +6181,66 @@ pub fn save_auto_group_with_hidden(
     settings: AutoGroupSettings,
     hidden: Option<bool>,
 ) -> anyhow::Result<GatewaySettings> {
+    save_auto_group_with_hidden_for(store, None, model, settings, hidden)
+}
+
+pub fn save_auto_group_with_hidden_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    model: &str,
+    settings: AutoGroupSettings,
+    hidden: Option<bool>,
+) -> anyhow::Result<GatewaySettings> {
     let key = model.trim().to_ascii_lowercase();
     if key.is_empty() {
         bail!("没有指定自动组的模型");
     }
     let (gateway, _) = store.update(|gateway| {
         let mut settings = settings;
-        let current = gateway.auto_groups.get(&key);
-        settings.hidden = hidden.unwrap_or_else(|| current.is_some_and(|current| current.hidden));
+        let current = gateway.auto_groups_mut_for(agent).get(&key).cloned();
+        settings.hidden = hidden.unwrap_or_else(|| current.as_ref().is_some_and(|current| current.hidden));
         settings.pick = settings.pick.trim().to_string();
         let raw_weights = std::mem::take(&mut settings.member_weights);
         apply_auto_group_member_weights(gateway, &mut settings.member_weights, &raw_weights);
+        let target = gateway.auto_groups_mut_for(agent);
         if settings == AutoGroupSettings::default() {
-            gateway.auto_groups.remove(&key);
+            target.remove(&key);
         } else {
-            gateway.auto_groups.insert(key.clone(), settings);
+            target.insert(key.clone(), settings);
         }
         Ok(())
     })?;
     Ok(gateway)
 }
 
-/// 只重排自动组的可见成员，不移动停用供应商原先占用的槽位。
+/// 只重排自动组的可见成员，不移动停用供应商原先占用的槽位；自动组在任意策略下均支持保存自定义顺序。
 pub fn reorder_auto_group_members(
     store: &GatewayStore,
     model: &str,
     models: &[String],
 ) -> anyhow::Result<GatewaySettings> {
+    reorder_auto_group_members_for(store, None, model, models)
+}
+
+pub fn reorder_auto_group_members_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    model: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
     let model = model.trim();
     let key = model.to_ascii_lowercase();
+    let owner = agent.map(str::trim).filter(|id| !id.is_empty()).map(group_owner);
     let (gateway, ()) = store.update(|gateway| {
-        let mut settings = route::auto_group_settings(gateway, model);
-        validate_order_mode(settings.mode)?;
+        let mut settings = gateway
+            .auto_groups_mut_for(owner)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
         let matching: Vec<_> = gateway
             .providers
             .iter()
+            .filter(|provider| owner.is_none_or(|a| provider.available_to(a)))
             .filter_map(|provider| {
                 route::relay_models(&provider.relay)
                     .into_iter()
@@ -6213,20 +6289,26 @@ pub fn reorder_auto_group_members(
                 .to_string()
             })
             .collect();
-        gateway.auto_groups.insert(key, settings);
+        gateway.auto_groups_mut_for(owner).insert(key, settings);
         Ok(())
     })?;
     Ok(gateway)
 }
 
-/// 清空所有自动组设置的自定义成员顺序，使自动组恢复按共享供应商顺序排列。
-/// 保留权重、路由方式、会话固定、隐藏状态、隐藏成员、手动选中及未知字段；
-/// 清空后等于默认值的自动组记录会被移除。用户自建组与各 Agent 的组不受影响。
+/// 清空自动组设置的自定义成员顺序，使自动组恢复按供应商顺序排列。
+/// 保留权重、单独停用成员、路由方式、会话固定、隐藏状态、隐藏成员、手动选中及未知字段。
 pub fn sync_auto_groups_to_provider_order(
     store: &GatewayStore,
 ) -> anyhow::Result<GatewaySettings> {
+    sync_auto_groups_to_provider_order_for(store, None)
+}
+
+pub fn sync_auto_groups_to_provider_order_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        gateway.auto_groups.retain(|_, settings| {
+        gateway.auto_groups_mut_for(agent).retain(|_, settings| {
             settings.member_order.clear();
             *settings != AutoGroupSettings::default()
         });
@@ -6241,12 +6323,22 @@ pub fn set_auto_group_enabled(
     model: &str,
     enabled: bool,
 ) -> anyhow::Result<GatewaySettings> {
+    set_auto_group_enabled_for(store, None, model, enabled)
+}
+
+pub fn set_auto_group_enabled_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    model: &str,
+    enabled: bool,
+) -> anyhow::Result<GatewaySettings> {
     let key = model.trim().to_ascii_lowercase();
     if key.is_empty() {
         bail!("没有指定自动组的模型");
     }
     let (gateway, ()) = store.update(|gateway| {
-        let settings = gateway.auto_groups.entry(key.clone()).or_default();
+        let target = gateway.auto_groups_mut_for(agent);
+        let settings = target.entry(key.clone()).or_default();
         settings.hidden = !enabled;
         if *settings == AutoGroupSettings::default() {
             gateway.auto_groups.remove(&key);
@@ -6520,6 +6612,7 @@ mod tests {
             members: vec![GroupMember {
                 model: "provider/new-model".into(),
                 weight: 3,
+                disabled: false,
             }],
             hide_members: true,
             pick: "provider/new-model".into(),
@@ -6648,6 +6741,7 @@ mod tests {
             members: vec![crate::gateway::store::GroupMember {
                 model: "opencode-go/deepseek-v4.1-flash".into(),
                 weight: 1,
+                disabled: false,
             }],
             ..Default::default()
         });
@@ -6696,6 +6790,7 @@ mod tests {
         gw_mixed.groups[0].members.push(crate::gateway::store::GroupMember {
             model: "deepseek-responses/deepseek-v4.1-flash".into(),
             weight: 1,
+            disabled: false,
         });
         let cat_mixed = crate::aggregate_catalog::build_member_catalog(
             &codex_gateway_profile(&gw_mixed, &binding, 57390, false).unwrap(),
@@ -7134,6 +7229,7 @@ mod tests {
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
+                agy_efforts: Default::default(),
             },
             "",
             None,
@@ -7188,6 +7284,7 @@ mod tests {
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
+                agy_efforts: Default::default(),
             },
             "",
             None,
@@ -7322,6 +7419,7 @@ mod tests {
                     .map(|model| GroupMember {
                         model: model.to_string(),
                         weight: 1,
+                        disabled: false,
                     })
                     .collect(),
                 ..GroupInput::default()
@@ -7373,6 +7471,7 @@ mod tests {
                     .map(|model| GroupMember {
                         model: model.to_string(),
                         weight: 1,
+                        disabled: false,
                     })
                     .collect(),
                 ..GroupInput::default()

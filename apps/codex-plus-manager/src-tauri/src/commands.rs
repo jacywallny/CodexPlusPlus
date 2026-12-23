@@ -12841,8 +12841,7 @@ pub async fn diagnose_relay_profile(profile: RelayProfile) -> CommandResult<Prov
                 codex_plus_core::settings::RelayProtocol::AnthropicMessages => {
                     "Anthropic Messages"
                 }
-                codex_plus_core::settings::RelayProtocol::Gemini => "Google Gemini",
-                codex_plus_core::settings::RelayProtocol::GeminiNative => "Gemini 原生",
+                codex_plus_core::settings::RelayProtocol::GeminiNative => "Gemini",
             }
         ),
     });

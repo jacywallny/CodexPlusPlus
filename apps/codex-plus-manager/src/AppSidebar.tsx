@@ -491,9 +491,12 @@ export function AppSidebar({
           {(() => {
             const current = route === "agyNative" || route === "agyProviders";
             const expanded = current && collapsedAgent !== "antigravity";
-            const access = connectedAgents.has("antigravity")
+            const agyAgent = gateway?.agents.find((agent) => agent.agent === "agy");
+            const access = connectedAgents.has("agy")
               ? { tone: "ok", label: t("已经通过 Codex++ 本地服务接入") }
-              : { tone: "off", label: t("未接入本地服务") };
+              : agyAgent?.agyDirectState === "provider"
+                ? { tone: "direct", label: t("AGY 的供应商配置由 Codex++ 直接管理") }
+                : { tone: "off", label: t("未接入本地服务") };
             return (
               <Fragment>
                 <div className="cx-side-agent">
@@ -509,20 +512,20 @@ export function AppSidebar({
                         return;
                       }
                       setCollapsedAgent(null);
-                      onNavigate("agyNative");
+                      onNavigate("agyProviders");
                     }}
-                    title="Antigravity"
+                    title={`Antigravity｜${access.label}`}
                     type="button"
                   >
                     <AgentGlyph agent="antigravity" className="cx-side-icon" />
                     <span className="cx-side-label">Antigravity</span>
-                    {!gatewayInUse ? null : <i aria-hidden="true" className="side-dot" data-tone={access.tone} />}
+                    {!gatewayInUse && access.tone === "off" ? null : <i aria-hidden="true" className="side-dot" data-tone={access.tone} />}
                   </button>
                 </div>
                 <div className="cx-side-subnav-wrap" data-open={expanded} inert={!expanded}>
                   <div className="cx-side-subnav-clip">
                     <div className="cx-side-subnav" role="group" aria-label={t("Agent 页面")}>
-                      {(["agyNative", "agyProviders"] as const).map((routeId) => {
+                      {(["agyProviders", "agyNative"] as const).map((routeId) => {
                         const item = routes.find((candidate) => candidate.id === routeId);
                         if (!item) return null;
                         const selected = route === routeId;

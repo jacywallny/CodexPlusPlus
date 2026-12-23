@@ -1,4 +1,4 @@
-const levels = ["low", "medium", "high", "xhigh"];
+const levels = ["low", "medium", "high", "xhigh", "tiered"];
 export { REASONING_LEVELS as effortScale } from "./model-reasoning.ts";
 
 type Member = { id: string; level: string };
@@ -8,8 +8,8 @@ export type ModelFamily = { name: string; members: Member[] };
 export function modelFamilies(ids: readonly string[]): ModelFamily[] {
   const groups = new Map<string, ModelFamily>();
   for (const id of new Set(ids)) {
-    const match = id.match(/^((?:Gemini|Claude) .+) \((Low|Medium|High|XHigh)\)$/i)
-      ?? id.match(/^((?:gemini|claude)-.+)-(low|medium|high|xhigh)$/i);
+    const match = id.match(/^((?:Gemini|Claude) .+) \((Low|Medium|High|XHigh|Tiered)\)$/i)
+      ?? id.match(/^((?:gemini|claude)-.+)-(low|medium|high|xhigh|tiered)$/i);
     const name = match?.[1] ?? id;
     const family = groups.get(name) ?? { name, members: [] };
     family.members.push({ id, level: match?.[2].toLowerCase() ?? "" });

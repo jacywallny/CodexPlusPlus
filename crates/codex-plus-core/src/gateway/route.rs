@@ -245,8 +245,10 @@ fn build_auto_group(
     let members = matching
         .into_iter()
         .map(|(relay, _)| GroupMember {
-            model: format!("{}/{model}", relay.id),
+            model: format!("{,
+            disabled: false,}/{model}", relay.id),
             weight: auto_group_member_weight(settings, &relay.id),
+            disabled: settings.disabled_members.iter().any(|id| id == &relay.id),
         })
         .collect();
     Some(GatewayGroup {
@@ -387,8 +389,10 @@ pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
         let members = matching
             .into_iter()
             .map(|relay| GroupMember {
-                model: format!("{}/{model}", relay.id),
+                model: format!("{,
+                disabled: false,}/{model}", relay.id),
                 weight: auto_group_member_weight(settings, &relay.id),
+                disabled: settings.disabled_members.iter().any(|id| id == &relay.id),
             })
             .collect();
         groups.push(GatewayGroup {
@@ -3001,29 +3005,34 @@ fn ordered_member_slice(
     members: &[GroupMember],
     advance: bool,
 ) -> Vec<GroupMember> {
+    let active: Vec<GroupMember> = members
+        .iter()
+        .filter(|member| !member.disabled)
+        .cloned()
+        .collect();
     if mode == GroupMode::Manual {
-        // 手动：只用选中的那个成员（没选或选的已不在组里时用第一个），答不了也不换。
-        let picked = members
+        // 手动：只用选中的那个成员（没选、已停用或不在组里时用第一个启用成员），答不了也不换。
+        let picked = active
             .iter()
             .find(|member| member.model.eq_ignore_ascii_case(pick.trim()))
-            .or_else(|| members.first())
+            .or_else(|| active.first())
             .cloned();
         return picked.into_iter().collect();
     }
-    if members.len() < 2 {
-        return members.to_vec();
+    if active.len() < 2 {
+        return active;
     }
     let start = match mode {
         GroupMode::InOrder | GroupMode::Usage | GroupMode::Fast | GroupMode::Manual => 0,
-        GroupMode::Rotate => (group_counter(group_id, advance) % members.len() as u64) as usize,
+        GroupMode::Rotate => (group_counter(group_id, advance) % active.len() as u64) as usize,
         GroupMode::Weighted => {
-            let total: u64 = members
+            let total: u64 = active
                 .iter()
                 .map(|member| u64::from(member.weight.max(1)))
                 .sum();
             let mut slot = group_counter(group_id, advance) % total.max(1);
             let mut index = 0;
-            for (position, member) in members.iter().enumerate() {
+            for (position, member) in active.iter().enumerate() {
                 let weight = u64::from(member.weight.max(1));
                 if slot < weight {
                     index = position;
@@ -3034,8 +3043,8 @@ fn ordered_member_slice(
             index
         }
     };
-    let mut ordered = members[start..].to_vec();
-    ordered.extend_from_slice(&members[..start]);
+    let mut ordered = active[start..].to_vec();
+    ordered.extend_from_slice(&active[..start]);
     ordered
 }
 
@@ -3701,6 +3710,7 @@ mod tests {
         GroupMember {
             model: model.to_string(),
             weight: 1,
+        disabled: false,
         }
     }
 
@@ -4547,6 +4557,7 @@ mod tests {
                 GroupMember {
                     model: "ds/deepseek-v4-flash".to_string(),
                     weight: 3,
+                    disabled: false,
                 },
                 member("kimi/kimi-k3"),
             ],
@@ -6604,15 +6615,18 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wq-sub-a/{model}"),
+                    model: format!("wq-sub-a/{model,
+                    disabled: false,}"),
                     weight: 3,
                 },
                 GroupMember {
-                    model: format!("wq-sub-b/{model}"),
+                    model: format!("wq-sub-b/{model,
+                    disabled: false,}"),
                     weight: 1,
                 },
                 GroupMember {
-                    model: format!("wq-sub-c/{model}"),
+                    model: format!("wq-sub-c/{model,
+                    disabled: false,}"),
                     weight: 3,
                 },
             ],
@@ -6804,11 +6818,13 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wb-stop/{model}"),
+                    model: format!("wb-stop/{model,
+                    disabled: false,}"),
                     weight: 3,
                 },
                 GroupMember {
-                    model: format!("wb-ok/{model}"),
+                    model: format!("wb-ok/{model,
+                    disabled: false,}"),
                     weight: 1,
                 },
             ],
@@ -6829,15 +6845,18 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wb-next/{model}"),
+                    model: format!("wb-next/{model,
+                    disabled: false,}"),
                     weight: 3,
                 },
                 GroupMember {
-                    model: format!("wb-ok/{model}"),
+                    model: format!("wb-ok/{model,
+                    disabled: false,}"),
                     weight: 1,
                 },
                 GroupMember {
-                    model: format!("wb-api/{model}"),
+                    model: format!("wb-api/{model,
+                    disabled: false,}"),
                     weight: 1,
                 },
             ],
@@ -6864,15 +6883,18 @@ mod tests {
             GroupMode::Weighted,
             vec![
                 GroupMember {
-                    model: format!("wb-fb/{model}"),
+                    model: format!("wb-fb/{model,
+                    disabled: false,}"),
                     weight: 3,
                 },
                 GroupMember {
-                    model: format!("wb-ok/{model}"),
+                    model: format!("wb-ok/{model,
+                    disabled: false,}"),
                     weight: 1,
                 },
                 GroupMember {
-                    model: format!("wb-api/{model}"),
+                    model: format!("wb-api/{model,
+                    disabled: false,}"),
                     weight: 3,
                 },
             ],

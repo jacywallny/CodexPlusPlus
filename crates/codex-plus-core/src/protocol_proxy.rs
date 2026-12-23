@@ -1663,7 +1663,6 @@ fn upstream_wire_api_label(api: UpstreamWireApi) -> &'static str {
         UpstreamWireApi::Responses => "responses",
         UpstreamWireApi::ChatCompletions => "chatCompletions",
         UpstreamWireApi::AnthropicMessages => "anthropicMessages",
-        UpstreamWireApi::Gemini => "gemini",
         UpstreamWireApi::AudioTranscriptions => "audioTranscriptions",
         UpstreamWireApi::ImageGenerations => "imageGenerations",
         UpstreamWireApi::ImageEdits => "imageEdits",
@@ -3017,8 +3016,6 @@ pub enum UpstreamWireApi {
     ChatCompletions,
     /// Anthropic Messages（`/v1/messages`），经 `anthropic_bridge` 转换。
     AnthropicMessages,
-    /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`），经 `gemini_bridge` 转换。
-    Gemini,
     AudioTranscriptions,
     ImageGenerations,
     ImageEdits,
@@ -4010,12 +4007,6 @@ pub(crate) fn validate_compaction_json_completion(
         UpstreamWireApi::AnthropicMessages => matches!(
             body.get("stop_reason").and_then(Value::as_str),
             Some("end_turn" | "stop_sequence")
-        ),
-        UpstreamWireApi::Gemini => matches!(
-            body.pointer("/candidates/0/finishReason")
-                .or_else(|| body.pointer("/response/candidates/0/finishReason"))
-                .and_then(Value::as_str),
-            Some("STOP")
         ),
         _ => false,
     };
@@ -9023,9 +9014,7 @@ async fn upstream_request_parts(
                 &crate::anthropic_bridge::request_options(relay),
             )?
         }
-        // Responses → Gemini generateContent：模型与流式标志体现在 URL 中。
-        RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request(request_json)?,
-        // AGY 原生入口沿用 Chat 中间格式，在真正发往 Gemini 前补入专属档位映射。
+        // Gemini 沿用 Chat 中间格式，在发往上游最后一跳转为原生 generateContent 并在响应边界转回 Chat。
         RelayProtocol::GeminiNative => responses_to_chat_completions_for_relay_with_web_search(
             request_json,
             relay,
@@ -9201,20 +9190,14 @@ async fn upstream_request_parts(
         {
             body["reasoning_effort"] = effort.clone();
         }
-        let wire_model = crate::gemini_native::wire_model(
-            relay,
-            &request_model,
-            body.get("reasoning_effort").and_then(Value::as_str),
-        );
-        body = crate::gemini_native::request(&body, &wire_model);
     }
 
     let wire_api = match relay.protocol {
         RelayProtocol::Responses => UpstreamWireApi::Responses,
-        RelayProtocol::ChatCompletions => UpstreamWireApi::ChatCompletions,
+        RelayProtocol::ChatCompletions | RelayProtocol::GeminiNative => {
+            UpstreamWireApi::ChatCompletions
+        }
         RelayProtocol::AnthropicMessages => UpstreamWireApi::AnthropicMessages,
-        RelayProtocol::Gemini => UpstreamWireApi::Gemini,
-        RelayProtocol::GeminiNative => UpstreamWireApi::Gemini,
     };
     // 官方登录成员没有用户填写的 base_url，固定发往 chatgpt.com 后端。
     let endpoint_base = official_base
@@ -9233,11 +9216,6 @@ async fn upstream_request_parts(
             RelayProtocol::AnthropicMessages => {
                 crate::anthropic_bridge::anthropic_messages_url(endpoint_base)
             }
-            RelayProtocol::Gemini => crate::gemini_bridge::gemini_generate_url(
-                endpoint_base,
-                &request_model,
-                request_is_stream,
-            ),
             RelayProtocol::GeminiNative => crate::gemini_native::endpoint(
                 endpoint_base,
                 &crate::gemini_native::wire_model(
@@ -10730,6 +10708,18 @@ async fn send_payload_attempt(
     header_timeout: Option<Duration>,
     allow_zstd: bool,
 ) -> anyhow::Result<(reqwest::Response, bool, Option<u64>)> {
+    let gemini = relay.protocol == crate::settings::RelayProtocol::GeminiNative;
+    let native_body;
+    let native_endpoint;
+    let model = body["model"].as_str().unwrap_or_default();
+    let (endpoint, body) = if gemini {
+        let wire = crate::gemini_native::wire_model(relay, model, body["reasoning_effort"].as_str());
+        native_endpoint = crate::gemini_native::endpoint(&relay.base_url, &wire, is_stream)?;
+        native_body = crate::gemini_native::request(body, &wire);
+        (native_endpoint.as_str(), &native_body)
+    } else {
+        (endpoint, body)
+    };
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, None,
@@ -10737,6 +10727,11 @@ async fn send_payload_attempt(
     )?;
     let sent = request_builder_body_len(&builder);
     let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    let response = if gemini {
+        crate::gemini_native::normalize(response, model, is_stream).await?
+    } else {
+        response
+    };
     Ok((response, compressed, sent))
 }
 
@@ -10949,6 +10944,19 @@ async fn send_responses_upstream_request(
     header_timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
+    // 在最后一跳才把 Chat 中间格式转为 Gemini，路由、图片处理与备用请求检查仍能读到模型。
+    let gemini = relay.protocol == crate::settings::RelayProtocol::GeminiNative;
+    let native_body;
+    let native_endpoint;
+    let model = upstream_body["model"].as_str().unwrap_or_default();
+    let (endpoint, upstream_body) = if gemini {
+        let wire = crate::gemini_native::wire_model(relay, model, upstream_body["reasoning_effort"].as_str());
+        native_endpoint = crate::gemini_native::endpoint(&relay.base_url, &wire, is_stream)?;
+        native_body = crate::gemini_native::request(upstream_body, &wire);
+        (native_endpoint.as_str(), &native_body)
+    } else {
+        (endpoint, upstream_body)
+    };
     let want_zstd = relay.compresses_zstd_request_body()
         && (official_credential.is_none() || official_responses_endpoint(endpoint))
         && !zstd_recently_unsupported(&relay.id);
@@ -10994,7 +11002,10 @@ async fn send_responses_upstream_request(
             original_user_agent, beta_features, session_headers, official_credential,
             false,
         )?;
-        return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
+        response = send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await?;
+    }
+    if gemini {
+        return crate::gemini_native::normalize(response, model, is_stream).await;
     }
     Ok(response)
 }
@@ -11352,13 +11363,6 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
                 ));
             converter = converter.with_chat_upstream();
             converter.push_upstream_bytes(chat_sse.as_bytes());
-        } else if wire_api == UpstreamWireApi::Gemini {
-            let chat_sse =
-                crate::gemini_bridge::gemini_sse_to_chat_sse(&String::from_utf8_lossy(
-                    &upstream_body,
-                ));
-            converter = converter.with_chat_upstream();
-            converter.push_upstream_bytes(chat_sse.as_bytes());
         } else {
             if wire_api != UpstreamWireApi::Responses {
                 converter = converter.with_chat_upstream();
@@ -11444,26 +11448,6 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
                 &thinking_blocks,
             );
         }
-        return Ok(ProxyHttpResponse {
-            status: "200 OK".to_string(),
-            content_type: "application/json; charset=utf-8".to_string(),
-            body: serde_json::to_vec(&response_json)?,
-        });
-    }
-
-    if wire_api == UpstreamWireApi::Gemini {
-        // Gemini → Chat → Responses：与 Anthropic 同样复用 Chat → Responses 映射。
-        if is_stream {
-            let text = String::from_utf8_lossy(&upstream_body);
-            return Ok(ProxyHttpResponse {
-                status: "200 OK".to_string(),
-                content_type: "text/event-stream; charset=utf-8".to_string(),
-                body: crate::gemini_bridge::gemini_sse_to_responses_sse(&text, &request_json),
-            });
-        }
-        let message: Value = serde_json::from_slice(&upstream_body)?;
-        let chat_json = crate::gemini_bridge::gemini_response_to_chat_completion(message)?;
-        let response_json = chat_completion_to_response_with_request(chat_json, &request_json)?;
         return Ok(ProxyHttpResponse {
             status: "200 OK".to_string(),
             content_type: "application/json; charset=utf-8".to_string(),

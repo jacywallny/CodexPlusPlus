@@ -69,11 +69,11 @@ test("模型组仅在依次和轮换模式提交有效移位", () => {
 
   const page = read("GatewayPage.tsx");
   assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models, agent \}/);
-  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models \}/);
+  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models(?:, agent)? \}/);
   assert.doesNotMatch(page, /preserveMemberOrder/);
   assert.match(page, /key=\{memberKeys\[index\]\}/);
   assert.match(page, /<SortableContext items=\{memberKeys\}/);
-  assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\} \}, t\("恢复默认"\)/);
+  assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\}(?:, agent)? \}, t\("恢复默认"\)/);
 });
 
 test("本地服务的顺序：服务与接入 → 路由（不再单独放供应商或设置页）；共享供应商代码里没有「按模型」矩阵", () => {
@@ -160,7 +160,7 @@ test("自动组支持按共享供应商顺序一键同步，统计全量自定�
   );
 
   const page = read("GatewayPage.tsx");
-  assert.match(page, /autoGroupOrderSyncScope\(payload\)/);
+  assert.match(page, /autoGroupOrderSyncScope\(payload(?:, agent)?\)/);
   assert.match(page, /"sync_gateway_auto_groups_to_provider_order"/);
   assert.match(page, /t\("按供应商顺序同步"\)/);
   assert.match(page, /t\("自定义顺序"\)/);

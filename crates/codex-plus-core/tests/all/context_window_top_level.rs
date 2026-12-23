@@ -90,6 +90,7 @@ fn gateway_per_model_windows_win_over_common_config_top_level_limits() {
             local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
+            agy_efforts: Default::default(),
         },
         "custom",
         None,

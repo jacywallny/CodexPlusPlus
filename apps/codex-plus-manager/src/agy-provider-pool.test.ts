@@ -20,5 +20,6 @@ test("AGY pool view shows only AGY-owned providers and preserves the general poo
   const all = [agy, codex, shared];
 
   assert.deepEqual(providersForPoolOwner(all, "agy"), [agy]);
-  assert.strictEqual(providersForPoolOwner(all), all);
+  assert.deepEqual(providersForPoolOwner(all), [codex, shared]);
+  assert.deepEqual(providersForPoolOwner(all, "codex"), [codex, shared]);
 });

@@ -1,10 +1,42 @@
-//! Gemini 原生 API。请求沿用网关的 Responses → Chat 和已有的 Gemini 内容转换，
+//! Gemini API。请求沿用网关的 Responses → Chat 和已有的 Gemini 内容转换，
 //! 只发送公开 API 请求体，不带订阅的 OAuth、项目或 Code Assist 信封。
 //! 响应在传输边界转为 Chat，使流式工具、用量、压缩和非流式回复共用现有管线。
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 
 use crate::gateway::subscriptions::{chat, code_assist};
+
+/// Gemini API Key 请求头。
+pub const GEMINI_API_KEY_HEADER: &str = "x-goog-api-key";
+
+/// 整理 Gemini 基础路径：
+/// - 末尾带 `#` 时原样使用（去掉 `#`）；
+/// - 剥掉误粘上的 `/models/...:generateContent` 等具体方法路径；
+/// - 仅有域名（无路径）时补 `/v1beta`；带 `/v1` 或 `/v1beta` 等版本路径则保留。
+pub fn normalize_gemini_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    if let Some(exact) = trimmed.strip_suffix('#') {
+        return exact.trim_end_matches('/').to_string();
+    }
+    let mut base = trimmed.trim_end_matches('/').to_string();
+    if let Some(idx) = base.find("/models/") {
+        base.truncate(idx);
+    } else if let Some(stripped) = base.strip_suffix("/models") {
+        base = stripped.to_string();
+    }
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
+    }
+    let origin_only = base
+        .split_once("://")
+        .map_or(!base.contains('/'), |(_, rest)| !rest.contains('/'));
+    if origin_only {
+        format!("{base}/v1beta")
+    } else {
+        base.to_string()
+    }
+}
 
 pub(crate) fn models_url(base: &str) -> String {
     let base = base.trim().trim_end_matches('/');
@@ -35,6 +67,7 @@ pub(crate) fn family(id: &str) -> Option<(&'static str, &'static [&'static str],
         "gemini-4-neon" => ("Neon", LEVELS, 524288, 65536),
         "gemini-4-carbon" => ("Carbon", &LEVELS[..3], 1048576, 32768),
         "gemini-4-hydrogen" => ("Hydrogen", LEVELS, 1048576, 65536),
+        "gemini-4-helium" => ("Helium", LEVELS, 1048576, 65536),
         _ => return None,
     })
 }

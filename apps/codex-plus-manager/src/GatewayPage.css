@@ -3454,12 +3454,31 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   list-style: none;
 }
 
+.shell .gw-route-member {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shell .gw-route-member[data-disabled="true"] .gw-route-member-row {
+  opacity: 0.48;
+}
+
+.shell .gw-route-member-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding-right: 4px;
+}
+
 .shell .gw-route-member-row {
   --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto auto auto auto;
   display: grid;
   grid-template-columns: var(--gw-route-member-columns);
   align-items: center;
   gap: 10px;
+  flex: 1;
+  min-width: 0;
   width: 100%;
   min-height: 42px;
   padding: 4px 8px;

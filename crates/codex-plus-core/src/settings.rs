@@ -885,9 +885,8 @@ pub enum RelayProtocol {
     ChatCompletions,
     /// Anthropic Messages（`/v1/messages`）：由本地协议代理转成 Responses 供 Codex 使用。
     AnthropicMessages,
-    /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`）：由本地协议代理转成 Responses。
-    Gemini,
-    /// Gemini Developer API 直连：保留原生 generateContent 请求边界。
+    /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`）：经 `gemini_native` 转换，支持 AGY 直连与多档位。
+    #[serde(alias = "gemini")]
     GeminiNative,
 }
 

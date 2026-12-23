@@ -1640,7 +1640,8 @@ ${key} = ${value}`]);
     return "official";
   }
   function normalizeRelayProtocol(value) {
-    if (value === "chatCompletions" || value === "anthropicMessages" || value === "gemini" || value === "geminiNative") return value;
+    if (value === "gemini") return "geminiNative";
+    if (value === "chatCompletions" || value === "anthropicMessages" || value === "geminiNative") return value;
     return "responses";
   }
   function normalizeAnthropicAuthHeader(value) {
@@ -2198,7 +2199,9 @@ ${key} = ${value}`]);
 
   // apps/codex-plus-manager/src/gateway-model.ts
   function providersForPoolOwner(providers, owner) {
-    return owner ? providers.filter((provider) => provider.poolOwner === owner) : providers;
+    if (!Array.isArray(providers)) return [];
+    if (owner === "agy") return providers.filter((provider) => provider.poolOwner === "agy");
+    return providers.filter((provider) => provider.poolOwner !== "agy");
   }
   var CREDENTIAL_ROTATIONS = ["inOrder", "rotate", "weighted", "usage", "drain"];
   function credentialRotationLabel(rotation) {
@@ -2246,8 +2249,8 @@ ${key} = ${value}`]);
       }
     }
   }
-  function canReorderGroupMembers({ mode, members }) {
-    return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+  function canReorderGroupMembers({ mode, members }, auto = false) {
+    return members.length > 1 && (Boolean(auto) || mode === "inOrder" || mode === "rotate");
   }
   function groupMemberKeys(members) {
     const seen = /* @__PURE__ */ new Map();
@@ -2258,8 +2261,8 @@ ${key} = ${value}`]);
 ${count + 1}`;
     });
   }
-  function groupMemberDropOrder(group, active, over) {
-    if (!canReorderGroupMembers(group) || !over || active === over) return null;
+  function groupMemberDropOrder(group, active, over, auto = false) {
+    if (!canReorderGroupMembers(group, auto) || !over || active === over) return null;
     const keys = groupMemberKeys(group.members);
     const from = keys.indexOf(active);
     const to = keys.indexOf(over);
@@ -2279,16 +2282,20 @@ ${count + 1}`;
     }
     return ordered;
   }
-  function autoGroupOrderSyncScope(payload) {
+  function autoGroupOrderSyncScope(payload, agent) {
     if (!payload) return { visible: 0, inactive: 0, total: 0 };
+    const owner = agent ? groupOwner(agent) : null;
+    const view = owner ? payload.agentGroups?.find((item) => item.agent === owner) : void 0;
+    const autoGroups = view?.autoGroups ?? payload.autoGroups ?? [];
+    const stored = owner && payload.gateway.agentAutoGroups?.[owner] || payload.gateway.autoGroups || {};
     const visibleKeys = /* @__PURE__ */ new Set();
     let visible = 0;
-    for (const group of payload.autoGroups ?? []) {
+    for (const group of autoGroups) {
       visibleKeys.add(group.name.toLowerCase());
       if (group.orderCustomized) visible += 1;
     }
     let inactive = 0;
-    for (const [key, settings] of Object.entries(payload.gateway.autoGroups ?? {})) {
+    for (const [key, settings] of Object.entries(stored)) {
       if (visibleKeys.has(key.toLowerCase())) continue;
       if (Array.isArray(settings?.memberOrder) && settings.memberOrder.length > 0) inactive += 1;
     }
@@ -2558,12 +2565,18 @@ ${count + 1}`;
   var agentPayloads = /* @__PURE__ */ new WeakMap();
   function payloadForAgent(payload, agent) {
     if (!payload) return payload;
+    const owner = groupOwner(agent);
+    const view = payload.agentGroups?.find((item) => item.agent === owner);
     const groups = groupsForAgent(payload, agent);
-    if (groups === payload.groups) return payload;
+    const autoGroups = view?.autoGroups ?? payload.autoGroups;
+    const sourcePool = payload.pool ?? [];
+    const pool = providersForPoolOwner(sourcePool, owner === "agy" ? "agy" : "codex");
+    const samePool = pool.length === sourcePool.length && pool.every((entry, index) => entry === sourcePool[index]);
+    if (groups === payload.groups && autoGroups === payload.autoGroups && samePool) return payload;
     let cache2 = agentPayloads.get(payload);
     if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
     let scoped = cache2.get(agent);
-    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups, autoGroups, pool });
     return scoped;
   }
   function allGroups(payload) {
@@ -2669,7 +2682,7 @@ ${count + 1}`;
         return "Chat";
       case "anthropicMessages":
         return "Anthropic";
-      case "gemini":
+      case "geminiNative":
         return "Gemini";
       default:
         return "Responses";
@@ -3149,11 +3162,28 @@ ${count + 1}`;
       key: "google-gemini",
       name: "Google Gemini",
       baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-      protocol: "gemini",
+      protocol: "geminiNative",
       model: "gemini-2.5-pro",
       modelList: ["gemini-2.5-pro", "gemini-2.5-flash"],
       section: "vendor",
       apiKeyUrl: "https://aistudio.google.com/apikey"
+    },
+    {
+      key: "nanlab-agy",
+      name: "NaNLab AGY",
+      baseUrl: "https://sub.nanlabapi.top/antigravity",
+      protocol: "geminiNative",
+      model: "gemini-4-neon",
+      modelList: [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
+        "gemini-3-flash"
+      ],
+      section: "relay",
+      apiKeyUrl: "https://readme.nanlabapi.top/integrations/agy-desktop.html"
     },
     {
       key: "xai",
@@ -3704,9 +3734,10 @@ ${count + 1}`;
     poolProviderOn: () => poolProviderOn
   });
   function buildCodexUnifiedProviders(profiles, entries, options) {
+    const nonAgyEntries = entries.filter((entry) => entry.poolOwner !== "agy");
     const byRelayId = /* @__PURE__ */ new Map();
-    const hasChatgptAccount = entries.some((entry) => entry.account === "chatgpt");
-    for (const entry of entries) {
+    const hasChatgptAccount = nonAgyEntries.some((entry) => entry.account === "chatgpt");
+    for (const entry of nonAgyEntries) {
       const relayId = entry.linkedCodexRelay ?? (entry.source?.startsWith("codex:") ? entry.source.slice(6) : null);
       if (relayId && !byRelayId.has(relayId)) byRelayId.set(relayId, entry);
     }
@@ -3727,7 +3758,7 @@ ${count + 1}`;
         poolEntry
       });
     }
-    for (const entry of entries) {
+    for (const entry of nonAgyEntries) {
       if (matchedPoolIds.has(entry.id)) continue;
       result.push({
         key: `pool:${entry.id}`,

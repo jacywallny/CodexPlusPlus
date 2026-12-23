@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { expandFamilies, familyIds, modelFamilies, toggleFamily } from "./model-efforts";
 import { t, tf } from "./i18n";
 import { errorText } from "@/lib/utils";
 import { maskAccountName, splitModels, type GatewayPoolEntry } from "./gateway-model";
@@ -102,6 +103,8 @@ export function ProviderModelsDialog({
   const finalDefault = finalModels.find((model) => model === defaultModel) ?? finalModels[0] ?? "";
   const defaultReplaced = Boolean(defaultModel) && picks.remove.includes(defaultModel);
   const visibleAdded = useMemo(() => filterModels(pendingAdded, query, (model) => model), [pendingAdded, query]);
+  const visibleAddedFamilies = useMemo(() => modelFamilies(visibleAdded), [visibleAdded]);
+  const modelFamilyList = useMemo(() => modelFamilies(models), [models]);
   const dirty = picks.remove.length > 0 || picks.add.length > 0
     || models.length !== entry.models.length || models.some((model, index) => model !== entry.models[index])
     || defaultModel !== (entry.models[0] ?? "");
@@ -110,7 +113,11 @@ export function ProviderModelsDialog({
   const addModels = (list: string[]) => setModels((previous) => [...previous, ...list.filter((model) => !previous.some((item) => sameModel(item, model)))]);
   const removeModel = (model: string) => setModels((previous) => previous.filter((item) => item !== model));
   const commitInput = () => {
-    if (input.trim()) addModels(splitModels(input));
+    if (input.trim()) {
+      const requested = splitModels(input);
+      const expanded = pendingAdded.length ? expandFamilies(requested, [...models, ...pendingAdded]) : requested;
+      addModels(expanded);
+    }
     setInput("");
   };
   const toggle = (set: Set<string>, model: string, update: (next: Set<string>) => void) => {
@@ -183,15 +190,30 @@ export function ProviderModelsDialog({
               </div>
             ) : null}
             <div className="pf-chips">
-              {models.map((model) => {
-                const leaving = picks.remove.includes(model);
+              {modelFamilyList.map((family) => {
+                if (family.members.length === 1) {
+                  const model = family.members[0].id;
+                  const leaving = picks.remove.includes(model);
+                  return (
+                    <span className="pf-chip" data-default={model === defaultModel} data-gone={leaving} key={model}>
+                      <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => setDefaultModel(model)} title={model === defaultModel ? t("默认模型") : t("设为默认模型")} type="button">
+                        <Star />
+                      </button>
+                      <span title={leaving ? t("上游已没有这个模型") : undefined}>{model}</span>
+                      <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => removeModel(model)} type="button"><X /></button>
+                    </span>
+                  );
+                }
+                const ids = familyIds(family);
+                const leaving = ids.every((id) => picks.remove.includes(id));
+                const isDefault = ids.includes(defaultModel);
                 return (
-                  <span className="pf-chip" data-default={model === defaultModel} data-gone={leaving} key={model}>
-                    <button aria-label={tf("设 {0} 为默认模型", [model])} className="pf-star" onClick={() => setDefaultModel(model)} title={model === defaultModel ? t("默认模型") : t("设为默认模型")} type="button">
+                  <span className="pf-chip" data-default={isDefault} data-gone={leaving} key={family.name}>
+                    <button aria-label={tf("设 {0} 为默认模型", [ids[0]])} className="pf-star" onClick={() => setDefaultModel(ids[0])} title={isDefault ? t("默认模型") : t("设为默认模型")} type="button">
                       <Star />
                     </button>
-                    <span title={leaving ? t("上游已没有这个模型") : undefined}>{model}</span>
-                    <button aria-label={tf("移除 {0}", [model])} className="pf-chip-remove" onClick={() => removeModel(model)} type="button"><X /></button>
+                    <span title={ids.join(", ")}>{family.name} ({family.members.map((m) => m.level).filter(Boolean).join("/")})</span>
+                    <button aria-label={tf("移除 {0}", [family.name])} className="pf-chip-remove" onClick={() => setModels((prev) => prev.filter((item) => !ids.includes(item)))} type="button"><X /></button>
                   </span>
                 );
               })}
@@ -276,15 +298,24 @@ export function ProviderModelsDialog({
                   <button className="pf-link" disabled={!visibleAdded.some((model) => add.has(model))} onClick={() => setAdd(new Set([...add].filter((model) => !visibleAdded.includes(model))))} type="button">{t("全不选")}</button>
                 </div>
                 <div className="pf-picker-list">
-                  {visibleAdded.slice(0, PICKER_LIMIT).map((model) => (
-                    <label key={model}>
-                      <input checked={add.has(model)} onChange={() => toggle(add, model, setAdd)} type="checkbox" />
-                      <span>{model}</span>
-                    </label>
-                  ))}
-                  {!visibleAdded.length ? <span className="pf-picker-empty">{t("没有匹配的模型")}</span> : null}
-                  {visibleAdded.length > PICKER_LIMIT ? (
-                    <span className="pf-picker-empty">{tf("只显示前 {0} 个，共 {1} 个；用搜索缩小范围。", [PICKER_LIMIT, visibleAdded.length])}</span>
+                  {visibleAddedFamilies.slice(0, PICKER_LIMIT).map((family) => {
+                    const ids = familyIds(family);
+                    const allChecked = ids.every((id) => add.has(id));
+                    return (
+                      <label key={family.name}>
+                        <input checked={allChecked} onChange={() => setAdd(toggleFamily(add, ids))} type="checkbox" />
+                        <span>
+                          {family.name}
+                          {family.members.length > 1 ? (
+                            <small style={{ opacity: 0.72 }}> ({family.members.map((m) => m.level).filter(Boolean).join(" / ")})</small>
+                          ) : null}
+                        </span>
+                      </label>
+                    );
+                  })}
+                  {!visibleAddedFamilies.length ? <span className="pf-picker-empty">{t("没有匹配的模型")}</span> : null}
+                  {visibleAddedFamilies.length > PICKER_LIMIT ? (
+                    <span className="pf-picker-empty">{tf("只显示前 {0} 个，共 {1} 个；用搜索缩小范围。", [PICKER_LIMIT, visibleAddedFamilies.length])}</span>
                   ) : null}
                 </div>
               </div>

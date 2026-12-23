@@ -26,13 +26,13 @@ impl GatewayProvider {
         if self.source.starts_with("claude:")
             || self.source.starts_with("grok:")
             || self.source.starts_with("opencode:")
+            || self.source.starts_with("shared:")
         {
             return None;
         }
         match self.relay.protocol {
-            // Gemini can also be a normal shared provider. AGY-only entries need an explicit source tag.
+            // 历史无前缀 custom + GeminiNative 默认归 AGY 池；共享池新建的自定义 Gemini 显式写 shared: 前缀。
             RelayProtocol::GeminiNative => Some("agy"),
-            RelayProtocol::Gemini => None,
             RelayProtocol::Responses | RelayProtocol::ChatCompletions => Some("codex"),
             RelayProtocol::AnthropicMessages => None,
         }
@@ -78,16 +78,20 @@ mod tests {
     fn agy_and_codex_pool_ownership_is_deterministic() {
         let codex = provider("preset:openai", RelayProtocol::Responses);
         let agy = provider("agy:preset:openai", RelayProtocol::Responses);
-        let native = provider("preset:nanlab-agy", RelayProtocol::Gemini);
-        let shared_gemini = provider("custom", RelayProtocol::Gemini);
+        let native = provider("preset:nanlab-agy", RelayProtocol::GeminiNative);
+        let legacy_gemini = provider("custom", RelayProtocol::GeminiNative);
+        let shared_gemini = provider("shared:custom", RelayProtocol::GeminiNative);
         assert_eq!(codex.pool_owner(), Some("codex"));
         assert_eq!(agy.pool_owner(), Some("agy"));
         assert_eq!(native.pool_owner(), Some("agy"));
+        assert_eq!(legacy_gemini.pool_owner(), Some("agy"));
         assert_eq!(shared_gemini.pool_owner(), None);
         assert!(codex.available_to("codex"));
         assert!(!codex.available_to("agy"));
         assert!(agy.available_to("agy"));
         assert!(!agy.available_to("codex"));
+        assert!(legacy_gemini.available_to("agy"));
+        assert!(!legacy_gemini.available_to("codex"));
         assert!(shared_gemini.available_to("codex"));
         assert!(!shared_gemini.available_to("agy"));
         assert!(!native.gateway_access("codex"));

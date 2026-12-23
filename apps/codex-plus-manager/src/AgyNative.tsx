@@ -1,4 +1,4 @@
-import { modelFamilies, effortScale } from "./model-efforts";
+import { modelFamilies } from "./model-efforts";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
@@ -195,10 +195,9 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
             <div className="effort-row" key={name}>
               <code>{name}</code>
               {members.some(m => m.level) && <span className="effort-choices" role="group" aria-label={t("思考强度")}>
-                {effortScale.map(level => {
-                  const variant = members.find(m => m.level === level);
-                  return <span key={level} title={variant?.id} aria-hidden={!variant} data-active={!!variant}>{level}</span>;
-                })}
+                {members.filter(m => m.level).map(variant => (
+                  <span key={variant.id} title={variant.id} data-active={true}>{variant.level}</span>
+                ))}
               </span>}
             </div>
           ))}
