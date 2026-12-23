@@ -14,6 +14,7 @@ import {
   Loader2,
   Palette,
   Play,
+  Plus,
   FileCode2,
   Moon,
   MousePointerClick,
@@ -285,7 +286,7 @@ export function AppSidebar({
   }
 
   // 主模式的入口：每项对应一条路由，match 里的路由都算选中（用量的两个页签、工具与提示词 的两个胶囊）。
-  // 第一组是首页（赞助商推荐）、总览（实时拓扑与最近请求）、工具与提示词、Computer Use（仅 macOS）、会话、用量、本地服务。万物皆拓展按 Agent 拆开，在 Codex / Claude Desktop 各自的页签里。
+  // 第一组是应用级入口。Agent 区域列出 Codex、Claude 与 Antigravity；AGY 的原生账号和供应商池作为 Antigravity 子页。
   type SideEntry = { key: string; route: Route; label: string; icon: LucideIcon; match: Route[]; tour?: string };
   // 用量也记直连代理的请求，不算网关专属。
   const general: SideEntry[] = [
@@ -298,8 +299,6 @@ export function AppSidebar({
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
     // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
     { key: "localService", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
-    { key: "agyNative", route: "agyNative", label: t("AGY 原生账号"), icon: Plug, match: ["agyNative"] },
-    { key: "agyProviders", route: "agyProviders", label: t("AGY 供应商池"), icon: Server, match: ["agyProviders"] },
   ];
   // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
   // `gateway` 是已发布的清单分组名，照旧认。
@@ -357,7 +356,10 @@ export function AppSidebar({
 
         <div className="cx-side-group" data-tour="agents">
           <div className="cx-side-heading">
-            <span>{t("Agent")}</span>
+            <span>{t("Agent 增强")}</span>
+            <button aria-label={t("接入 Agent")} className="cx-icon-button cx-side-heading-action" data-sidebar-action="add-agent" onClick={() => onNavigate("gateway")} title={t("接入 Agent")} type="button">
+              <Plus aria-hidden="true" />
+            </button>
           </div>
           {/* 每个 Agent 一行；点一下切到它，回到上次看的页面（没有就是落脚页）。它的页面在内容区顶部的胶囊里。 */}
           {tools.map((tool) => {
@@ -486,6 +488,63 @@ export function AppSidebar({
               </Fragment>
             );
           })}
+          {(() => {
+            const current = route === "agyNative" || route === "agyProviders";
+            const expanded = current && collapsedAgent !== "antigravity";
+            const access = connectedAgents.has("antigravity")
+              ? { tone: "ok", label: t("已经通过 Codex++ 本地服务接入") }
+              : { tone: "off", label: t("未接入本地服务") };
+            return (
+              <Fragment>
+                <div className="cx-side-agent">
+                  <button
+                    aria-current={current ? "true" : undefined}
+                    aria-expanded={current ? expanded : undefined}
+                    aria-label="Antigravity"
+                    className={`cx-side-item ${current ? "active" : ""} ${expanded ? "has-subnav" : ""}`.trim()}
+                    data-agent="antigravity"
+                    onClick={() => {
+                      if (current) {
+                        setCollapsedAgent((value) => (value === "antigravity" ? null : "antigravity"));
+                        return;
+                      }
+                      setCollapsedAgent(null);
+                      onNavigate("agyNative");
+                    }}
+                    title="Antigravity"
+                    type="button"
+                  >
+                    <AgentGlyph agent="antigravity" className="cx-side-icon" />
+                    <span className="cx-side-label">Antigravity</span>
+                    {!gatewayInUse ? null : <i aria-hidden="true" className="side-dot" data-tone={access.tone} />}
+                  </button>
+                </div>
+                <div className="cx-side-subnav-wrap" data-open={expanded} inert={!expanded}>
+                  <div className="cx-side-subnav-clip">
+                    <div className="cx-side-subnav" role="group" aria-label={t("Agent 页面")}>
+                      {(["agyNative", "agyProviders"] as const).map((routeId) => {
+                        const item = routes.find((candidate) => candidate.id === routeId);
+                        if (!item) return null;
+                        const selected = route === routeId;
+                        return (
+                          <button
+                            aria-current={selected ? "page" : undefined}
+                            className={`cx-side-subitem ${selected ? "active" : ""}`}
+                            data-agent-page={routeId}
+                            key={routeId}
+                            onClick={() => onNavigate(routeId)}
+                            type="button"
+                          >
+                            {item.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </Fragment>
+            );
+          })()}
         </div>
 
         {extensionItems.length ? (
