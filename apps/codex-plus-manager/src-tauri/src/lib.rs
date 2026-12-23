@@ -577,6 +577,8 @@ pub fn run() {
             resource_import_commands::resource_import_request,
             gateway_commands::gateway_request_policy_mode,
             gateway_commands::load_gateway,
+            gateway_commands::agy_desktop,
+            gateway_commands::select_agy_direct,
             gateway_commands::agy_native_accounts,
             gateway_commands::agy_native_manage,
             gateway_commands::save_gateway_agy_local_title,

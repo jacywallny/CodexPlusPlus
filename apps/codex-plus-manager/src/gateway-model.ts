@@ -116,6 +116,7 @@ export type GatewaySettings = {
 };
 
 export type GatewayPoolEntry = {
+  agyDirectSupported?: boolean;
   poolOwner?: "agy" | "codex" | null;
   id: string;
   name: string;
@@ -476,6 +477,7 @@ export function matchesGatewayAgent(agent: { agent: string; name: string }, text
 }
 
 export type GatewayAgentView = {
+  agyDirectState?: string | null;
   agent: GatewayAgentId;
   name: string;
   /** 本机 CLI 版本，后台探测完成前为空。 */

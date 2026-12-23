@@ -1,3 +1,4 @@
+import { AgyDirectPanel, AgyLaunch } from "./AgyConnection";
 import { useMemo, useState } from "react";
 import { CxCard, CxLoading } from "./cx-layout";
 import { ProvidersView } from "./GatewayProviders";
@@ -13,6 +14,9 @@ export function AgyProvidersPage({ notify }: { notify: Notify }) {
 
   return (
     <div className="cx-page gw-page" data-page="agy-providers">
+      {typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent) &&
+        <AgyLaunch busy={busy !== null} notify={notify} />}
+      {payload && <AgyDirectPanel payload={payload} busy={busy !== null} run={run} />}
       {payload ? (
         <ProvidersView busy={busy} notify={notify} payload={payload} poolOwner="agy" run={run} />
       ) : (

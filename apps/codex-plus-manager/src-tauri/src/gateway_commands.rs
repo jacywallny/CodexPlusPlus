@@ -32,6 +32,7 @@ use crate::commands::{CommandResult, failed, ok, sync_resident_helper};
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPoolEntry {
+    pub agy_direct_supported: bool,
     pub pool_owner: Option<&'static str>,
     pub id: String,
     pub name: String,
@@ -128,6 +129,7 @@ pub struct GatewayPoolEntry {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayAgentView {
+    pub agy_direct_state: Option<String>,
     pub agent: String,
     pub name: String,
     /// 本机装的 CLI 版本（后台探测，探测完成前为空）。
@@ -349,6 +351,7 @@ fn pool_entry(
     upstream: (Vec<String>, Vec<String>),
 ) -> GatewayPoolEntry {
     GatewayPoolEntry {
+        agy_direct_supported: false,
         pool_owner: None,
         id: relay.id.clone(),
         name: relay.name.clone(),
@@ -537,6 +540,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .providers
         .iter()
         .map(|provider| GatewayPoolEntry {
+            agy_direct_supported: provider.pool_owner() == Some("agy")
+                && codex_plus_core::gateway::agents::agy::direct_supported(provider),
             pool_owner: provider.pool_owner(),
             responses_files: provider.extra.get("responsesFiles").and_then(serde_json::Value::as_bool) == Some(true),
             responses_files_default: provider.extra.contains_key("responsesFilesDefault"),
@@ -603,8 +608,11 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             let (default_model, default_selection_status, default_model_differs) = binding
                 .map(|binding| default_model_view(&gateway.for_agent(agent), &runtime_gateway.for_agent(agent), binding))
                 .unwrap_or_default();
+            let direct = (agent.as_str() == "agy" && !enabled)
+                .then(|| codex_plus_core::gateway::agents::agy::direct_state(&drift_ctx));
             GatewayAgentView {
                 agent: agent.as_str().to_string(),
+                agy_direct_state: direct.as_ref().map(|(state, _)| state.to_string()),
                 name: codex_plus_core::tools::tool_display_name(agent).to_string(),
                 version: agent_version(agent),
                 config_path: agent_config_path(agent),
@@ -646,7 +654,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                 ),
                 direct_pool_provider: (*agent == ToolId::Claude && !enabled)
                     .then(|| codex_plus_core::gateway::claude_direct::current_pool_provider(&drift_ctx))
-                    .flatten(),
+                    .flatten().or_else(|| direct.and_then(|(_, id)| id)),
             }
         })
         .collect();
@@ -1448,6 +1456,29 @@ pub fn disable_gateway_binding_full_switch(
         "断开失败",
         result,
     )
+}
+
+/// 用户确认后直连单个 Gemini 供应商，或恢复 AGY 原生登录。
+#[tauri::command]
+pub fn select_agy_direct(id: Option<String>) -> CommandResult<Option<GatewayPayload>> {
+    respond("已保存直连配置。请重启 AGY，CLI 请新开进程。", "切换 AGY 失败",
+        codex_plus_core::gateway::agents::agy::select_direct(&context(), id.as_deref()))
+}
+
+#[tauri::command]
+pub async fn agy_desktop(expected: Option<String>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            codex_plus_core::gateway::agents::agy::desktop::desktop(expected.as_deref())
+                .map_err(|error| error.to_string())
+        }).await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected;
+        Err("当前只支持 Windows 桌面版".into())
+    }
 }
 
 /// Read AGY's native desktop account and model menu without touching the shared gateway pool.
