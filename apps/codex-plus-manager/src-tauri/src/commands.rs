@@ -15689,7 +15689,7 @@ base_url = "https://example.invalid/v1"
             let temp = tempfile::tempdir().unwrap();
             std::fs::write(
                 temp.path().join("config.toml"),
-                "model = \"gpt-5\"\n\n[mcp_servers.my_tool]\ncommand = \"/new/my-tool\"\ntool_timeout_sec = 120\n\n[mcp_servers.my_tool.env]\nMY_TOKEN = \"live-token\"\n",
+                "model = \"gpt-5\"\nnotify = [\"fixture-notify\"]\n\n[mcp_servers.my_tool]\ncommand = \"/new/my-tool\"\ntool_timeout_sec = 120\n\n[mcp_servers.my_tool.env]\nMY_TOKEN = \"live-token\"\n",
             )
             .unwrap();
             let settings = BackendSettings {
@@ -15711,12 +15711,17 @@ base_url = "https://example.invalid/v1"
 
             let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
             assert!(config.contains("https://relay.example/v1"), "{config}");
-            // 开：live 的新路径、超时、env 胜出；关：快照里的旧条目胜出（与切换路径一致）。
-            assert_eq!(config.contains("/new/my-tool"), preserve, "preserve={preserve}：{config}");
-            assert_eq!(config.contains("/old/my-tool"), !preserve, "preserve={preserve}：{config}");
+            // 普通通知命令按开关补回。全局工具由 MCP 页面管理，两个分支都不得用快照覆盖。
+            let doc = config.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(doc.get("notify").is_some(), preserve, "preserve={preserve}：{config}");
             if preserve {
-                assert!(config.contains("tool_timeout_sec = 120") && config.contains("live-token"), "{config}");
+                assert_eq!(doc["notify"].as_array().unwrap().get(0).unwrap().as_str(), Some("fixture-notify"));
             }
+            let tool = &doc["mcp_servers"]["my_tool"];
+            assert_eq!(tool["command"].as_str(), Some("/new/my-tool"));
+            assert_eq!(tool["tool_timeout_sec"].as_integer(), Some(120));
+            assert_eq!(tool["env"]["MY_TOKEN"].as_str(), Some("live-token"));
+            assert!(!config.contains("/old/my-tool"));
         }
     }
 

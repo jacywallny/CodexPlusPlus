@@ -962,9 +962,9 @@ export function RelayScreen({
             {normalized.relayProfilesEnabled ? (
               <CxRow
                 className="cx-preserve-row"
-                detail={t("切换供应商或重启 Codex 时，保留你在 config.toml 里改过的 MCP、项目信任和通知设置。")}
+                detail={t("打开后，从本机配置补回缺失的通知命令。切换供应商时始终保护本机 MCP 和项目信任。")}
                 // 完整规则放悬停：哪些按实时文件保留、哪些始终按目标重写。
-                tooltip={`${t("打开后，切换供应商、接入或重写本地服务、重启 Codex 时：实时 config.toml 里改过的 MCP 服务器（命令、参数、env、超时）以实时文件为准，缺失的项目信任设置和通知命令从实时文件补回。直连和本地服务都适用。")}\n\n${t("始终按目标重写的供应商设置：model_provider、model、供应商地址与凭据、模型目录。不论开关都保留：Codex++ 没有托管的 MCP / 插件条目、[[skills.config]] 技能启停；用共享供应商时 developer_instructions 等根级个人设置也会跟着走。")}`}
+                tooltip={`${t("供应商快照不能覆盖本机全局 MCP 的命令、参数、环境变量或超时设置，也不能向新项目授予信任。通过公共配置明确管理的工具仍按公共配置应用。")}\n\n${t("始终按目标重写的供应商设置：model_provider、model、供应商地址与凭据、模型目录。不论开关都保留：Codex++ 没有托管的 MCP / 插件条目、[[skills.config]] 技能启停；用共享供应商时 developer_instructions 等根级个人设置也会跟着走。")}`}
                 title={t("切换时保留实时配置里的改动")}
               >
                 <Switch
