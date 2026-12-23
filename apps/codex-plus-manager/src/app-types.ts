@@ -189,6 +189,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   gatewayStreamFirstOutputTimeoutSecs: number | null;
   gatewayStreamBodyIdleTimeoutSecs: number | null;
   codexAppCapacityAutoRetry: boolean;
+  codexAppQuotaAutoContinue: boolean;
   codexAppTurnRewind: boolean;
   codexAppStepwiseEnabled: boolean;
   codexAppAnswerOutlineEnabled: boolean;
@@ -217,6 +218,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   weixinConnectAccountId: string;
   weixinConnectAllowFrom: string;
   weixinConnectAllowOutboundAttachments: boolean;
+  weixinConnectOutboundScope: "workspace" | "all";
   weixinConnectRouteTag: string;
   weixinConnectWorkDir: string;
   weixinConnectModel: string;

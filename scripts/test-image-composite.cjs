@@ -86,10 +86,18 @@ async function main() {
       const errors = [];
       page.on("pageerror",error => errors.push(error.message));
       await prepare(page,fixture(theme,photo,gif,zoom));
-      const native = await snapshot(page);
-      const nativeVideo=await at(page,"#video");
-      if(nativeVideo.x+nativeVideo.width/2<width)
-        assertNear(pixel(native,nativeVideo.x+nativeVideo.width/2,nativeVideo.y+nativeVideo.height/2),[25,180,80],"native video matches source canvas");
+      const nativeVideo = await at(page, "#video");
+      const x = nativeVideo.x + nativeVideo.width / 2, y = nativeVideo.y + nativeVideo.height / 2;
+      let native = await snapshot(page);
+      if (x < width) {
+        // 首帧回调早于桌面合成。仅在仍拍到页面底色时等待重绘，原帧颜色及后续像素断言不放宽。
+        const background = theme === "dark" ? 24 : 250;
+        for (let attempt = 0; attempt < 8 && pixel(native, x, y).every(c => c === background); attempt++) {
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          native = await snapshot(page);
+        }
+        assertNear(pixel(native, x, y), [25,180,80], "native video matches source canvas");
+      }
       assert.ok(await page.$eval("#video",video=>!video.paused&&video.srcObject.active),"video remains a playing stream");
       await reference(page,wall,"stretch",.2);
       const baseline = await snapshot(page);

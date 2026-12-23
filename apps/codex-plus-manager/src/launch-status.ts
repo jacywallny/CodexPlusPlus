@@ -50,6 +50,14 @@ export function classifyCodexExitNotice(
   }
   const liveCodexRunning = runtimeHealth?.codex_app?.status === "running";
   const debuggerConnected = runtimeHealth?.debugger?.status === "connected";
+  // 正常退出后新版主进程可能还未出现。线程更新、窗口重载时进程枚举也可能短暂落后于调试连接。
+  // 只采信 stopped 的证据，不吞掉 failed / crashed。
+  if (current === "stopped" && (latest.phase === "clean_exit" || debuggerConnected)) {
+    return { kind: "none", nextHandledTerminalKey: eventKey };
+  }
+  if (current === "failed" || current === "crashed") {
+    return { kind: "unexpected_stop", nextHandledTerminalKey: eventKey };
+  }
   // 启动器已确认自动更新换进程（退出码 0 + 新版本主进程接管），提示重启恢复增强而非报崩溃。
   if (latest.phase === UPDATED_HANDOVER_PHASE) {
     return {

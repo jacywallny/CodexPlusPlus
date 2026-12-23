@@ -171,3 +171,16 @@ test("codex auto-update handover does not trigger unexpected stop notice (#3823)
   assert.equal(initialHydration.kind, "none");
   assert.ok(initialHydration.nextHandledTerminalKey);
 });
+
+test("线程更新和正常换进程的空档不误报，明确崩溃仍告警", () => {
+  const event = { status: "stopped", phase: null, started_at_ms: 5000, message: "" };
+  const reloading = { codex_app: { status: "stopped" }, debugger: { status: "connected" } };
+  assert.equal(classifyCodexExitNotice("running", event, reloading, null).kind, "none");
+  const clean = classifyCodexExitNotice("running", { ...event, phase: "clean_exit" }, null, null);
+  assert.equal(clean.kind, "none");
+  assert.ok(clean.nextHandledTerminalKey);
+  assert.equal(classifyCodexExitNotice("running", event, null, null).kind, "unexpected_stop");
+  for (const status of ["failed", "crashed"]) {
+    assert.equal(classifyCodexExitNotice("running", { ...event, status }, reloading, null).kind, "unexpected_stop");
+  }
+});

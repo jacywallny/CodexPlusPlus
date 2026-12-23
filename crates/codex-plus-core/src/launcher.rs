@@ -361,7 +361,9 @@ pub const UPDATED_HANDOVER_PHASE: &str = "updated_handover";
 /// 受管 Codex 进程退出分类（#3823）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexExitKind {
-    /// 常规停止或无替代进程的退出。
+    /// 已确认主进程退出码为零，但尚未看到接替进程。不能仅凭这个空档推断崩溃或升级。
+    CleanExit,
+    /// 非零退出或无法确认退出码。
     Stopped,
     /// 受管进程以退出码 0 正常退出，且检测到同族新版本/替代 Codex 主进程已接管运行。
     UpdatedHandover,
@@ -373,6 +375,7 @@ pub enum CodexExitKind {
 pub fn classify_codex_exit(exit_code: Option<u32>, replacement_running: bool) -> CodexExitKind {
     match (exit_code, replacement_running) {
         (Some(0), true) => CodexExitKind::UpdatedHandover,
+        (Some(0), false) => CodexExitKind::CleanExit,
         _ => CodexExitKind::Stopped,
     }
 }
@@ -400,6 +403,11 @@ impl LaunchHandle {
                 "stopped",
                 Some(UPDATED_HANDOVER_PHASE),
                 "Codex exited cleanly after updating to a new process; restart Codex from Codex++ to reattach enhancements.".to_string(),
+            ),
+            Ok(CodexExitKind::CleanExit) => (
+                "stopped",
+                Some("clean_exit"),
+                "Codex exited normally.".to_string(),
             ),
             Ok(CodexExitKind::Stopped) => (
                 "stopped",
@@ -989,7 +997,7 @@ where
         }
         timeline.mark("dream_skin_theme", 30);
         #[cfg(windows)]
-        crate::dream_skin::sync_dream_skin_base_theme_in_home(
+        let _ = crate::dream_skin::sync_dream_skin_base_theme_in_home(
             &home,
             &hooks.state_dir(),
             settings.enhancements_enabled
@@ -1136,7 +1144,7 @@ where
         // 纯 API Key 下解锁 ChatGPT 登录专属入口。放在供应商配置都写完之后：切供应商会去掉
         // `chatgpt_base_url`，这里每次启动补回。失败不阻断启动，模型请求不经过兼容服务。
         timeline.mark("chatgpt_compat", 69);
-        reconcile_chatgpt_compat(&home, &settings).await;
+        reconcile_chatgpt_compat(&home, &settings, hooks.codex_desktop_running()).await;
         timeline.mark("launch_codex", 70);
         // 启动 Codex 之前清一遍选择器残留：换过模型目录之后，
         // 「最近使用」里会留着上一个目录的模型 ID，用户点到就是必然 400 的模型。
@@ -1264,11 +1272,12 @@ where
 
 /// 供 launcher 激活已有实例等路径复用：按设置对齐 `~/.codex` 并确保兼容服务在线（#3618）。
 pub async fn ensure_chatgpt_compat_reconciled(home: &Path, settings: &BackendSettings) {
-    reconcile_chatgpt_compat(home, settings).await;
+    let codex_running = !crate::watcher::find_session_index_cleanup_blocking_processes().is_empty();
+    reconcile_chatgpt_compat(home, settings, codex_running).await;
 }
 
 /// 按开关对齐兼容服务：写入 / 还原 `~/.codex`，起 / 停本地服务。只记日志，不返回错误。
-async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
+async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings, codex_running: bool) {
     // 当前供应商用不了本地账号：设置也退回「不登录」，不再每次启动都试着写、再被拒。
     let fell_back = crate::chatgpt_compat_apply::fall_back_when_blocked(
         home,
@@ -1282,8 +1291,11 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
         &settings.chatgpt_compat_username,
         &settings.chatgpt_compat_email,
     ));
-    match crate::chatgpt_compat_apply::reconcile(home, enabled) {
+    match crate::chatgpt_compat_apply::reconcile(home, enabled, codex_running) {
         Ok(()) if enabled => {
+            if !codex_running {
+                prefer_work_home_nonfatal(home);
+            }
             if let Err(error) = crate::chatgpt_compat::start().await {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.chatgpt_compat_start_failed",
@@ -1306,7 +1318,7 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
 ///
 /// 关着时返回空。证书写不出来时记日志并返回空，桌面会因证书校验失败连不上兼容服务，
 /// 但不影响模型请求（模型不经过它）。
-fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
+fn chatgpt_compat_launch_env(settings: &BackendSettings, app_dir: &Path) -> Vec<(&'static str, String)> {
     // 写入被拒绝（当前供应商依赖登录）时不带环境，Codex 按原样启动。
     if !settings.chatgpt_compat_enabled {
         return Vec::new();
@@ -1318,7 +1330,13 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, S
         );
         return Vec::new();
     }
-    match crate::chatgpt_compat::launch_env() {
+    let env = crate::chatgpt_compat::launch_env().and_then(|mut env| {
+        if crate::codex_login_proxy::active() {
+            env.push(crate::codex_login_proxy::launch_env(app_dir)?);
+        }
+        Ok(env)
+    });
+    match env {
         Ok(env) => env,
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1330,11 +1348,65 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, S
     }
 }
 
+fn prefer_work_home_nonfatal(home: &Path) {
+    if let Err(error) = crate::chatgpt_compat_apply::prefer_work_home(home) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.chatgpt_compat_work_home_failed",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+    }
+}
+
+/// Codex 刚退出、还没重新启动：把以前写进文件的虚拟账号换成内存登录，返回这次启动该带的环境变量。
+fn launch_env_after_codex_stopped(
+    settings: &BackendSettings,
+    app_dir: &Path,
+    instance: &LaunchInstance,
+    env: Vec<(&'static str, String)>,
+) -> Vec<(&'static str, String)> {
+    if !settings.chatgpt_compat_enabled {
+        return env;
+    }
+    let home = instance.codex_home.clone().unwrap_or_else(crate::relay_config::default_codex_home_dir);
+    match crate::chatgpt_compat_apply::migrate_to_memory(&home) {
+        Ok(true) => {
+            // 刚迁移到内存登录且旧 Codex 已退出：补写「工作」首页偏好。
+            if crate::chatgpt_compat_apply::written() || crate::codex_login_proxy::active_for(&home) {
+                prefer_work_home_nonfatal(&home);
+            }
+            codex_launch_env(settings, app_dir, instance)
+        }
+        Ok(false) => {
+            // 兼容登录已在内存或文件模式下生效时，补调一次首页默认「工作」，弥补运行中跳过写入的情况。
+            if crate::chatgpt_compat_apply::written() || crate::codex_login_proxy::active_for(&home) {
+                prefer_work_home_nonfatal(&home);
+            }
+            env
+        }
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.chatgpt_compat_migration_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            env
+        }
+    }
+}
+
 /// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
-fn codex_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
-    let mut env = chatgpt_compat_launch_env(settings);
+fn codex_launch_env(settings: &BackendSettings, app_dir: &Path, instance: &LaunchInstance) -> Vec<(&'static str, String)> {
+    let mut env = chatgpt_compat_launch_env(settings, app_dir);
     if settings.codex_app_skip_cloud_session {
         env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".to_string()));
+    }
+    if cfg!(windows) && settings.codex_api_only_local_app_server {
+        let home = instance.codex_home.clone().unwrap_or_else(codex_plus_default_codex_home);
+        if has_file_based_api_only_auth(&home) {
+            if !settings.codex_app_skip_cloud_session {
+                env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".into()));
+            }
+            env.push(("CODEX_HOME", home.to_string_lossy().into_owned()));
+        }
     }
     env
 }
@@ -1620,16 +1692,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
-        let mut launch_extra_env = codex_launch_env(_settings);
-        if cfg!(windows) && _settings.codex_api_only_local_app_server {
-            let home = instance.codex_home.clone().unwrap_or_else(codex_plus_default_codex_home);
-            if has_file_based_api_only_auth(&home) {
-                if !_settings.codex_app_skip_cloud_session {
-                    launch_extra_env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".into()));
-                }
-                launch_extra_env.push(("CODEX_HOME", home.to_string_lossy().into_owned()));
-            }
-        }
+        let mut launch_extra_env = codex_launch_env(_settings, app_dir, instance);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
@@ -1712,6 +1775,8 @@ impl LaunchHooks for DefaultLaunchHooks {
                                 blocking.process_ids,
                             )
                             .await?;
+                            launch_extra_env =
+                                launch_env_after_codex_stopped(_settings, app_dir, instance, launch_extra_env);
                         } else {
                             // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出或重启。
                             let executable_name = executable
@@ -1956,6 +2021,12 @@ impl LaunchHooks for DefaultLaunchHooks {
                     quit_macos_app_and_wait(app_dir).await?;
                     MacosCleanupPolicy::QuitIfNotPreviouslyRunning
                 }
+            };
+            // 老办法写进文件的假登录要等 Codex 退出才能清：刚确认没在运行（或刚把它退出），现在迁移。
+            let launch_extra_env = if launch_action != MacosDebugLaunchAction::ReuseRunningDebugApp {
+                launch_env_after_codex_stopped(_settings, app_dir, instance, launch_extra_env)
+            } else {
+                launch_extra_env
             };
             let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
             let no_proxy_env = crate::proxy::codex_launch_no_proxy_env();
@@ -2219,10 +2290,15 @@ impl LaunchHooks for DefaultLaunchHooks {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<CodexExitKind> {
+        let mut owned_exit_code = None;
         match launch {
-            CodexLaunch::Process { .. } => {
+            CodexLaunch::Process { wait_strategy, .. } => {
                 if let Some(mut child) = self.child.lock().await.take() {
-                    let _ = child.wait().await;
+                    let status = child.wait().await;
+                    // 外部启动命令的返回码不能代表 Codex 主进程。
+                    if cfg!(windows) && *wait_strategy == ProcessWaitStrategy::TrackedChild {
+                        owned_exit_code = status.ok().and_then(|status| status.code()).map(|code| code as u32);
+                    }
                 }
             }
             CodexLaunch::PackagedActivation { process_id, .. } => {
@@ -2296,7 +2372,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                 return Ok(CodexExitKind::UpdatedHandover);
             }
         }
-        Ok(CodexExitKind::Stopped)
+        Ok(classify_codex_exit(owned_exit_code, false))
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {
@@ -8079,7 +8155,7 @@ async fn launch_packaged_main_in_package_context(
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
             if direct_for_env {
-                anyhow::bail!("通过包上下文启动 Codex（以注入虚拟账号/启动环境变量）失败：{error:#}");
+                anyhow::bail!("通过包上下文启动 Codex（以注入「解锁更多入口」/启动环境变量）失败：{error:#}");
             }
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
@@ -8486,6 +8562,7 @@ async fn wait_for_windows_packaged_exit(
                     "exit_code_hex": tracked_exit_code.map(windows_exit_code_hex),
                     "replacement_pids": replacement_pids,
                     "exit_kind": match exit_kind {
+                        CodexExitKind::CleanExit => "clean_exit",
                         CodexExitKind::Stopped => "stopped",
                         CodexExitKind::UpdatedHandover => UPDATED_HANDOVER_PHASE,
                     },
@@ -10270,7 +10347,9 @@ mod tests {
     #[test]
     fn classify_codex_exit_requires_zero_exit_code_and_replacement_process() {
         assert_eq!(classify_codex_exit(Some(0), true), CodexExitKind::UpdatedHandover);
-        assert_eq!(classify_codex_exit(Some(0), false), CodexExitKind::Stopped);
+        assert_eq!(classify_codex_exit(Some(0), false), CodexExitKind::CleanExit);
+        assert_eq!(classify_codex_exit(None, false), CodexExitKind::Stopped);
+        assert_eq!(classify_codex_exit(Some(0xC000_0005), false), CodexExitKind::Stopped);
         assert_eq!(classify_codex_exit(Some(1), true), CodexExitKind::Stopped);
         assert_eq!(
             classify_codex_exit(Some(0xC000_0005), true),
@@ -12777,5 +12856,131 @@ mod injection_budget_tests {
             ),
             Some(super::proxy_memory::Route::Gateway)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn api_only_launch_env_is_scoped_and_leaves_login_files_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let instance = super::LaunchInstance {
+            codex_home: Some(home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.codex_api_only_local_app_server = true;
+        settings.codex_app_skip_cloud_session = false;
+        settings.chatgpt_compat_enabled = false;
+        let auth = home.path().join("auth.json");
+        let config = home.path().join("config.toml");
+        let original = r#"{"OPENAI_API_KEY":"fixture"}"#;
+        let text = "cli_auth_credentials_store = 'file'\n";
+        std::fs::write(&auth, original).unwrap();
+        std::fs::write(&config, text).unwrap();
+        let env = super::codex_launch_env(&settings, app.path(), &instance);
+        assert!(env.iter().any(|(k, v)| *k == "CODEX_HOME" && v == home.path().to_string_lossy().as_ref()));
+        assert_eq!(env.iter().filter(|(k, _)| *k == "CODEX_APP_SERVER_FORCE_CLI").count(), 1);
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        std::fs::write(&auth, r#"{"OPENAI_API_KEY":"fixture","tokens":{}}"#).unwrap();
+        let mixed = super::codex_launch_env(&settings, app.path(), &instance);
+        assert!(!mixed.iter().any(|(k, _)| matches!(*k, "CODEX_HOME" | "CODEX_APP_SERVER_FORCE_CLI")));
+    }
+
+    #[test]
+    fn launch_env_after_codex_stopped_prefers_work_home_when_compat_active() {
+        let _lock = crate::paths::settings_path_test_guard();
+        let state_dir = tempfile::tempdir().unwrap();
+        let prev_state = std::env::var_os(crate::paths::STATE_DIR_ENV);
+        unsafe { std::env::set_var(crate::paths::STATE_DIR_ENV, state_dir.path()) };
+
+        let setup_home = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("config.toml"),
+                "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"sk-x\"\n",
+            )
+            .unwrap();
+            let db = rusqlite::Connection::open(dir.path().join(".codex-global-state.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID",
+            )
+            .unwrap();
+            dir
+        };
+        let work_mode = |home: &std::path::Path| -> Option<String> {
+            let db = rusqlite::Connection::open(home.join(".codex-global-state.sqlite")).unwrap();
+            db.query_row(
+                "SELECT value FROM settings WHERE key = 'home-composer-mode-v1'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()
+        };
+
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.chatgpt_compat_enabled = true;
+        let fake_app = tempfile::tempdir().unwrap();
+
+        // 1. 兼容登录未实际生效时，不应写入工作首页偏好。
+        let inactive_home = setup_home();
+        let inactive_instance = super::LaunchInstance {
+            codex_home: Some(inactive_home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _ = super::launch_env_after_codex_stopped(
+            &settings,
+            fake_app.path(),
+            &inactive_instance,
+            Vec::new(),
+        );
+        assert_eq!(work_mode(inactive_home.path()), None, "兼容登录未生效时不应写入");
+
+        // 2. 内存登录已生效（migrate_to_memory 返回 Ok(false)）：停止旧 Codex 后应补写「工作」首页。
+        let memory_home = setup_home();
+        crate::codex_login_proxy::activate(memory_home.path()).unwrap();
+        let memory_instance = super::LaunchInstance {
+            codex_home: Some(memory_home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _ = super::launch_env_after_codex_stopped(
+            &settings,
+            fake_app.path(),
+            &memory_instance,
+            Vec::new(),
+        );
+        let memory_mode = work_mode(memory_home.path());
+        crate::codex_login_proxy::deactivate().unwrap();
+
+        // 3. 文件登录迁移到内存登录（migrate_to_memory 返回 Ok(true)）：同样应补写「工作」首页。
+        let files_home = setup_home();
+        crate::chatgpt_compat_apply::reconcile_with(
+            files_home.path(),
+            true,
+            crate::chatgpt_compat_apply::LoginMode::Files,
+        )
+        .unwrap();
+        let files_instance = super::LaunchInstance {
+            codex_home: Some(files_home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _ = super::launch_env_after_codex_stopped(
+            &settings,
+            fake_app.path(),
+            &files_instance,
+            Vec::new(),
+        );
+        let files_mode = work_mode(files_home.path());
+        let _ = crate::chatgpt_compat_apply::disable(files_home.path());
+
+        unsafe {
+            match prev_state {
+                Some(prev) => std::env::set_var(crate::paths::STATE_DIR_ENV, prev),
+                None => std::env::remove_var(crate::paths::STATE_DIR_ENV),
+            }
+        }
+
+        assert_eq!(memory_mode.as_deref(), Some("\"work\""), "Ok(false) 路径应补调 prefer_work_home");
+        assert_eq!(files_mode.as_deref(), Some("\"work\""), "Ok(true) 路径应补调 prefer_work_home");
     }
 }

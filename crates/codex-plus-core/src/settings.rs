@@ -1783,6 +1783,8 @@ pub struct BackendSettings {
     pub codex_app_activity_overlay_right: bool,
     #[serde(rename = "codexAppCapacityAutoRetry", default)]
     pub codex_app_capacity_auto_retry: bool,
+    #[serde(rename = "codexAppQuotaAutoContinue", default)]
+    pub codex_app_quota_auto_continue: bool,
     #[serde(rename = "codexAppTurnRewind", default)]
     pub codex_app_turn_rewind: bool,
     /// 大肥鱼（旧版鲸鱼挂件）的余额查询方式：`auto` / `custom` / `off`。
@@ -1960,6 +1962,8 @@ pub struct BackendSettings {
     pub weixin_connect_allow_from: String,
     #[serde(rename = "weixinConnectAllowOutboundAttachments", default)]
     pub weixin_connect_allow_outbound_attachments: bool,
+    #[serde(rename = "weixinConnectOutboundScope", default)]
+    pub weixin_connect_outbound_scope: crate::connect::outbound::OutboundScope,
     #[serde(rename = "weixinConnectRouteTag", default)]
     pub weixin_connect_route_tag: String,
     #[serde(rename = "weixinConnectWorkDir", default)]
@@ -2206,6 +2210,7 @@ impl Default for BackendSettings {
             codex_app_pet_real_mouse_look: false,
             codex_app_activity_overlay_right: false,
             codex_app_capacity_auto_retry: false,
+            codex_app_quota_auto_continue: false,
             codex_app_turn_rewind: false,
             codex_app_whale_balance_protocol: default_whale_balance_protocol(),
             codex_app_whale_balance_path: String::new(),
@@ -2250,6 +2255,7 @@ impl Default for BackendSettings {
             weixin_connect_account_id: String::new(),
             weixin_connect_allow_from: String::new(),
             weixin_connect_allow_outbound_attachments: false,
+            weixin_connect_outbound_scope: Default::default(),
             weixin_connect_route_tag: String::new(),
             weixin_connect_work_dir: String::new(),
             weixin_connect_model: String::new(),
@@ -3925,6 +3931,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     let changed = [
         "weixinConnectEnabled",
         "weixinConnectAllowOutboundAttachments",
+        "weixinConnectOutboundScope",
         "weixinConnectAllowFrom",
         "weixinConnectWorkDir",
         "weixinConnectAccountId",
@@ -3934,6 +3941,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     ].into_iter().any(|key| {
         let default = match key {
             "weixinConnectEnabled" | "weixinConnectAllowOutboundAttachments" => Value::Bool(false),
+            "weixinConnectOutboundScope" => Value::String("workspace".into()),
             "weixinConnectBaseUrl" => Value::String(crate::connect::DEFAULT_WEIXIN_BASE_URL.to_string()),
             _ => Value::String(String::new()),
         };
@@ -4355,6 +4363,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");
     merge_bool_setting(target, source, "codexAppCapacityAutoRetry");
+    merge_bool_setting(target, source, "codexAppQuotaAutoContinue");
     merge_bool_setting(target, source, "codexAppTurnRewind");
     if let Some(value @ ("auto" | "custom" | "off")) =
         source.get("codexAppWhaleBalanceProtocol").and_then(Value::as_str)
@@ -4602,6 +4611,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");
     for key in [
+        "weixinConnectOutboundScope",
         "weixinConnectBaseUrl",
         "weixinConnectToken",
         "weixinConnectAccountId",

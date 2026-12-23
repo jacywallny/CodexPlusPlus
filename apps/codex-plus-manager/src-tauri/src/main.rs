@@ -1,6 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 虚拟账号的登录代理：Codex 把本程序当成自己的内核拉起，必须在其它任何处理之前。
+    if let Some(code) = codex_plus_core::codex_login_proxy::run_if_invoked() {
+        std::process::exit(code);
+    }
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-project-mcp") {
         match codex_plus_core::project_mcp::run_legacy_bridge(&args[2..]) {

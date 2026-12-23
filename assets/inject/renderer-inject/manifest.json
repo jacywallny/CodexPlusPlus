@@ -3,17 +3,17 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 963
+      "lines": 964
     },
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3231
+      "lines": 3261
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3376
+      "lines": 3406
     },
     {
       "name": "01-registry.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3572
+      "lines": 3575
     },
     {
       "name": "20-menu.js",
@@ -43,7 +43,7 @@
     {
       "name": "30-service-tier.js",
       "description": "供应商会话适配、请求桥接与原生状态模块定位",
-      "lines": 1763
+      "lines": 1790
     },
     {
       "name": "31-config-read-deadline.js",
@@ -98,12 +98,12 @@
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1946
+      "lines": 1947
     },
     {
       "name": "44-provider-gateway.js",
       "description": "「供应商」页的网关页签：在 Codex 里管理网关供应商池、接入 / 断开网关（经 /providers/gateway 走管理器的网关命令）",
-      "lines": 860
+      "lines": 867
     },
     {
       "name": "45-remote-control-page.js",
@@ -113,7 +113,7 @@
     {
       "name": "45-weixin-connect-page.js",
       "description": "左侧图标栏「微信连接」页：在 Codex 里扫码登录、启停微信连接、改常用设置（经 /weixin-connect 走管理器登记的宿主路由，与管理器微信页共用命令）",
-      "lines": 702
+      "lines": 705
     },
     {
       "name": "46-service-settings.js",
@@ -143,7 +143,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2239
+      "lines": 2363
     },
     {
       "name": "71-model-picker-groups.js",
@@ -164,6 +164,11 @@
       "name": "82-boot-shell-recovery.js",
       "description": "Codex 启动壳自救：启动画面久不挂载时限次自动刷新",
       "lines": 86
+    },
+    {
+      "name": "83-quota-auto-continue.js",
+      "description": "额度恢复后自动继续选中的会话：确认可用读数后按安全边界只发一次 turn/start",
+      "lines": 1195
     },
     {
       "name": "85-history-turn-recovery.js",
@@ -188,7 +193,7 @@
     {
       "name": "85-weixin-desktop-sync.js",
       "description": "微信线程目录与显式项目归属同步",
-      "lines": 152
+      "lines": 354
     },
     {
       "name": "90-action-groups.js",
@@ -208,17 +213,17 @@
     {
       "name": "91-remote-events.js",
       "description": "远控索引变更订阅、原生历史分页和会话操作白名单",
-      "lines": 116
+      "lines": 124
     },
     {
       "name": "91-remote-sessions.js",
       "description": "远控使用本机桌面原生会话管理器，固定动作与实时订阅",
-      "lines": 532
+      "lines": 672
     },
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1274
+      "lines": 1292
     },
     {
       "name": "92-extension-host.js",
@@ -228,7 +233,7 @@
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 757
+      "lines": 792
     },
     {
       "name": "92-extension-extras.js",
@@ -283,7 +288,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 496
+      "lines": 537
     },
     {
       "name": "96-project-picker.js",

@@ -799,9 +799,10 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     let live_local = serde_json::from_str::<serde_json::Value>(&live)
         .ok()
         .and_then(|auth| auth.get("tokens").cloned())
-        .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens));
+        .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens))
+        || codex_plus_core::codex_login_proxy::active_for(&home);
     let actual_label = name.unwrap_or_else(|| {
-        if has_native_login { "ChatGPT".into() } else if live_local { "虚拟账号".into() } else { String::new() }
+        if has_native_login { "ChatGPT".into() } else if live_local { "纯 API（已解锁更多入口）".into() } else { String::new() }
     });
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {
@@ -822,17 +823,23 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     } else {
         codex_plus_core::native_auth::config_accepts_openai_login(&config)
     };
-    let blocked_reason = if settings.chatgpt_compat_enabled {
-        None
-    } else if let Some(selection) = settings.native_auth_selection.as_ref() {
+    let blocked_reason = {
         let binding_enabled = gateway.binding(&ToolId::Codex).is_some_and(|binding| binding.enabled);
         let taken_over = codex_plus_core::gateway::drift::check(&context(), &ToolId::Codex).is_some();
-        let wants_account = matches!(selection, codex_plus_core::settings::NativeAuthSelection::Account { .. });
-        native_auth_restart_blocker(managed, binding_enabled, taken_over,
+        let wants_account = matches!(
+            settings.native_auth_selection.as_ref(),
+            Some(codex_plus_core::settings::NativeAuthSelection::Account { .. })
+        );
+        native_auth_restart_blocker_for_state(
+            settings.chatgpt_compat_enabled,
+            settings.native_auth_selection.is_some(),
+            managed,
+            binding_enabled,
+            taken_over,
             wants_account && codex_plus_core::wsl_network::codex_runs_in_wsl(&home),
-            wants_account, live_official)
-    } else {
-        None
+            wants_account,
+            live_official,
+        )
     };
     if drift.is_none() && blocked_reason.is_none()
         && settings.active_relay_id == apply::CODEX_GATEWAY_RELAY_ID
@@ -877,7 +884,7 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
 }
 
 const LOCAL_LOGIN_LAUNCH_HINT: &str =
-    "虚拟账号要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」";
+    "「解锁更多入口」要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」";
 
 fn codex_on_gateway(
     settings: &codex_plus_core::settings::BackendSettings,
@@ -885,6 +892,41 @@ fn codex_on_gateway(
 ) -> bool {
     settings.active_relay_id == apply::CODEX_GATEWAY_RELAY_ID
         && gateway.binding(&ToolId::Codex).is_some_and(|binding| binding.enabled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_auth_restart_blocker_for_state(
+    local_login: bool,
+    has_selection: bool,
+    managed: bool,
+    binding_enabled: bool,
+    taken_over: bool,
+    wsl_account: bool,
+    wants_account: bool,
+    live_official: bool,
+) -> Option<&'static str> {
+    if !local_login && !has_selection {
+        return None;
+    }
+    if local_login {
+        // 开启「解锁更多入口」时仍保留本地服务连接本身的阻塞，豁免与真实账号有关的两类检查（避免误拦直连自定义供应商）。
+        if managed && !binding_enabled {
+            Some("Codex 本地服务连接未启用；登录选择已保存，接入后再应用")
+        } else if managed && taken_over {
+            Some("Codex 配置已由其他工具接管；请先恢复本地服务连接")
+        } else {
+            None
+        }
+    } else {
+        native_auth_restart_blocker(
+            managed,
+            binding_enabled,
+            taken_over,
+            wsl_account,
+            wants_account,
+            live_official,
+        )
+    }
 }
 
 fn native_auth_restart_blocker(
@@ -966,7 +1008,7 @@ pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<Nat
 }
 
 /// 「Codex 登录身份」三选一：`account`（ChatGPT 账号）、`local`（本地账号，用 API Key 解锁
-/// ChatGPT 入口）、`none`（不登录）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
+/// ChatGPT 入口）、`none`（纯 API）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
 /// 先还原假登录再写真账号，两边写 `auth.json` 不会互相覆盖。
 #[tauri::command]
 pub fn set_codex_login_identity(
@@ -1015,21 +1057,18 @@ pub fn set_codex_login_identity(
             // 先还原假登录：之后写原生登录时读到的是接入前的真实 auth.json。
             codex_plus_core::chatgpt_compat_apply::release(&home)?;
             let store = SettingsStore::default();
-            let mut settings = store.load()?;
-            if settings.chatgpt_compat_enabled != local {
-                settings.chatgpt_compat_enabled = local;
-                store.save(&settings)?;
-            }
-            codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())?;
+            apply_chatgpt_compat_and_native_selection(&store, local, || {
+                codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())
+            })?;
         }
         notify_settings_changed();
         // 复用网关已有的官方会话身份转换，不能只写 auth 而继续留下 requires_openai_auth=false。
         if apply::sync_codex_identity_after_selection(&context()).is_err() {
             anyhow::bail!("登录选择已保存，但连接身份同步失败，请重新应用；尚未重启 Codex");
         }
-        // 本地账号现在就写进去（假登录 + 兼容服务地址），兼容服务随下次启动 Codex 起来。
+        // 兼容服务随下次启动 Codex 起来。上面已经还原过文件，这里不会遇到「等 Codex 退出再迁移」。
         if local {
-            codex_plus_core::chatgpt_compat_apply::reconcile(&home, true)?;
+            codex_plus_core::chatgpt_compat_apply::reconcile(&home, true, false)?;
         }
         notify_settings_changed();
         native_auth_state()
@@ -1054,9 +1093,34 @@ pub fn set_codex_login_identity(
     }
 }
 
+fn apply_chatgpt_compat_and_native_selection(
+    store: &SettingsStore,
+    local: bool,
+    apply_selection: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut settings = store.load()?;
+    let previous = settings.chatgpt_compat_enabled;
+    let changed = previous != local;
+    if changed {
+        settings.chatgpt_compat_enabled = local;
+        store.save(&settings)?;
+    }
+    if let Err(error) = apply_selection() {
+        if changed && let Ok(mut current) = store.load() {
+            current.chatgpt_compat_enabled = previous;
+            let _ = store.save(&current);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod native_auth_restart_tests {
-    use super::native_auth_restart_blocker;
+    use super::{
+        apply_chatgpt_compat_and_native_selection, native_auth_restart_blocker,
+        native_auth_restart_blocker_for_state,
+    };
 
     #[test]
     fn saved_native_accounts_include_secondary_logins_without_exposing_credentials() {
@@ -1093,6 +1157,68 @@ mod native_auth_restart_tests {
         assert_eq!(native_auth_restart_blocker(false, false, false, false, false, false), None);
         assert_eq!(native_auth_restart_blocker(true, true, false, false, true, true), None);
     }
+
+    #[test]
+    fn set_codex_login_identity_rolls_back_chatgpt_compat_when_selection_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = codex_plus_core::settings::SettingsStore::new(dir.path().join("settings.json"));
+        let mut initial = store.load().unwrap();
+        initial.chatgpt_compat_enabled = false;
+        store.save(&initial).unwrap();
+
+        let err = apply_chatgpt_compat_and_native_selection(&store, true, || {
+            anyhow::bail!("simulated native auth selection failure")
+        });
+        assert!(err.is_err());
+        assert!(
+            !store.load().unwrap().chatgpt_compat_enabled,
+            "set_native_auth_selection 失败时应回滚 chatgpt_compat_enabled 原值"
+        );
+
+        // 反过来：原值为 true、切到 false 失败时也应恢复为 true。
+        let mut enabled = store.load().unwrap();
+        enabled.chatgpt_compat_enabled = true;
+        store.save(&enabled).unwrap();
+        let err = apply_chatgpt_compat_and_native_selection(&store, false, || {
+            anyhow::bail!("simulated native auth selection failure")
+        });
+        assert!(err.is_err());
+        assert!(
+            store.load().unwrap().chatgpt_compat_enabled,
+            "从 true 切到 false 失败时应恢复为 true"
+        );
+    }
+
+    #[test]
+    fn local_login_keeps_connection_blockers_while_exempting_account_blockers() {
+        // 本地服务连接未启用、配置被其他工具接管：即使 chatgpt_compat_enabled=true 也应保留阻塞。
+        assert_eq!(
+            native_auth_restart_blocker_for_state(true, true, true, false, false, false, false, false),
+            Some("Codex 本地服务连接未启用；登录选择已保存，接入后再应用")
+        );
+        assert_eq!(
+            native_auth_restart_blocker_for_state(true, false, true, false, false, false, false, false),
+            Some("Codex 本地服务连接未启用；登录选择已保存，接入后再应用")
+        );
+        assert_eq!(
+            native_auth_restart_blocker_for_state(true, true, true, true, true, false, false, false),
+            Some("Codex 配置已由其他工具接管；请先恢复本地服务连接")
+        );
+        // 与账号有关的两类（WSL 官方登录、直连 wants_account != live_official）继续豁免，不误拦直连场景。
+        assert_eq!(
+            native_auth_restart_blocker_for_state(true, true, true, true, false, true, false, false),
+            None
+        );
+        assert_eq!(
+            native_auth_restart_blocker_for_state(true, true, false, false, false, false, false, true),
+            None,
+            "直连自定义供应商带 requires_openai_auth=true 时不应误拦"
+        );
+        assert_eq!(
+            native_auth_restart_blocker_for_state(true, true, false, false, false, false, false, false),
+            None
+        );
+    }
 }
 
 fn current_payload() -> Option<GatewayPayload> {
@@ -1118,7 +1244,7 @@ pub(crate) fn notify_settings_changed() {
     }
 }
 
-/// Codex 断开网关后若落到官方登录 / 内置 OpenAI 供应商，本地账号用不了：退回「不登录」，返回要追加的提示。
+/// Codex 断开网关后若落到官方登录 / 内置 OpenAI 供应商，本地账号用不了：关掉「解锁更多入口」，返回要追加的提示。
 fn codex_login_fallback_notice(agent: &str) -> &'static str {
     if agent != "codex" {
         return "";
