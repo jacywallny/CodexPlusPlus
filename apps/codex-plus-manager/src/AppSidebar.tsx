@@ -298,6 +298,8 @@ export function AppSidebar({
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
     // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
     { key: "localService", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
+    { key: "agyNative", route: "agyNative", label: t("AGY 原生账号"), icon: Plug, match: ["agyNative"] },
+    { key: "agyProviders", route: "agyProviders", label: t("AGY 供应商池"), icon: Server, match: ["agyProviders"] },
   ];
   // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
   // `gateway` 是已发布的清单分组名，照旧认。

@@ -138,7 +138,7 @@ export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gat
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
 export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
 /** ⌘K「全局管理」分组：用量、会话、MCP、Skills、提示词、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
-export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"];
+export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyNative", "agyProviders"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
 export const navAliasRoute: Partial<Record<Route, Route>> = { requestLog: "gatewayUsage" };
 /** 网关的各个页签由侧栏直接选中，页内不再显示标签条。 */

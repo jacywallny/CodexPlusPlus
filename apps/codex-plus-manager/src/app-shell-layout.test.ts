@@ -92,14 +92,15 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   const home = render("home");
   // Computer Use 的平台可见性和顺序由 settings-scope 覆盖。
   const nav = views(home).filter(({ props }) => props["data-nav"] && props["data-nav"] !== "computerUse");
-  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务"]);
+  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务", "AGY 原生账号", "AGY 供应商池"]);
   nav.forEach(({ props }) => props.onClick());
-  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
+  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway", "agyNative", "agyProviders"]);
   assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
-  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"]);
+  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyNative", "agyProviders"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
   for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
-    usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"] })) {
+    usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"],
+    agyNative: ["agyNative"], agyProviders: ["agyProviders"] })) {
     for (const route of pages) {
       const selected = views(render(route)).filter(({ props }) => props["aria-current"]);
       assert.deepEqual(selected.map(({ props }) => props["data-nav"]), [key], route);
