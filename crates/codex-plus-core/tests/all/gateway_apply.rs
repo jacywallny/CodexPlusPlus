@@ -69,8 +69,8 @@ fn deepseek_input() -> ProviderInput {
         local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
-    },
-    agy_efforts: Default::default(),
+        agy_efforts: Default::default(),
+    }
 }
 
 #[test]
@@ -4244,6 +4244,7 @@ fn sync_auto_groups_to_provider_order_resets_orders_and_preserves_other_settings
         hide_members: true,
         pick: "a/model-y".into(),
         member_order: vec!["a".into(), "c".into()],
+        disabled_members: Vec::new(),
         member_weights: BTreeMap::from([("a".into(), 3), ("c".into(), 2)]),
         extra: serde_json::from_value(json!({ "futureFlag": "keep-me" })).unwrap(),
     };

@@ -37,8 +37,8 @@ fn input(name: &str, base_url: &str, protocol: RelayProtocol, key: &str, models:
         local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
-    },
-    agy_efforts: Default::default(),
+        agy_efforts: Default::default(),
+    }
 }
 
 fn fixture(port: u16) -> Fixture {
