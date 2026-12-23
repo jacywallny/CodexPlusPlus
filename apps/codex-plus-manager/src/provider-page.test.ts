@@ -112,6 +112,7 @@ function fake(attrs: Record<string, string>, value = "") {
 function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: (question: any) => any; window?: Record<string, any> }) {
   const calls: Array<{ path: string; payload: any }> = [];
   const toasts: string[] = [];
+  const toastCalls: Array<{ message: string; options: any }> = [];
   const document = { querySelector: () => null, querySelectorAll: () => [], activeElement: null, hidden: false };
   const windowStub = { addEventListener: () => {}, removeEventListener: () => {}, ...(stubs.window ?? {}) };
   const api = new Function(
@@ -126,7 +127,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
       unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
-      login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, gwSignature: codexPlusGatewaySignature };`,
+      login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, menuChanged: codexPlusProviderMenuChanged, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
     async (path: string, payload: any) => {
@@ -134,7 +135,10 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       return stubs.postJson(path, payload);
     },
     async (question: any) => stubs.ask?.(question) ?? null,
-    (message: string) => toasts.push(message),
+    (message: string, options?: any) => {
+      toasts.push(message);
+      toastCalls.push({ message, options });
+    },
     (value: unknown) => String(value ?? ""),
     document,
     windowStub,
@@ -143,7 +147,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
     FakeElement,
     FakeElement,
   );
-  return { ...api, calls, toasts };
+  return { ...api, calls, toasts, toastCalls };
 }
 
 function listResult(revision = "r1", activeRelayId = "a") {
@@ -703,6 +707,23 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.match(page.login(), /data-codex-gateway-action="edit-local-profile"/);
   });
 
+  it("下拉里从账号切回「纯 API」传 api，由后端恢复之前的解锁；已经是纯 API 时再选不动开关", async () => {
+    const login = { status: "ok", managed: true, selection: { mode: "account", accountRef: "chatgpt-1" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
+    const unlocked = { ...login, selection: { mode: "none" }, localLogin: true };
+    const page = loadPage({ postJson: (_path, payload) => (payload?.command === "set_codex_login_identity" ? unlocked : listResult()) });
+    const sent = () => page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
+    page.gw.login = login;
+    page.menuChanged("login-identity", "none", null);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(sent(), [{ kind: "api", accountRef: null }]);
+    for (const current of [unlocked, { ...unlocked, localLogin: false }]) {
+      page.gw.login = current;
+      page.menuChanged("login-identity", "none", null);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sent().length, 1);
+  });
+
   it("Key 冷却 / 熔断时，直连关联行与纯共享行的三点菜单都提供「重置 Key 状态」并走网关重置", async () => {
     const linked = poolEntry("gw-linked", { name: "A", linkedCodexRelay: "a" });
     const shared = poolEntry("gw-shared", { name: "Shared" });
@@ -740,7 +761,7 @@ describe("供应商页的网关页签（44 分片）", () => {
 
   it("「Codex 登录身份」未改动时不显示重启按钮，切换成功后显示并防重复点击，切回原身份后隐藏", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const base = { status: "ok", managed: true, selection: { mode: "none" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null, restartBlockedReason: null };
+    const base = { status: "ok", managed: true, selection: { mode: "none" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null as string | null, restartBlockedReason: null as string | null };
     let current = { ...base };
     let failSave = true;
     let resolveRestart: ((value: any) => void) | null = null;
@@ -899,6 +920,66 @@ describe("供应商页的网关页签（44 分片）", () => {
     page.loginPoll();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
+  });
+
+  it("「Codex 登录身份」保存成功提示内附「重启 Codex」按钮，受阻/多开/切回原身份时不附 (#3904)", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const base = { status: "ok", managed: true, selection: { mode: "none" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null as string | null, restartBlockedReason: null as string | null };
+    let current = { ...base };
+    let blockedReason: string | null = null;
+    const page = loadPage({
+      postJson: (path, payload) => {
+        if (path === "/dream-skin" && payload?.action === "restart") {
+          return { status: "accepted", message: "Codex 已请求重启" };
+        }
+        if (payload?.command === "get_native_auth_state") return { ...current };
+        if (payload?.command === "set_codex_login_identity") {
+          if (payload.args.kind === "local") current = { ...base, localLogin: true, selection: { mode: "none" }, restartBlockedReason: blockedReason };
+          else if (payload.args.kind === "account") current = { ...base, localLogin: false, selection: { mode: "account", accountRef: payload.args.accountRef }, restartBlockedReason: blockedReason };
+          else current = { ...base, localLogin: false, selection: { mode: "none" }, restartBlockedReason: blockedReason };
+          return { ...current };
+        }
+        return listResult();
+      },
+    });
+    await page.loginLoad();
+    await page.loginChoose("local");
+    const savedToast = page.toastCalls.at(-1);
+    assert.equal(savedToast?.message, "登录身份已保存，重启 Codex 后生效");
+    assert.equal(savedToast?.options?.type, "success");
+    assert.equal(savedToast?.options?.actionLabel, "重启 Codex", "切换登录身份后的提示条应附带「重启 Codex」操作按钮");
+    assert.equal(typeof savedToast?.options?.onAction, "function");
+    assert.ok((savedToast?.options?.durationMs ?? 0) >= 10000, "带重启按钮的提示应留出足够停留时长");
+
+    // 直接从提示条点击「重启 Codex」应触发主实例重启通道。
+    await savedToast.options.onAction();
+    assert.equal(page.calls.filter((call: { path: string; payload: any }) => call.path === "/dream-skin" && call.payload?.action === "restart").length, 1);
+
+    // 切回最初身份（无需重启）时，提示条不附带重启按钮。
+    page.gw.loginRestarting = false;
+    await page.loginChoose("none");
+    const revertedToast = page.toastCalls.at(-1);
+    assert.equal(revertedToast?.options?.actionLabel, undefined, "切回原身份无需重启时不应附带重启按钮");
+
+    // 存在 restartBlockedReason 时，提示条不附带重启按钮。
+    blockedReason = "Codex 本地服务连接未启用";
+    await page.loginChoose("account:chatgpt-1");
+    const blockedToast = page.toastCalls.at(-1);
+    assert.equal(blockedToast?.options?.actionLabel, undefined, "重启受阻时提示条不应附带重启按钮");
+
+    // 多开实例下提示条不附带重启按钮。
+    const multiPage = loadPage({
+      window: { __CODEX_PLUS_INSTANCE_LABEL__: "工作实例" },
+      postJson: (_path, payload) => {
+        if (payload?.command === "get_native_auth_state") return { ...base };
+        if (payload?.command === "set_codex_login_identity") return { ...base, localLogin: true };
+        return listResult();
+      },
+    });
+    await multiPage.loginLoad();
+    await multiPage.loginChoose("local");
+    const multiToast = multiPage.toastCalls.at(-1);
+    assert.equal(multiToast?.options?.actionLabel, undefined, "多开实例下提示条不应附带重启按钮");
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {
