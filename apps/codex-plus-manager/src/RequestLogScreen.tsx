@@ -224,14 +224,13 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
         </span>
         {running ? (
           <span className="request-log-status running" role="cell">
-            {t("运行中")}
+            <span className="request-log-running-label">{t("运行中")}</span>
             <button
-              className="cx-link-button"
+              className="request-log-cancel"
               onClick={(event) => {
                 event.stopPropagation();
                 void invoke<{ status: string; message: string }>("cancel_request_log_live", { id: entry.id });
               }}
-              style={{ marginLeft: 6, fontSize: 11 }}
               title={t("主动中断这条正在等待或流式中的请求")}
               type="button"
             >

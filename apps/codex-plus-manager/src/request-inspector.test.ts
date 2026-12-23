@@ -217,6 +217,33 @@ test("展开失败日志优先显示脱敏摘要，错误详情、悬停提示�
   assert.ok(nodes(expanded).every(node => !node.props.title?.includes("fixture-private")));
 });
 
+test("取消操作留在运行状态单元格，只取消该请求且不展开行", async () => {
+  const cancelled: string[] = [];
+  const ui = gatewayUI(async (command, args) => {
+    if (command === "cancel_request_log_live") {
+      cancelled.push(args.id);
+      return { status: "ok" };
+    }
+    assert.equal(command, "load_request_logs");
+    return { status: "ok", entries: [{
+      ...capture, state: "running", statusCode: 0, success: false, attempts: 1, autoRetries: 0,
+    }] };
+  });
+  const render = ui.mount(ui.RequestLogScreen);
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  action(render(), "刷新").onClick();
+  await settle();
+  const row = find(render(), p => p.entry?.id === capture.id);
+  const contents = ui.mount((row.type as any).type, row.props)();
+  const status = find(contents, p => p.role === "cell" && p.className === "request-log-status running");
+  assert.equal(text(find(status, p => p.className === "request-log-running-label")), "运行中");
+
+  let stopped = false;
+  action(status, "取消").onClick({ stopPropagation: () => { stopped = true; } });
+  assert.equal(stopped, true);
+  assert.deepEqual(cancelled, [capture.id]);
+});
+
 test("昨天按本地日历标注全天，窄屏筛选可换行，单栏对比标注阶段", () => {
   const ui = gatewayUI();
   const page = ui.mount(ui.RequestLogScreen, { initialFocus: { range: "yesterday" } })();

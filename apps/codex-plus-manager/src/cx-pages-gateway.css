@@ -495,19 +495,41 @@
 }
 
 :root .shell .request-log-page .request-log-status.running {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
   color: hsl(var(--foreground));
 }
 
-:root .shell .request-log-page .request-log-status.running::before {
+:root .shell .request-log-page .request-log-running-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+:root .shell .request-log-page .request-log-running-label::before {
   width: 6px;
   height: 6px;
   flex: none;
   border-radius: 50%;
   background: hsl(var(--status-success));
   content: "";
+}
+
+:root .shell .request-log-page .request-log-cancel {
+  margin-inline-start: 11px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  cursor: pointer;
+}
+
+:root .shell .request-log-page .request-log-cancel:hover {
+  color: hsl(var(--foreground));
+  text-decoration: underline;
 }
 
 :root .shell .request-log-page .request-log-retry {
