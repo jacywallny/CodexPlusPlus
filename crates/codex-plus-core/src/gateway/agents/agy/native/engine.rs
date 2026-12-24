@@ -781,7 +781,8 @@ mod tests {
         let a = session(&f).await;
         let error = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.err().unwrap();
         assert!(error.to_string().contains("原账号"));
-        assert_eq!(f.stops.load(SeqCst), 1);
+        // 切号前停旧实例（1）+ 核验失败后安全停新实例并回滚（2）。
+        assert_eq!(f.stops.load(SeqCst), 2);
         assert_eq!(vault.find_by_id(&account_id(B)).unwrap().unwrap().last_used_at_ms, 0);
     }
 
@@ -1017,8 +1018,11 @@ mod tests {
             if matches!(case, "launch" | "external") {
                 let expected = if case == "launch" { ORIGINAL } else { "external" };
                 assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(expected));
+                assert_eq!(f.stops.load(SeqCst), 1);
+            } else {
+                // 启动后核验失败时应停掉新实例并回滚切号前凭据。
+                assert_eq!(f.stops.load(SeqCst), 2);
             }
-            assert_eq!(f.stops.load(SeqCst), 1);
         }
     }
 }
