@@ -531,7 +531,7 @@ fn agent_group_views(
                     }
                 }
             }
-            let mut auto_scoped = scoped.clone();
+            let mut auto_scoped = scoped.as_ref().clone();
             auto_scoped
                 .providers
                 .retain(|provider| !binding.pool_exclude.contains(&provider.relay.id));
