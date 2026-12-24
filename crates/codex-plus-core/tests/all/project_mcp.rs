@@ -1,7 +1,7 @@
 use std::fs;
 
 use codex_plus_core::codex_app_state::single_active_workspace_root;
-use codex_plus_core::project_mcp::from_config_read;
+use codex_plus_core::project_mcp::{from_config_read, inspect_static_toml};
 use codex_plus_core::relay_config::apply_relay_profile_to_home_with_switch_rules;
 use codex_plus_core::settings::{RelayMode, RelayProfile};
 use serde_json::json;
@@ -142,6 +142,60 @@ fn ordinary_and_untrusted_directories_keep_only_global_mcp() {
     assert_eq!(untrusted.trust, "untrusted");
     assert_eq!(untrusted.entries.len(), 1);
     assert_eq!(untrusted.entries[0].id, "analog-canvas");
+}
+
+#[test]
+fn static_toml_fallback_reads_global_and_project_layers_with_trust_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let trusted_proj = temp.path().join("trusted_proj");
+    let untrusted_proj = temp.path().join("untrusted_proj");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(trusted_proj.join(".git")).unwrap();
+    fs::create_dir_all(trusted_proj.join(".codex")).unwrap();
+    fs::create_dir_all(untrusted_proj.join(".git")).unwrap();
+    fs::create_dir_all(untrusted_proj.join(".codex")).unwrap();
+
+    let trusted_key = trusted_proj.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            r#"[mcp_servers.global_srv]
+command = "node"
+args = ["server.js"]
+
+[projects."{trusted_key}"]
+trust_level = "trusted"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        trusted_proj.join(".codex/config.toml"),
+        "[mcp_servers.local_srv]\ncommand = 'python'\nargs = ['bridge.py']\n",
+    )
+    .unwrap();
+    fs::write(
+        untrusted_proj.join(".codex/config.toml"),
+        "[mcp_servers.untrusted_srv]\ncommand = 'python'\n",
+    )
+    .unwrap();
+
+    let trusted_report = inspect_static_toml(&home, Some(trusted_proj.clone()), "").unwrap();
+    assert_eq!(trusted_report.trust, "trusted");
+    assert_eq!(trusted_report.project_root, Some(trusted_proj.clone()));
+    assert_eq!(trusted_report.project_entries.len(), 1);
+    assert_eq!(trusted_report.project_entries[0].id, "local_srv");
+    assert!(trusted_report.project_entries[0].active);
+    assert!(trusted_report.entries.iter().any(|e| e.id == "global_srv" && e.origin.source == "global"));
+    assert!(trusted_report.entries.iter().any(|e| e.id == "local_srv" && e.origin.source == "project"));
+
+    let untrusted_report = inspect_static_toml(&home, Some(untrusted_proj.clone()), "").unwrap();
+    assert_eq!(untrusted_report.trust, "untrusted");
+    assert_eq!(untrusted_report.project_entries.len(), 1);
+    assert!(!untrusted_report.project_entries[0].active);
+    assert!(untrusted_report.entries.iter().any(|e| e.id == "global_srv"));
+    assert!(!untrusted_report.entries.iter().any(|e| e.id == "untrusted_srv"));
 }
 
 #[test]

@@ -101,6 +101,7 @@ pub struct ProjectMcpDeclaration {
 
 /// A disposable config-only client. Never start a thread, list MCP tools or
 /// call reload here: the UI can refresh while a native conversation is active.
+/// Falls back to direct TOML layer inspection if `codex app-server` cannot start.
 pub async fn inspect(
     home: &Path,
     cwd: Option<PathBuf>,
@@ -109,10 +110,26 @@ pub async fn inspect(
     if let Some(path) = &cwd {
         anyhow::ensure!(path.is_absolute() && path.is_dir(), "请选择有效的绝对工作目录");
     }
+    match inspect_via_app_server(home, cwd.clone(), provider_config).await {
+        Ok(report) => Ok(report),
+        Err(_) => inspect_static_toml(home, cwd, provider_config),
+    }
+}
+
+async fn inspect_via_app_server(
+    home: &Path,
+    cwd: Option<PathBuf>,
+    provider_config: &str,
+) -> anyhow::Result<EffectiveMcp> {
     let work_dir = cwd.clone().or_else(|| home.parent().map(Path::to_path_buf))
         .context("找不到 Codex 工作目录")?;
+    let executable = crate::settings::SettingsStore::default()
+        .load()
+        .ok()
+        .map(|settings| settings.weixin_connect_codex_path.trim().to_string())
+        .unwrap_or_default();
     let config = AppServerConfig {
-        executable: String::new(),
+        executable,
         work_dir,
         model: String::new(),
         reasoning_effort: String::new(),
@@ -139,6 +156,134 @@ pub async fn inspect(
             .map(|plugin| McpSource { source: "plugin", source_path: Some(plugin.source_path.clone()) }));
     }
     Ok(report)
+}
+
+/// Static TOML fallback when `codex app-server` is unavailable (e.g., CLI not installed
+/// or shim invocation fails). Reads `~/.codex/config.toml` and `<project>/.codex/config.toml`
+/// directly and builds the same `EffectiveMcp` report shape via `from_config_read`.
+pub fn inspect_static_toml(
+    home: &Path,
+    cwd: Option<PathBuf>,
+    provider_config: &str,
+) -> anyhow::Result<EffectiveMcp> {
+    if let Some(path) = &cwd {
+        anyhow::ensure!(path.is_absolute() && path.is_dir(), "请选择有效的绝对工作目录");
+    }
+    let global_path = home.join("config.toml");
+    let global_json = read_toml_as_json(&global_path, "全局 Codex 配置")?;
+    let global_layer = json!({
+        "name": { "type": "user", "file": global_path },
+        "disabledReason": null,
+        "config": global_json,
+    });
+
+    let mut layers = Vec::new();
+    if let Some(cwd_path) = cwd.as_deref() {
+        let root = project_root(cwd_path, std::slice::from_ref(&global_layer)).or_else(|| {
+            cwd_path
+                .join(".codex")
+                .join("config.toml")
+                .is_file()
+                .then(|| cwd_path.to_path_buf())
+        });
+        let trust_for = |dir: &Path| -> Option<&str> {
+            let projects = global_json.get("projects")?.as_object()?;
+            let key = path_key(&dir.to_string_lossy());
+            projects.iter().find_map(|(path, meta)| {
+                (path_key(path) == key)
+                    .then(|| meta.get("trust_level").and_then(Value::as_str))
+                    .flatten()
+            })
+        };
+        let root_trusted = [Some(cwd_path), root.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(trust_for)
+            == Some("trusted");
+        if let Some(root_dir) = root.as_deref() {
+            for dir in cwd_path.ancestors().take_while(|dir| dir.starts_with(root_dir)) {
+                let dot_codex = dir.join(".codex");
+                let project_cfg = dot_codex.join("config.toml");
+                if !project_cfg.is_file() {
+                    continue;
+                }
+                let project_json = read_toml_as_json(&project_cfg, "项目 Codex 配置")?;
+                let dir_trusted = trust_for(dir)
+                    .map(|level| level == "trusted")
+                    .unwrap_or(root_trusted);
+                layers.push(json!({
+                    "name": { "type": "project", "dotCodexFolder": dot_codex },
+                    "disabledReason": if dir_trusted { Value::Null } else { json!("untrusted") },
+                    "config": project_json,
+                }));
+            }
+        }
+    }
+    layers.push(global_layer);
+
+    let mut merged_servers = serde_json::Map::new();
+    let mut origins = serde_json::Map::new();
+    for layer in layers.iter().rev() {
+        if !layer["disabledReason"].is_null() {
+            continue;
+        }
+        let Some(servers) = layer["config"]["mcp_servers"].as_object() else {
+            continue;
+        };
+        let layer_name = &layer["name"];
+        for (id, def) in servers {
+            if let Some(def_obj) = def.as_object() {
+                let entry = merged_servers
+                    .entry(id.clone())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(target_obj) = entry.as_object_mut() {
+                    for (field, val) in def_obj {
+                        target_obj.insert(field.clone(), val.clone());
+                        origins.insert(
+                            format!("mcp_servers.{id}.{field}"),
+                            json!({ "name": layer_name }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut merged_config = serde_json::Map::new();
+    merged_config.insert("mcp_servers".into(), Value::Object(merged_servers));
+    if let Some(plugins) = global_json.get("plugins") {
+        merged_config.insert("plugins".into(), plugins.clone());
+    }
+    let response = json!({
+        "config": Value::Object(merged_config),
+        "origins": Value::Object(origins),
+        "layers": layers,
+    });
+    let mut report = from_config_read(&response, cwd, provider_config)?;
+    report.plugin_declarations = crate::plugin_market::cached_mcp_declarations(
+        home, &response["config"]["plugins"],
+    );
+    for entry in &mut report.entries {
+        entry.sources.extend(report.plugin_declarations.iter()
+            .filter(|plugin| plugin.enabled && plugin.id == entry.id)
+            .map(|plugin| McpSource { source: "plugin", source_path: Some(plugin.source_path.clone()) }));
+    }
+    Ok(report)
+}
+
+fn read_toml_as_json(path: &Path, label: &str) -> anyhow::Result<Value> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(_) => anyhow::bail!("无法读取{label}：{}", path.display()),
+    };
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let parsed: toml::Value = text
+        .parse()
+        .map_err(|_| anyhow::anyhow!("无法解析{label} TOML：{}", path.display()))?;
+    serde_json::to_value(parsed).context("无法转换 TOML 配置为 JSON")
 }
 
 pub fn from_config_read(

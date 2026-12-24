@@ -670,6 +670,8 @@ pub fn run() {
             gateway_commands::login_gateway_chatgpt,
             gateway_commands::import_gateway_chatgpt_auth_json,
             gateway_commands::copy_gateway_provider_to_direct,
+            gateway_commands::copy_direct_provider_to_gateway,
+            gateway_commands::detach_gateway_provider,
             gateway_commands::start_gateway_copilot_login,
             gateway_commands::finish_gateway_copilot_login,
             gateway_commands::login_gateway_grok,

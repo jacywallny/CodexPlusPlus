@@ -95,11 +95,11 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务"]);
   nav.forEach(({ props }) => props.onClick());
   assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
-  assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
+  assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayProviders", "gatewayRouting"]);
   assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyProviders"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
   for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
-    usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"],
+    usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayProviders", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"],
   })) {
     for (const route of pages) {
       const selected = views(render(route)).filter(({ props }) => props["aria-current"]);
@@ -1063,7 +1063,7 @@ test("⌘K 的「全局管理」连成一组：首页、管理页、请求日志
   for (const command of palette) command.run();
   const management = ["home", "hub", ...routes.managementNavigationRoutes, "requestLog"];
   assert.deepEqual(destinations, [...management, ...routes.gatewayNavigationRoutes]);
-  assert.deepEqual(palette.map((item: Props) => item.group), [...management.map(() => "全局管理"), "本地服务", "本地服务"]);
+  assert.deepEqual(palette.map((item: Props) => item.group), [...management.map(() => "全局管理"), "本地服务", "本地服务", "本地服务"]);
 });
 
 test("空池引导打开目录弹窗，关闭后回到原列表", () => {

@@ -22,6 +22,8 @@ import { skillAgentLabel } from "./skill-agent-batch";
 import { Switch } from "./gateway-ui";
 import { maskAccountName } from "./gateway-model";
 import { onTabListKeyDown } from "./tablist-keys";
+import { appConfirm } from "./app-dialog";
+import { CodexEffectiveMcp, McpProjectContext, inspectMcpProject, useCodexMcpInspection, type McpScopeChange, type ProjectMcpDeclaration } from "./CodexEffectiveMcp";
 import "./ManagementPages.css";
 
 type Result = { status: string; message: string };
@@ -219,8 +221,8 @@ async function copyMcpDeepLink(row: McpRow, notify: Notify) {
 }
 
 /** Codex 走公共配置；其它 Agent 由后端根据注册的配置路径转换格式并在写前备份。 */
-export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers }: {
-  codexScope?: (query: string, refresh: number) => ReactNode;
+export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers }: {
+  codexScopeConfig?: { providerId: string; revision: string; onScopeChange: (request: McpScopeChange) => Promise<boolean> };
   imageSettingsRequested?: boolean; onImageRequestHandled?: () => void;
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
@@ -233,7 +235,76 @@ export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHand
   const kind = "mcp" as const;
   const { columns: agents, button: agentSettings } = useAgentColumns("mcp", managementAgents, connectedAgents, busy, onManagementAgentsChange);
   const [scopeRefresh, setScopeRefresh] = useState(0);
+  const [scopeBusy, setScopeBusy] = useState(false);
   const canImport = agents.includes("codex");
+  const showCodexScope = kind === "mcp" && canImport && Boolean(codexScopeConfig);
+  const inspection = useCodexMcpInspection(
+    JSON.stringify([codexScopeConfig?.revision ?? "", scopeRefresh]),
+    codexScopeConfig?.providerId ?? "",
+    showCodexScope,
+  );
+  const report = showCodexScope ? inspection.report : undefined;
+  const trustedProjectRoot = report?.trust === "trusted" && report?.projectRoot ? report.projectRoot : undefined;
+  const projectDeclMap = useMemo(() => {
+    const map = new Map<string, ProjectMcpDeclaration[]>();
+    for (const decl of report?.projectEntries ?? []) {
+      const list = map.get(decl.id) ?? [];
+      list.push(decl);
+      map.set(decl.id, list);
+    }
+    return map;
+  }, [report]);
+  const effectiveEntryMap = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof report>["entries"][number]>();
+    for (const entry of report?.entries ?? []) map.set(entry.id, entry);
+    return map;
+  }, [report]);
+  const applyCodexScope = async (request: McpScopeChange) => {
+    if (!codexScopeConfig || scopeBusy) return false;
+    setScopeBusy(true);
+    try {
+      return await codexScopeConfig.onScopeChange(request);
+    } finally {
+      setScopeRefresh((n) => n + 1);
+      setScopeBusy(false);
+    }
+  };
+  const pickTrustedProject = async (title: string): Promise<{ cwd: string; root: string } | null> => {
+    const picked = await openDialog({ directory: true, multiple: false, title });
+    if (typeof picked !== "string") return null;
+    const reply = await inspectMcpProject(picked);
+    if (reply.status !== "ok" || !reply.report) {
+      await notify("MCP", reply.message || t("无法读取目标目录的 Codex 配置"), "failed");
+      return null;
+    }
+    if (reply.report.trust !== "trusted" || !reply.report.projectRoot) {
+      await notify("MCP", t("所选目录尚未在 Codex 中信任，请先在 Codex 中打开并信任该项目"), "failed");
+      return null;
+    }
+    return { cwd: picked, root: reply.report.projectRoot };
+  };
+  const promptMoveToProject = async (id: string, from: "global" | "project" = "global", forcePick = false) => {
+    const currentCwd = report?.cwd ?? inspection.cwd ?? null;
+    let destination: { cwd: string; root: string } | undefined;
+    let targetLabel = trustedProjectRoot;
+    if (forcePick || !trustedProjectRoot) {
+      const chosen = await pickTrustedProject(t("选择要移入的 Codex 项目目录"));
+      if (!chosen) return;
+      destination = chosen;
+      targetLabel = chosen.root;
+    }
+    if (!targetLabel) return;
+    const confirmText = from === "global"
+      ? tf("将「{0}」从全局移至项目（{1}）并启用？其他项目将不再通过全局配置使用它。", [id, targetLabel])
+      : tf("将「{0}」移至项目（{1}）并启用？", [id, targetLabel]);
+    if (!(await appConfirm(confirmText))) return;
+    await applyCodexScope({ id, cwd: currentCwd, from, to: "project", enabled: true, destination });
+  };
+  const promptMoveToGlobal = async (id: string) => {
+    const currentCwd = report?.cwd ?? inspection.cwd ?? null;
+    if (!(await appConfirm(tf("将「{0}」从当前项目移至全局并启用？所有项目都可以使用它。", [id])))) return;
+    await applyCodexScope({ id, cwd: currentCwd, from: "project", to: "global", enabled: true });
+  };
   // 本页的列偏好不改变读取范围：调整顺序无需重读，也能提示隐藏的同名服务器。
   const remoteAgents = useMemo(
     () => managementAgents.filter(agent => agent.id !== "codex" && agent.mcp).map(agent => agent.id),
@@ -293,8 +364,24 @@ export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHand
   const allRows = mergeMcpRows(visibleCodexEntries, Object.fromEntries(
     writable.filter(id => id !== "codex").map(id => [id, agentConfigs[id].entries]),
   ));
+  // 将当前项目专属的 Codex MCP 一并融进主列表（不另起割裂折叠列表）。
+  const projectOnlyRows: McpRow[] = useMemo(() => {
+    if (!showCodexScope || !report?.projectEntries?.length) return [];
+    const existingIds = new Set(allRows.map((row) => row.id));
+    const seen = new Set<string>();
+    const extras: McpRow[] = [];
+    for (const decl of report.projectEntries) {
+      if (existingIds.has(decl.id) || seen.has(decl.id)) continue;
+      seen.add(decl.id);
+      const parts: string[] = [];
+      if (typeof decl.config?.url === "string") parts.push(`url = "${decl.config.url}"`);
+      if (typeof decl.config?.command === "string") parts.push(`command = "${decl.config.command}"`);
+      extras.push({ id: decl.id, body: parts.join("\n"), byAgent: {} });
+    }
+    return extras;
+  }, [allRows, report, showCodexScope]);
   // Codex++ 自带的 DeepSeek 工具、生图工具单独成一节（DeepSeek 的 Key 与能力在它自己的抽屉里设置），不混进通用列表。
-  const rows = allRows.filter((row) => !isDeepseekRow(row)).filter((row) => !isImageRow(row));
+  const rows = [...allRows, ...projectOnlyRows].filter((row) => !isDeepseekRow(row)).filter((row) => !isImageRow(row));
   const deepseekRow: McpRow = allRows.find(isDeepseekRow) ?? { id: DEEPSEEK_SERVER_ID, body: "", byAgent: {} };
   const [deepseek, setDeepseek] = useState<DeepseekToolsStatus | null>(null);
   const [deepseekOpen, setDeepseekOpen] = useState(false);
@@ -462,10 +549,17 @@ export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHand
     await Promise.all([onRefresh(), loadAgents()]);
     setScopeRefresh((value) => value + 1);
   };
+  const isRowProjectOnly = (row: McpRow) => !row.byAgent.codex && !mcpPresent(row).length && projectDeclMap.has(row.id);
+  const isRowCodexOn = (row: McpRow) => {
+    if (row.byAgent.codex) return mcpOn(row, "codex");
+    const decls = projectDeclMap.get(row.id);
+    if (decls?.length === 1) return decls[0].active && decls[0].enabled;
+    return false;
+  };
   // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
   // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
-  const connected = visible.filter((row) => agents.some((agent) => mcpOn(row, agent)));
-  const idle = visible.filter((row) => !agents.some((agent) => mcpOn(row, agent)));
+  const connected = visible.filter((row) => agents.some((agent) => agent === "codex" ? isRowCodexOn(row) : mcpOn(row, agent)));
+  const idle = visible.filter((row) => !agents.some((agent) => agent === "codex" ? isRowCodexOn(row) : mcpOn(row, agent)));
   const noun = kind === "mcp" ? t("服务器") : t("插件");
   const hiddenAgentsForRow = (row: McpRow): McpAgentId[] => {
     const hidden = ["codex", ...remoteAgents].filter((agent) => !agents.includes(agent));
@@ -484,20 +578,48 @@ export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHand
     return count ? <CxBadge tone="ok">{tf("{0} 项可更新", [count])}</CxBadge> : null;
   };
   const renderRow = (row: McpRow) => {
-    const on = agents.filter((agent) => mcpOn(row, agent));
+    const on = agents.filter((agent) => agent === "codex" ? isRowCodexOn(row) : mcpOn(row, agent));
     const id = installerId(row);
     const state = id ? installers!.states[id] : undefined;
     const running = state?.phase === "updating" || state?.phase === "rolling-back";
     const label = running ? t("更新中") : state?.error ? t("联合检查失败")
       : state?.available ? t(state.latest === state.info?.version ? "可修复" : "可更新")
       : !state?.latest && state?.phase === "idle" ? t("检查更新") : "";
+    const decls = showCodexScope ? projectDeclMap.get(row.id) ?? [] : [];
+    const eff = showCodexScope ? effectiveEntryMap.get(row.id) : undefined;
+    const hasGlobalCodex = Boolean(row.byAgent.codex);
+    const hasProjectCodex = decls.length > 0;
+    const systemOrRuntime = Boolean(eff?.sources.some((s) => s.source === "system" || s.source === "runtime"));
+    const scopeConflict = (hasGlobalCodex && hasProjectCodex) || decls.length > 1;
+    const projectOnly = isRowProjectOnly(row);
+    const singleProjectDecl = !scopeConflict && decls.length === 1 ? decls[0] : undefined;
+    const scopeBadge = !showCodexScope ? null
+      : scopeConflict ? <CxBadge tone="warn" title={t("全局与项目配置存在同名 MCP，请先手动合并或移除其一")}>{t("同名冲突")}</CxBadge>
+      : singleProjectDecl ? <button
+          type="button"
+          className="cx-badge cx-mcp-scope-pill"
+          data-scope="project"
+          data-tone={singleProjectDecl.active ? "ok" : "warn"}
+          disabled={busy || scopeBusy || !singleProjectDecl.active || systemOrRuntime}
+          title={singleProjectDecl.active ? t("当前为项目作用域，点击移至全局") : t("项目尚未在 Codex 中信任，未生效")}
+          onClick={(event) => { event.stopPropagation(); void promptMoveToGlobal(row.id); }}
+        >{singleProjectDecl.active ? t("项目") : t("项目 · 未信任")}</button>
+      : hasGlobalCodex ? <button
+          type="button"
+          className="cx-badge cx-mcp-scope-pill"
+          data-scope="global"
+          disabled={busy || scopeBusy || systemOrRuntime}
+          title={trustedProjectRoot ? tf("当前为全局作用域，点击移至当前项目（{0}）", [trustedProjectRoot]) : t("当前为全局作用域，点击选择项目移入")}
+          onClick={(event) => { event.stopPropagation(); void promptMoveToProject(row.id, "global", false); }}
+        >{t("全局")}</button>
+      : null;
     return <CxRow
       key={`${kind}-${row.id}`}
       icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><Server size={16} /></CxStatusIcon>}
       title={row.id}
-      badges={<CxBadge>{row.body.includes("url =") ? "HTTP" : kind === "mcp" ? "stdio" : "plugin"}</CxBadge>}
-      detail={mcpSummary(row.body)}
-      onClick={busy ? undefined : () => editServer(row)}
+      badges={<><CxBadge>{row.body.includes("url =") ? "HTTP" : kind === "mcp" ? "stdio" : "plugin"}</CxBadge>{scopeBadge}</>}
+      detail={projectOnly ? (singleProjectDecl?.sourcePath || mcpSummary(row.body)) : mcpSummary(row.body)}
+      onClick={busy || projectOnly ? undefined : () => editServer(row)}
     >
       {id && label && <button type="button" className="si-mcp-update cx-badge" data-tone={state?.error ? "warn" : state?.available ? "ok" : "neutral"}
         title={state?.error || (state?.latest ? `${state.info!.version} → ${state.latest}` : t("管理联合更新"))}
@@ -507,18 +629,45 @@ export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHand
       </button>}
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
         {agents.map((agent) => {
+          if (agent === "codex" && singleProjectDecl) {
+            return <AgentToggle
+              agent="codex"
+              disabled={busy || scopeBusy || !singleProjectDecl.active || systemOrRuntime}
+              hint={!singleProjectDecl.active ? t("请先在 Codex 中信任该项目") : singleProjectDecl.sourcePath}
+              enabled={singleProjectDecl.active && singleProjectDecl.enabled}
+              key={agent}
+              name={row.id}
+              title={singleProjectDecl.sourcePath}
+              onToggle={() => void applyCodexScope({
+                id: row.id,
+                cwd: report?.cwd ?? inspection.cwd ?? null,
+                from: "project",
+                to: "project",
+                enabled: !singleProjectDecl.enabled,
+              })}
+            />;
+          }
           const localOnly = managementAgents.find(item => item.id === agent)?.localOnly;
           const incompatible = localOnly && !row.byAgent[agent] && /^url\s*=/m.test(row.body);
-          return <AgentToggle agent={agent} disabled={busy || !writable.includes(agent) || incompatible} statusUnknown={!writable.includes(agent)}
-            hint={unavailable(agent) ?? (incompatible ? t("仅支持本地命令") : undefined)} enabled={mcpOn(row, agent)} key={agent} name={row.id} title={agentConfigs[agent]?.configPath} onToggle={() => toggle(row, agent)} />;
+          return <AgentToggle agent={agent} disabled={busy || projectOnly || !writable.includes(agent) || incompatible} statusUnknown={!writable.includes(agent)}
+            hint={projectOnly ? t("项目级 Codex MCP，移至全局后可同步给其他 Agent") : (unavailable(agent) ?? (incompatible ? t("仅支持本地命令") : undefined))} enabled={mcpOn(row, agent)} key={agent} name={row.id} title={agentConfigs[agent]?.configPath} onToggle={() => toggle(row, agent)} />;
         })}
       </div>
       <Menu>
         {id && <MenuItem onClick={() => installers!.open(id)}>{t("管理联合更新")}</MenuItem>}
-        <MenuItem onClick={() => editServer(row)}>{t("编辑")}</MenuItem>
-        <MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem>
-        <MenuItem onClick={() => void copyMcpDeepLink(row, notify)}>{t("复制一键导入链接")}</MenuItem>
-        <MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem>
+        {showCodexScope && hasGlobalCodex && !scopeConflict && !systemOrRuntime && (
+          <MenuItem disabled={busy || scopeBusy} onClick={() => void promptMoveToProject(row.id, "global", false)}>
+            {trustedProjectRoot ? t("移至当前项目") : t("移至项目…")}
+          </MenuItem>
+        )}
+        {showCodexScope && singleProjectDecl && singleProjectDecl.active && !systemOrRuntime && <>
+          <MenuItem disabled={busy || scopeBusy} onClick={() => void promptMoveToGlobal(row.id)}>{t("移至全局")}</MenuItem>
+          <MenuItem disabled={busy || scopeBusy} onClick={() => void promptMoveToProject(row.id, "project", true)}>{t("移至其他项目…")}</MenuItem>
+        </>}
+        {!projectOnly && <MenuItem onClick={() => editServer(row)}>{t("编辑")}</MenuItem>}
+        {!projectOnly && <MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem>}
+        {!projectOnly && <MenuItem onClick={() => void copyMcpDeepLink(row, notify)}>{t("复制一键导入链接")}</MenuItem>}
+        {!projectOnly && <MenuItem onClick={() => setDeleteTarget(row)} danger>{t("删除")}</MenuItem>}
       </Menu>
     </CxRow>;
   };
@@ -530,13 +679,14 @@ export function McpPage({ codexScope, imageSettingsRequested, onImageRequestHand
       {agentSettings}
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy || !writable.length || agentsLoading}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
-    {canImport && codexScope?.(query, scopeRefresh)}
+    {showCodexScope && <McpProjectContext inspection={inspection} />}
     {kind === "mcp" && failedAgents.length ? <CxBanner tone="warn" icon={<TriangleAlert size={16} />} title={t("部分 Agent 的 MCP 配置读取失败")} detail={failedAgents.map((agent) => `${agentLabel(agent)}: ${t(agentErrors[agent] || "")}`).join("\n")}><button className="cx-secondary" type="button" disabled={agentsLoading} onClick={() => void loadAgents()}>{t("重试")}</button></CxBanner> : null}
     {visible.length || deepseekVisible || imageVisible ? <div className="cx-mcp-groups">
       <AgentColumnScroll />
       {(deepseekVisible && deepseek) || (imageVisible && image) ? <CxSection title={t("Codex++ 提供")}><CxCard>{deepseekVisible && deepseek ? renderDeepseekRow(deepseek) : null}{imageVisible && image ? renderImageRow(image) : null}</CxCard></CxSection> : null}
       {connected.length ? <CxSection title={t("已连接")} count={connected.length} aside={updateCount(connected)}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
       {idle.length ? <CxSection title={t("未启用")} count={idle.length} aside={updateCount(idle)}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
+      {showCodexScope && <CodexEffectiveMcp inspection={inspection} query={query} />}
     </div> : <CxCard>{!agents.length ? <CxEmpty title={t("没有可显示的 Agent")} /> : rows.length
       ? <CxEmpty title={tf("没有匹配的{0}", [noun])}><button className="cx-secondary" type="button" onClick={() => setQuery("")}>{t("清除搜索")}</button></CxEmpty>
       : kind === "mcp" && agentsLoading

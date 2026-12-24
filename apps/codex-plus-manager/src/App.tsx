@@ -39,7 +39,7 @@ import "./ToolPages.css";
 import { BACKEND_SETTINGS_CHANGED_EVENT } from "./settings-events";
 import type { ExtensionHost } from "./extension-host-model";
 import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
-import { CodexMcpScopePanel, type McpScopeChange } from "./CodexEffectiveMcp";
+import { type McpScopeChange } from "./CodexEffectiveMcp";
 import { McpPage } from "./ManagementPages";
 import { useSkillInstallers } from "./SkillInstaller";
 import { ProjectSessionPage } from "./ProjectSessionPage";
@@ -4452,13 +4452,11 @@ export function App() {
               onManagementAgentsChange={bindingsChanged}
               connected={connectedSkillAgents}
               onSave={(kind, id, body) => actions.applyContextEntry(settingsForm, kind, id, body)}
-              codexScope={(query, refresh) => <CodexMcpScopePanel
-                providerId={settings?.settings.activeRelayId ?? ""}
-                revision={settings?.settings.revision ?? ""}
-                query={query}
-                refresh={refresh}
-                onScopeChange={changeCodexMcpScope}
-              />}
+              codexScopeConfig={{
+                providerId: settings?.settings.activeRelayId ?? "",
+                revision: settings?.settings.revision ?? "",
+                onScopeChange: changeCodexMcpScope,
+              }}
               onDelete={(entry) => actions.applyContextEntry(settingsForm, entry.kind, entry.id, null)}
               onRefresh={async () => { await Promise.all([actions.refreshLiveContextEntries(), actions.refreshRelayFiles()]); }}
               onImport={async (json) => {

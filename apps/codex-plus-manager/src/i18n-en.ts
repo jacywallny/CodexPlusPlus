@@ -2899,6 +2899,10 @@ export const EN_PLAIN: Record<string, string> = {
   "从环境变量和 config.toml 的 /v1/models 拉取模型并补进模型列表。":
     "Pull models from environment variables and config.toml's /v1/models and add them to the model list.",
   "从第三方导入": "Import from third party",
+  "转为独立副本": "Convert to independent copy",
+  "脱离与 Codex 直连的联动，转为独立网关副本后可自由编辑多 Key、模型与删除，不影响直连":
+    "Detach from Codex direct sync and convert into an independent gateway copy so you can freely edit keys, models, or delete without affecting direct mode",
+  "仅从网关池移除，不影响 Codex 直连配置": "Remove from gateway pool only without affecting Codex direct config",
   "从预设模板创建": "Create from a preset template",
   "会话": "Session",
   "会话 ID 标识": "Session ID badge",

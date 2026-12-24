@@ -26,7 +26,7 @@ test("后端命令已注册，MCP 页把 DeepSeek 行单独放在「Codex++ 提�
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   assert.ok(lib.includes("deepseek_tools_commands::deepseek_tools_request"));
   const page = readFileSync(new URL("./ManagementPages.tsx", import.meta.url), "utf8");
-  assert.match(page, /allRows\.filter\(\(row\) => !isDeepseekRow\(row\)\)/, "通用列表里不再出现 DeepSeek 行");
+  assert.match(page, /\.filter\(\(row\) => !isDeepseekRow\(row\)\)/, "通用列表里不再出现 DeepSeek 行");
   assert.match(page, /invoke<DeepseekToolsStatus>\("deepseek_tools_request"/);
   // 没有 Key 时打开开关先去填 Key，而不是写进一个调用必失败的条目。
   assert.match(page, /!on && !deepseek\.config\.configured/);

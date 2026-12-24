@@ -153,6 +153,19 @@ fn macos_startup_executable(app_dir: Option<&Path>) -> String {
 
 #[cfg(windows)]
 fn resolve_windows_startup_executable(configured: &str, local_appdata: Option<&Path>) -> String {
+    resolve_windows_startup_executable_with_path(
+        configured,
+        local_appdata,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[cfg(windows)]
+fn resolve_windows_startup_executable_with_path(
+    configured: &str,
+    local_appdata: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> String {
     // 桌面版更新会替换哈希目录；仅恢复已失效的托管路径，保留自定义路径的校验。
     let missing_managed = !configured.is_empty()
         && !Path::new(configured).exists()
@@ -180,10 +193,38 @@ fn resolve_windows_startup_executable(configured: &str, local_appdata: Option<&P
             return path.to_string_lossy().into_owned();
         }
         if configured.is_empty() {
+            if let Some(path) = find_windows_codex_in_path(path_env) {
+                return path.to_string_lossy().into_owned();
+            }
             return "codex".to_string();
         }
     }
     configured.to_string()
+}
+
+#[cfg(windows)]
+fn find_windows_codex_in_path(path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in ["codex.exe", "codex.cmd", "codex.bat"] {
+            let candidate = dir.join(name);
+            if candidate.is_file()
+                && !crate::app_paths::is_windows_store_cli_path(&candidate.to_string_lossy())
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_windows_batch_script(executable: &str) -> bool {
+    let lower = executable.to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
 }
 
 /// 启动前先把「路径本身就不对」的情况挑出来。
@@ -265,9 +306,23 @@ impl CodexAppServer {
         config.work_dir = std::path::absolute(&config.work_dir).context("无法解析微信工作目录")?;
         let executable = resolve_startup_executable(config.executable.trim());
         validate_codex_executable(&executable)?;
-        let mut command = Command::new(&executable);
+        #[cfg(windows)]
+        let mut command = if is_windows_batch_script(&executable) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/c", &executable, "app-server"]);
+            cmd
+        } else {
+            let mut cmd = Command::new(&executable);
+            cmd.arg("app-server");
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut cmd = Command::new(&executable);
+            cmd.arg("app-server");
+            cmd
+        };
         command
-            .arg("app-server")
             .env_remove("CODEX_APP_TOOLS_PIPE_PATH")
             .current_dir(&config.work_dir)
             .stdin(Stdio::piped())
@@ -2296,6 +2351,34 @@ mod tests {
             );
         }
         assert_eq!(resolve_windows_startup_executable(&expired, None), expired);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_lookup_supports_npm_cmd_shims() {
+        let temp = tempfile::tempdir().unwrap();
+        let npm_dir = temp.path().join("npm-global");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        let cmd_path = npm_dir.join("codex.cmd");
+        std::fs::write(&cmd_path, "@echo off\r\n").unwrap();
+
+        let resolved = resolve_windows_startup_executable_with_path(
+            "",
+            Some(temp.path()),
+            Some(npm_dir.as_os_str()),
+        );
+        assert_eq!(resolved, cmd_path.to_string_lossy());
+        assert!(is_windows_batch_script(&resolved));
+
+        let exe_path = npm_dir.join("codex.exe");
+        std::fs::write(&exe_path, "exe").unwrap();
+        let resolved_exe = resolve_windows_startup_executable_with_path(
+            "",
+            Some(temp.path()),
+            Some(npm_dir.as_os_str()),
+        );
+        assert_eq!(resolved_exe, exe_path.to_string_lossy());
+        assert!(!is_windows_batch_script(&resolved_exe));
     }
 
     #[test]

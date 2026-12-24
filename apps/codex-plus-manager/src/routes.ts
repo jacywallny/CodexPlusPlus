@@ -94,9 +94,9 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   // 远程控制：在浏览器或手机上操控 Codex 的会话。和「微信连接」同是「在手机上用 Codex」，挂在侧栏 Codex 下面、紧跟微信连接。
   { id: "remoteControl", get label() { return t("远程控制"); }, icon: Smartphone, tool: "codex" },
   // 总览独立在主侧栏入口（实时拓扑与最近请求）；本地服务页内保留两个页签（服务与接入、路由，见 localServiceRoutes）。
-  // 供应商统一在各 Agent 自己的页面管理，服务设置已并入「服务与接入」；`gatewayProviders` / `gatewaySettings` 仍保留以兼容拓展与旧深链。
+  // 供应商池在「本地服务 → 供应商池」与各 Agent 各自页面均可管理；`gatewaySettings` 仍保留以兼容拓展与旧深链。
   { id: "hub", get label() { return t("本地服务总览"); }, icon: LayoutDashboard },
-  { id: "gatewayProviders", get label() { return t("共享供应商"); }, icon: Server },
+  { id: "gatewayProviders", get label() { return t("供应商池"); }, icon: Server },
   { id: "gateway", get label() { return t("服务与接入"); }, icon: Plug },
   { id: "gatewayRouting", get label() { return t("路由"); }, icon: Split },
   { id: "gatewayUsage", get label() { return t("用量"); }, icon: BarChart3 },
@@ -136,7 +136,7 @@ export const lastAgentRoute = new Map<string, Route>();
 export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "prompts", "computerUse", "agentCollaboration", "agyNative", "agyProviders", "agentCache", "settings"];
 /** 本地服务的几页：⌘K 里的顺序（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
-export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
+export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayProviders", "gatewayRouting"];
 /** ⌘K「全局管理」分组：用量、会话、MCP、Skills、提示词、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
 export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyProviders"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
@@ -201,7 +201,7 @@ export const agentEntryRoute = (toolId: ToolId) => agentTarget(agentRoutes(toolI
 /** 进入设置模式的路由：侧栏切成设置目录。 */
 export const settingsModeRoutes = new Set<Route>(["settings", "agentSettings", "agentCache", "agentCollaboration"]);
 /** 「本地服务」一页的两个页签（服务与接入、路由），侧栏里只有一个「本地服务」入口；旧的设置路由也算这一页。 */
-export const localServiceRoutes: Route[] = ["gateway", "gatewayRouting"];
+export const localServiceRoutes: Route[] = ["gateway", "gatewayProviders", "gatewayRouting"];
 export const isLocalServiceRoute = (route: Route) => route === "gatewaySettings" || localServiceRoutes.includes(route);
 /** 「工具与提示词」一页：三个胶囊切换（MCP / Skills / 提示词）。万物皆拓展在各 Agent 的页签里，不放在这里。 */
 export const customizeRoutes: Route[] = ["context", "skills", "prompts"];

@@ -463,10 +463,17 @@ export function ProvidersView({
           <input onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商")} value={query} />
         </label>
         {pool.length ? (
-          <button className="gw-primary-button" onClick={openCatalog} type="button">
-            <Plus className="h-4 w-4" />
-            {t("添加供应商")}
-          </button>
+          <>
+            {importCandidates(viewPayload).length ? (
+              <button className="gw-soft-button" onClick={() => setAdding("import")} type="button">
+                {t("从直连模式导入")}
+              </button>
+            ) : null}
+            <button className="gw-primary-button" onClick={openCatalog} type="button">
+              <Plus className="h-4 w-4" />
+              {t("添加供应商")}
+            </button>
+          </>
         ) : null}
       </div>
       {pool.length ? (
@@ -1321,12 +1328,27 @@ function PoolRow({
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 ) : null}
+                {linked ? (
+                  <button
+                    className="gw-text-button"
+                    disabled={busy !== null}
+                    onClick={() => void run(`detach:${entry.id}`, "detach_gateway_provider", { id: entry.id }, t("转为独立副本"))}
+                    title={t("脱离与 Codex 直连的联动，转为独立网关副本后可自由编辑多 Key、模型与删除，不影响直连")}
+                    type="button"
+                  >
+                    {t("转为独立副本")}
+                  </button>
+                ) : null}
               </span>
-              {linked ? null : (
-                <button className="gw-danger-link" disabled={busy !== null} onClick={() => void remove()} type="button">
-                  {t("删除")}
-                </button>
-              )}
+              <button
+                className="gw-danger-link"
+                disabled={busy !== null}
+                onClick={() => void remove()}
+                title={linked ? t("仅从网关池移除，不影响 Codex 直连配置") : undefined}
+                type="button"
+              >
+                {t("删除")}
+              </button>
             </div>
           </div>
         </div>

@@ -531,6 +531,10 @@ fn agent_group_views(
                     }
                 }
             }
+            let mut auto_scoped = scoped.clone();
+            auto_scoped
+                .providers
+                .retain(|provider| !binding.pool_exclude.contains(&provider.relay.id));
             AgentGroupsView {
                 agent: agent.as_str().to_string(),
                 name: codex_plus_core::tools::tool_display_name(agent).to_string(),
@@ -539,7 +543,7 @@ fn agent_group_views(
                 groups,
                 shared_from,
                 unavailable,
-                auto_groups: auto_group_views(&scoped),
+                auto_groups: auto_group_views(&auto_scoped),
                 auto_models: scoped.auto_models,
             }
         })
@@ -3340,18 +3344,20 @@ pub async fn abandon_gateway_reset_operation(id: String) -> CommandResult<Option
     }
 }
 
-/// 删除网关供应商（直连模式的数据不受影响）。
+/// 删除网关供应商（直连模式的数据不受影响；若是引用 Codex 直连的条目，先将直连标记为独立直连副本再从网关池移除）。
 #[tauri::command]
 pub fn delete_gateway_provider(id: String, pool_owner: Option<String>) -> CommandResult<Option<GatewayPayload>> {
-    let result = apply::delete_manager_provider(&context(), &id, pool_owner.as_deref()).map(|relay| {
-        // 删除被拒绝或写盘失败时绝不能吊销仍在使用的登录。
-        if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
-            tauri::async_runtime::spawn(async move {
-                let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
-            });
-        }
+    let result = detach_linked_codex_before_delete(&id, pool_owner.as_deref()).and_then(|()| {
+        apply::delete_manager_provider(&context(), &id, pool_owner.as_deref()).map(|relay| {
+            // 删除被拒绝或写盘失败时绝不能吊销仍在使用的登录。
+            if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
+                tauri::async_runtime::spawn(async move {
+                    let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
+                });
+            }
+        })
     });
-    respond("已删除。", "删除供应商失败", refresh_agents(result))
+    respond("已删除（不影响直连配置）。", "删除供应商失败", refresh_agents(result))
 }
 
 /// 开启文件上传只对单 Key 的 Responses API 供应商生效。原生无路由头上传需要单独确认唯一目标。
@@ -3381,6 +3387,103 @@ pub fn set_gateway_responses_files(
         Ok(())
     });
     respond("文件上传设置已保存。", "保存文件上传设置失败", result)
+}
+
+fn detach_linked_codex_before_delete(id: &str, pool_owner: Option<&str>) -> anyhow::Result<()> {
+    let linked_relay_id = GatewayStore::default()
+        .load()?
+        .providers
+        .into_iter()
+        .find(|provider| provider.relay.id == id && provider_matches_pool_owner(provider, pool_owner))
+        .and_then(|provider| provider.linked_codex_relay);
+    if let Some(relay_id) = linked_relay_id {
+        let settings_store = SettingsStore::default();
+        let mut settings = settings_store.load()?;
+        if let Some(profile) = settings.relay_profiles.iter_mut().find(|p| p.id == relay_id) {
+            profile.direct_only = true;
+            settings_store.save(&settings)?;
+        }
+        GatewayStore::default().update(|gateway| {
+            if let Some(provider) = gateway.providers.iter_mut().find(|p| p.relay.id == id) {
+                provider.linked_codex_relay = None;
+                provider.source = format!("shared:direct-import:{relay_id}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// 将引用 Codex 直连的网关供应商转为完全独立的网关副本（解耦后增删改互不影响）。
+#[tauri::command]
+pub fn detach_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| -> anyhow::Result<()> {
+        let linked_relay_id = GatewayStore::default()
+            .load()?
+            .providers
+            .into_iter()
+            .find(|provider| provider.relay.id == id)
+            .and_then(|provider| provider.linked_codex_relay)
+            .ok_or_else(|| anyhow::anyhow!("该供应商已是独立网关副本"))?;
+        let settings_store = SettingsStore::default();
+        let mut settings = settings_store.load()?;
+        if let Some(profile) = settings.relay_profiles.iter_mut().find(|p| p.id == linked_relay_id) {
+            profile.direct_only = true;
+            settings_store.save(&settings)?;
+        }
+        GatewayStore::default().update(|gateway| {
+            let provider = gateway
+                .providers
+                .iter_mut()
+                .find(|p| p.relay.id == id)
+                .ok_or_else(|| anyhow::anyhow!("供应商不存在"))?;
+            provider.linked_codex_relay = None;
+            provider.source = format!("shared:direct-import:{linked_relay_id}");
+            Ok(())
+        })?;
+        Ok(())
+    })();
+    respond("已转为独立网关副本，后续编辑和删除不再影响直连。", "解耦失败", refresh_agents(result))
+}
+
+/// 从 Codex 直连配置深拷贝一份独立供应商到网关池（不建立联动引用，删改互不影响）。
+#[tauri::command]
+pub fn copy_direct_provider_to_gateway(
+    profile_id: String,
+    pool_owner: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = (|| -> anyhow::Result<()> {
+        let settings = SettingsStore::default().load()?;
+        let profile = settings
+            .relay_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| anyhow::anyhow!("找不到直连供应商 {profile_id}"))?
+            .clone();
+        if profile.relay_mode == codex_plus_core::settings::RelayMode::Aggregate {
+            anyhow::bail!("聚合配置不能作为单个供应商导入网关池");
+        }
+        if codex_plus_core::official_login::member_uses_official_login_transport(&profile) {
+            anyhow::bail!("官方登录账号请在网关池中单独登录");
+        }
+        GatewayStore::default().update(|gateway| {
+            let slug = gateway.unique_slug(&profile.name, false);
+            let mut relay = profile.clone();
+            relay.id = slug;
+            relay.direct_only = false;
+            let source = if pool_owner.as_deref() == Some("agy") {
+                format!("agy:direct-import:{profile_id}")
+            } else {
+                format!("shared:direct-import:{profile_id}")
+            };
+            let mut provider = codex_plus_core::gateway::store::GatewayProvider::new(relay, &source);
+            provider.adopt_relay_windows();
+            gateway.providers.push(provider);
+            Ok(())
+        })?;
+        Ok(())
+    })();
+    respond("已从直连深拷贝到网关池（与直连互相独立）。", "从直连导入失败", refresh_agents(result))
 }
 
 /// 打开或关掉池里的某个供应商。
@@ -3964,6 +4067,46 @@ mod tests {
         let m3 = by_name("m3");
         assert_eq!(m3["customized"], false);
         assert_eq!(m3["orderCustomized"], false);
+    }
+
+    #[test]
+    fn agent_group_views_excludes_pool_excluded_providers_from_auto_groups() {
+        let mut gateway = codex_plus_core::gateway::store::GatewaySettings::default();
+        let make_provider = |id: &str| {
+            let mut relay = codex_plus_core::settings::RelayProfile::default();
+            relay.id = id.to_string();
+            relay.name = id.to_string();
+            relay.base_url = "https://example.invalid/v1".to_string();
+            relay.api_key = "sk-test".to_string();
+            relay.model = "gpt-6.2-sol".to_string();
+            relay.model_list = "gpt-6.2-sol".to_string();
+            codex_plus_core::gateway::store::GatewayProvider::new(relay, "custom")
+        };
+        gateway.providers.push(make_provider("molifang"));
+        gateway.providers.push(make_provider("nanlab"));
+        gateway.providers.push(make_provider("team"));
+        gateway
+            .bindings
+            .entry("codex".to_string())
+            .or_default()
+            .pool_exclude = vec!["molifang".to_string(), "nanlab".to_string()];
+
+        let views = super::agent_group_views(
+            &gateway,
+            &gateway,
+            &[codex_plus_core::tools::ToolId::Codex],
+        );
+        let codex_view = views.iter().find(|view| view.agent == "codex").unwrap();
+        for auto in &codex_view.auto_groups {
+            assert!(
+                auto.group
+                    .members
+                    .iter()
+                    .all(|member| !member.model.starts_with("molifang/") && !member.model.starts_with("nanlab/")),
+                "pool_exclude 中的供应商不应再出现在 Codex 路由自动组中: {:?}",
+                auto.group.members
+            );
+        }
     }
 
     #[test]

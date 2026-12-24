@@ -42,7 +42,7 @@ test("齿轮中的 Codex 分类随可用性切换，Agent 标签和全局管理�
   assert.ok(!ui.settingsModeRoutes.has("computerUse"));
   assert.ok(ui.globalNavigationRoutes.includes("settings") && !ui.globalNavigationRoutes.includes("agentSettings"));
   assert.ok(ui.managementNavigationRoutes.includes("computerUse"));
-  assert.deepEqual(ui.gatewayNavigationRoutes, ["gateway", "gatewayRouting"]);
+  assert.deepEqual(ui.gatewayNavigationRoutes, ["gateway", "gatewayProviders", "gatewayRouting"]);
   for (const tool of ["codex", "claude", "claude-desktop", "grok"]) {
     assert.ok(ui.agentRoutes(tool).every((id: string) => !ui.settingsModeRoutes.has(id) && !ui.globalNavigationRoutes.includes(id)), tool);
   }

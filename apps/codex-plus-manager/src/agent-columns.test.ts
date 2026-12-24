@@ -63,6 +63,13 @@ function fixture(storage = new Map<string, string>(), scrollBar?: object) {
     "./AgentColumnSettings": components, "./ManagementPages": components, "lucide-react": icons,
     "./SortableRows": icons, "./cx-layout": icons, "./hub-shared": icons, "./tablist-keys": {}, "./gateway-ui": {},
     "./TopbarActions": {}, "./AppSelect": {}, "@tauri-apps/plugin-dialog": { open: async () => "/agent/skills" }, "react-dom": {},
+    "./app-dialog": { appConfirm: async () => true },
+    "./CodexEffectiveMcp": {
+      CodexEffectiveMcp: () => null,
+      McpProjectContext: () => null,
+      inspectMcpProject: async () => ({ status: "ok" }),
+      useCodexMcpInspection: () => ({ cwd: null, current: undefined, select: () => {}, pick: async () => {}, pickerError: "", report: undefined }),
+    },
     "./i18n": { t: (s: string) => s, tf: (s: string) => s },
     "@tauri-apps/api/core": { invoke: async (command: string, { agent, paths, action, payload }: any) => {
       if (command === "resource_import_request" && action === "buildMcpLink") {

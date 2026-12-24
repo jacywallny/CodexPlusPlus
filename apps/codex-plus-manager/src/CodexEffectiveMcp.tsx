@@ -1,4 +1,3 @@
-import { appConfirm } from "./app-dialog";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -27,7 +26,7 @@ export type McpScopeChange = {
   destination?: { cwd: string; root: string };
 };
 
-type Report = {
+export type EffectiveMcpReport = {
   cwd?: string;
   projectRoot?: string;
   trust: string;
@@ -40,7 +39,7 @@ type Report = {
 
 const savedProjectKey = "codex-plus:mcp-inspection-directory";
 export async function inspectMcpProject(cwd: string | null) {
-  return invoke<{ status: string; message: string; report?: Report }>("inspect_effective_mcp", { cwd });
+  return invoke<{ status: string; message: string; report?: EffectiveMcpReport }>("inspect_effective_mcp", { cwd });
 }
 const sourceLabels: Record<string, string> = {
   global: "全局", project: "项目", provider: "供应商模板", plugin: "插件", system: "系统", runtime: "运行时",
@@ -55,7 +54,7 @@ function sourceLabel(origin: Origin) {
 
 export function useCodexMcpInspection(revision: string, providerId: string, enabled: boolean) {
   const [cwd, setCwd] = useState(() => localStorage.getItem(savedProjectKey));
-  const [result, setResult] = useState<{ cwd: string | null; revision: string; providerId: string; report?: Report; error?: string }>();
+  const [result, setResult] = useState<{ cwd: string | null; revision: string; providerId: string; report?: EffectiveMcpReport; error?: string }>();
   const [pickerError, setPickerError] = useState("");
   const current = result?.cwd === cwd && result.revision === revision && result.providerId === providerId ? result : undefined;
 
@@ -102,39 +101,8 @@ export function McpProjectContext({ inspection }: { inspection: ReturnType<typeo
   </div>;
 }
 
-type ScopeChange = (change: McpScopeChange) => Promise<boolean>;
-
-export function CodexMcpScopePanel({ providerId, revision, query, refresh, onScopeChange }: {
-  providerId: string; revision: string; query: string; refresh: number; onScopeChange: ScopeChange;
-}) {
-  const [opened, setOpened] = useState(false);
-  const [changes, setChanges] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const inspection = useCodexMcpInspection(JSON.stringify([revision, refresh, changes]), providerId, opened);
-  const change: ScopeChange = async (request) => {
-    if (busy) return false;
-    setBusy(true);
-    try {
-      return await onScopeChange(request);
-    } finally {
-      setChanges((n) => n + 1);
-      setBusy(false);
-    }
-  };
-  return <details onToggle={event => {
-    setOpened(event.currentTarget.open);
-    if (event.currentTarget.open) setChanges((n) => n + 1);
-  }}>
-    <summary>{t("Codex 项目与全局 MCP")}</summary>
-    {opened && <>
-      <McpProjectContext inspection={inspection} />
-      <CodexEffectiveMcp inspection={inspection} query={query} change={change} busy={busy} />
-    </>}
-  </details>;
-}
-
-function CodexEffectiveMcp({ inspection, query, change, busy }: {
-  inspection: ReturnType<typeof useCodexMcpInspection>; query: string; change: ScopeChange; busy: boolean;
+export function CodexEffectiveMcp({ inspection, query }: {
+  inspection: ReturnType<typeof useCodexMcpInspection>; query: string;
 }) {
   const { report } = inspection;
   const filter = query.trim().toLocaleLowerCase();
@@ -142,8 +110,8 @@ function CodexEffectiveMcp({ inspection, query, change, busy }: {
   const entries = report.entries.filter((entry) => entry.id.toLocaleLowerCase().includes(filter));
 
   return <CxSection className="cx-mcp-diagnostics">
-    <CxCard><details open>
-      <summary>{t("配置来源与生效详情")}</summary>
+    <CxCard><details>
+      <summary>{t("配置来源诊断")}</summary>
       <details>
         <summary>{t("配置来源")}</summary>
         <ul>{report.layers.map((layer, index) => <li key={index}>
@@ -163,31 +131,6 @@ function CodexEffectiveMcp({ inspection, query, change, busy }: {
           ))).map((label) => <li key={label}>{label}</li>)}
         </ul>}
         <pre className="mg-code">{JSON.stringify(entry.config, null, 2)}</pre>
-        {(entry.source === "project" || entry.source === "global") && (() => {
-          const from = entry.source as McpScope;
-          const to = from === "global" ? "project" : "global";
-          const trusted = report.trust === "trusted" && Boolean(report.cwd && report.projectRoot);
-          const request = { id: entry.id, from, cwd: report.cwd ?? null };
-          const conflict = entry.sources.some(s => s.source !== from && s.source !== "provider");
-          if (conflict) return <p>{t("同名配置存在冲突，请先核对来源")}</p>;
-          return <>
-            <button type="button" className="cx-secondary" disabled={busy || (from === "project" && !trusted)}
-              onClick={() => void change({ ...request, to: from, enabled: !entry.enabled })}>
-              {t(entry.enabled ? "停用" : "启用")}
-            </button>
-            <button type="button" className="cx-secondary" disabled={busy || !trusted}
-              onClick={async () => {
-                if (await appConfirm([entry.id, report.projectRoot, t(to === "global"
-                  ? "移至全局并启用，所有项目都可以使用。确认继续？"
-                  : "移至当前项目并启用，其他项目将无法再通过全局配置使用。确认继续？")].join("\n"))) {
-                  void change({ ...request, to, enabled: true });
-                }
-              }}>
-              {t(to === "global" ? "移至全局并启用" : "移至当前项目并启用")}
-            </button>
-            {!trusted && <p>{t("切换范围前，请先在 Codex 中信任项目")}</p>}
-          </>;
-        })()}
       </details>)}
       {report.providerCandidates.length > 0 && <details>
         <summary>{t("供应商模板声明")}</summary>

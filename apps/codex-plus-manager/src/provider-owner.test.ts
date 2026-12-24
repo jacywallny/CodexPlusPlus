@@ -57,10 +57,11 @@ test("Claude 页：按归属筛、数目跟着列出的、行上带来源标记�
   assert.match(adder, /"import_gateway_providers", \{ items, skipAgents, \.\.\.\(owner \? \{ owner \} : \{\}\), \.\.\.\(poolOwner \? \{ poolOwner \} : \{\}\) \}/);
 });
 
-test("共享供应商卡片：引用 Codex 直连供应商的不给改连接资料、不给删", () => {
+test("共享供应商卡片：引用 Codex 直连供应商支持解耦为独立副本与仅从网关移除", () => {
   const source = readFileSync(path.join(import.meta.dirname, "GatewayProviders.tsx"), "utf8");
   assert.match(source, /const linked = Boolean\(entry\.linkedCodexRelay\);/);
   assert.match(source, /\(entry\.account && entry\.account !== "chatgpt"\) \|\| linked \? \(\s*<span aria-hidden="true" className="gw-pool-edit-slot" \/>/);
   assert.match(source, /\{linked \? null : <span className="gw-detail-actions">\s*<EditIcon disabled=\{busy !== null\} label=\{t\("编辑模型列表"\)\}/);
-  assert.match(source, /\{linked \? null : \(\s*<button className="gw-danger-link"/);
+  assert.match(source, /"detach_gateway_provider"/);
+  assert.match(source, /className="gw-danger-link"/);
 });

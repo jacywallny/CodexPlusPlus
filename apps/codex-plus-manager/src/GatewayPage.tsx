@@ -68,6 +68,7 @@ import {
   type AgentGroupsView,
 } from "./gateway-model";
 import { AgentsView, Floating, ModelList, type CodexRunControls } from "./GatewayAgents";
+import { ProvidersView } from "./GatewayProviders";
 import { AppSelect } from "./AppSelect";
 import { UsageView } from "./GatewayUsage";
 import { Avatar, GatewayLoadError, MemberStatusLabel, QuotaBadge, SectionLabel, Switch, makeRun, moveOptionFocus, type Notify, type Run } from "./gateway-ui";
@@ -125,6 +126,7 @@ export function GatewayPage({
   const [refreshing, setRefreshing] = useState(false);
   // 三种路由视图放在对应的主标签下，避免与全局操作混在一起。
   const [routingView, setRoutingView] = useState<"settings" | "dynamic" | "requests">("settings");
+  const [poolAgent, setPoolAgent] = useState<"codex" | "agy">("codex");
 
   // 命令的结果当作保存推给所有在用的组件（侧栏状态卡、总览），不等下次轮询。
   const run: Run = makeRun(setBusy, publishGatewayPayload, notify);
@@ -200,6 +202,21 @@ export function GatewayPage({
             <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
+          </>
+        ) : null}
+        {tab === "providers" && !loadFailed ? (
+          <>
+            <div aria-label={t("供应商池作用域")} className="mg-segmented gw-routing-view-switch" role="group">
+              <button aria-pressed={poolAgent === "codex"} data-active={poolAgent === "codex"} onClick={() => setPoolAgent("codex")} type="button">Codex</button>
+              <button aria-pressed={poolAgent === "agy"} data-active={poolAgent === "agy"} onClick={() => setPoolAgent("agy")} type="button">Antigravity</button>
+            </div>
+            <ProvidersView
+              busy={busy}
+              notify={notify}
+              payload={payload}
+              poolOwner={poolAgent === "agy" ? "agy" : undefined}
+              run={run}
+            />
           </>
         ) : null}
         {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
