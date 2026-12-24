@@ -194,6 +194,18 @@ trust_level = "trusted"
     assert_eq!(untrusted_report.trust, "untrusted");
     assert_eq!(untrusted_report.project_entries.len(), 1);
     assert!(!untrusted_report.project_entries[0].active);
+    use codex_plus_core::project_mcp::project_entry;
+    assert!(project_entry(&home, &untrusted_report, "untrusted_srv", "read", None, None).is_err());
+    let original = project_entry(&home, &trusted_report, "local_srv", "read", None, None).unwrap();
+    assert!(original.contains("bridge.py"));
+    let edited = original.replace("bridge.py", "changed.py");
+    project_entry(&home, &trusted_report, "local_srv", "save", Some(&original), Some(&edited)).unwrap();
+    assert!(project_entry(&home, &trusted_report, "local_srv", "delete", Some(&original), None).is_err());
+    let updated = project_entry(&home, &trusted_report, "local_srv", "read", None, None).unwrap();
+    assert!(updated.contains("changed.py"));
+    project_entry(&home, &trusted_report, "local_srv", "delete", Some(&updated), None).unwrap();
+    assert!(!fs::read_to_string(trusted_proj.join(".codex/config.toml")).unwrap().contains("local_srv"));
+    assert!(fs::read_to_string(home.join("config.toml")).unwrap().contains("global_srv"));
     assert!(untrusted_report.entries.iter().any(|e| e.id == "global_srv"));
     assert!(!untrusted_report.entries.iter().any(|e| e.id == "untrusted_srv"));
 }

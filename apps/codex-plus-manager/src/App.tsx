@@ -1638,19 +1638,6 @@ export function App() {
     if (target === "about") setSettingsFocus("app-settings-update");
     setRelayAdvancedOpen(target === "relayEnvironment");
     // 旧的「概览」（托盘、拓展深链还可能传进来）去掉了：回到当前 Agent 上次停的页面或落脚页。
-    // 旧的「共享供应商」页也去掉了：供应商统一在各 Agent 自己的供应商页管理，旧深链按当前 Agent 导向对应页。
-    if (target === "gatewayProviders") {
-      if (activeTool === "claude-desktop") {
-        setRoute("claudeDesktopProviders");
-        await loadRouteData("claudeDesktopProviders");
-      } else if (activeTool === "claude") {
-        setRoute("claudeProviders");
-        await loadRouteData("claudeProviders");
-      } else {
-        await switchTool("codex", "relay");
-      }
-      return;
-    }
     const next = target === "overview" ? agentEntryRoute(activeTool) : resolveRouteAlias<Route>(target);
     // 万物皆拓展按 Agent 拆开了：从首页、引导、Codex 插件页跳过去时切到它所属的 Agent，侧栏和页签才对得上。
     const extensionsOwner = next === "userScripts" ? "codex" : next === "claudeExtensions" ? "claude-desktop" : null;
@@ -4540,6 +4527,7 @@ export function App() {
           ) : null}
           {gatewayTabByRoute[route] ? (
             <GatewayPage
+              codexPool={{ form: settingsForm, actions }}
               onOpenImageSettings={() => { setImageSettingsRequested(true); void navigate("context"); }}
               extraSettings={
                 // 这块和设置页同一个按需加载的模块：网关页已经显示出来了，等它时不再把整页换成占位。
@@ -4568,7 +4556,7 @@ export function App() {
               onManageProviders={(agent) => {
                 if (agent === "claude-desktop") void switchTool("claude-desktop", "claudeDesktopProviders");
                 else if (agent === "claude") void switchTool("claude", "claudeProviders");
-                else void switchTool("codex", "relay");
+                else void navigate("gatewayProviders");
               }}
               onTabChange={(tab) => void navigate(gatewayRouteByTab[tab])}
               tab={gatewayTabByRoute[route]}

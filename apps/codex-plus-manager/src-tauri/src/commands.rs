@@ -12056,6 +12056,19 @@ pub async fn inspect_effective_mcp(cwd: Option<String>) -> CommandResult<Value> 
 }
 
 #[tauri::command]
+pub async fn codex_project_mcp_entry(cwd: PathBuf, id: String, action: String,
+    expected: Option<String>, body: Option<String>) -> Result<String, String> {
+    use codex_plus_core::{project_mcp, settings::SettingsStore};
+    let home = codex_plus_core::relay_config::default_codex_home_dir();
+    let settings = SettingsStore::default().load().map_err(|_| "无法读取当前供应商设置".to_string())?;
+    let provider = settings.active_relay_profile();
+    let report = project_mcp::inspect(&home, Some(cwd), &provider.config_contents).await.map_err(|e| e.to_string())?;
+    let _guard = relay_switch_mutex().lock().map_err(|_| "无法获取配置写入锁".to_string())?;
+    project_mcp::project_entry(&home, &report, &id, &action, expected.as_deref(), body.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn change_codex_mcp_scope(
     request: codex_plus_core::project_mcp::McpScopeChange,
     settings_revision: String,

@@ -1106,6 +1106,11 @@ pub struct GatewaySettings {
     /// 网关的共享供应商（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
+    /// 旧池首次由管理器在写锁内迁移。此后直连增删不再参与路由。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub independent_pools: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agy_direct_providers: Vec<GatewayProvider>,
     /// 已删除供应商的价格存档：键是供应商 id。供应商被删（账号退出登录、直连供应商没了、
     /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1253,6 +1258,8 @@ impl Default for GatewaySettings {
             restore_on_exit: false,
             restored_at_exit: false,
             providers: Vec::new(),
+            independent_pools: false,
+            agy_direct_providers: Vec::new(),
             forgotten_prices: BTreeMap::new(),
             groups: Vec::new(),
             agent_groups: BTreeMap::new(),
@@ -1727,6 +1734,64 @@ fn discovered_extension_models(provider: &crate::user_scripts::ExtensionProvider
 }
 
 impl GatewayStore {
+    /// 在同一次写入内固化已填充的引用和 AGY 直连，保留路由和备份使用的 id。
+    pub fn separate_provider_pools(&self) -> anyhow::Result<()> {
+        let _guard = self.lock();
+        let settings_path = super::codex_link::settings_path_for(&self.path);
+        let read = |path: &Path| -> anyhow::Result<Option<Vec<u8>>> {
+            if path.try_exists()? { Ok(Some(fs::read(path)?)) } else { Ok(None) }
+        };
+        let before = read(&self.path)?;
+        let (mut gateway, snapshots) = parse_store(&self.path)?;
+        if gateway.independent_pools {
+            return Ok(());
+        }
+        let settings_before = read(&settings_path)?;
+        let profiles = super::codex_link::codex_profiles_for(&self.path);
+        anyhow::ensure!(settings_before.is_none() || profiles.is_some(), "无法读取直连配置，已取消迁移");
+        for provider in &mut gateway.providers {
+            if let Some(id) = provider.linked_codex_relay.take() {
+                if let Some(relay) = profiles.as_ref().and_then(|list| list.iter().find(|p| p.id == id))
+                    .filter(|p| super::codex_link::linkable(p))
+                {
+                    super::codex_link::hydrate(provider, relay);
+                } else {
+                    let saved = snapshots.get(&provider.relay.id)
+                        .context("无法恢复旧直连引用，已取消迁移")?;
+                    *provider = serde_json::from_value(saved.clone())?;
+                    provider.linked_codex_relay = None;
+                    anyhow::ensure!(super::codex_link::has_connection(provider), "缺少旧连接资料，已取消迁移");
+                    // 失效引用恢复为停用副本，避免重新发送请求。
+                    provider.enabled = false;
+                }
+                provider.source = format!("shared:direct-import:{id}");
+            }
+            if provider.pool_owner() == Some("agy") {
+                let mut direct = provider.clone();
+                direct.enabled = true;
+                if super::agents::agy::direct_supported(&direct) {
+                    gateway.agy_direct_providers.push(provider.clone());
+                }
+            }
+        }
+        gateway.independent_pools = true;
+        if before.is_some() || settings_before.is_some() {
+            let dir = self.path.with_file_name("backups").join(format!("provider-pools-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir)?;
+            for (name, data) in [("gateway.json", &before), ("settings.json", &settings_before)] {
+                if let Some(bytes) = data {
+                    let path = dir.join(name);
+                    crate::settings::atomic_write(&path, bytes)?;
+                    set_private(&path)?;
+                    anyhow::ensure!(fs::read(path)? == *bytes, "供应商迁移备份校验失败");
+                }
+            }
+        }
+        anyhow::ensure!(before == read(&self.path)? && settings_before == read(&settings_path)?,
+            "供应商配置已变化，请重试");
+        write_store(&self.path, &gateway)
+    }
+
     pub fn default_path() -> PathBuf {
         #[cfg(test)]
         if let Some(path) = TEST_PATH.with(|path| path.borrow().clone()) {
@@ -1903,7 +1968,7 @@ thread_local! {
 
 fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
     let (mut settings, snapshots) = parse_store(path)?;
-    let (mut report, synced) = if SYNCING.with(|syncing| syncing.get()) {
+    let (mut report, synced) = if settings.independent_pools || SYNCING.with(|syncing| syncing.get()) {
         (Default::default(), false)
     } else {
         match crate::gateway::codex_link::codex_profiles_for(path) {
@@ -2315,6 +2380,103 @@ pub fn token_matches(expected: &str, provided: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_pools_preserves_records_and_never_relinks_on_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gateway.json");
+        let store = GatewayStore::at(&path);
+        let mut old = GatewaySettings::default();
+        let mut linked = GatewayProvider::linked("fixed", "source");
+        linked.relay.name = "fixture".into();
+        linked.relay.base_url = "https://example.invalid".into();
+        linked.relay.api_key = "fixture".into();
+        linked.relay.model_list = "gpt-6.2-sol".into();
+        linked.enabled = false;
+        old.providers.push(linked);
+        let mut agy = old.providers[0].clone();
+        agy.linked_codex_relay = None;
+        agy.source = "agy:custom".into();
+        agy.relay.id = "gemini".into();
+        agy.relay.protocol = crate::settings::RelayProtocol::GeminiNative;
+        agy.relay.relay_mode = crate::settings::RelayMode::PureApi;
+        agy.relay.model_list = "gemini-4-neon".into();
+        agy.relay.model = "gemini-4-neon".into();
+        agy.enabled = true;
+        old.providers.push(agy);
+        old.bindings.entry("codex".into()).or_default().pool_exclude.push("fixed".into());
+        store.save(&old).unwrap();
+        let original = fs::read(&path).unwrap();
+        store.separate_provider_pools().unwrap();
+        let migrated = fs::read(&path).unwrap();
+        let dir = fs::read_dir(temp.path().join("backups")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(dir.join("gateway.json")).unwrap(), original);
+        let reopened = GatewayStore::at(&path);
+        reopened.separate_provider_pools().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+        let saved = reopened.load().unwrap();
+        assert!(saved.independent_pools);
+        assert_eq!(saved.providers[0].relay.id, "fixed");
+        assert!(!saved.providers[0].enabled);
+        assert_eq!(saved.providers[0].relay.api_key, "fixture");
+        assert_eq!(saved.bindings["codex"].pool_exclude, vec!["fixed"]);
+        assert!(saved.providers[0].linked_codex_relay.is_none());
+        assert_eq!(saved.agy_direct_providers.len(), 1);
+        reopened.update(|g| {
+            g.providers[1].relay.api_key = "gateway-only".into();
+            g.agy_direct_providers[0].enabled = false;
+            Ok(())
+        }).unwrap();
+        let changed = reopened.load().unwrap();
+        assert!(changed.providers[1].enabled);
+        assert_eq!(changed.agy_direct_providers[0].relay.api_key, "fixture");
+        reopened.update(|g| { g.providers.clear(); Ok(()) }).unwrap();
+        reopened.separate_provider_pools().unwrap();
+        let after = reopened.load().unwrap();
+        assert!(after.providers.is_empty());
+        assert_eq!(after.agy_direct_providers[0].relay.id, "gemini");
+    }
+
+    #[test]
+    fn linked_provider_is_frozen_from_current_settings_before_direct_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gateway.json");
+        let store = GatewayStore::at(&path);
+        let settings_path = super::super::codex_link::settings_path_for(&path);
+        let mut settings = crate::settings::BackendSettings::default();
+        let mut relay = crate::settings::RelayProfile::default();
+        relay.id = "original".into();
+        relay.relay_mode = crate::settings::RelayMode::PureApi;
+        relay.base_url = "https://example.invalid".into();
+        relay.api_key = "fixture".into();
+        relay.model_list = "original-model".into();
+        settings.active_relay_id = relay.id.clone();
+        settings.relay_profiles = vec![relay];
+        let mut old = GatewaySettings::default();
+        old.providers.push(GatewayProvider::linked("stable-id", "original"));
+        store.save(&old).unwrap();
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        fs::write(&settings_path, &bytes).unwrap();
+        store.separate_provider_pools().unwrap();
+        assert_eq!(fs::read(&settings_path).unwrap(), bytes);
+        settings.relay_profiles[0].base_url = "https://changed.invalid".into();
+        fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        store.separate_provider_pools().unwrap();
+        let gateway = store.load().unwrap();
+        assert_eq!(gateway.providers.len(), 1);
+        assert_eq!(gateway.providers[0].relay.id, "stable-id");
+        assert_eq!(gateway.providers[0].relay.base_url, "https://example.invalid");
+        assert!(gateway.providers[0].linked_codex_relay.is_none());
+    }
+
+    #[test]
+    fn invalid_gateway_is_never_overwritten_by_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gateway.json");
+        fs::write(&path, b"{").unwrap();
+        assert!(GatewayStore::at(&path).separate_provider_pools().is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{");
+    }
 
     #[test]
     fn legacy_global_image_model_moves_to_codex() {

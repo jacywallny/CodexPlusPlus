@@ -122,6 +122,46 @@ fn project_configs(report: &EffectiveMcp) -> anyhow::Result<Vec<Config>> {
     Ok(configs)
 }
 
+/// Only access a unique, active declaration. Never expose complete definitions in list responses.
+pub fn project_entry(home: &Path, report: &EffectiveMcp, id: &str, action: &str,
+    expected: Option<&str>, body: Option<&str>) -> anyhow::Result<String> {
+    ensure!(report.trust == "trusted", "请先在 Codex 中信任项目");
+    let declarations: Vec<_> = report.project_entries.iter().filter(|d| d.id == id).collect();
+    ensure!(declarations.len() == 1 && declarations[0].active, "项目配置未生效或存在同名冲突");
+    let global = Config::read(home.join("config.toml"))?;
+    ensure!(entry(&global.doc, id).is_none(), "全局存在同名 MCP");
+    let mut configs = project_configs(report)?;
+    ensure!(configs.iter().filter(|c| entry(&c.doc, id).is_some()).count() == 1, "项目配置已变化");
+    let file = configs.iter_mut().find(|c| entry(&c.doc, id).is_some()).context("找不到项目条目")?;
+    ensure!(file.path.canonicalize()? == declarations[0].source_path.canonicalize()?
+        && global.path.canonicalize().ok() != Some(file.path.canonicalize()?), "项目配置路径已变化");
+    let original = entry(&file.doc, id).context("找不到项目条目")?;
+    let table = original.as_table_like().context("项目条目必须是 TOML 表")?;
+    let mut document = DocumentMut::new();
+    for (key, item) in table.iter() { document.insert(key, item.clone()); }
+    let current = document.to_string();
+    if action == "read" { return Ok(current); }
+    ensure!(expected == Some(current.as_str()), "条目已变化，请重新打开");
+    let next = match action {
+        "delete" => None,
+        "save" => {
+            let doc = parse(body.context("缺少配置")?)?;
+            ensure!(["command", "url"].into_iter().filter(|k| doc.get(k).and_then(Item::as_str)
+                .is_some_and(|v| !v.trim().is_empty())).count() == 1, "请配置命令或 URL");
+            Some(Item::Table(doc.as_table().clone()))
+        }
+        _ => anyhow::bail!("未知操作"),
+    };
+    global.unchanged()?;
+    let backup = home.join("backups").join("mcp-scope").join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&backup)?;
+    atomic_write(&backup.join("source-path.txt"), file.path.to_string_lossy().as_bytes())?;
+    atomic_write(&backup.join("source.toml"), file.before.as_deref().context("项目配置不存在")?.as_bytes())?;
+    replace(&mut file.doc, id, next);
+    file.write()?;
+    Ok(String::new())
+}
+
 /// Edit only the selected definition. A project destination can be created at
 /// the trusted project root, or an existing declaration edited at its own layer.
 /// Settings ownership and both TOML snapshots participate in the same commit.

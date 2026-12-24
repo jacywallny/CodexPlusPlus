@@ -1,6 +1,6 @@
 //! Native MCP inspection and edits to user-owned configuration layers.
 mod scope;
-pub use scope::{McpScopeChange, change_scope};
+pub use scope::{McpScopeChange, change_scope, project_entry};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

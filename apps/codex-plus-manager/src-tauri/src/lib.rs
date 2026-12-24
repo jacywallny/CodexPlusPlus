@@ -274,6 +274,11 @@ pub fn run() {
     let Some(_guard) = acquire_single_instance_guard() else {
         return;
     };
+    if let Err(error) = codex_plus_core::gateway::store::GatewayStore::default().separate_provider_pools() {
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "manager.pool_migration_failed", serde_json::json!({ "message": error.to_string() }),
+        );
+    }
     register_codex_bridge_routes();
     #[cfg(target_os = "macos")]
     if let Some(root) = codex_plus_core::install::default_install_root() {
@@ -671,7 +676,7 @@ pub fn run() {
             gateway_commands::import_gateway_chatgpt_auth_json,
             gateway_commands::copy_gateway_provider_to_direct,
             gateway_commands::copy_direct_provider_to_gateway,
-            gateway_commands::detach_gateway_provider,
+            gateway_commands::manage_agy_direct,
             gateway_commands::start_gateway_copilot_login,
             gateway_commands::finish_gateway_copilot_login,
             gateway_commands::login_gateway_grok,
@@ -849,6 +854,7 @@ pub fn run() {
             commands::backfill_relay_profile_from_live,
             commands::list_context_entries,
             commands::inspect_effective_mcp,
+            commands::codex_project_mcp_entry,
             commands::change_codex_mcp_scope,
             commands::read_live_context_entries,
             commands::sync_live_context_entries,

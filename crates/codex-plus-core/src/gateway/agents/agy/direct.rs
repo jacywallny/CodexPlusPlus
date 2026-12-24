@@ -158,7 +158,14 @@ pub fn select_direct(ctx: &ApplyContext, id: Option<&str>) -> anyhow::Result<()>
             && !connect::recorded(ctx, &super::SPEC), "请先预览并断开 AGY 网关");
         let target = match id {
             None => None,
-            Some(id) => Some((id, direct_wiring(gateway.provider(id).context("供应商不存在")?)?)),
+            Some(id) => {
+                let provider = if gateway.independent_pools {
+                    gateway.agy_direct_providers.iter().find(|p| p.relay.id == id)
+                } else {
+                    gateway.provider(id)
+                };
+                Some((id, direct_wiring(provider.context("直连供应商不存在")?)?))
+            }
         };
         switch(&ctx.agent_env, &backup_path(ctx), target)
     })?;

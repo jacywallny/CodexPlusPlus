@@ -311,6 +311,22 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
     [managementAgents],
   );
   const [editor, setEditor] = useState<{ row?: McpRow } | null>(null);
+  const [projectEdit, setProjectEdit] = useState<{ id: string; cwd: string; expected: string; body: string } | null>(null);
+  const projectAction = async (id: string, action: "edit" | "copy" | "delete") => {
+    const cwd = report?.cwd;
+    if (!cwd || scopeBusy) return;
+    setScopeBusy(true);
+    try {
+      const expected = await invoke<string>("codex_project_mcp_entry", { cwd, id, action: "read" });
+      if (action === "edit") setProjectEdit({ id, cwd, expected, body: expected });
+      if (action === "copy" && await appConfirm(t("配置可能含敏感字段，确认复制到剪贴板？"))) await copyValue(expected, notify);
+      if (action === "delete" && await appConfirm(tf("从项目 {0} 删除「{1}」？", [cwd, id]), { danger: true })) {
+        await invoke("codex_project_mcp_entry", { cwd, id, action, expected });
+        setScopeRefresh(n => n + 1);
+      }
+    } catch (e) { await notify("MCP", String(e), "failed"); }
+    finally { setScopeBusy(false); }
+  };
   const [chooseTarget, setChooseTarget] = useState<McpRow | null>(null);
   const editServer = (row: McpRow) => {
     // 同名服务可能使用不同的地址和凭据，不能用第一份表体覆盖其他 Agent。
@@ -661,6 +677,9 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
           </MenuItem>
         )}
         {showCodexScope && singleProjectDecl && singleProjectDecl.active && !systemOrRuntime && <>
+          <MenuItem disabled={busy || scopeBusy} onClick={() => void projectAction(row.id, "edit")}>{t("编辑项目配置")}</MenuItem>
+          <MenuItem disabled={busy || scopeBusy} onClick={() => void projectAction(row.id, "copy")}>{t("复制项目配置")}</MenuItem>
+          <MenuItem disabled={busy || scopeBusy} danger onClick={() => void projectAction(row.id, "delete")}>{t("删除项目配置")}</MenuItem>
           <MenuItem disabled={busy || scopeBusy} onClick={() => void promptMoveToGlobal(row.id)}>{t("移至全局")}</MenuItem>
           <MenuItem disabled={busy || scopeBusy} onClick={() => void promptMoveToProject(row.id, "project", true)}>{t("移至其他项目…")}</MenuItem>
         </>}
@@ -705,6 +724,21 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
         setEditor({ row: { id: chooseTarget.id, body: entry.tomlBody, byAgent: { [agent]: entry } } });
         setChooseTarget(null);
       }}>{agentLabel(agent)}</Action>)}</div>
+    </ManagementDrawer>}
+    {projectEdit && <ManagementDrawer title={projectEdit.id} closeDisabled={scopeBusy} onClose={() => setProjectEdit(null)} footer={<>
+      <Action disabled={scopeBusy} onClick={() => setProjectEdit(null)}>{t("取消")}</Action>
+      <Action disabled={scopeBusy} onClick={async () => {
+        setScopeBusy(true);
+        try {
+          await invoke("codex_project_mcp_entry", { ...projectEdit, action: "save" });
+          setProjectEdit(null);
+          setScopeRefresh(n => n + 1);
+        } catch (e) { await notify("MCP", String(e), "failed"); }
+        finally { setScopeBusy(false); }
+      }}>{t("保存")}</Action>
+    </>}>
+      <Field label={t("项目配置")} hint={projectEdit.cwd}><textarea className="mg-code" spellCheck={false} rows={16}
+        value={projectEdit.body} onChange={e => setProjectEdit({ ...projectEdit, body: e.currentTarget.value })} /></Field>
     </ManagementDrawer>}
     {editor && <McpEditor
       entry={editor.row ? { kind, id: editor.row.id, title: editor.row.id, tomlBody: editor.row.body, enabled: true } : undefined}

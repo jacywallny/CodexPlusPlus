@@ -1,13 +1,14 @@
 import { providerEnabled, type GatewayPoolEntry } from "./gateway-model.ts";
 
 /** 分组仅用于展示，不改供应商在原始池里的调度顺序。 */
-export function providerPoolSections(pool: GatewayPoolEntry[], query: string) {
+export function providerPoolSections(pool: GatewayPoolEntry[], query: string, exclude: string[] = []) {
   const needle = query.trim().toLowerCase();
   const visible = pool.filter((entry) => !needle || entry.name.toLowerCase().includes(needle)
     || entry.baseUrl.toLowerCase().includes(needle) || entry.models.some((model) => model.toLowerCase().includes(needle)));
+  const enabled = (entry: GatewayPoolEntry) => providerEnabled(entry) && !exclude.includes(entry.id);
   return {
-    active: visible.filter(providerEnabled),
-    inactive: visible.filter((entry) => !providerEnabled(entry)),
+    active: visible.filter(enabled),
+    inactive: visible.filter((entry) => !enabled(entry)),
   };
 }
 

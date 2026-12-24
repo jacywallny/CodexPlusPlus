@@ -22,7 +22,7 @@ function codex(aggregate: boolean) {
     action(ui.mount(find(controls, p => p.onAggregate))(), "聚合").onClick();
     assert.equal(connects, 1);
   }
-  action(view(), "添加供应商").onClick();
+  action(view(), "添加直连供应商").onClick();
   const props = find(view(), p => p.onSubmitDraft).props;
   assert.equal(props.scope, "codex");
   const adder = ui.mount(ui.ProviderAdder, props);
@@ -47,23 +47,17 @@ test("Codex 直连目录保留 ChatGPT，隐藏代理登录及全局勾选，取
   assert.equal(commands[0][0], "login_gateway_chatgpt");
 });
 
-test("空池切到聚合后自定义供应商写入共享池；直连按协议决定落点", async () => {
-  for (const [aggregate, protocol, shared] of [[true, "responses", true], [false, "responses", false], [false, "anthropicMessages", true]] as const) {
+test("连接页在两种模式下均只创建直连，网关专用协议不会写入任一池", async () => {
+  for (const [aggregate, protocol] of [[true, "responses"], [false, "responses"], [false, "anthropicMessages"]] as const) {
     const { catalog, custom, commands, saved } = codex(aggregate);
-    if (aggregate) assert.match(text(catalog()), /GitHub Copilot/);
+    assert.doesNotMatch(text(catalog()), /GitHub Copilot/);
     const draft = providerDraftFromEntry(entry("custom", { protocol }));
     custom().onSubmit({ ...draft, keys: "fake" });
     await new Promise<void>(resolve => setImmediate(resolve));
     const creates = commands.filter(([name]) => name === "create_gateway_provider");
-    if (shared) {
-      assert.equal(saved.length, 0);
-      assert.equal(creates.length, 1);
-      assert.equal(creates[0][1].input.protocol, protocol);
-      assert.equal(creates[0][1].source, "custom");
-    } else {
-      assert.equal(creates.length, 0);
-      assert.equal(saved[0].relayProfiles.at(-1).name, "custom");
-    }
+    assert.equal(creates.length, 0);
+    if (protocol === "anthropicMessages") assert.equal(saved.length, 0);
+    else assert.equal(saved[0].relayProfiles.at(-1).name, "custom");
   }
 });
 
@@ -74,9 +68,9 @@ test("Codex 与 Claude 只在 Key 冷却或供应商熔断时提供重置，命�
   data.health.keys.push({ relayId: "cooling", keyId: "k", state: "cooling", remainingMs: 5000 });
   data.health.providers.push({ relayId: "broken", breakerOpen: true, remainingMs: null, consecutiveErrors: 3 });
   ui.publishGatewayPayload(data);
-  const codex = ui.mount(ui.RelayScreen, { form: { relayProfiles: [], relayProfilesEnabled: true }, actions: {} });
-  find(codex(), p => p.onAggregate).props.onAggregate();
-  const list = ui.mount(find(codex(), p => p.mode && p.onAdd))();
+  const pool = ui.mount(ui.ProvidersView, { payload: data, codexPool: { List: ui.CodexProviderList, form: {}, actions: {} },
+    run: (_: string, command: string, args: unknown) => calls.push([command, args]) });
+  const list = ui.mount(find(pool(), p => p.mode === "aggregate"))();
   for (const page of [list, ui.mount(ui.ClaudeProviders)()]) {
     const { items, renderRow } = find(page, p => p.renderRow).props;
     const buttons = nodes(items.map((item: unknown) => renderRow(item))).filter(n => n.props.title === "重置 Key 状态");

@@ -656,12 +656,11 @@ export function RelayScreen({
   }, [detailProfileId, newProfileDraft, normalized.activeRelayId]);
   const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdding(true); };
   const mode: CodexConnectionMode = viewMode;
-  /** Codex 原生支持的协议（Responses / Chat）在直连模式下写进直连列表（后端会以引用同步给聚合模式，直连和聚合两边都立即可用）；
-   *  聚合模式下则回退到共享池创建（#3409）：落点由当前「聚合 / 直连」模式决定，聚合模式里添加不再悄悄变成直连供应商。
-   *  Anthropic / Gemini 协议只能经本地服务协议转换，任何模式下都回退到共享池创建。 */
   const submitCodexFromAdder = async (draft: ProviderDraft): Promise<"done" | "fallback" | "cancel"> => {
-    if (mode === "aggregate") return "fallback";
-    if (draft.protocol === "anthropicMessages" || draft.protocol === "geminiNative") return "fallback";
+    if (draft.protocol === "anthropicMessages" || draft.protocol === "geminiNative") {
+      void actions.showMessage(t("请在本地服务的供应商池中添加此协议"), "", "warning");
+      return "cancel";
+    }
     const keys = draft.keys.split(/[\r\n,]+/).map((item) => item.trim()).filter(Boolean);
     const models = draft.modelList.split(/[\r\n,]+/).map((item) => item.trim()).filter(Boolean);
     const firstModel = draft.model.trim() || models[0] || "";
@@ -707,7 +706,6 @@ export function RelayScreen({
   // 孤立状态（指着托管条目，本地服务里却没有 Codex 的接入记录）由顶部的 connection 卡给「切回直连」，这里不再放切换卡。
   const codexBound = gatewayPayload ? gatewayPayload.gateway?.bindings?.codex?.enabled === true : null;
   const orphan = takenOverByGateway && (codexBound === false || !normalized.relayProfiles.some((profile) => profile.id === CODEX_GATEWAY_RELAY_ID));
-  // 聚合与直连共用同一份供应商列表，计数在两种模式下保持一致。
   const sharedEntries = entriesForPage(gatewayPayload?.pool ?? [], "codex", showOtherAgents);
   const activeProfile = normalized.relayProfiles.find((profile) => profile.id === normalized.activeRelayId) ?? null;
   const activeOfficialDirect = !takenOverByGateway && activeProfile?.relayMode === "official" && !activeProfile.officialMixApiKey;
@@ -721,10 +719,9 @@ export function RelayScreen({
   );
   // 只有当前正以非池内外部登录直连纯官方项时，才保留 OpenAI Official 空壳行。
   const activeOfficialExternalId = activeOfficialDirect && activeProfile && !matchesPoolChatgpt ? activeProfile.id : null;
-  const unifiedProviderCount = buildCodexUnifiedProviders(visibleProfiles, sharedEntries, { activeOfficialExternalId }).length;
+  const unifiedProviderCount = buildCodexUnifiedProviders(visibleProfiles, [], { activeOfficialExternalId }).length;
   // 默认模型的候选跟列表一致：隐藏了的别的 Agent 的供应商，模型也不列。
   const hiddenProviders = (gatewayPayload?.pool ?? []).filter((entry) => !sharedEntries.includes(entry)).map((entry) => entry.id);
-  // 「显示其他 Agent 的供应商」只管聚合列表，放在「供应商」标题右侧，和 Claude 页同一个位置。
   // 「更多设置」折起来时，标题旁一句话说开着哪些，不用展开也知道。
   const moreSettingsHint = !normalized.relayProfilesEnabled
     ? t("配置切换已关闭")
@@ -751,7 +748,7 @@ export function RelayScreen({
             </button>
               <button className="cx-primary" onClick={openCatalog} type="button">
                 <Plus />
-                {t("添加供应商")}
+                {t("添加直连供应商")}
               </button>
           </>
         )}
@@ -788,7 +785,7 @@ export function RelayScreen({
         <Suspense fallback={null}>
           <PoolProviderAdder
             busy={poolBusy}
-            directOnly={mode === "direct"}
+            directOnly
             includeAgents={["codex"]}
             notify={actions.showMessage}
             onClose={() => setPoolAdding(false)}
@@ -873,15 +870,6 @@ export function RelayScreen({
                   </MenuItem>
                 )}
                 {onManageGroups ? <MenuItem onClick={onManageGroups}>{t("管理模型组")}</MenuItem> : null}
-                {gatewayPayload?.pool.length ? (
-                  <MenuItem
-                    checked={showOtherAgents}
-                    onClick={() => setShowOtherAgents(!showOtherAgents)}
-                    title={t("Claude 页添加或导入的共享供应商；Codex 经本地服务时也能用。不勾时这里不列它们")}
-                  >
-                    {t("显示其他 Agent 的供应商")}
-                  </MenuItem>
-                ) : null}
                 {mode === "direct" ? (
                   <>
                     {/* 直连专用的聚合（模型聚合 / 故障转移）不单独占分页：从这里新建，建好的和别的直连供应商列在一起。 */}
@@ -893,18 +881,17 @@ export function RelayScreen({
             </>
           )}
           count={unifiedProviderCount || undefined}
-          title={t("供应商")}
+          title={t("直连供应商")}
         >
-          {/* 同一份供应商列表、两种连接模式：聚合 = 多选开关，直连 = 单选「使用」，当前模式不支持的项折叠收在列表下方。 */}
           <CodexProviderList
             actions={actions}
             activeNativeAccountRef={activeNativeAccountRef}
             activeOfficialDirect={activeOfficialDirect}
             activeOfficialExternalId={activeOfficialExternalId}
             busy={poolBusy}
-            entries={sharedEntries}
+            entries={[]}
             form={normalized}
-            mode={mode}
+            mode="direct"
             notify={actions.showMessage}
             onAdd={openCatalog}
             onEditLinked={editLinkedProfile}

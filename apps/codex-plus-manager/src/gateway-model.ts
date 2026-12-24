@@ -741,6 +741,7 @@ export type GatewayPayload = {
   speeds?: SpeedView[];
   /** 可复制进网关的直连模式供应商。 */
   codexProviders: GatewayPoolEntry[];
+  agyDirectProviders?: GatewayPoolEntry[];
   /** 能在网关里登录的私有接口订阅（Cursor、Kiro 等）；旧版后端没有。 */
   subscriptions?: SubscriptionView[];
   claudeProviders: Array<{ id: string; name: string }>;

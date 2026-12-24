@@ -1,8 +1,6 @@
 //! 网关模式命令：Agent 接入开关、网关自己的共享供应商与路由组、Key 健康状态。
 //!
-//! 共享供应商、路由组只存在 `gateway.json`。能共享的 Codex 直连供应商默认就在共享供应商里，
-//! 只存引用、连接资料读取时现取（见 `codex_plus_core::gateway::codex_link`）；
-//! Claude / Grok 等其它来源只在「导入」时被读取并复制一份。
+//! 管理器在首次启动时固化旧引用。直连与网关只通过显式复制交换配置。
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -266,6 +264,7 @@ pub struct GatewayPayload {
     pub speeds: Vec<codex_plus_core::gateway::speed::SpeedView>,
     /// 能共享的直连模式供应商（都以引用的方式自动在共享供应商里）。
     pub codex_providers: Vec<GatewayPoolEntry>,
+    pub agy_direct_providers: Vec<GatewayPoolEntry>,
     /// 能在网关里登录的私有接口订阅（Cursor、Kiro 等）。
     pub subscriptions: Vec<codex_plus_core::gateway::subscriptions::SubscriptionView>,
     pub claude_providers: Vec<GatewaySourceEntry>,
@@ -553,7 +552,19 @@ fn agent_group_views(
     views
 }
 
-fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> GatewayPayload {
+fn build_payload(settings: &BackendSettings, mut gateway: GatewaySettings) -> GatewayPayload {
+    let agy_direct_providers = std::mem::take(&mut gateway.agy_direct_providers).into_iter()
+        .map(|p| GatewayPoolEntry {
+            agy_direct_supported: true,
+            pool_owner: Some("agy"),
+            keys: apply::provider_keys(&p.relay),
+            auto_compact: p.auto_compact.clone(),
+            key_rpm: p.key_rpm,
+            key_concurrency: p.key_concurrency,
+            model_windows: p.model_windows.clone(),
+            context_window: p.context_window,
+            ..pool_entry(&p.relay, p.enabled, "agy:direct", None, Default::default(), Default::default())
+        }).collect();
     let port = port();
     let runtime_gateway = gateway.clone().with_extension_providers();
     let pool = gateway
@@ -600,8 +611,11 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             name: codex_plus_core::gateway::accounts::mask_account_name(&relay.name),
         })
         .collect();
-    let codex_providers = apply::codex_importable(settings)
-        .into_iter()
+    let codex_providers = settings.relay_profiles.iter().filter(|profile| {
+        let mut relay = (*profile).clone();
+        relay.direct_only = false;
+        codex_plus_core::gateway::codex_link::linkable(&relay)
+    })
         .map(|relay| {
             pool_entry(
                 relay,
@@ -757,6 +771,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         activity,
         speeds: codex_plus_core::gateway::speed::snapshot(),
         codex_providers,
+        agy_direct_providers,
         subscriptions: codex_plus_core::gateway::subscriptions::views(),
         claude_providers,
         cc_switch_claude: source_entries(codex_plus_core::claude_provider_sources::cc_switch_entries()),
@@ -1463,6 +1478,9 @@ fn notify_codex_model_catalog_changed() {
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
 pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<GatewayPayload>> {
+    if let Err(error) = GatewayStore::default().separate_provider_pools() {
+        return failed(&format!("供应商迁移未完成，已保留旧配置。{error}"), None);
+    }
     match tauri::async_runtime::spawn_blocking(move || {
         if rescan_agents == Some(true) {
             *INSTALLED_AGENTS.lock().unwrap_or_else(|err| err.into_inner()) = None;
@@ -3344,20 +3362,17 @@ pub async fn abandon_gateway_reset_operation(id: String) -> CommandResult<Option
     }
 }
 
-/// 删除网关供应商（直连模式的数据不受影响；若是引用 Codex 直连的条目，先将直连标记为独立直连副本再从网关池移除）。
+/// 删除网关条目不写直连配置。
 #[tauri::command]
 pub fn delete_gateway_provider(id: String, pool_owner: Option<String>) -> CommandResult<Option<GatewayPayload>> {
-    let result = detach_linked_codex_before_delete(&id, pool_owner.as_deref()).and_then(|()| {
-        apply::delete_manager_provider(&context(), &id, pool_owner.as_deref()).map(|relay| {
-            // 删除被拒绝或写盘失败时绝不能吊销仍在使用的登录。
-            if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
-                tauri::async_runtime::spawn(async move {
-                    let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
-                });
-            }
-        })
+    let result = apply::delete_manager_provider(&context(), &id, pool_owner.as_deref()).map(|relay| {
+        if codex_plus_core::gateway::accounts::relay_account_kind(&relay).as_deref() == Some("chatgpt-api") {
+            tauri::async_runtime::spawn(async move {
+                let _ = codex_plus_core::gateway::accounts::chatgpt_api_revoke(&relay).await;
+            });
+        }
     });
-    respond("已删除（不影响直连配置）。", "删除供应商失败", refresh_agents(result))
+    respond("已从网关池删除。", "删除供应商失败", refresh_agents(result))
 }
 
 /// 开启文件上传只对单 Key 的 Responses API 供应商生效。原生无路由头上传需要单独确认唯一目标。
@@ -3389,101 +3404,42 @@ pub fn set_gateway_responses_files(
     respond("文件上传设置已保存。", "保存文件上传设置失败", result)
 }
 
-fn detach_linked_codex_before_delete(id: &str, pool_owner: Option<&str>) -> anyhow::Result<()> {
-    let linked_relay_id = GatewayStore::default()
-        .load()?
-        .providers
-        .into_iter()
-        .find(|provider| provider.relay.id == id && provider_matches_pool_owner(provider, pool_owner))
-        .and_then(|provider| provider.linked_codex_relay);
-    if let Some(relay_id) = linked_relay_id {
-        let settings_store = SettingsStore::default();
-        let mut settings = settings_store.load()?;
-        if let Some(profile) = settings.relay_profiles.iter_mut().find(|p| p.id == relay_id) {
-            profile.direct_only = true;
-            settings_store.save(&settings)?;
-        }
-        GatewayStore::default().update(|gateway| {
-            if let Some(provider) = gateway.providers.iter_mut().find(|p| p.relay.id == id) {
-                provider.linked_codex_relay = None;
-                provider.source = format!("shared:direct-import:{relay_id}");
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+#[tauri::command]
+pub fn manage_agy_direct(action: String, id: String, input: Option<ProviderInput>) -> CommandResult<Option<GatewayPayload>> {
+    let result = apply::manage_agy_direct(&context(), &action, &id, input.as_ref());
+    respond("已更新 AGY 直连配置。", "更新 AGY 直连失败", result)
 }
 
-/// 将引用 Codex 直连的网关供应商转为完全独立的网关副本（解耦后增删改互不影响）。
-#[tauri::command]
-pub fn detach_gateway_provider(id: String) -> CommandResult<Option<GatewayPayload>> {
-    let result = (|| -> anyhow::Result<()> {
-        let linked_relay_id = GatewayStore::default()
-            .load()?
-            .providers
-            .into_iter()
-            .find(|provider| provider.relay.id == id)
-            .and_then(|provider| provider.linked_codex_relay)
-            .ok_or_else(|| anyhow::anyhow!("该供应商已是独立网关副本"))?;
-        let settings_store = SettingsStore::default();
-        let mut settings = settings_store.load()?;
-        if let Some(profile) = settings.relay_profiles.iter_mut().find(|p| p.id == linked_relay_id) {
-            profile.direct_only = true;
-            settings_store.save(&settings)?;
+fn import_independent(profile_id: &str, owner: Option<&str>, skip: Option<&[String]>) -> anyhow::Result<String> {
+    let store = GatewayStore::default();
+    store.separate_provider_pools()?;
+    let gateway = store.load()?;
+    let (mut relay, source) = match owner {
+        Some("agy") => {
+            let direct = gateway.agy_direct_providers.iter().find(|p| p.relay.id == profile_id)
+                .context("找不到 AGY 直连供应商")?;
+            (direct.relay.clone(), format!("agy:direct-import:{profile_id}"))
         }
-        GatewayStore::default().update(|gateway| {
-            let provider = gateway
-                .providers
-                .iter_mut()
-                .find(|p| p.relay.id == id)
-                .ok_or_else(|| anyhow::anyhow!("供应商不存在"))?;
-            provider.linked_codex_relay = None;
-            provider.source = format!("shared:direct-import:{linked_relay_id}");
-            Ok(())
-        })?;
-        Ok(())
-    })();
-    respond("已转为独立网关副本，后续编辑和删除不再影响直连。", "解耦失败", refresh_agents(result))
-}
-
-/// 从 Codex 直连配置深拷贝一份独立供应商到网关池（不建立联动引用，删改互不影响）。
-#[tauri::command]
-pub fn copy_direct_provider_to_gateway(
-    profile_id: String,
-    pool_owner: Option<String>,
-) -> CommandResult<Option<GatewayPayload>> {
-    let result = (|| -> anyhow::Result<()> {
-        let settings = SettingsStore::default().load()?;
-        let profile = settings
-            .relay_profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .ok_or_else(|| anyhow::anyhow!("找不到直连供应商 {profile_id}"))?
-            .clone();
-        if profile.relay_mode == codex_plus_core::settings::RelayMode::Aggregate {
-            anyhow::bail!("聚合配置不能作为单个供应商导入网关池");
-        }
-        if codex_plus_core::official_login::member_uses_official_login_transport(&profile) {
-            anyhow::bail!("官方登录账号请在网关池中单独登录");
-        }
-        GatewayStore::default().update(|gateway| {
-            let slug = gateway.unique_slug(&profile.name, false);
-            let mut relay = profile.clone();
-            relay.id = slug;
+        None | Some("codex") => {
+            let settings = SettingsStore::default().load()?;
+            let mut relay = settings.relay_profiles.into_iter().find(|p| p.id == profile_id)
+                .context("找不到 Codex 直连供应商")?;
             relay.direct_only = false;
-            let source = if pool_owner.as_deref() == Some("agy") {
-                format!("agy:direct-import:{profile_id}")
-            } else {
-                format!("shared:direct-import:{profile_id}")
-            };
-            let mut provider = codex_plus_core::gateway::store::GatewayProvider::new(relay, &source);
-            provider.adopt_relay_windows();
-            gateway.providers.push(provider);
-            Ok(())
-        })?;
-        Ok(())
-    })();
-    respond("已从直连深拷贝到网关池（与直连互相独立）。", "从直连导入失败", refresh_agents(result))
+            if let Some(reason) = codex_plus_core::gateway::codex_link::rejection(&relay) {
+                anyhow::bail!("{reason}");
+            }
+            (relay, format!("shared:direct-import:{profile_id}"))
+        }
+        _ => anyhow::bail!("不支持的网关池"),
+    };
+    relay.direct_only = false;
+    apply::copy_direct_to_pool(&store, relay, &source, skip)
+}
+
+#[tauri::command]
+pub fn copy_direct_provider_to_gateway(profile_id: String, pool_owner: Option<String>) -> CommandResult<Option<GatewayPayload>> {
+    let result = import_independent(&profile_id, pool_owner.as_deref(), None).map(|_| ());
+    respond("已复制到网关池。", "从直连导入失败", refresh_agents(result))
 }
 
 /// 打开或关掉池里的某个供应商。
@@ -3735,10 +3691,7 @@ fn import_from_direct(
     pool_owner: Option<&str>,
 ) -> anyhow::Result<String> {
     if source == "codex" {
-        let settings = SettingsStore::default().load()?;
-        apply::ensure_codex_linkable(&settings, id)?;
-        return apply::imported_codex_provider(&GatewayStore::default().load()?, id)
-            .ok_or_else(|| anyhow::anyhow!("共享供应商里还没有它，稍后再试"));
+        return import_independent(id, pool_owner, skip);
     }
     let relay = match source {
         "ccswitch" => codex_plus_core::claude_provider_sources::cc_switch_relay(id)?,
@@ -4085,6 +4038,7 @@ mod tests {
         gateway.providers.push(make_provider("molifang"));
         gateway.providers.push(make_provider("nanlab"));
         gateway.providers.push(make_provider("team"));
+        gateway.providers.push(make_provider("free"));
         gateway
             .bindings
             .entry("codex".to_string())
@@ -4097,6 +4051,10 @@ mod tests {
             &[codex_plus_core::tools::ToolId::Codex],
         );
         let codex_view = views.iter().find(|view| view.agent == "codex").unwrap();
+        assert_eq!(codex_view.auto_groups.len(), 1);
+        let members = &codex_view.auto_groups[0].group.members;
+        assert_eq!(members.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+            vec!["team/gpt-6.2-sol", "free/gpt-6.2-sol"]);
         for auto in &codex_view.auto_groups {
             assert!(
                 auto.group

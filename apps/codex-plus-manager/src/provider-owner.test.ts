@@ -62,6 +62,12 @@ test("共享供应商卡片：引用 Codex 直连供应商支持解耦为独立�
   assert.match(source, /const linked = Boolean\(entry\.linkedCodexRelay\);/);
   assert.match(source, /\(entry\.account && entry\.account !== "chatgpt"\) \|\| linked \? \(\s*<span aria-hidden="true" className="gw-pool-edit-slot" \/>/);
   assert.match(source, /\{linked \? null : <span className="gw-detail-actions">\s*<EditIcon disabled=\{busy !== null\} label=\{t\("编辑模型列表"\)\}/);
-  assert.match(source, /"detach_gateway_provider"/);
+  assert.doesNotMatch(source, /"detach_gateway_provider"/);
+  assert.match(source, /"copy_direct_provider_to_gateway", \{ profileId: item.id, poolOwner: poolOwner \?\? null \}/);
+  assert.match(source, /poolOwner === "agy" \? payload\?\.agyDirectProviders : payload\?\.codexProviders/);
+  const agy = readFileSync(path.join(import.meta.dirname, "AgyConnection.tsx"), "utf8");
+  assert.match(agy, /directApiEntries = payload.agyDirectProviders/);
+  assert.match(agy, /"manage_agy_direct"/);
+  assert.match(agy, /"copy_direct_provider_to_gateway", \{ profileId: entry.id, poolOwner: "agy" \}/);
   assert.match(source, /className="gw-danger-link"/);
 });

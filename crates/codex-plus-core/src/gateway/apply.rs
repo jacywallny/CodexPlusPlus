@@ -4346,6 +4346,10 @@ pub fn codex_official_accounts(settings: &BackendSettings) -> Vec<&RelayProfile>
 
 /// Codex 直连供应商在共享供应商里的 id：引用它的那一项，没有引用时是旧版复制出来的那一项。
 pub fn imported_codex_provider(gateway: &GatewaySettings, relay_id: &str) -> Option<String> {
+    if gateway.independent_pools {
+        let source = format!("shared:direct-import:{relay_id}");
+        return gateway.providers.iter().find(|p| p.source == source).map(|p| p.relay.id.clone());
+    }
     let source = format!("{}{relay_id}", crate::gateway::codex_link::SOURCE_PREFIX);
     gateway
         .providers
@@ -4704,6 +4708,14 @@ fn build_relay(
 ///
 /// `skip_agents` 是添加时取消勾选的 Agent：新供应商不给它们用。为 `None` 时按各 Agent
 /// 自己的「添加供应商时自动加入」设置。
+pub fn copy_direct_to_pool(store: &GatewayStore, relay: RelayProfile, source: &str, skip: Option<&[String]>) -> anyhow::Result<String> {
+    add_provider_with(store, relay, source, skip, |provider| {
+        let direct = provider.relay.clone();
+        super::codex_link::hydrate(provider, &direct);
+        Ok(())
+    }).map(|(_, id)| id)
+}
+
 pub fn add_provider(
     store: &GatewayStore,
     relay: RelayProfile,
@@ -4847,6 +4859,54 @@ pub fn update_provider(
 ) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| update_provider_in(gateway, id, input))?;
     Ok(gateway)
+}
+
+/// 直连的编辑与选择共用 AGY 配置锁，所有写入只修改直连数组。
+pub fn manage_agy_direct(ctx: &ApplyContext, action: &str, id: &str, input: Option<&ProviderInput>) -> anyhow::Result<()> {
+    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ctx.gateway.update(|gateway| {
+        anyhow::ensure!(gateway.independent_pools, "请先完成供应商迁移");
+        let find = |p: &GatewayProvider| p.relay.id == id;
+        match action {
+            "copy" | "create" => {
+                let mut direct = if action == "copy" {
+                    gateway.providers.iter().find(|p| find(p) && p.pool_owner() == Some("agy"))
+                        .context("AGY 网关供应商不存在")?.clone()
+                } else {
+                    let data = input.context("缺少供应商配置")?;
+                    let relay = build_relay(data, Vec::new())?;
+                    GatewayProvider::new(relay, "agy:direct")
+                };
+                direct.enabled = true;
+                anyhow::ensure!(agents::agy::direct_supported(&direct), "直连需要可用的 Gemini API Key、地址和模型");
+                direct.relay.id = format!("direct-{}", uuid::Uuid::new_v4().simple());
+                gateway.agy_direct_providers.push(direct);
+            }
+            "delete" => {
+                anyhow::ensure!(agents::agy::saved_direct_id(ctx)?.as_deref() != Some(id), "请先切换 AGY 直连供应商或恢复原生登录");
+                let index = gateway.agy_direct_providers.iter().position(find).context("直连供应商不存在")?;
+                gateway.agy_direct_providers.remove(index);
+            }
+            "edit" => {
+                let direct = gateway.agy_direct_providers.iter_mut().find(|p| find(p)).context("直连供应商不存在")?;
+                let mut view = GatewaySettings { providers: vec![direct.clone()], ..Default::default() };
+                update_provider_in(&mut view, id, input.context("缺少供应商配置")?)?;
+                let mut edited = view.providers.remove(0);
+                edited.enabled = true;
+                anyhow::ensure!(agents::agy::direct_supported(&edited), "无法用于 AGY 直连，原配置已保留");
+                edited.enabled = direct.enabled;
+                *direct = edited;
+            }
+            "toggle" => {
+                let direct = gateway.agy_direct_providers.iter_mut().find(|p| find(p)).context("直连供应商不存在")?;
+                anyhow::ensure!(!direct.enabled || agents::agy::saved_direct_id(ctx)?.as_deref() != Some(id), "请先切换 AGY 直连供应商或恢复原生登录");
+                direct.enabled = !direct.enabled;
+            }
+            _ => bail!("未知直连操作"),
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn update_provider_in(
@@ -5541,10 +5601,11 @@ pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Gateway
 
 /// 复核确认弹窗对应的供应商池。删除成功才把被删除的记录交给调用方处理登录清理。
 pub fn delete_manager_provider(ctx: &ApplyContext, id: &str, owner: Option<&str>) -> anyhow::Result<RelayProfile> {
+    let independent = ctx.gateway.load()?.independent_pools;
     let (_, removed) = delete_checked_provider(&ctx.gateway, id, |provider| {
         anyhow::ensure!(provider.pool_owner() == owner, "供应商归属已变更，请刷新后重新确认");
         anyhow::ensure!(!crate::official_login::is_lent_to_codex(&provider.relay), "请先切换 Codex 登录");
-        if owner == Some("agy") {
+        if owner == Some("agy") && !independent {
             anyhow::ensure!(agents::agy::saved_direct_id(ctx)?.as_deref() != Some(id),
                 "请先切换 AGY 直连供应商或恢复原生登录");
         }

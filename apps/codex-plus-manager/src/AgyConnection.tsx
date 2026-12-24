@@ -1,17 +1,16 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronRight, Layers3, Loader2, Play, RotateCw } from "lucide-react";
+import { Plus, Layers3, Loader2, Play, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { appConfirm } from "./app-dialog";
-import { confirmRemovePoolProviderMessage } from "./app-shared";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
 import { AppSelect } from "./AppSelect";
 import { ConnectionModeSwitch, type CodexConnectionMode } from "./CodexConnectionMode";
-import type { PoolProviderDialogState } from "./CodexPoolEditHost";
-import { CxBadge, CxBanner, CxCard, CxEmpty, CxRow, CxSection } from "./cx-layout";
+import { CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
 import { TopbarActions } from "./TopbarActions";
 import { t, tf } from "./i18n";
 import {
+  providerInput,
   agentModels,
   bindingFromDraft,
   draftFromBinding,
@@ -19,27 +18,22 @@ import {
   groupModelId,
   groupsForAgent,
   maskAccountName,
-  memberStatus,
   payloadForAgent,
   providerEnabled,
-  providersForPoolOwner,
   validateDraft,
   type GatewayPayload,
   type GatewayPoolEntry,
   type GroupMode,
 } from "./gateway-model";
-import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { Avatar, Switch, type Notify, type Run } from "./gateway-ui";
 import { AgentGlyph } from "./hub-shared";
-import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
-import { ProviderBillingRefresh, ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
-import { SortableRows, type SortableRowProps } from "./SortableRows";
-import { poolProviderOn } from "./codex-unified-providers";
-import { reorderProviderSlots } from "./provider-pool-layout";
+import { Menu, MenuItem } from "./ManagementPages";
+import { providerRowSubtitle } from "./ProviderRowReadings";
 import { agyMixMembers, agyMixOptions } from "./agy-mix";
 import { AgyNativeRows, agyAccountUnavailableText, type AgyNativeAccount, type AgyNativeController } from "./AgyNative";
 
+const DirectForm = lazy(() => import("./ProviderFormDialog").then((module) => ({ default: module.ProviderFormDialog })));
 const AgentModelPicker = lazy(() => import("./GatewayAgents").then((module) => ({ default: module.AgentModelPicker })));
-const PoolProviderEditHost = lazy(() => import("./CodexPoolEditHost").then((module) => ({ default: module.PoolProviderEditHost })));
 
 export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: boolean; run: Run }) {
   const [first, setFirst] = useState("");
@@ -197,7 +191,7 @@ export function AgyDirectPanel({ payload, busy, run }: {
 }) {
   const client = payload.agents.find(agent => agent.agent === "agy");
   if (!client) return null;
-  const options = payload.pool.filter(entry => entry.poolOwner === "agy" && entry.agyDirectSupported);
+  const options = (payload.agyDirectProviders ?? []).filter(entry => entry.enabled);
   const selected = options.find(entry => entry.id === client.directPoolProvider);
   const blocked = client.enabled || client.requiresDisconnectPreview;
   const native = client.agyDirectState === "native";
@@ -242,36 +236,29 @@ export function AgyWorkbench({
   run,
   notify,
   native,
-  onAdd,
 }: {
   payload: GatewayPayload;
   busy: string | null;
   run: Run;
   notify: Notify;
   native: AgyNativeController;
-  onAdd: () => void;
 }) {
   const client = payload.agents.find((agent) => agent.agent === "agy");
   const actualMode: CodexConnectionMode = client?.enabled ? "aggregate" : "direct";
   const [viewMode, setViewMode] = useState<CodexConnectionMode>(actualMode);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
-  const [foldedOpen, setFoldedOpen] = useState(false);
-  const [poolDialog, setPoolDialog] = useState<PoolProviderDialogState | null>(null);
-  const [editHostUsed, setEditHostUsed] = useState(false);
 
   useEffect(() => {
     setViewMode(actualMode);
   }, [actualMode]);
 
-  const agyPool = useMemo(() => providersForPoolOwner(payload.pool, "agy"), [payload.pool]);
-  const directApiEntries = useMemo(() => agyPool.filter((entry) => entry.agyDirectSupported), [agyPool]);
-  const foldedDirectEntries = useMemo(() => agyPool.filter((entry) => !entry.agyDirectSupported), [agyPool]);
+  const [directForm, setDirectForm] = useState<import("./ProviderFormDialog").ProviderFormState | null>(null);
+  const directApiEntries = payload.agyDirectProviders ?? [];
 
   if (!client) return null;
 
   const mode = viewMode;
   const binding = payload.gateway.bindings.agy;
-  const exclude = binding?.poolExclude ?? [];
   const scopedPayload = payloadForAgent(payload, "agy");
   const groups = groupsForAgent(payload, "agy").filter((group) => group.members.length > 0);
   const blocked = client.enabled || client.requiresDisconnectPreview;
@@ -281,21 +268,7 @@ export function AgyWorkbench({
 
   const nativeAccounts = native.pending !== "switch" ? (native.snapshot?.accounts ?? []) : [];
   const officialRowCount = Math.max(nativeAccounts.length, 1);
-  const unifiedCount = mode === "aggregate" ? agyPool.length : directApiEntries.length + officialRowCount;
-
-  const openPoolDialog = (next: PoolProviderDialogState) => {
-    setEditHostUsed(true);
-    setPoolDialog(next);
-  };
-
-  const removePoolProvider = async (entry: GatewayPoolEntry) => {
-    const ok = await appConfirm(confirmRemovePoolProviderMessage(payload, entry), {
-      title: t("删除供应商"),
-      confirmText: t("删除"),
-      danger: true,
-    });
-    if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id, poolOwner: entry.poolOwner ?? null }, t("删除供应商"));
-  };
+  const unifiedCount = directApiEntries.length + officialRowCount;
 
   const connectAggregate = async () => {
     let draft = draftFromBinding(binding);
@@ -334,78 +307,25 @@ export function AgyWorkbench({
   const usesGroup = (groupId: string) =>
     Boolean(client.enabled) && binding?.model.trim().toLowerCase() === groupModelId(groupId).toLowerCase();
 
-  const reorderPool = (ids: string[]) => {
-    const all = agyPool.map((entry) => entry.id);
-    const next = reorderProviderSlots(all, ids);
-    if (next.join("\n") === all.join("\n")) return;
-    return run("reorder", "reorder_gateway_providers", { ids: next, poolOwner: "agy" }, t("调整顺序"), true);
-  };
-
-  const toggleAggregate = async (entry: GatewayPoolEntry) => {
+  const renderDirectRow = (entry: GatewayPoolEntry) => {
     const enabled = providerEnabled(entry);
-    const aggOn = poolProviderOn(entry, exclude);
-    if (!enabled) {
-      const ok = await run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: true }, t("启用供应商"), true);
-      if (ok && exclude.includes(entry.id)) {
-        await run(`exclude:${entry.id}`, "set_gateway_pool_member", { agents: ["agy"], id: entry.id, used: true }, t("保存供应商开关"), true);
-      }
-      return;
-    }
-    await run(`exclude:${entry.id}`, "set_gateway_pool_member", { agents: ["agy"], id: entry.id, used: !aggOn }, t("保存供应商开关"), true);
-  };
-
-  const renderPoolRow = (entry: GatewayPoolEntry, folded: boolean, sortProps?: SortableRowProps) => {
-    const enabled = providerEnabled(entry);
-    const aggOn = poolProviderOn(entry, exclude);
     const isDirectActive = isProviderDirect && client.directPoolProvider === entry.id;
-    const poolEditKind = !entry.account ? "edit" : "models";
-    const status = enabled ? memberStatus(payload, entry.id) : null;
-    const hasHealthIssue = (payload.health.keys ?? []).some((key) => key.relayId === entry.id && key.state !== "ok")
-      || (payload.health.providers ?? []).some((item) => item.relayId === entry.id && item.breakerOpen);
-    const muted = folded || (mode === "aggregate" ? !aggOn : !enabled);
 
     return (
       <CxRow
-        aside={<ProviderRowReadings entry={entry} profile={null} />}
         badges={(
           <>
             {!enabled ? <CxBadge>{t("已停用")}</CxBadge> : null}
-            {folded ? <CxBadge>{t("仅聚合")}</CxBadge> : entry.agyDirectSupported && mode === "direct" ? <CxBadge>{t("来自直连")}</CxBadge> : null}
-            {status && (status.state !== "idle" || hasHealthIssue) ? (
-              <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}>
-                <MemberStatusLabel status={status} />
-              </CxBadge>
-            ) : null}
           </>
         )}
         detail={providerRowSubtitle(entry, payload)}
         icon={<Avatar baseUrl={entry.baseUrl} name={entry.name} size="sm" />}
         key={entry.id}
-        muted={muted}
-        onClick={() => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })}
+        muted={!enabled}
+        onClick={() => setDirectForm({ mode: "edit", entry })}
         title={maskAccountName(entry.name)}
-        {...sortProps}
       >
-        {!entry.account && enabled ? <ProviderBillingRefresh entry={entry} profile={null} /> : null}
-        {hasHealthIssue ? (
-          <button
-            className="cx-secondary"
-            disabled={busy !== null}
-            onClick={() => void run(`reset:${entry.id}`, "reset_gateway_key_health", { relayId: entry.id }, t("重置 Key 状态"), true)}
-            title={t("重置 Key 状态")}
-            type="button"
-          >
-            {t("重置")}
-          </button>
-        ) : null}
-        {folded ? null : mode === "aggregate" ? (
-          <Switch
-            label={tf("给 Antigravity 用 {0}", [maskAccountName(entry.name)])}
-            on={aggOn}
-            onToggle={() => void toggleAggregate(entry)}
-            pending={busy === `toggle:${entry.id}` || busy === `exclude:${entry.id}`}
-          />
-        ) : isDirectActive ? (
+        {isDirectActive ? (
           <CxBadge tone="ok">{t("使用中")}</CxBadge>
         ) : (
           <button
@@ -418,7 +338,7 @@ export function AgyWorkbench({
           </button>
         )}
         <Menu label={t("供应商操作")}>
-          {!folded && mode === "direct" && isDirectActive ? (
+          {isDirectActive ? (
             <MenuItem
               disabled={busy !== null}
               onClick={() => void selectAgyDirect(run, entry.id, maskAccountName(entry.name))}
@@ -426,30 +346,13 @@ export function AgyWorkbench({
               {t("重新应用")}
             </MenuItem>
           ) : null}
-          <MenuItem onClick={() => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })}>
-            {t("编辑")}
-          </MenuItem>
-          {hasHealthIssue ? (
-            <MenuItem onClick={() => void run(`reset:${entry.id}`, "reset_gateway_key_health", { relayId: entry.id }, t("重置 Key 状态"), true)}>
-              {t("重置 Key 状态")}
-            </MenuItem>
-          ) : null}
-          <MenuItem
-            disabled={!enabled}
-            onClick={() => openPoolDialog({ kind: "test", id: entry.id })}
-            title={!enabled ? t("请先启用供应商再测试") : undefined}
-          >
-            {t("测试")}
-          </MenuItem>
-          <MenuSeparator />
-          <MenuItem
-            onClick={() => void run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: !enabled }, t("切换供应商"), true)}
-          >
-            {enabled ? t("停用") : t("启用")}
-          </MenuItem>
-          <MenuItem danger onClick={() => void removePoolProvider(entry)}>
-            {t("删除供应商")}
-          </MenuItem>
+            <MenuItem onClick={() => setDirectForm({ mode: "edit", entry })}>{t("编辑直连")}</MenuItem>
+            <MenuItem disabled={busy !== null} onClick={() => void run(`copy:${entry.id}`, "copy_direct_provider_to_gateway", { profileId: entry.id, poolOwner: "agy" }, t("复制到网关池"))}>{t("复制到网关池")}</MenuItem>
+            <MenuItem disabled={isDirectActive || busy !== null} onClick={() => void run(`toggle:${entry.id}`, "manage_agy_direct", { action: "toggle", id: entry.id }, t("切换直连状态"))}>{enabled ? t("停用") : t("启用")}</MenuItem>
+            <MenuItem danger disabled={isDirectActive || busy !== null} onClick={async () => {
+              if (await appConfirm(tf("删除直连供应商「{0}」？网关池保持不变。", [entry.name]), { danger: true }))
+                await run(`remove:${entry.id}`, "manage_agy_direct", { action: "delete", id: entry.id }, t("删除直连"));
+            }}>{t("删除直连")}</MenuItem>
         </Menu>
       </CxRow>
     );
@@ -552,19 +455,16 @@ export function AgyWorkbench({
 
   return (
     <>
-      {editHostUsed ? (
-        <Suspense fallback={null}>
-          <PoolProviderEditHost
-            busy={busy}
-            dialog={poolDialog}
-            onClose={() => setPoolDialog(null)}
-            onOpen={setPoolDialog}
-            payload={payload}
-            run={run}
-          />
-        </Suspense>
-      ) : null}
-
+      {directForm && <Suspense fallback={null}><DirectForm form={directForm} busy={busy} poolOwner="agy"
+        onCancel={() => setDirectForm(null)} onSubmit={async draft => {
+          const id = directForm.mode === "edit" ? directForm.entry.id : "";
+          if (await run("agy:direct", "manage_agy_direct", { id, action: id ? "edit" : "create", input: providerInput(draft) }, t("保存直连"))) setDirectForm(null);
+        }} /></Suspense>}
+      <TopbarActions>
+        <button className="cx-primary" type="button" onClick={() => setDirectForm({ mode: "custom" })}>
+          <Plus />{t("添加直连供应商")}
+        </button>
+      </TopbarActions>
       <CxSection
         aside={(
           <>
@@ -600,7 +500,7 @@ export function AgyWorkbench({
           </>
         )}
         count={unifiedCount || undefined}
-        title={t("供应商")}
+        title={t("直连供应商")}
       >
         {client.drift ? (
           <CxBanner
@@ -617,83 +517,42 @@ export function AgyWorkbench({
         ) : null}
 
         <div className="gw-pool-lists">
-          {mode === "aggregate" ? (
-            <CxCard>
-              {agyPool.length ? (
-                <SortableRows
-                  getId={(entry) => entry.id}
-                  items={agyPool}
-                  onReorder={reorderPool}
-                  renderRow={(entry, props) => renderPoolRow(entry, false, props)}
-                  title={t("拖动排序：同一个模型有多家时按这个顺序尝试")}
-                />
-              ) : (
-                <CxEmpty
-                  detail={t("添加 Gemini 中转站或登录 AGY 订阅账号后，即可在聚合模式中统一调度与轮换。")}
-                  title={t("还没有 AGY 供应商")}
-                >
-                  <button className="cx-primary" onClick={onAdd} type="button">{t("添加供应商")}</button>
-                </CxEmpty>
-              )}
-            </CxCard>
-          ) : (
-            <>
-              <CxCard>
-                {directApiEntries.map((entry) => renderPoolRow(entry, false))}
-                {nativeAccounts.length > 0 ? (
-                  nativeAccounts.map(renderOfficialAccountRow)
-                ) : (
-                  <CxRow
-                    detail={isProviderDirect
-                      ? t("切换回官方订阅登录，重启 AGY 后生效。")
-                      : <span role="status">{native.detail}</span>}
-                    icon={<AgentGlyph agent="antigravity" className="h-4 w-4" />}
-                    selected={isOfficialActive}
-                    title={t("Antigravity 官方订阅")}
-                  >
-                    {isOfficialActive ? (
-                      <CxBadge tone="ok">{t("使用中")}</CxBadge>
-                    ) : isProviderDirect ? (
-                      <button
-                        className="cx-secondary"
-                        disabled={busy !== null}
-                        onClick={() => void selectAgyDirect(run, null)}
-                        type="button"
-                      >
-                        {t("使用")}
-                      </button>
-                    ) : null}
-                    <button
-                      className="cx-secondary"
-                      disabled={native.disabled}
-                      onClick={() => void native.run("refresh")}
-                      type="button"
-                    >
-                      {t("重新检测")}
-                    </button>
-                  </CxRow>
-                )}
-              </CxCard>
-              {foldedDirectEntries.length ? (
-                <>
+          <CxCard>
+            {directApiEntries.map(renderDirectRow)}
+            {nativeAccounts.length > 0 ? (
+              nativeAccounts.map(renderOfficialAccountRow)
+            ) : (
+              <CxRow
+                detail={isProviderDirect
+                  ? t("切换回官方订阅登录，重启 AGY 后生效。")
+                  : <span role="status">{native.detail}</span>}
+                icon={<AgentGlyph agent="antigravity" className="h-4 w-4" />}
+                selected={isOfficialActive}
+                title={t("Antigravity 官方订阅")}
+              >
+                {isOfficialActive ? (
+                  <CxBadge tone="ok">{t("使用中")}</CxBadge>
+                ) : isProviderDirect ? (
                   <button
-                    aria-expanded={foldedOpen}
-                    className="gw-pool-off-toggle"
-                    onClick={() => setFoldedOpen(!foldedOpen)}
+                    className="cx-secondary"
+                    disabled={busy !== null}
+                    onClick={() => void selectAgyDirect(run, null)}
                     type="button"
                   >
-                    <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
-                    <span>{tf("{0} 家仅支持聚合模式", [foldedDirectEntries.length])}</span>
+                    {t("使用")}
                   </button>
-                  {foldedOpen ? (
-                    <CxCard>
-                      {foldedDirectEntries.map((entry) => renderPoolRow(entry, true))}
-                    </CxCard>
-                  ) : null}
-                </>
-              ) : null}
-            </>
-          )}
+                ) : null}
+                <button
+                  className="cx-secondary"
+                  disabled={native.disabled}
+                  onClick={() => void native.run("refresh")}
+                  type="button"
+                >
+                  {t("重新检测")}
+                </button>
+              </CxRow>
+            )}
+          </CxCard>
         </div>
       </CxSection>
 

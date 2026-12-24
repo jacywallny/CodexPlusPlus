@@ -153,6 +153,9 @@ pub struct SyncReport {
 ///    关了「添加供应商时自动加入」的 Agent 照旧记进排除名单；
 /// 4. 所有引用从直连供应商取地址、协议、Key、模型、模型资料、窗口与压缩阈值。
 pub fn sync(gateway: &mut GatewaySettings, profiles: &[RelayProfile]) -> SyncReport {
+    if gateway.independent_pools {
+        return SyncReport::default();
+    }
     let mut report = SyncReport::default();
     let usable = |relay_id: &str| profiles.iter().find(|relay| relay.id == relay_id && linkable(relay));
 
@@ -220,7 +223,7 @@ fn linked_to(gateway: &GatewaySettings, relay_id: &str) -> bool {
 
 /// 把直连供应商的连接资料放进引用记录：上游配置整份换成直连供应商的（id 保持共享供应商自己的），
 /// 窗口、自动压缩阈值按直连供应商的重算；价格、代理、限速、开关这些共享供应商自己的设置不动。
-fn hydrate(provider: &mut GatewayProvider, relay: &RelayProfile) {
+pub(super) fn hydrate(provider: &mut GatewayProvider, relay: &RelayProfile) {
     let id = std::mem::take(&mut provider.relay.id);
     provider.relay = relay.clone();
     provider.relay.id = id;
@@ -327,7 +330,7 @@ pub(crate) fn stale_snapshots(gateway: &GatewaySettings, snapshots: &BTreeMap<St
 
 /// gateway.json 对应的 settings.json：默认位置的 gateway.json 用默认（可能被指针改过）的设置文件，
 /// 别处的（测试、多开）用同目录的 `settings.json`，与用量归属读这两份文件时的对应一致。
-fn settings_path_for(gateway_path: &Path) -> PathBuf {
+pub(super) fn settings_path_for(gateway_path: &Path) -> PathBuf {
     #[cfg(not(test))]
     if gateway_path == super::store::GatewayStore::default_path() {
         return crate::paths::default_settings_path();

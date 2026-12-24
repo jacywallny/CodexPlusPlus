@@ -208,7 +208,7 @@ test("旧深链解析、Agent 首页与上次访问页、跨 Agent 拓展跳转"
   try { await go("codex", "overview"); } finally { routes.lastAgentRoute.clear(); }
   for (const target of ["maintenance", "about", "relayEnvironment", "recommendations", "gatewayProviders", "claudeExtensions"]) await go("codex", target);
   for (const tool of ["claude", "claude-desktop"]) await go(tool, "gatewayProviders");
-  assert.deepEqual(calls, ["pluginMarket", "agentSettings", "app-settings-update", "settings", "advanced", "relay", "home", ["codex", "relay"], ["claude-desktop", "claudeExtensions"], "claudeProviders", "claudeDesktopProviders"]);
+  assert.deepEqual(calls, ["pluginMarket", "agentSettings", "app-settings-update", "settings", "advanced", "relay", "home", "gatewayProviders", ["claude-desktop", "claudeExtensions"], "gatewayProviders", "gatewayProviders"]);
   assert.match(entry.getText(), /if \(!globalNavigationRoutes\.includes\(route\)\) lastAgentRoute\.set\(activeTool, route\)/);
   for (const host of ["AppSidebar", "HomeScreen"]) {
     const open = evaluate(prop(host, "onOpenAgent"), { switchTool: (...args: string[]) => calls.push(args), agentEntryRoute: routes.agentEntryRoute });
@@ -350,23 +350,24 @@ function relay(enabled = true) {
   return { view, calls, ui, list: () => find(view(), (props) => props.onSwitchProfile).props };
 }
 
-test("接管时统一列表不露出托管档案，按归属过滤供应商、计数和模型；切换视图不改绑定", () => {
+test("接管时只显示直连，网关列表独立，保留模型选择；切换视图不改绑定", () => {
   const { view, list, ui, calls } = relay();
-  const section = () => find(view(), (props) => props.title === "供应商").props;
+  const section = () => find(view(), (props) => props.title === "直连供应商").props;
   const controls = () => find(section().aside, (props) => props.onDirect);
-  assert.equal(list().mode, "aggregate");
+  assert.equal(controls().props.mode, "aggregate");
+  assert.equal(list().mode, "direct");
+  assert.deepEqual(list().entries, []);
   assert.deepEqual(list().profiles.map((item: Props) => item.id), ["mine"]);
-  assert.equal(section().count, 2);
-  action(view(), "显示其他 Agent 的供应商").onClick();
-  assert.deepEqual(list().entries.map((item: Props) => item.id), ["mine"]);
   assert.equal(section().count, 1);
-  assert.deepEqual(find(ui.mount(controls())(), (props) => props.agentId === "codex").props.hiddenProviders, ["other"]);
+  assert.ok(find(ui.mount(controls())(), (props) => props.agentId === "codex"));
   controls().props.onDirect();
   assert.equal(list().mode, "direct");
   assert.equal(section().count, 1);
   assert.ok(!views(ui.mount(controls())()).some(({ props }) => props.agentId === "codex"));
   controls().props.onAggregate();
-  assert.equal(list().mode, "aggregate");
+  assert.equal(controls().props.mode, "aggregate");
+  assert.equal(list().mode, "direct");
+  assert.deepEqual(list().entries, []);
   controls().props.onDirect();
   assert.deepEqual(calls, []);
   list().onSwitchProfile("mine");
@@ -377,7 +378,7 @@ test("网关接管时保留导入、添加；总开关关闭后只恢复写入�
   const { view } = relay();
   const actions = find(view(), (props) => props.actions && props.title === "连接与供应商").props.actions;
   assert.deepEqual(views(actions).filter(({ type }) => type === "button").map((node) => [words(node), node.props.className, !!node.props.disabled]),
-    [["从第三方导入", "cx-secondary", false], ["添加供应商", "cx-primary", false]]);
+    [["从第三方导入", "cx-secondary", false], ["添加直连供应商", "cx-primary", false]]);
   assert.ok(!views(view()).some(({ props }) => props.label === "启用供应商配置切换"));
   const off = relay(false);
   assert.ok(!views(off.view()).some(({ props }) => props.onSwitchProfile));
@@ -970,11 +971,13 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
 });
 
 test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测试入口", () => {
-  const { ui, view } = relay();
-  const list = find(view(), (p) => p.onSwitchProfile);
+  const ui = gatewayUI();
   const calls: unknown[] = [];
-  const account = poolEntry("account", { account: "chatgpt" });
-  const render = ui.mount(list.type, { ...list.props, entries: [...list.props.entries, account], run: (_: string, command: string, args: Props) => calls.push([command, args]) });
+  const payload = gatewayData(poolEntry("mine"), poolEntry("account", { account: "chatgpt" }), poolEntry("agy", { poolOwner: "agy" }));
+  const pool = ui.mount(ui.ProvidersView, { payload, codexPool: { List: ui.CodexProviderList, form: {}, actions: {} }, run: (_: string, command: string, args: Props) => calls.push([command, args]) });
+  const list = find(pool(), p => p.mode === "aggregate");
+  assert.deepEqual(list.props.entries.map((e: Props) => e.id), ["mine", "account"]);
+  const render = ui.mount(list);
   const { items, renderRow } = find(render(), (p) => p.renderRow).props;
   const row = (id: string) => renderRow(items.find((item: Props) => item.poolEntry?.id === id));
   find(row("mine"), (props) => props.onToggle && props.label?.includes("Codex")).props.onToggle();

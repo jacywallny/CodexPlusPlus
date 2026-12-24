@@ -143,7 +143,7 @@ export function CodexModeControls({
       <ConnectionModeSwitch
         actualMode={actualMode}
         aggregateTitle={canSwitch
-          ? t("聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行")
+          ? t("聚合：Codex 经 Codex++ 本地服务，供应商池中打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行")
           : t("先在页面底部「更多设置」里打开供应商配置切换")}
         canAggregate={canSwitch}
         connecting={connecting}
@@ -561,6 +561,7 @@ export function CodexProviderList({
                 {t("编辑")}
               </MenuItem>
               {poolActions}
+              {!entry.account && <MenuItem disabled={busy !== null} onClick={() => void copyPoolToDirect(entry)}>{t("复制到直连")}</MenuItem>}
               {hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}

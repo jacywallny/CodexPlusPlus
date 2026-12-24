@@ -334,7 +334,10 @@ export function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry;
   );
 }
 
+import type { CodexProviderList } from "./CodexConnectionMode";
+
 export function ProvidersView({
+  codexPool,
   payload,
   busy,
   run,
@@ -346,9 +349,12 @@ export function ProvidersView({
   run: Run;
   notify: Notify;
   poolOwner?: "agy";
+  codexPool?: Pick<React.ComponentProps<typeof CodexProviderList>, "form" | "actions"> & { List: typeof CodexProviderList };
 }) {
   const pool = providersForPoolOwner(payload?.pool ?? [], poolOwner);
-  const viewPayload = payload ? { ...payload, pool } : payload;
+  const viewPayload = payload ? { ...payload, pool, ...(poolOwner === "agy" ? { codexProviders: [], codexAggregates: [] } : {}) } : payload;
+  const direct = (poolOwner === "agy" ? payload?.agyDirectProviders : payload?.codexProviders) ?? [];
+  const [showDirect, setShowDirect] = useState(false);
   // 搜索词、展开的那一家、「已关闭」折叠状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("providers.query", "");
   // 从别的页跳过来指定了供应商：展开那一家并滚到它。读完就清掉。
@@ -381,7 +387,7 @@ export function ProvidersView({
   const needle = query.trim().toLowerCase();
   const ordered = order ? order.map((id) => pool.find((entry) => entry.id === id)).filter((entry): entry is GatewayPoolEntry => Boolean(entry)) : pool;
   // 开启 / 关闭两组只是展示上的分组，不改池里的调度顺序（搜索也匹配地址和模型）。
-  const { active: onList, inactive: offList } = providerPoolSections(ordered, query);
+  const { active: onList, inactive: offList } = providerPoolSections(ordered, query, payload?.gateway.bindings?.[poolOwner ?? "codex"]?.poolExclude);
   const visible = ordered.filter((entry) => onList.includes(entry) || offList.includes(entry));
   // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。从别的页跳到某家时先展开，免得它正好藏在折叠里。
   const [offOpen, setOffOpen] = useGatewayViewState("providers.offOpen", false, jumped ? true : undefined);
@@ -462,13 +468,11 @@ export function ProvidersView({
           <Search className="h-4 w-4" />
           <input onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商")} value={query} />
         </label>
+        {direct.length > 0 && <button className="gw-soft-button" aria-expanded={showDirect} onClick={() => setShowDirect(!showDirect)} type="button">
+          <Plus className="h-4 w-4" />{t("从直连模式导入")}
+        </button>}
         {pool.length ? (
           <>
-            {importCandidates(viewPayload).length ? (
-              <button className="gw-soft-button" onClick={() => setAdding("import")} type="button">
-                {t("从直连模式导入")}
-              </button>
-            ) : null}
             <button className="gw-primary-button" onClick={openCatalog} type="button">
               <Plus className="h-4 w-4" />
               {t("添加供应商")}
@@ -476,8 +480,24 @@ export function ProvidersView({
           </>
         ) : null}
       </div>
+      {showDirect && direct.length > 0 && <div className="gw-pool-lists">
+        {direct.map(item => <div className="gw-provider-search-row" key={item.id}>
+          <span>{maskAccountName(item.name)}</span>
+          <button type="button" className="gw-soft-button" disabled={busy !== null} onClick={async () => {
+            if (await run(`copy:${item.id}`, "copy_direct_provider_to_gateway", { profileId: item.id, poolOwner: poolOwner ?? null }, t("复制到网关池"))) setShowDirect(false);
+          }}><Plus className="h-4 w-4" />{t("复制到网关池")}</button>
+        </div>)}
+      </div>}
       {pool.length ? (
-        // 开启的一组在上面；关掉的收进「已关闭」，两组各自拖动排序。
+        !poolOwner && codexPool ? (
+          visible.length ? <codexPool.List form={codexPool.form} actions={codexPool.actions}
+            mode="aggregate" entries={visible} profiles={[]} payload={viewPayload} busy={busy}
+            run={run} notify={notify} onAdd={openCatalog} switching={false}
+            takenOverByGateway={false} activeOfficialDirect={false} activeNativeAccountRef={null}
+            activeOfficialExternalId={null} onEditLinked={() => false}
+            onSwitchProfile={() => {}} onFormChange={() => {}} />
+            : <div className="gw-empty">{t("没有匹配的供应商")}</div>
+        ) :
         <div className="gw-pool-lists" ref={listRef}>
           {sortableList(collapseOff ? onList : visible, "gw-card gw-pool-card", visible.length === 0 ? <div className="gw-empty">{t("没有匹配的供应商")}</div> : null)}
           {collapseOff ? (
@@ -497,12 +517,7 @@ export function ProvidersView({
       ) : null}
       {payload !== null && pool.length === 0 ? (
         <div className="gw-card gw-pool-empty">
-          <strong>{t("共享供应商还是空的")}</strong>
-          {pendingImports ? (
-            <span>{tf("直连模式里有 {0} 个供应商，可以一次导入本地服务；之后两边各改各的。也可以登录订阅，或添加新的厂商 API、中转站。", [pendingImports])}</span>
-          ) : (
-            <span>{t("登录订阅，或添加厂商 API、中转站的 Key。所有接入的 Agent 共用这里的供应商。")}</span>
-          )}
+          <strong>{t("供应商池为空")}</strong>
           <div className="gw-pool-empty-actions">
             {pendingImports ? (
               <button className="gw-primary-button" onClick={() => setAdding("import")} type="button">
@@ -516,11 +531,11 @@ export function ProvidersView({
           </div>
         </div>
       ) : null}
-      {adding ? <ProviderAdder busy={busy} notify={notify} onClose={() => setAdding(false)} payload={viewPayload} poolOwner={poolOwner} run={run} startWith={adding === "import" ? "import" : "catalog"} /> : null}
+      {adding ? <ProviderAdder scope={poolOwner ?? "codex"} busy={busy} notify={notify} onClose={() => setAdding(false)} payload={viewPayload} poolOwner={poolOwner} run={run} startWith={adding === "import" ? "import" : "catalog"} /> : null}
       {loginDialog}
       {form?.mode === "edit" ? (
         <ProviderFormDialog
-          agentPicks={<EditAgentPicks busy={busy} entry={editingEntry ?? form.entry} payload={payload} run={run} />}
+          agentPicks= {poolOwner ? null : <EditAgentPicks busy={busy} entry={editingEntry ?? form.entry} payload={payload} run={run} />}
           busy={busy}
           form={form}
           poolOwner={form.entry.poolOwner === "agy" ? "agy" : undefined}
@@ -918,7 +933,16 @@ function PoolRow({
   /** 这个账号类型正在登录（浏览器 / 设备码），按钮显示进行中。 */
   loggingIn: boolean;
 }) {
-  const enabled = providerEnabled(entry);
+  const agentId = entry.poolOwner === "agy" ? "agy" : "codex";
+  const excluded = payload?.gateway.bindings?.[agentId]?.poolExclude?.includes(entry.id) ?? false;
+  const enabled = providerEnabled(entry) && !excluded;
+  const toggleMember = async () => {
+    if (!providerEnabled(entry)) {
+      const ok = await run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: true }, t("启用供应商"), true);
+      if (!ok || !excluded) return;
+    }
+    await run(`exclude:${entry.id}`, "set_gateway_pool_member", { agents: [agentId], id: entry.id, used: !enabled }, t("保存供应商开关"), true);
+  };
   // 引用 Codex 直连供应商的：地址、Key、模型、窗口、思考等级、请求头都归直连供应商，这里只读，也不能单独删；
   // 价格、代理、限速、开关是共享供应商自己的，照常能改。
   const linked = Boolean(entry.linkedCodexRelay);
@@ -1069,7 +1093,7 @@ function PoolRow({
             pending={busy !== null}
             label={tf("{0} 参与调度", [maskAccountName(entry.name)])}
             on={enabled}
-            onToggle={() => void run(`toggle:${entry.id}`, "set_gateway_provider_enabled", { id: entry.id, enabled: !enabled }, t("切换供应商"), true)}
+            onToggle={() => void toggleMember()}
           />
         </span>
         <button aria-expanded={expanded} aria-label={t("详情")} className="gw-chevron" data-open={expanded} onClick={onToggleExpand} type="button">
@@ -1328,17 +1352,12 @@ function PoolRow({
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 ) : null}
-                {linked ? (
-                  <button
-                    className="gw-text-button"
-                    disabled={busy !== null}
-                    onClick={() => void run(`detach:${entry.id}`, "detach_gateway_provider", { id: entry.id }, t("转为独立副本"))}
-                    title={t("脱离与 Codex 直连的联动，转为独立网关副本后可自由编辑多 Key、模型与删除，不影响直连")}
-                    type="button"
-                  >
-                    {t("转为独立副本")}
+                {entry.poolOwner === "agy" && entry.agyDirectSupported && (
+                  <button type="button" className="gw-text-button" disabled={busy !== null}
+                    onClick={() => void run(`copy:${entry.id}`, "manage_agy_direct", { action: "copy", id: entry.id }, t("复制到直连"))}>
+                    {t("复制到直连")}
                   </button>
-                ) : null}
+                )}
               </span>
               <button
                 className="gw-danger-link"

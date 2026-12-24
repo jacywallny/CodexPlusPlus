@@ -69,6 +69,7 @@ import {
 } from "./gateway-model";
 import { AgentsView, Floating, ModelList, type CodexRunControls } from "./GatewayAgents";
 import { ProvidersView } from "./GatewayProviders";
+import { CodexProviderList } from "./CodexConnectionMode";
 import { AppSelect } from "./AppSelect";
 import { UsageView } from "./GatewayUsage";
 import { Avatar, GatewayLoadError, MemberStatusLabel, QuotaBadge, SectionLabel, Switch, makeRun, moveOptionFocus, type Notify, type Run } from "./gateway-ui";
@@ -102,6 +103,7 @@ export function GatewayPage({
   onOpenCodexProviderSettings,
   onOpenImageSettings,
   onManageProviders,
+  codexPool,
   codexRun,
 }: {
   notify: Notify;
@@ -115,6 +117,7 @@ export function GatewayPage({
   onOpenImageSettings?: () => void;
   /** 从「Agent 接入」挑供应商的弹窗跳去对应 Agent 的供应商页。 */
   onManageProviders?: (agent?: string) => void;
+  codexPool?: Pick<React.ComponentProps<typeof CodexProviderList>, "form" | "actions">;
   /** Codex 行的启动 / 停止：主窗口传进来才显示，不传就只留模型选择与接入开关。 */
   codexRun?: CodexRunControls;
 }) {
@@ -199,18 +202,24 @@ export function GatewayPage({
         {loadFailed && error ? <GatewayLoadError error={error} /> : null}
         {tab === "agents" && !loadFailed ? (
           <>
-            <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
+            <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => {
+              if (agent === "claude" || agent === "claude-desktop") return onManageProviders?.(agent);
+              setPoolAgent(agent === "agy" ? "agy" : "codex");
+              onTabChange("providers");
+            }} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
         {tab === "providers" && !loadFailed ? (
           <>
-            <div aria-label={t("供应商池作用域")} className="mg-segmented gw-routing-view-switch" role="group">
-              <button aria-pressed={poolAgent === "codex"} data-active={poolAgent === "codex"} onClick={() => setPoolAgent("codex")} type="button">Codex</button>
-              <button aria-pressed={poolAgent === "agy"} data-active={poolAgent === "agy"} onClick={() => setPoolAgent("agy")} type="button">Antigravity</button>
+            <div aria-label={t("供应商池作用域")} className="tp-tabs" role="group">
+              <button aria-pressed={poolAgent === "codex"} data-active={poolAgent === "codex"} onClick={() => setPoolAgent("codex")} type="button"><AgentGlyph agent="codex" />Codex</button>
+              <button aria-pressed={poolAgent === "agy"} data-active={poolAgent === "agy"} onClick={() => setPoolAgent("agy")} type="button"><AgentGlyph agent="agy" />Antigravity</button>
             </div>
             <ProvidersView
+              key={poolAgent}
+              codexPool={codexPool && { ...codexPool, List: CodexProviderList }}
               busy={busy}
               notify={notify}
               payload={payload}
@@ -219,7 +228,7 @@ export function GatewayPage({
             />
           </>
         ) : null}
-        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
+        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={(agent) => { setPoolAgent(agent === "agy" ? "agy" : "codex"); onTabChange("providers"); }} payload={payload} run={run} view={routingView} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
@@ -244,7 +253,7 @@ type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "h
 type AutoGroupSettingsPatch = GroupSettingsPatch & { memberWeights?: Record<string, number> };
 
 /** 路由页：你建的组、动态路由规则和自动组。 */
-function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; notify: Notify; onManageProviders?: () => void }) {
+function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; notify: Notify; onManageProviders?: (agent?: string) => void }) {
   const dynamicModels = useMemo(() => {
     const items: Array<{ value: string; label: string }> = [];
     const seen = new Set<string>();
@@ -283,7 +292,7 @@ function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { 
   return view === "settings" ? <RoutingSettings busy={busy} onManageProviders={onManageProviders} payload={payload} run={run} /> : <RecentRouteFeed payload={payload} />;
 }
 
-function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; onManageProviders?: () => void }) {
+function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; onManageProviders?: (agent?: string) => void }) {
   const [editing, setEditing] = useState<GatewayGroupEntry | "new" | null>(null);
   // 搜索词、选中的 Agent 和自动组的展开状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("routing.query", "");
@@ -508,7 +517,7 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
           busy={busy}
           group={editing === "new" ? null : editing}
           onCancel={() => setEditing(null)}
-          onManageProviders={onManageProviders}
+          onManageProviders={onManageProviders ? () => onManageProviders(agent) : undefined}
           onSave={async (input) => {
             // 编辑器不管「隐藏成员」和手动选中的成员：沿用卡片上已有的。
             const previous = editing === "new" ? null : editing;
@@ -530,7 +539,7 @@ const NO_UNAVAILABLE: Record<string, string> = {};
  * 选了没接入的 Agent 时，它也临时出现在页签里。
  */
 function RoutingAgentSwitch({ views, current, onChange }: { views: AgentGroupsView[]; current: AgentGroupsView | null; onChange: (agent: string) => void }) {
-  const tabs = views.filter((view) => view.connected || view.agent === current?.agent);
+  const tabs = views.filter((view) => view.agent === "codex" || view.agent === "agy" || view.connected || view.agent === current?.agent);
   const others = views.filter((view) => !tabs.includes(view));
   return (
     <div className="gw-routing-agents">
