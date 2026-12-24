@@ -38,6 +38,23 @@
 - 不运行未知脚本、不擅自装依赖
 - 测试用 cargo test，不另起工具链
 
+### 云端构建防错与推送前静态检查
+
+本机不装 Rust 工具链时，为避免反复推送上云才发现低级编译错误，**每次触发 GitHub Actions 前必须完成以下零工具链预检**：
+
+1. **前端与注入产物**：
+   - 改动 `gateway-model.ts`、`relay-profile-editing.ts` 或 `assets/inject/renderer-inject/*` 后，必须重新组装并校验：
+     `node scripts/assemble-provider-editing.mjs && node scripts/assemble-renderer-inject.mjs && node scripts/assemble-provider-editing.mjs --check && node scripts/assemble-renderer-inject.mjs --check`
+   - 在 `apps/codex-plus-manager` 依次运行 `npm run check`（`tsc --noEmit`）、`npm test`、`npm run vite:build`；**不要跑 `npm run build`**（会触发本机 `tauri build`）。
+2. **Rust 源码静态核对（替代本机 `cargo check`）**：
+   - **禁止用简单正则批量给 Rust 结构体字面量补字段**：嵌套花括号会误伤 `format!("{id}/...")`，也容易漏掉字段简写（如 `disabled,`）导致重复字段 `E0062`。新增字段优先使用 `#[derive(Default)]` + `..Default::default()` 或收敛到测试构造函数；若用脚本改写，必须使用括号配对解析并检查 `git diff`。
+   - 删除/重命名枚举变体或结构体字段后，全仓搜索确认 `crates/`、`apps/codex-plus-manager/src-tauri/` 及 `tests/all/` 零残留。
+   - 新增跨模块调用或宏（如 `serde_json::json!`、`BTreeMap`）时，显式核对文件顶部 `use` 导入与被调用模块的 `pub mod` / `pub fn` 可见性。
+   - 修改 `apps/codex-plus-manager/src-tauri/src/gateway_commands.rs` 后保持 LF 换行符（`extension-permissions.test.ts` 依赖 LF 边界匹配）。
+3. **发版元数据校验**：
+   - 发版前必跑 `node scripts/release-meta.mjs check vX.Y.Z`、`node scripts/release-meta.mjs notes vX.Y.Z` 与 `node --test scripts/tests/windows-release-push.test.mjs scripts/tests/release-meta.test.mjs`。
+   - 优先使用 `-f platform=windows` 单平台验证；正式发布通过 `release-assets.yml` 传入 `windows_build_run_id` 复用已验收产物。
+
 ## 编码规范
 
 - 对话用中文，代码可用英文，注释尽量中文

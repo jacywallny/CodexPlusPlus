@@ -97,6 +97,11 @@ jobs:
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
 
+      - name: Rust workspace check (fast-fail)
+        timeout-minutes: 25
+        # 先跑一次 --all-targets --keep-going，一轮尽量吐出全部 crate 与 tests/all 编译错误，避免分多轮 CI 返工。
+        run: cargo check --workspace --all-targets --locked --keep-going
+
       - name: Rust tests
         # 有用例卡死时到点失败，不要一直占着 runner 到作业 6 小时上限（编译加测试平时 20 分钟左右）。
         timeout-minutes: 60
