@@ -122,10 +122,10 @@ pub fn discover_live_hubs(
     daemon_dir: &Path,
     pid_alive: impl Fn(u32) -> bool,
 ) -> Vec<DiscoveredHub> {
-    let Ok(meta) = fs::symlink_metadata(daemon_dir) else {
+    let Ok(meta) = fs::metadata(daemon_dir) else {
         return Vec::new();
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || fs::canonicalize(daemon_dir).is_err() {
         return Vec::new();
     }
     let Ok(entries) = fs::read_dir(daemon_dir) else {
@@ -276,9 +276,9 @@ fn has_managed_identity(v: &Value) -> bool {
 // 2.40 的个人 Pro 也返回 TEAMS_TIER_PRO。它与 planName 只能用于排除矛盾，不能证明身份。
 fn confirmed_personal_tier(user: &Value) -> Result<(), LoginIssue> {
     let tier = &user["userTier"];
-    let expected = match tier.get("id").and_then(Value::as_str) {
-        Some("g1-pro-tier") => "Google AI Pro",
-        Some("g1-ultra-tier") => "Google AI Ultra",
+    let (expected, short_plan, allowed_teams_tiers): (&str, &str, &[&str]) = match tier.get("id").and_then(Value::as_str) {
+        Some("g1-pro-tier") => ("Google AI Pro", "Pro", &["TEAMS_TIER_PRO"]),
+        Some("g1-ultra-tier") => ("Google AI Ultra", "Ultra", &["TEAMS_TIER_PRO", "TEAMS_TIER_ULTRA"]),
         _ => return Err(LoginIssue::UnconfirmedTier),
     };
     if tier.get("name").is_some_and(|name| name != expected) {
@@ -288,8 +288,8 @@ fn confirmed_personal_tier(user: &Value) -> Result<(), LoginIssue> {
     let info = &plan["planInfo"];
     if user.get("planStatus").is_some_and(|p| !p.is_object())
         || plan.get("planInfo").is_some_and(|p| !p.is_object())
-        || info.get("planName").is_some_and(|name| name != "Pro" && name != expected)
-        || info.get("teamsTier").is_some_and(|tier| tier != "TEAMS_TIER_PRO")
+        || info.get("planName").is_some_and(|name| name != short_plan && name != expected)
+        || info.get("teamsTier").and_then(Value::as_str).is_some_and(|t| !allowed_teams_tiers.contains(&t))
     {
         return Err(LoginIssue::Conflict);
     }

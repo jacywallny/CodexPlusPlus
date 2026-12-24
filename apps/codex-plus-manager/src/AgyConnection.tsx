@@ -181,14 +181,15 @@ export function AgyLaunch({ busy, notify }: { busy: boolean; notify: Notify }) {
   );
 }
 
-export async function selectAgyDirect(run: Run, id: string | null, name = "") {
+export async function selectAgyDirect(run: Run, id: string | null, name = ""): Promise<boolean> {
   const title = id ? tf("直连 {0}", [name]) : t("恢复 AGY 官方订阅");
   const prompt = id ? t("将当前选定的一个 API Key、地址和模型写入 AGY 本机配置，桌面与 CLI 共用。不会经过 Codex++ 的聚合、轮换或本地标题处理。继续吗？")
     : t("还原直连前的连接和模型配置。官方订阅账号由 AGY 管理，重启后可能需要登录。");
   const wire = t("请确认中转支持 AGY 的 Bearer 认证和模型格式。需要转换时请选择网关。");
   if (await appConfirm(id ? prompt + "\n" + wire : prompt, { title, confirmText: t("确认切换") })) {
-    await run("agy-direct", "select_agy_direct", { id }, title);
+    return Boolean(await run("agy-direct", "select_agy_direct", { id }, title));
   }
+  return false;
 }
 
 export function AgyDirectPanel({ payload, busy, run }: {
@@ -485,10 +486,18 @@ export function AgyWorkbench({
         ) : account.available ? (
           <button
             className="cx-secondary"
-            disabled={busy !== null || native.disabled || native.snapshot?.state !== "ready"}
+            disabled={
+              busy !== null
+              || native.disabled
+              || !["ready", "unconfirmedTier", "identityConflict"].includes(native.snapshot?.state ?? "")
+            }
             onClick={() => {
               if (isProviderDirect) {
-                void selectAgyDirect(run, null);
+                void selectAgyDirect(run, null).then((switched) => {
+                  if (switched && !isDesktopActive) {
+                    void native.confirm("switch", account);
+                  }
+                });
                 return;
               }
               void native.confirm("switch", account);
@@ -512,7 +521,7 @@ export function AgyWorkbench({
           <Menu label={t("官方订阅操作")}>
             {!isDesktopActive && account.available ? (
               <MenuItem
-                disabled={native.disabled || native.snapshot?.state !== "ready"}
+                disabled={native.disabled || !["ready", "unconfirmedTier", "identityConflict"].includes(native.snapshot?.state ?? "")}
                 onClick={() => void native.confirm("switch", account)}
               >
                 {t("切换并重启")}

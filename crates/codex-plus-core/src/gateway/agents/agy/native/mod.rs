@@ -45,7 +45,12 @@ pub(super) static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 pub async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: Option<&str>)
     -> anyhow::Result<NativeStatus>
 {
-    let _guard = ACTION.try_lock().map_err(|_| anyhow::anyhow!("账号操作正在进行中"))?;
+    // 只读列表查询不占用全局互斥锁，避免与登录/切号互相阻塞；实际切号仍独占 ACTION 锁。
+    let _guard = if session.is_some() || target.is_some() {
+        Some(ACTION.try_lock().map_err(|_| anyhow::anyhow!("账号操作正在进行中"))?)
+    } else {
+        None
+    };
     #[cfg(windows)]
     return engine::accounts(ctx, session, target).await;
     #[cfg(not(windows))]
@@ -73,12 +78,14 @@ pub async fn manage(ctx: &ApplyContext, action: &str, id: Option<&str>) -> anyho
             }
             ("login", target) => {
                 ensure!(target.is_none_or(valid), "原生账号操作无效");
-                let hint = match target {
-                    Some(target_id) => vault.find_by_id(target_id)?.map(|a| a.email),
+                let existing = match target {
+                    Some(target_id) => vault.find_by_id(target_id)?,
                     None => None,
                 };
+                let hint = existing.as_ref().map(|a| a.email.clone());
+                let preferred_slot = existing.as_ref().map(|a| a.credential.metadata.slot);
                 let http = engine::client()?;
-                let pending = oauth::begin_login_with_hint(hint.as_deref()).await?;
+                let pending = oauth::begin_login_with_hint_and_slot(hint.as_deref(), preferred_slot).await?;
                 if crate::windows_open_url(&pending.open_url).is_err() {
                     oauth::cancel_login(Some(&pending.login_id));
                     bail!("未能打开 Google 授权页面");

@@ -67,14 +67,18 @@ pub(crate) fn apply_menu_choice(model: &mut String, request: &mut Value) {
         *model = route_id(model);
         return;
     };
+    *model = base;
     let Some(object) = request.as_object_mut() else { return };
     let key = if !object.contains_key("generationConfig") && object.contains_key("generation_config") {
         "generation_config"
     } else { "generationConfig" };
-    let Some(config) = object.entry(key).or_insert_with(|| json!({})).as_object_mut() else { return };
+    let entry = object.entry(key).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    let Some(config) = entry.as_object_mut() else { return };
     config.remove("thinking_config");
     config.insert("thinkingConfig".into(), json!({"thinkingLevel":effort, "includeThoughts":true}));
-    *model = base;
 }
 
 fn tier(id: &str) -> Option<(&'static str, &'static str, u64, u64)> {

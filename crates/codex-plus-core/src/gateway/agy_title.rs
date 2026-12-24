@@ -46,7 +46,10 @@ fn summarize(input: &str) -> String {
     // 设备上的标题可能出现在侧栏。跳过代码块、网址和疑似凭据，避免直接展示。
     let line = input.trim().lines().next().unwrap_or_default();
     let lower = line.to_ascii_lowercase();
-    if ["sk-", "://", "api_key", "api key", "apikey", "password", "bearer ", "密码", "密钥", "~~~", "\x60\x60\x60"]
+    if [
+        "sk-", "aiza", "ya29.", "1//", "ghp_", "github_pat_", "cpx-gw-",
+        "://", "api_key", "api key", "apikey", "password", "bearer ", "密码", "密钥", "~~~", "\x60\x60\x60"
+    ]
         .iter()
         .any(|marker| lower.contains(*marker))
     {
@@ -85,13 +88,11 @@ fn summarize(input: &str) -> String {
     }
 }
 
-pub(super) fn local_response(body: &[u8]) -> Option<Value> {
-    // 避免对大型正文和图片请求重复反序列化。超限时回到原转发流程。
-    if body.len() > 32 * 1024 {
+pub(super) fn local_response_value(request: &Value, raw_len: usize) -> Option<Value> {
+    if raw_len > 32 * 1024 {
         return None;
     }
-    let request: Value = serde_json::from_slice(body).ok()?;
-    let title = summarize(title_input(&request, TITLE_SYSTEM_SHA256)?);
+    let title = summarize(title_input(request, TITLE_SYSTEM_SHA256)?);
     Some(json!({
         "candidates": [{
             "index": 0,
@@ -99,6 +100,16 @@ pub(super) fn local_response(body: &[u8]) -> Option<Value> {
             "finishReason":"STOP"
         }]
     }))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn local_response(body: &[u8]) -> Option<Value> {
+    // 避免对大型正文和图片请求重复反序列化。超限时回到原转发流程。
+    if body.len() > 32 * 1024 {
+        return None;
+    }
+    let request: Value = serde_json::from_slice(body).ok()?;
+    local_response_value(&request, body.len())
 }
 
 #[cfg(test)]

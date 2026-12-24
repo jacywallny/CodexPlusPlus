@@ -79,6 +79,15 @@ pub(super) fn owns_language_server(pid: u32, port: u16) -> bool {
     owner(std::process::id()).is_some_and(|me| owner(pid) == Some(me))
 }
 
+fn paths_equal_win(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy();
+        let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        trimmed.trim_end_matches(['\\', '/']).replace('/', "\\")
+    };
+    norm(a).eq_ignore_ascii_case(&norm(b))
+}
+
 fn main_args(args: &[String], profile: Option<&Path>) -> bool {
     let mut found = None;
     for arg in args.iter().skip(1) {
@@ -94,7 +103,11 @@ fn main_args(args: &[String], profile: Option<&Path>) -> bool {
             return false;
         }
     }
-    found == profile
+    match (found, profile) {
+        (Some(a), Some(b)) => paths_equal_win(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn running(exe: &Path, profile: Option<&Path>) -> anyhow::Result<Option<VerifiedStopProcess>> {
@@ -104,7 +117,7 @@ fn running(exe: &Path, profile: Option<&Path>) -> anyhow::Result<Option<Verified
     let mut result = None;
     for process in win::enumerate_processes() {
         if !process.exe_file.eq_ignore_ascii_case("Antigravity.exe")
-            || process.executable_path.as_deref() != Some(exe)
+            || !process.executable_path.as_deref().is_some_and(|p| paths_equal_win(p, exe))
             || win::process_session_id(process.process_id)? != Some(owner.session_id)
         {
             continue;
@@ -113,7 +126,7 @@ fn running(exe: &Path, profile: Option<&Path>) -> anyhow::Result<Option<Verified
             continue;
         };
         if handle.stop_owner()? != owner
-            || handle.image()? != exe
+            || !paths_equal_win(&handle.image()?, exe)
             || !main_args(&handle.arguments()?, profile)
         {
             continue;
@@ -195,6 +208,9 @@ pub(super) fn close_gracefully(
     let count = win::visible_app_window_count(current.process_id);
     ensure!(count != 0, "未检测到 AGY 主窗口，请先从托盘打开窗口");
     ensure!(count == 1, "检测到多个 AGY 窗口，请先关闭多余窗口后再切号");
+    let extra_handle = extra_wait_pid
+        .filter(|&p| p != 0 && p != current.process_id)
+        .and_then(|pid| VerifiedStopProcess::capture(pid, false).ok().flatten());
     ensure!(
         current.handle.request_main_close()?,
         "请先显示 AGY 主窗口，或从托盘完全退出"
@@ -209,15 +225,15 @@ pub(super) fn close_gracefully(
         !current.handle.is_alive()?,
         "AGY 仍在运行，请确认保存提示或从托盘完全退出。未强制结束进程"
     );
-    if let Some(pid) = extra_wait_pid.filter(|&p| p != 0 && p != current.process_id) {
+    if let Some(extra) = extra_handle {
         for _ in 0..60 {
-            if !win::is_process_alive(pid) {
+            if !extra.is_alive()? {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         ensure!(
-            !win::is_process_alive(pid),
+            !extra.is_alive()?,
             "旧的 AGY 后台语言服务仍在退出中，请稍后重试。未写入新凭据"
         );
     }

@@ -344,7 +344,10 @@ pub(super) fn replace_scoped_checked(
 pub(super) fn atomic_write_text(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
-        ensure!(!parent.is_symlink(), "目标目录为符号链接，已拒绝写入");
+        ensure!(
+            fs::metadata(parent).is_ok_and(|m| m.is_dir()) && fs::canonicalize(parent).is_ok(),
+            "目标目录无效或为悬空链接，已拒绝写入"
+        );
     }
     ensure!(!path.is_symlink(), "目标文件为符号链接，已拒绝写入");
     let tmp = path.with_file_name(format!(

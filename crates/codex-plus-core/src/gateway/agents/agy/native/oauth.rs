@@ -202,9 +202,20 @@ pub async fn begin_login() -> anyhow::Result<PendingNativeLogin> {
 }
 
 pub async fn begin_login_with_hint(login_hint: Option<&str>) -> anyhow::Result<PendingNativeLogin> {
+    begin_login_with_hint_and_slot(login_hint, None).await
+}
+
+pub async fn begin_login_with_hint_and_slot(
+    login_hint: Option<&str>,
+    preferred_slot: Option<Slot>,
+) -> anyhow::Result<PendingNativeLogin> {
     // 清理之前的未完成登录，保证同一时刻只有一个原生 OAuth 会话在监听。
     cancel_login(None);
-    begin_with(App::for_slot(login_slot())?, login_hint).await
+    let app = preferred_slot
+        .and_then(|slot| App::for_slot(slot).ok())
+        .map(Ok)
+        .unwrap_or_else(|| App::for_slot(login_slot()))?;
+    begin_with(app, login_hint).await
 }
 
 async fn begin_with(app: App, login_hint: Option<&str>) -> anyhow::Result<PendingNativeLogin> {

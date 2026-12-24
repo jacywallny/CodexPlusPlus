@@ -93,6 +93,13 @@ impl Selection {
         self.profile.join("app_storage.json")
     }
 
+    pub fn scope_file_paths(&self) -> [PathBuf; 2] {
+        [
+            self.profile.join("credential-user-scope"),
+            self.root.join("antigravity").join("credential-user-scope"),
+        ]
+    }
+
     pub fn fallback_token_path(&self, slot: Slot) -> PathBuf {
         match slot {
             Slot::Classic => self.root.join("jetski-standalone-oauth-token"),
@@ -106,12 +113,11 @@ impl Selection {
                 "无法确认 AGY 2.40 或更新版本，未调整 Unified 登录");
         if slot == Slot::Unified {
             check_parent(&self.primary)?;
-            if !next.flags.contains(&self.primary) {
-                next.flags.push(self.primary.clone());
-            }
-            if fs::symlink_metadata(self.root.join("antigravity")).is_ok_and(|m| m.is_dir())
-                && !next.flags.contains(&self.sub_primary)
-            {
+            // 仅保留无后缀标记，清掉旧账号残留的 antigravity-<scope>-unified-session，
+            // 让 AGY 2.40+ 从新写入的无后缀凭据干净派生新作用域。
+            next.flags.clear();
+            next.flags.push(self.primary.clone());
+            if fs::metadata(self.root.join("antigravity")).is_ok_and(|m| m.is_dir()) {
                 next.flags.push(self.sub_primary.clone());
             }
             next.flags.sort();
@@ -213,7 +219,10 @@ fn resolve_login_root(root: PathBuf) -> anyhow::Result<PathBuf> {
 
 fn check_parent(p: &Path) -> anyhow::Result<()> {
     let folder = p.parent().context("AGY 标记路径无效")?;
-    ensure!(fs::symlink_metadata(folder)?.is_dir(), "AGY 登录目录无效");
+    ensure!(
+        fs::metadata(folder).is_ok_and(|m| m.is_dir()) && fs::canonicalize(folder).is_ok(),
+        "AGY 登录目录无效"
+    );
     Ok(())
 }
 

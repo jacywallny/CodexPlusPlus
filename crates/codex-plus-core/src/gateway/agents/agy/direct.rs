@@ -35,15 +35,22 @@ fn direct_wiring(provider: &GatewayProvider) -> anyhow::Result<Wiring> {
             && crate::gemini_native::default_effort(relay, &slug).is_some()
         {
             levels.iter().map(|l| format!("{slug}-{l}")).collect()
-        } else { vec![slug] };
-        for id in ids {
+        } else { vec![slug.clone()] };
+        for raw_id in ids {
+            let id = raw_id.strip_prefix("models/").unwrap_or(&raw_id).to_string();
             crate::gemini_native::endpoint(root, &id, true)?;
             if models.iter().any(|m: &ModelEntry| m.id == id) { continue; }
             models.push(ModelEntry {
-                display_name: id.clone(), context_window: provider.model_windows.get(&id).copied()
-                    .or(provider.context_window), id, reasoning_levels: Vec::new(),
-                input_modalities: Vec::new(), supports_reasoning: false,
-                default_reasoning_level: None, max_output_tokens: None,
+                display_name: id.clone(),
+                context_window: provider.model_windows.get(&id).copied()
+                    .or_else(|| provider.model_windows.get(&slug).copied())
+                    .or(provider.context_window),
+                id,
+                reasoning_levels: Vec::new(),
+                input_modalities: Vec::new(),
+                supports_reasoning: false,
+                default_reasoning_level: None,
+                max_output_tokens: None,
             });
         }
     }
@@ -143,6 +150,9 @@ fn switch(env: &AgentEnv, backup: &Path, target: Option<(&str, Wiring)>) -> anyh
 }
 
 pub fn select_direct(ctx: &ApplyContext, id: Option<&str>) -> anyhow::Result<()> {
+    let _guard = crate::gateway::apply::AGENT_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     ctx.gateway.update(|gateway| {
         ensure!(!gateway.bindings.get("agy").is_some_and(|b| b.enabled)
             && !connect::recorded(ctx, &super::SPEC), "请先预览并断开 AGY 网关");

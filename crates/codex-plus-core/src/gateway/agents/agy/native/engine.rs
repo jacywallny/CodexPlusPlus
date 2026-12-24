@@ -169,6 +169,8 @@ async fn backfill_legacy_scopes(vault: &NativeAccountVault, google: &dyn NativeO
                 Ok(mut next) if next.metadata.slot == cred.metadata.slot => {
                     next.metadata.inherit(&cred.metadata);
                     cred = next;
+                    // 立即落盘可能轮换的 refresh_token，避免后续网络抖动丢新凭据。
+                    let _ = vault.upsert(&account.email, &cred, account.source, now_ms());
                 }
                 Err(RefreshError::InvalidGrant(_)) => {
                     let _ = vault.mark_auth_invalid(&account.email, "invalid_grant");
@@ -226,6 +228,8 @@ async fn prepare_target(
             }
             Err(_) => bail!("暂时无法刷新目标账号，请检查网络后重试"),
         };
+        // 刷新成功立即持久化，防止后续 token_scopes/userinfo 抖动导致轮换后的 refresh_token 丢失。
+        vault.upsert(&account.email, &cred, account.source, now_ms())?;
     }
     if cred.granted_scopes.is_empty() {
         cred.granted_scopes = google
@@ -247,7 +251,10 @@ async fn prepare_target(
 async fn checked_session(desktop: &dyn Desktop, expected: &str, target: &str) -> anyhow::Result<Session> {
     let s = desktop.observe().await?.context("请先启动 AGY 并登录个人账号")?;
     ensure!(s.fingerprint() == expected, "AGY 会话已变化，请重新检测");
-    ensure!(s.state() == "ready", "AGY 窗口或任务状态已变化，请重新检测后再切换");
+    ensure!(
+        matches!(s.state(), "ready" | "unconfirmedTier" | "identityConflict"),
+        "AGY 窗口或任务状态已变化，请重新检测后再切换"
+    );
     ensure!(s.live.email().map(account_id).as_deref() != Some(target), "目标已是当前账号");
     Ok(s)
 }
@@ -290,9 +297,9 @@ async fn switch(
     let before = store.selection()?;
     let after = before.target(slot)?;
     let active = before.active();
-    let original = store.read_system_raw(active).context("无法确认当前登录，未重启 AGY")?;
-    let previous = if active == slot { original.clone() } else { store.read_system_raw(slot)? };
-    let previous_other = if active == other { original.clone() } else { store.read_system_raw(other)? };
+    let original_unscoped = store.read_system_raw(active).context("无法确认当前登录，未重启 AGY")?;
+    let previous = if active == slot { original_unscoped.clone() } else { store.read_system_raw(slot)? };
+    let previous_other = if active == other { original_unscoped.clone() } else { store.read_system_raw(other)? };
     let scope = before.scope().map(str::to_owned);
     let previous_other_scoped = match scope.as_deref() {
         Some(s) => store.read_scoped_raw(other, s)?,
@@ -302,27 +309,37 @@ async fn switch(
         Some(s) => store.read_scoped_raw(slot, s)?,
         None => None,
     };
-    let current_email = current.live.email().context("无法核实当前账号")?;
-    if let Some(raw) = original.as_deref() {
-        let live: serde_json::Value = serde_json::from_str(raw).context("当前槽位格式异常，请在 AGY 核对登录")?;
-        let owner = payload_email(&live);
-        ensure!(owner.as_deref().is_none_or(|v| v == current_email)
-            && (owner.is_some() || (live.get("id_token_email").is_none() && live.get("id_token").is_none()))
-            && !(active == Slot::Classic && live["unified"] == true),
-            "登录槽位与 AGY 当前账号不符，未重启");
-        if owner.is_some() {
-            if let Some(mut saved) = vault.find_by_id(&account_id(current_email))?
-                .filter(|a| a.available() && a.credential.metadata.slot == active) {
-                let mut meta = desktop_metadata(&live, active);
-                meta.inherit(&saved.credential.metadata);
-                if meta != saved.credential.metadata {
-                    saved.credential.metadata = meta;
-                    vault.upsert(current_email, &saved.credential, saved.source, now_ms())?;
+    let original = original_unscoped.clone().or_else(|| {
+        if active == slot {
+            previous_target_scoped.clone()
+        } else {
+            previous_other_scoped.clone()
+        }
+    });
+    let current_email = current.live.email().ok().map(str::to_owned);
+    if current.state() == "ready" {
+        let current_email = current_email.as_deref().context("无法核实当前账号")?;
+        if let Some(raw) = original.as_deref() {
+            let live: serde_json::Value = serde_json::from_str(raw).context("当前槽位格式异常，请在 AGY 核对登录")?;
+            let owner = payload_email(&live);
+            ensure!(owner.as_deref().is_none_or(|v| v == current_email)
+                && (owner.is_some() || (live.get("id_token_email").is_none() && live.get("id_token").is_none()))
+                && !(active == Slot::Classic && live["unified"] == true),
+                "登录槽位与 AGY 当前账号不符，未重启");
+            if owner.is_some() {
+                if let Some(mut saved) = vault.find_by_id(&account_id(current_email))?
+                    .filter(|a| a.available() && a.credential.metadata.slot == active) {
+                    let mut meta = desktop_metadata(&live, active);
+                    meta.inherit(&saved.credential.metadata);
+                    if meta != saved.credential.metadata {
+                        saved.credential.metadata = meta;
+                        vault.upsert(current_email, &saved.credential, saved.source, now_ms())?;
+                    }
                 }
             }
+        } else {
+            bail!("没有可核实的活动登录槽位，请先在 AGY 中登录个人账号");
         }
-    } else {
-        bail!("没有可核实的活动登录槽位，请先在 AGY 中登录个人账号");
     }
     if let Some(old) = previous.as_deref().and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
         && payload_email(&old).as_deref() == Some(email.as_str()) {
@@ -342,7 +359,7 @@ async fn switch(
         None => true,
     };
     ensure!(store.selection()? == before
-        && store.read_system_raw(active)? == original
+        && store.read_system_raw(active)? == original_unscoped
         && store.read_system_raw(slot)? == previous
         && store.read_system_raw(other)? == previous_other
         && scoped_unchanged,
@@ -350,6 +367,11 @@ async fn switch(
     let app_storage_path = before.app_storage_path();
     let app_storage_before = read_optional_regular(&app_storage_path)?;
     let app_storage_after = plan_app_storage_email(app_storage_before.as_deref(), &email);
+    let scope_paths = before.scope_file_paths();
+    let scope_files_before: Vec<(std::path::PathBuf, String)> = scope_paths
+        .into_iter()
+        .filter_map(|p| read_optional_regular(&p).ok().flatten().map(|raw| (p, raw)))
+        .collect();
     let active_fallback_path = before.fallback_token_path(slot);
     let other_fallback_path = before.fallback_token_path(other);
     let active_fallback_before = read_optional_regular(&active_fallback_path)?;
@@ -359,6 +381,7 @@ async fn switch(
     let mut cleared_other = false;
     let mut cleared_other_scoped = false;
     let mut cleared_target_scoped = false;
+    let mut removed_scope_files: Vec<(std::path::PathBuf, String)> = Vec::new();
     let mut wrote_app_storage = false;
     let mut wrote_active_fallback = false;
     let mut removed_other_fallback = false;
@@ -379,6 +402,12 @@ async fn switch(
                 cleared_target_scoped = true;
             }
         }
+        for (scope_path, scope_raw) in &scope_files_before {
+            if scope_path.exists() {
+                std::fs::remove_file(scope_path).context("无法清理旧的 AGY 作用域记录")?;
+                removed_scope_files.push((scope_path.clone(), scope_raw.clone()));
+            }
+        }
         if active_fallback_before.is_some() {
             atomic_write_text(&active_fallback_path, &payload)?;
             wrote_active_fallback = true;
@@ -388,19 +417,79 @@ async fn switch(
             removed_other_fallback = true;
         }
         desktop.closed()?;
-        ensure!(store.selection()? == before, "登录标记已变化");
+        ensure!(store.selection()?.matches_post_launch(&before), "登录标记已变化");
         before.change_to(&after)?;
         selected = true;
         if let Some(updated) = app_storage_after.as_deref() {
             atomic_write_text(&app_storage_path, updated)?;
             wrote_app_storage = true;
         }
-        ensure!(store.selection()? == after
+        ensure!(store.selection()?.matches_post_launch(&after)
             && store.read_system_raw(slot)?.as_deref() == Some(payload.as_str())
             && store.read_system_raw(other)?.is_none(),
             "未能核对 AGY 活动槽位");
         Ok(())
     })();
+    let rollback_all = || -> anyhow::Result<()> {
+        desktop.closed().context("AGY 启动状态不确定，请检查当前登录")?;
+        let actual = store.read_system_raw(slot)?;
+        ensure!(actual == previous || actual.as_deref() == Some(payload.as_str()),
+                "登录已被其他客户端修改，未自动恢复");
+        let actual_other = store.read_system_raw(other)?;
+        ensure!(actual_other == previous_other || (cleared_other && actual_other.is_none()),
+                "原登录已发生变化，未自动恢复");
+        if wrote_app_storage
+            && let (Some(orig), Some(written)) = (app_storage_before.as_deref(), app_storage_after.as_deref())
+            && read_optional_regular(&app_storage_path)?.as_deref() == Some(written)
+        {
+            atomic_write_text(&app_storage_path, orig)
+                .context("未能恢复 AGY 启动记录，请在 AGY 中核对账号")?;
+        }
+        if selected {
+            ensure!(store.selection()?.matches_post_launch(&after), "登录标记已变化，未自动恢复");
+            after.change_to(&before)?;
+        }
+        for (scope_path, scope_raw) in &removed_scope_files {
+            if read_optional_regular(scope_path)?.is_none() {
+                atomic_write_text(scope_path, scope_raw)
+                    .context("未能恢复 AGY 作用域记录，请在 AGY 中核对账号")?;
+            }
+        }
+        ensure!(store.selection()? == before, "无法确认原有登录标记");
+        if removed_other_fallback
+            && let Some(orig) = other_fallback_before.as_deref()
+            && read_optional_regular(&other_fallback_path)?.is_none()
+        {
+            atomic_write_text(&other_fallback_path, orig)
+                .context("未能恢复旧的 AGY 备用凭据文件")?;
+        }
+        if wrote_active_fallback
+            && let Some(orig) = active_fallback_before.as_deref()
+            && read_optional_regular(&active_fallback_path)?.as_deref() == Some(payload.as_str())
+        {
+            atomic_write_text(&active_fallback_path, orig)
+                .context("未能恢复 AGY 备用凭据文件")?;
+        }
+        if let Some(s) = scope.as_deref() {
+            if cleared_target_scoped && store.read_scoped_raw(slot, s)?.is_none() {
+                replace_scoped_checked(store, slot, s, None, previous_target_scoped.as_deref())
+                    .context("未能安全恢复原作用域登录，请在 AGY 中核对账号")?;
+            }
+            if cleared_other_scoped && store.read_scoped_raw(other, s)?.is_none() {
+                replace_scoped_checked(store, other, s, None, previous_other_scoped.as_deref())
+                    .context("未能安全恢复原作用域登录，请在 AGY 中核对账号")?;
+            }
+        }
+        if cleared_other && actual_other != previous_other {
+            replace_checked(store, other, None, previous_other.as_deref())
+                .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
+        }
+        if actual != previous {
+            replace_checked(store, slot, Some(&payload), previous.as_deref())
+                .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
+        }
+        Ok(())
+    };
     let started = match commit {
         Ok(()) => desktop.launch().await.context("未能启动新的 AGY 窗口"),
         Err(e) => Err(e.context("未能写入并核对 AGY 登录")),
@@ -408,57 +497,7 @@ async fn switch(
     let identity = match started {
         Ok(id) => id,
         Err(error) => {
-            desktop.closed().context("AGY 启动状态不确定，请检查当前登录")?;
-            let actual = store.read_system_raw(slot)?;
-            ensure!(actual == previous || actual.as_deref() == Some(payload.as_str()),
-                    "登录已被其他客户端修改，未自动恢复");
-            let actual_other = store.read_system_raw(other)?;
-            ensure!(actual_other == previous_other || (cleared_other && actual_other.is_none()),
-                    "原登录已发生变化，未自动恢复");
-            if wrote_app_storage
-                && let (Some(orig), Some(written)) = (app_storage_before.as_deref(), app_storage_after.as_deref())
-                && read_optional_regular(&app_storage_path)?.as_deref() == Some(written)
-            {
-                atomic_write_text(&app_storage_path, orig)
-                    .context("未能恢复 AGY 启动记录，请在 AGY 中核对账号")?;
-            }
-            if selected {
-                ensure!(store.selection()? == after, "登录标记已变化，未自动恢复");
-                after.change_to(&before)?;
-            }
-            ensure!(store.selection()? == before, "无法确认原有登录标记");
-            if removed_other_fallback
-                && let Some(orig) = other_fallback_before.as_deref()
-                && read_optional_regular(&other_fallback_path)?.is_none()
-            {
-                atomic_write_text(&other_fallback_path, orig)
-                    .context("未能恢复旧的 AGY 备用凭据文件")?;
-            }
-            if wrote_active_fallback
-                && let Some(orig) = active_fallback_before.as_deref()
-                && read_optional_regular(&active_fallback_path)?.as_deref() == Some(payload.as_str())
-            {
-                atomic_write_text(&active_fallback_path, orig)
-                    .context("未能恢复 AGY 备用凭据文件")?;
-            }
-            if let Some(s) = scope.as_deref() {
-                if cleared_target_scoped && store.read_scoped_raw(slot, s)?.is_none() {
-                    replace_scoped_checked(store, slot, s, None, previous_target_scoped.as_deref())
-                        .context("未能安全恢复原作用域登录，请在 AGY 中核对账号")?;
-                }
-                if cleared_other_scoped && store.read_scoped_raw(other, s)?.is_none() {
-                    replace_scoped_checked(store, other, s, None, previous_other_scoped.as_deref())
-                        .context("未能安全恢复原作用域登录，请在 AGY 中核对账号")?;
-                }
-            }
-            if cleared_other && actual_other != previous_other {
-                replace_checked(store, other, None, previous_other.as_deref())
-                    .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
-            }
-            if actual != previous {
-                replace_checked(store, slot, Some(&payload), previous.as_deref())
-                    .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
-            }
+            rollback_all()?;
             desktop.launch().await.context("已保留原登录，请手动启动 AGY")?;
             bail!("{error}，已恢复原登录并重新打开 AGY");
         }
@@ -467,6 +506,7 @@ async fn switch(
     // 语言服务上连续两次读到目标，期间再核对系统登录，避免提前显示成功。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let mut confirmed_hub = None;
+    let mut last_new_session: Option<Session> = None;
     let mut reason = "未读到新的 AGY 登录状态";
     for i in 0..attempts {
         if i != 0 { tokio::time::sleep(Duration::from_millis(900)).await; }
@@ -477,6 +517,8 @@ async fn switch(
             continue;
         }
         ensure!(next.desktop == identity, "核验期间 AGY 又被重启，请在新窗口核对登录");
+        last_new_session = Some(next);
+        let next = last_new_session.as_ref().expect("just stored");
         if next.windows == 0 {
             reason = "AGY 新窗口尚未就绪";
             continue;
@@ -490,7 +532,7 @@ async fn switch(
         }
         let verified = next.live.email().context("新窗口未报告个人登录，切换未核实。请在 AGY 检查账号")?;
         if verified != email {
-            reason = if verified == current_email {
+            reason = if current_email.as_deref() == Some(verified) {
                 "重启后 AGY 仍报告原账号"
             } else {
                 "重启后 AGY 报告了其他账号"
@@ -511,7 +553,15 @@ async fn switch(
             continue;
         }
         let _ = vault.mark_used(verified, now_ms());
-        return snapshot(vault, Some(&next));
+        return snapshot(vault, Some(next));
+    }
+    // 启动后 45 秒核验未通过：若可安全优雅关闭刚拉起的新实例且凭据仍归本次写入，则完整回滚保护原未保存登录。
+    if let Some(new_session) = last_new_session.as_ref()
+        && desktop.close(new_session).await.is_ok()
+        && rollback_all().is_ok()
+    {
+        let _ = desktop.launch().await;
+        bail!("{reason}，切换未核实，已自动恢复原登录并重新打开 AGY");
     }
     bail!("{reason}，切换未核实。请在 AGY 检查登录并重新检测")
 }
@@ -532,8 +582,16 @@ pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: 
     };
     match (session, target) {
         (None, None) => {
-            if let Ok(http) = client() {
-                backfill_legacy_scopes(&vault, &HttpNativeOAuthClient::new(http)).await;
+            static BACKFILL_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let Ok(http) = client()
+                && !BACKFILL_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    backfill_legacy_scopes(&vault, &HttpNativeOAuthClient::new(http)),
+                )
+                .await;
+                BACKFILL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
             }
             match desktop.observe().await {
                 Ok(s) => snapshot(&vault, s.as_ref()),

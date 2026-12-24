@@ -123,8 +123,8 @@ export function useAgyNativeAccounts({
       if (seq !== generation.current) return;
       if (action === "recheck") {
         // 读取失败后旧身份不再有效。保留已保存的账号供显示，但必须等下一次复核才能切换。
-        setSnapshot({ state: "unknown", active: "", session: "", models: [],
-          accounts: snapshot?.accounts.filter(account => account.saved) ?? [] });
+        setSnapshot((prev) => ({ state: "unknown", active: "", session: "", models: [],
+          accounts: prev?.accounts.filter(account => account.saved) ?? [] }));
         setNote("");
         return;
       }
@@ -235,10 +235,10 @@ export function AgyNativeRows({
     {showAccounts && pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
       detail={agyAccountUnavailableText(a) || a.slot || undefined}>
       {a.id === snapshot.active ? <span>{t("使用中")}</span> : a.available ?
-        <button type="button" className="cx-secondary" disabled={disabled || snapshot.state !== "ready"}
+        <button type="button" className="cx-secondary" disabled={disabled || !["ready", "unconfirmedTier", "identityConflict"].includes(snapshot.state)}
           onClick={() => void confirm("switch", a)}>{t("切换并重启")}</button> : null}
       {(!a.saved || !a.available) && <button type="button" className="cx-secondary" disabled={disabled || isolated}
-        onClick={() => void confirm("login", a)}>{t("授权账号")}</button>}
+        onClick={() => void confirm("login", a)}>{a.saved ? t("重新授权") : t("授权账号")}</button>}
       {a.saved && <button type="button" className="cx-secondary" disabled={disabled || isolated}
         onClick={() => void confirm("remove", a)}>{t("移除授权")}</button>}
     </CxRow>)}

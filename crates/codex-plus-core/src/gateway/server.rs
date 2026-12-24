@@ -1350,7 +1350,7 @@ async fn handle_claude_messages(
     let mut dialect = dialect;
     if agent.as_str() == "agy" && let Dialect::Gemini { model, stream: streaming } = &mut dialect {
         if *streaming && gateway.agy_local_title
-            && let Some(reply) = super::agy_title::local_response(request_text.as_bytes())
+            && let Some(reply) = super::agy_title::local_response_value(&request, request_text.len())
         {
             drop(request_text);
             drop(request);
