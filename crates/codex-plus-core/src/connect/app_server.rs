@@ -307,13 +307,21 @@ impl CodexAppServer {
         let executable = resolve_startup_executable(config.executable.trim());
         validate_codex_executable(&executable)?;
         #[cfg(windows)]
-        let mut command = if is_windows_batch_script(&executable) {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.args(["/d", "/c", &executable, "app-server"]);
-            cmd
-        } else {
-            let mut cmd = Command::new(&executable);
-            cmd.arg("app-server");
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = if is_windows_batch_script(&executable) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/d", "/c", &executable, "app-server"]);
+                cmd
+            } else {
+                let mut cmd = Command::new(&executable);
+                cmd.arg("app-server");
+                cmd
+            };
+            // Windows 下不设 CREATE_NO_WINDOW 时，app-server 会拿到可见控制台并弹出
+            // CMD/Windows Terminal 窗口，它派生的 MCP 子进程（memory 等）也会各起一个
+            // conhost。仓库其它 spawn 路径都已设该标志，仅此处遗漏（issue #2048）。
+            cmd.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
             cmd
         };
         #[cfg(not(windows))]
@@ -331,14 +339,6 @@ impl CodexAppServer {
             .kill_on_drop(true);
         if let Some(home) = home {
             command.env("CODEX_HOME", home);
-        }
-        // Windows 下不设 CREATE_NO_WINDOW 时，app-server 会拿到可见控制台并弹出
-        // CMD/Windows Terminal 窗口，它派生的 MCP 子进程（memory 等）也会各起一个
-        // conhost。仓库其它 spawn 路径都已设该标志，仅此处遗漏（issue #2048）。
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
         }
         let mut child = command.spawn().map_err(|error| {
             let hint = spawn_failure_hint(&executable, error.kind());
