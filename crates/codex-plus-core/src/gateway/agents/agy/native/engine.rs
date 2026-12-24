@@ -1019,11 +1019,11 @@ mod tests {
                 let expected = if case == "launch" { ORIGINAL } else { "external" };
                 assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(expected));
                 assert_eq!(f.stops.load(SeqCst), 1);
-            } else if matches!(case, "identity" | "manual") {
-                // 外部重开或手动切号时提前保护性退出，不关闭外部实例也不覆盖外部登录。
+            } else if case == "manual" {
+                // 启动后检测到外部手动切号时提前保护性退出，不关闭外部实例也不覆盖外部登录。
                 assert_eq!(f.stops.load(SeqCst), 1);
             } else {
-                // 启动后卡在登录页或未核实状态超时：安全停掉新实例并回滚切号前凭据。
+                // 启动后仍报原账号、卡在登录页或未核实状态超时：安全停掉新实例并回滚切号前凭据。
                 assert_eq!(f.stops.load(SeqCst), 2);
             }
         }
