@@ -291,3 +291,32 @@ test("删除前复核供应商归属，只有成功移除的记录才可触发�
   assert.match(deletion, /delete_manager_provider\([^;]*\.map\(\|relay\| \{[\s\S]*chatgpt_api_revoke\(&relay\)/);
   assert.doesNotMatch(deletion, /return_lent_login|GatewayStore::default/);
 });
+
+test("旧授权缺少桌面 aicode 权限时明确提示并绑定目标账号重新授权", async () => {
+  const connection = read("./AgyConnection.tsx");
+  assert.match(connection, /agyAccountUnavailableText\(account\)/);
+  assert.match(connection, /重新授权/);
+  const calls: Array<{ action: string; id: string | null }> = [];
+  const ui = mount(async (cmd, args) => {
+    if (cmd === "agy_native_accounts") {
+      return {
+        state: "ready",
+        active: "a",
+        session: "s1",
+        accounts: [
+          account("a"),
+          { id: "b", label: "demo-b", available: false, saved: true, reason: "missingScope" },
+        ],
+        models: ["model-a"],
+      };
+    }
+    calls.push({ action: args.action, id: args.id });
+  });
+  await flush();
+  const view = ui.render();
+  assert.match(view.text, /旧授权缺少桌面权限（aicode），请重新授权/);
+  view.buttons.get("授权账号").onClick();
+  await flush();
+  assert.deepEqual(calls, [{ action: "login", id: "b" }]);
+  ui.unmount();
+});

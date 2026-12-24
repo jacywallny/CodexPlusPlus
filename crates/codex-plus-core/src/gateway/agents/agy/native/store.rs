@@ -71,11 +71,31 @@ pub struct VaultAccount {
     pub added_at_ms: u64,
     pub last_used_at_ms: u64,
     pub auth_invalid: bool,
+    pub auth_error_code: Option<String>,
 }
 
 impl VaultAccount {
+    pub fn missing_required_scopes(&self) -> bool {
+        self.auth_error_code.as_deref() == Some("missing_scope")
+            || (!self.credential.granted_scopes.is_empty()
+                && !super::oauth::has_required_native_scopes(&self.credential.granted_scopes))
+    }
+
+    pub fn unavailable_reason(&self) -> &'static str {
+        if self.missing_required_scopes() {
+            "missingScope"
+        } else if !self.available() {
+            "invalidGrant"
+        } else {
+            ""
+        }
+    }
+
     pub fn available(&self) -> bool {
-        !self.credential.refresh_token.trim().is_empty() && !self.auth_invalid
+        !self.credential.refresh_token.trim().is_empty()
+            && !self.auth_invalid
+            && (self.credential.granted_scopes.is_empty()
+                || super::oauth::has_required_native_scopes(&self.credential.granted_scopes))
     }
 }
 
@@ -221,6 +241,7 @@ impl NativeAccountVault {
                 added_at_ms: rec.added_at_ms,
                 last_used_at_ms: rec.last_used_at_ms,
                 auth_invalid: rec.auth_invalid,
+                auth_error_code: rec.auth_error_code,
             });
         }
         out.sort_by(|a, b| {
@@ -278,6 +299,7 @@ impl NativeAccountVault {
             added_at_ms,
             last_used_at_ms,
             auth_invalid: false,
+            auth_error_code: None,
         })
     }
 
@@ -359,6 +381,7 @@ mod tests {
             refresh_token: "1//secret-refresh".into(),
             expires_at_ms: 1_900_000_000_000,
             id_token: None,
+            granted_scopes: Vec::new(),
             metadata: Default::default(),
         };
         let saved = vault

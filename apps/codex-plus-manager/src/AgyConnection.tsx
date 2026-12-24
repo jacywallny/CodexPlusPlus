@@ -36,7 +36,7 @@ import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { poolProviderOn } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
 import { agyMixMembers, agyMixOptions } from "./agy-mix";
-import { AgyNativeRows, type AgyNativeAccount, type AgyNativeController } from "./AgyNative";
+import { AgyNativeRows, agyAccountUnavailableText, type AgyNativeAccount, type AgyNativeController } from "./AgyNative";
 
 const AgentModelPicker = lazy(() => import("./GatewayAgents").then((module) => ({ default: module.AgentModelPicker })));
 const PoolProviderEditHost = lazy(() => import("./CodexPoolEditHost").then((module) => ({ default: module.PoolProviderEditHost })));
@@ -460,7 +460,7 @@ export function AgyWorkbench({
     const detailParts = [
       t("官方订阅"),
       account.slot || "",
-      !account.saved ? t("仅在 AGY 登录，尚未单独授权") : !account.available ? t("请重新授权") : "",
+      agyAccountUnavailableText(account),
     ].filter(Boolean);
 
     return (
@@ -472,7 +472,7 @@ export function AgyWorkbench({
         title={tf("Antigravity 官方订阅 · {0}", [maskAccountName(account.label)])}
       >
         {isCurrentDirect ? (
-          <CxBadge tone="ok">{t("使用中")}</CxBadge>
+          <CxBadge tone={account.saved && account.available ? "ok" : "warn"}>{t("使用中")}</CxBadge>
         ) : isProviderDirect && isDesktopActive ? (
           <button
             className="cx-secondary"
@@ -502,10 +502,10 @@ export function AgyWorkbench({
           <button
             className="cx-secondary"
             disabled={native.disabled || native.isolated}
-            onClick={() => void native.confirm("login")}
+            onClick={() => void native.confirm("login", account)}
             type="button"
           >
-            {t("授权账号")}
+            {account.saved ? t("重新授权") : t("授权账号")}
           </button>
         ) : null}
         {account.saved ? (
@@ -518,6 +518,12 @@ export function AgyWorkbench({
                 {t("切换并重启")}
               </MenuItem>
             ) : null}
+            <MenuItem
+              disabled={native.disabled || native.isolated}
+              onClick={() => void native.confirm("login", account)}
+            >
+              {t("重新授权")}
+            </MenuItem>
             <MenuItem
               danger
               disabled={native.disabled || native.isolated}

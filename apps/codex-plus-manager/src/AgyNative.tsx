@@ -12,7 +12,18 @@ export type AgyNativeAccount = {
   slot?: string;
   available: boolean;
   saved: boolean;
+  reason?: string;
 };
+
+export function agyAccountUnavailableText(account: AgyNativeAccount) {
+  if (!account.saved) return t("仅在 AGY 登录，尚未单独授权");
+  if (!account.available) {
+    return account.reason === "missingScope"
+      ? t("旧授权缺少桌面权限（aicode），请重新授权")
+      : t("请重新授权");
+  }
+  return "";
+}
 
 export type AgyNativeSnapshot = {
   session: string;
@@ -89,7 +100,7 @@ export function useAgyNativeAccounts({
     try {
       if (action === "login") {
         waiting.current = true;
-        await manage("login");
+        await manage("login", id ?? null);
         waiting.current = false;
         setNote(t("已保存授权。AGY 当前登录未改变。"));
       } else if (action === "remove" && id) {
@@ -222,12 +233,12 @@ export function AgyNativeRows({
       </>}
     </CxRow>
     {showAccounts && pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
-      detail={!a.saved ? t("仅在 AGY 登录，尚未单独授权") : !a.available ? t("请重新授权") : a.slot || undefined}>
+      detail={agyAccountUnavailableText(a) || a.slot || undefined}>
       {a.id === snapshot.active ? <span>{t("使用中")}</span> : a.available ?
         <button type="button" className="cx-secondary" disabled={disabled || snapshot.state !== "ready"}
           onClick={() => void confirm("switch", a)}>{t("切换并重启")}</button> : null}
       {(!a.saved || !a.available) && <button type="button" className="cx-secondary" disabled={disabled || isolated}
-        onClick={() => void confirm("login")}>{t("授权账号")}</button>}
+        onClick={() => void confirm("login", a)}>{t("授权账号")}</button>}
       {a.saved && <button type="button" className="cx-secondary" disabled={disabled || isolated}
         onClick={() => void confirm("remove", a)}>{t("移除授权")}</button>}
     </CxRow>)}

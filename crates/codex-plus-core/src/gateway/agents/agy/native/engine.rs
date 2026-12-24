@@ -109,8 +109,17 @@ impl Desktop for WindowsDesktop<'_> {
 }
 
 fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Result<NativeStatus> {
-    let mut accounts = vault.list()?.into_iter().map(|a| NativeAccount {
-        slot: a.credential.metadata.slot.label(), available: a.available(), id: a.id, label: a.label, saved: true,
+    let mut accounts = vault.list()?.into_iter().map(|a| {
+        let available = a.available();
+        let reason = a.unavailable_reason();
+        NativeAccount {
+            slot: a.credential.metadata.slot.label(),
+            available,
+            reason,
+            id: a.id,
+            label: a.label,
+            saved: true,
+        }
     }).collect::<Vec<_>>();
     let mut active = String::new();
     let mut models = vec![];
@@ -122,7 +131,12 @@ fn snapshot(vault: &NativeAccountVault, session: Option<&Session>) -> anyhow::Re
             models = s.live.models.clone();
             if !accounts.iter().any(|a| a.id == active) {
                 accounts.push(NativeAccount {
-                    slot: "", id: active.clone(), label: mask_email(email), saved: false, available: false,
+                    slot: "",
+                    id: active.clone(),
+                    label: mask_email(email),
+                    saved: false,
+                    available: false,
+                    reason: "",
                 });
             }
             accounts.sort_by_key(|a| a.id != active);
@@ -143,25 +157,86 @@ fn desktop_metadata(v: &serde_json::Value, slot: Slot) -> Metadata {
     meta
 }
 
+async fn backfill_legacy_scopes(vault: &NativeAccountVault, google: &dyn NativeOAuthClient) {
+    let Ok(accounts) = vault.list() else { return };
+    for account in accounts {
+        if !account.available() || !account.credential.granted_scopes.is_empty() {
+            continue;
+        }
+        let mut cred = account.credential.clone();
+        if oauth::needs_refresh(&cred, now_ms()) {
+            match google.refresh(cred.metadata.slot, &cred.refresh_token).await {
+                Ok(mut next) if next.metadata.slot == cred.metadata.slot => {
+                    next.metadata.inherit(&cred.metadata);
+                    cred = next;
+                }
+                Err(RefreshError::InvalidGrant(_)) => {
+                    let _ = vault.mark_auth_invalid(&account.email, "invalid_grant");
+                    continue;
+                }
+                Err(RefreshError::MissingScope(_)) => {
+                    let _ = vault.mark_auth_invalid(&account.email, "missing_scope");
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        if cred.granted_scopes.is_empty() {
+            let Ok(scopes) = google.token_scopes(&cred.access_token).await else {
+                continue;
+            };
+            cred.granted_scopes = scopes;
+        }
+        let _ = vault.upsert(&account.email, &cred, account.source, now_ms());
+        if !oauth::has_required_native_scopes(&cred.granted_scopes) {
+            let _ = vault.mark_auth_invalid(&account.email, "missing_scope");
+        }
+    }
+}
+
 async fn prepare_target(
     vault: &NativeAccountVault, google: &dyn NativeOAuthClient, target: &str,
 ) -> anyhow::Result<(String, NativeCredential)> {
     let account = vault.find_by_id(target)?.context("账号已移除，请重新检测")?;
-    ensure!(account.available(), "请先重新授权此账号");
+    if !account.available() {
+        if account.missing_required_scopes() {
+            bail!("该账号保存的旧授权缺少 Antigravity 桌面端必需权限（aicode），请重新授权后再切换");
+        }
+        bail!("请先重新授权此账号");
+    }
     let mut cred = account.credential;
     if oauth::needs_refresh(&cred, now_ms()) {
+        let previous_scopes = cred.granted_scopes.clone();
         cred = match google.refresh(cred.metadata.slot, &cred.refresh_token).await {
             Ok(mut new) => {
                 ensure!(new.metadata.slot == cred.metadata.slot, "刷新返回的登录类型与目标不符");
                 new.metadata.inherit(&cred.metadata);
+                if new.granted_scopes.is_empty() {
+                    new.granted_scopes = previous_scopes;
+                }
                 new
             },
             Err(RefreshError::InvalidGrant(_)) => {
                 vault.mark_auth_invalid(&account.email, "invalid_grant")?;
                 bail!("目标账号授权已失效，请重新授权");
             }
+            Err(RefreshError::MissingScope(_)) => {
+                vault.mark_auth_invalid(&account.email, "missing_scope")?;
+                bail!("该账号保存的旧授权缺少 Antigravity 桌面端必需权限（aicode），已停用旧授权；请重新授权后再切换");
+            }
             Err(_) => bail!("暂时无法刷新目标账号，请检查网络后重试"),
         };
+    }
+    if cred.granted_scopes.is_empty() {
+        cred.granted_scopes = google
+            .token_scopes(&cred.access_token)
+            .await
+            .context("无法核验目标账号权限范围，未重启 AGY")?;
+    }
+    if !oauth::has_required_native_scopes(&cred.granted_scopes) {
+        vault.upsert(&account.email, &cred, account.source, now_ms())?;
+        vault.mark_auth_invalid(&account.email, "missing_scope")?;
+        bail!("该账号保存的旧授权缺少 Antigravity 桌面端必需权限（aicode），已停用旧授权；请重新授权后再切换");
     }
     let verified = google.userinfo_email(&cred.access_token).await.context("无法核验目标账号，未重启 AGY")?;
     ensure!(verified == account.email, "Google 返回的账号与目标不符，未切换");
@@ -456,12 +531,17 @@ pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: 
         ctx, probe: DaemonLiveHostProbe::for_home(&ctx.agent_env.home)?,
     };
     match (session, target) {
-        (None, None) => match desktop.observe().await {
-            Ok(s) => snapshot(&vault, s.as_ref()),
-            Err(_) => {
-                let mut view = snapshot(&vault, None)?;
-                view.state = "unknown";
-                Ok(view)
+        (None, None) => {
+            if let Ok(http) = client() {
+                backfill_legacy_scopes(&vault, &HttpNativeOAuthClient::new(http)).await;
+            }
+            match desktop.observe().await {
+                Ok(s) => snapshot(&vault, s.as_ref()),
+                Err(_) => {
+                    let mut view = snapshot(&vault, None)?;
+                    view.state = "unknown";
+                    Ok(view)
+                }
             }
         },
         (Some(expected), Some(id)) if super::valid(expected) && super::valid(id) => {
@@ -500,6 +580,7 @@ mod tests {
         reject: AtomicBool,
         wrong_user: AtomicBool,
         wrong_host: AtomicBool,
+        missing_scope: AtomicBool,
         unconfirmed_restart: AtomicBool,
         fail_launch: AtomicBool,
         changed: AtomicBool,
@@ -515,7 +596,8 @@ mod tests {
                 login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
                 multiple: false.into(), reject: false.into(), wrong_user: false.into(),
-                wrong_host: false.into(), unconfirmed_restart: false.into(),
+                wrong_host: false.into(), missing_scope: false.into(),
+                unconfirmed_restart: false.into(),
                 fail_launch: false.into(), changed: false.into(),
             }
         }
@@ -565,6 +647,14 @@ mod tests {
         async fn userinfo_email(&self, access: &str) -> anyhow::Result<String> {
             if self.reject.load(SeqCst) { bail!("offline"); }
             Ok(if self.wrong_user.load(SeqCst) { A } else { access }.to_string())
+        }
+        async fn token_scopes(&self, access: &str) -> anyhow::Result<Vec<String>> {
+            if self.reject.load(SeqCst) { bail!("offline"); }
+            let mut scopes: Vec<String> = oauth::NATIVE_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+            if self.missing_scope.load(SeqCst) && access == B {
+                scopes.retain(|s| !s.ends_with("/aicode"));
+            }
+            Ok(scopes)
         }
     }
     #[async_trait::async_trait]
@@ -616,7 +706,7 @@ mod tests {
         let vault = NativeAccountVault::new(tmp.path().join("accounts.json"), Box::new(DefaultSecretProtector));
         for email in [A, B] {
             let c = NativeCredential { access_token: email.into(), refresh_token: "synthetic".into(),
-                metadata: Default::default(), id_token: None, expires_at_ms: expires };
+                granted_scopes: Vec::new(), metadata: Default::default(), id_token: None, expires_at_ms: expires };
             vault.upsert(email, &c, AccountSource::OauthLogin, now_ms()).unwrap();
         }
         vault
@@ -816,6 +906,40 @@ mod tests {
         assert!(!expired.find_by_id(&account_id(B)).unwrap().unwrap().available());
         assert_eq!(f.stops.load(SeqCst), 0);
         assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+
+        // 旧保险库 token 未过期但缺少 aicode 权限时：不关 AGY、不覆盖系统凭据，立即停用旧授权并支持重授权恢复。
+        let legacy = seed(&tmp, now_ms() + 3600000);
+        f.missing_scope.store(true, SeqCst);
+        let err = switch(&f, &f, &f, &legacy, &a, &account_id(B), 1).await.err().unwrap();
+        assert!(err.to_string().contains("aicode"));
+        assert_eq!(f.stops.load(SeqCst), 0);
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+        let disabled = legacy.find_by_id(&account_id(B)).unwrap().unwrap();
+        assert!(!disabled.available());
+        assert_eq!(disabled.unavailable_reason(), "missingScope");
+        let view = snapshot(&legacy, f.observe().await.unwrap().as_ref()).unwrap();
+        let b_view = view.accounts.iter().find(|x| x.id == account_id(B)).unwrap();
+        assert!(!b_view.available && b_view.reason == "missingScope");
+
+        // 打开列表时的后台旧记录巡检同样只标记缺 aicode 的账号，保留完整权限账号。
+        let scan_vault = seed(&tmp, now_ms() + 3600000);
+        backfill_legacy_scopes(&scan_vault, &f).await;
+        assert!(scan_vault.find_by_id(&account_id(A)).unwrap().unwrap().available());
+        assert!(!scan_vault.find_by_id(&account_id(B)).unwrap().unwrap().available());
+
+        // 重新授权完整 6 项权限后恢复可切换。
+        f.missing_scope.store(false, SeqCst);
+        let fixed_cred = NativeCredential {
+            access_token: B.into(),
+            refresh_token: "synthetic-fixed".into(),
+            expires_at_ms: now_ms() + 3600000,
+            id_token: None,
+            granted_scopes: oauth::NATIVE_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+            metadata: Default::default(),
+        };
+        legacy.upsert(B, &fixed_cred, AccountSource::OauthLogin, now_ms()).unwrap();
+        let switched = switch(&f, &f, &f, &legacy, &a, &account_id(B), 2).await.unwrap();
+        assert_eq!(switched.active, account_id(B));
     }
 
     #[tokio::test]

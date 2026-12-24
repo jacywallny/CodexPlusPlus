@@ -96,7 +96,7 @@ pub(super) fn payload_email(value: &Value) -> Option<String> {
 pub const MAX_WIN_CRED_BYTES: usize = 2560;
 
 /// AGY 桌面原生登录凭据（仅在后端内部传递，绝不序列化到前端或日志）。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeCredential {
     pub access_token: String,
     pub refresh_token: String,
@@ -104,6 +104,9 @@ pub struct NativeCredential {
     pub expires_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
+    /// 已核实的 Google OAuth 权限范围（空列表表示旧版保险库记录尚未核实）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub(super) metadata: Metadata,
 }
@@ -380,6 +383,7 @@ mod tests {
             refresh_token: "1//test-refresh-token".into(),
             expires_at_ms: 1_800_000_000_000,
             id_token,
+            granted_scopes: Vec::new(),
             metadata: Metadata::default(),
         }
     }

@@ -244,6 +244,7 @@ impl GoogleApp {
                 ("response_type", "code"),
                 ("scope", &self.scopes.join(" ")),
                 ("access_type", "offline"),
+                ("include_granted_scopes", "true"),
                 ("prompt", "consent"),
                 ("state", state),
                 ("code_challenge", challenge),

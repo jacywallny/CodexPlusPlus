@@ -61,6 +61,7 @@ use super::store::{is_valid_email, normalize_email};
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json";
+const DEFAULT_TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 
 /// 过期前 5 分钟提前刷新。
 pub const REFRESH_AHEAD_MS: u64 = 5 * 60 * 1000;
@@ -75,18 +76,46 @@ pub const NATIVE_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/aicode",
 ];
 
-/// OAuth token 刷新失败分类：只有 `invalid_grant` 标记账号失效；网络错误 / `invalid_client` 不误伤。
+pub fn parse_scope_list(raw: &str) -> Vec<String> {
+    let mut scopes: Vec<String> = raw
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
+pub fn has_required_native_scopes(granted: &[String]) -> bool {
+    NATIVE_SCOPES
+        .iter()
+        .all(|required| granted.iter().any(|s| s == required))
+}
+
+pub fn ensure_required_native_scopes(granted: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        has_required_native_scopes(granted),
+        "Google 授权缺少 Antigravity 桌面端必需权限（如 aicode），请重新授权并在 Google 页面勾选全部权限项"
+    );
+    Ok(())
+}
+
+/// OAuth token 刷新失败分类：只有 `invalid_grant` / `missing_scope` 标记账号失效；网络错误 / `invalid_client` 不误伤。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshError {
     InvalidGrant(String),
+    MissingScope(String),
     Transient(String),
 }
 
 impl std::fmt::Display for RefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidGrant(msg) => write!(f, "{msg}"),
-            Self::Transient(msg) => write!(f, "{msg}"),
+            Self::InvalidGrant(msg) | Self::MissingScope(msg) | Self::Transient(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }
@@ -139,31 +168,46 @@ pub fn cancel_login(login_id: Option<&str>) -> bool {
     had_any
 }
 
-fn build_authorize_url(app: &App, redirect_uri: &str, challenge: &str, state: &str) -> String {
-    format!(
-        "{AUTHORIZE_URL}?{}",
-        oauth::query(&[
-            ("client_id", app.id.as_str()),
-            ("redirect_uri", redirect_uri),
-            ("response_type", "code"),
-            ("scope", &NATIVE_SCOPES.join(" ")),
-            ("access_type", "offline"),
-            ("prompt", "select_account consent"),
-            ("state", state),
-            ("code_challenge", challenge),
-            ("code_challenge_method", "S256"),
-        ])
-    )
+fn build_authorize_url(
+    app: &App,
+    redirect_uri: &str,
+    challenge: &str,
+    state: &str,
+    login_hint: Option<&str>,
+) -> String {
+    let scopes = NATIVE_SCOPES.join(" ");
+    let hinted = login_hint.map(normalize_email).filter(|s| is_valid_email(s));
+    let mut pairs = vec![
+        ("client_id", app.id.as_str()),
+        ("redirect_uri", redirect_uri),
+        ("response_type", "code"),
+        ("scope", scopes.as_str()),
+        ("access_type", "offline"),
+        ("include_granted_scopes", "true"),
+        ("prompt", "select_account consent"),
+        ("state", state),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ];
+    if let Some(ref email) = hinted {
+        pairs.push(("login_hint", email.as_str()));
+    }
+    format!("{AUTHORIZE_URL}?{}", oauth::query(&pairs))
 }
 
 /// 第一步：绑定本机临时回环端口并构造 Google OAuth 授权地址。
+#[cfg(test)]
 pub async fn begin_login() -> anyhow::Result<PendingNativeLogin> {
-    // 清理之前的未完成登录，保证同一时刻只有一个原生 OAuth 会话在监听。
-    cancel_login(None);
-    begin_with(App::for_slot(login_slot())?).await
+    begin_login_with_hint(None).await
 }
 
-async fn begin_with(app: App) -> anyhow::Result<PendingNativeLogin> {
+pub async fn begin_login_with_hint(login_hint: Option<&str>) -> anyhow::Result<PendingNativeLogin> {
+    // 清理之前的未完成登录，保证同一时刻只有一个原生 OAuth 会话在监听。
+    cancel_login(None);
+    begin_with(App::for_slot(login_slot())?, login_hint).await
+}
+
+async fn begin_with(app: App, login_hint: Option<&str>) -> anyhow::Result<PendingNativeLogin> {
     let listener = oauth::bind_callback(0).await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!(
@@ -173,7 +217,7 @@ async fn begin_with(app: App) -> anyhow::Result<PendingNativeLogin> {
     let (verifier, challenge) = oauth::pkce_pair();
     let state = oauth::random_state();
     let login_id = oauth::random_state();
-    let open_url = build_authorize_url(&app, &redirect_uri, &challenge, &state);
+    let open_url = build_authorize_url(&app, &redirect_uri, &challenge, &state, login_hint);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     if let Ok(mut map) = parked_logins().lock() {
         map.retain(|_, v| v.created.elapsed() < oauth::LOGIN_TIMEOUT + Duration::from_secs(30));
@@ -194,19 +238,37 @@ async fn begin_with(app: App) -> anyhow::Result<PendingNativeLogin> {
     Ok(PendingNativeLogin { login_id, open_url })
 }
 
-/// 第二步：等待浏览器回调，用授权码换取 token，再调用 Google userinfo 核验真实邮箱。
+/// 第二步：等待浏览器回调，用授权码换取 token，核验必需的 6 项原生 scope，再调用 Google userinfo 核验真实邮箱。
 pub async fn finish_login(
     http: &reqwest::Client,
     login_id: &str,
 ) -> anyhow::Result<(String, NativeCredential)> {
-    finish_login_with_urls(http, login_id, DEFAULT_TOKEN_URL, DEFAULT_USERINFO_URL).await
+    finish_login_with_urls_and_tokeninfo(
+        http,
+        login_id,
+        DEFAULT_TOKEN_URL,
+        DEFAULT_USERINFO_URL,
+        Some(DEFAULT_TOKENINFO_URL),
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn finish_login_with_urls(
     http: &reqwest::Client,
     login_id: &str,
     token_url: &str,
     userinfo_url: &str,
+) -> anyhow::Result<(String, NativeCredential)> {
+    finish_login_with_urls_and_tokeninfo(http, login_id, token_url, userinfo_url, None).await
+}
+
+async fn finish_login_with_urls_and_tokeninfo(
+    http: &reqwest::Client,
+    login_id: &str,
+    token_url: &str,
+    userinfo_url: &str,
+    tokeninfo_url: Option<&str>,
 ) -> anyhow::Result<(String, NativeCredential)> {
     let (listener, redirect_uri, verifier, expected_state, cancel_rx, app) = {
         let mut map = parked_logins()
@@ -268,6 +330,12 @@ async fn finish_login_with_urls(
         !cred.refresh_token.is_empty(),
         "Google 没有返回 refresh token，请重新登录并勾选同意授权"
     );
+    if token_reply.get("scope").is_some() {
+        ensure_required_native_scopes(&cred.granted_scopes)?;
+    } else if let Some(ti_url) = tokeninfo_url {
+        cred.granted_scopes = fetch_token_scopes(http, ti_url, &cred.access_token).await?;
+        ensure_required_native_scopes(&cred.granted_scopes)?;
+    }
     let email = fetch_userinfo_email(http, userinfo_url, &cred.access_token).await?;
     Ok((email, cred))
 }
@@ -277,12 +345,14 @@ async fn finish_login_with_urls(
 pub trait NativeOAuthClient: Send + Sync {
     async fn refresh(&self, slot: Slot, refresh_token: &str) -> Result<NativeCredential, RefreshError>;
     async fn userinfo_email(&self, access_token: &str) -> anyhow::Result<String>;
+    async fn token_scopes(&self, access_token: &str) -> anyhow::Result<Vec<String>>;
 }
 
 pub struct HttpNativeOAuthClient {
     http: reqwest::Client,
     token_url: String,
     userinfo_url: String,
+    tokeninfo_url: String,
 }
 
 impl HttpNativeOAuthClient {
@@ -299,6 +369,7 @@ impl HttpNativeOAuthClient {
             http,
             token_url: token_url.into(),
             userinfo_url: userinfo_url.into(),
+            tokeninfo_url: DEFAULT_TOKENINFO_URL.into(),
         }
     }
 }
@@ -312,6 +383,10 @@ impl NativeOAuthClient for HttpNativeOAuthClient {
 
     async fn userinfo_email(&self, access_token: &str) -> anyhow::Result<String> {
         fetch_userinfo_email(&self.http, &self.userinfo_url, access_token).await
+    }
+
+    async fn token_scopes(&self, access_token: &str) -> anyhow::Result<Vec<String>> {
+        fetch_token_scopes(&self.http, &self.tokeninfo_url, access_token).await
     }
 }
 
@@ -357,7 +432,30 @@ async fn refresh_token_with_url(
     let mut next = parse_token_response(&value, Some(refresh_token))
         .map_err(|e| RefreshError::Transient(e.to_string()))?;
     next.metadata.slot = app.slot;
+    if value.get("scope").is_some() && !has_required_native_scopes(&next.granted_scopes) {
+        return Err(RefreshError::MissingScope(
+            "保存的授权缺少 Antigravity 桌面端必需权限（aicode），请重新授权".into(),
+        ));
+    }
     Ok(next)
+}
+
+pub async fn fetch_token_scopes(
+    http: &reqwest::Client,
+    tokeninfo_url: &str,
+    access_token: &str,
+) -> anyhow::Result<Vec<String>> {
+    let value = oauth::post_form(http, tokeninfo_url, &[("access_token", access_token)])
+        .await
+        .context("无法连接 Google 核验账号授权权限范围")?;
+    let raw = value
+        .get("scope")
+        .or_else(|| value.get("scopes"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let scopes = parse_scope_list(raw);
+    ensure!(!scopes.is_empty(), "未能从 Google 获取有效的账号权限范围");
+    Ok(scopes)
 }
 
 pub async fn fetch_userinfo_email(
@@ -414,11 +512,17 @@ fn parse_token_response(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let granted_scopes = value
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(parse_scope_list)
+        .unwrap_or_default();
     Ok(NativeCredential {
         access_token,
         refresh_token,
         expires_at_ms,
         id_token,
+        granted_scopes,
         metadata: Default::default(),
     })
 }
@@ -474,7 +578,7 @@ mod tests {
     async fn agy_native_unified_client_kept_for_authorization_and_refresh() {
         assert!(App::unified(&App::classic().id, "fixture").is_err());
         let app = App { slot: Slot::Unified, id: "synthetic-unified".into(), secret: "fixture".into() };
-        let url = build_authorize_url(&app, "http://localhost:12345/oauth-callback", "chal", "st");
+        let url = build_authorize_url(&app, "http://localhost:12345/oauth-callback", "chal", "st", None);
         assert!(url.contains("client_id=synthetic-unified"));
         assert!(!url.contains("fixture"));
         let server = MockServer::start().await;
@@ -491,11 +595,71 @@ mod tests {
 
     #[test]
     fn authorize_url_includes_aicode_scope_and_select_account_consent() {
-        let url = build_authorize_url(&App::classic(), "http://localhost:12345/oauth-callback", "chal", "st");
+        let url = build_authorize_url(
+            &App::classic(),
+            "http://localhost:12345/oauth-callback",
+            "chal",
+            "st",
+            Some("Alice@Example.invalid"),
+        );
         assert!(url.contains("aicode"));
+        assert!(url.contains("include_granted_scopes=true"));
+        assert!(url.contains("login_hint=alice%40example.invalid"));
         assert!(url.contains("select_account%20consent"));
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("code_challenge_method=S256"));
+    }
+
+    #[tokio::test]
+    async fn refresh_and_login_reject_tokens_missing_aicode_scope() {
+        let five_scopes = NATIVE_SCOPES
+            .iter()
+            .copied()
+            .filter(|s| !s.ends_with("/aicode"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let six_scopes = NATIVE_SCOPES.join(" ");
+        assert!(!has_required_native_scopes(&parse_scope_list(&five_scopes)));
+        assert!(has_required_native_scopes(&parse_scope_list(&six_scopes)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/missing-aicode"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.no-aicode",
+                "expires_in": 3600,
+                "scope": five_scopes
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tokeninfo-missing"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "scope": five_scopes
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = refresh_token_with_url(
+            &http,
+            &format!("{}/missing-aicode", server.uri()),
+            "r1",
+            &App::classic(),
+        )
+        .await
+        .err()
+        .expect("missing aicode must fail");
+        assert!(matches!(err, RefreshError::MissingScope(_)));
+
+        let fetched = fetch_token_scopes(
+            &http,
+            &format!("{}/tokeninfo-missing", server.uri()),
+            "ya29.no-aicode",
+        )
+        .await
+        .unwrap();
+        assert!(ensure_required_native_scopes(&fetched).is_err());
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ pub struct NativeAccount {
     saved: bool,
     slot: &'static str,
     available: bool,
+    reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -70,14 +71,26 @@ pub async fn manage(ctx: &ApplyContext, action: &str, id: Option<&str>) -> anyho
                 ensure!(vault.remove_by_id(target)?, "账号已不存在");
                 Ok(())
             }
-            ("login", None) => {
+            ("login", target) => {
+                ensure!(target.is_none_or(valid), "原生账号操作无效");
+                let hint = match target {
+                    Some(target_id) => vault.find_by_id(target_id)?.map(|a| a.email),
+                    None => None,
+                };
                 let http = engine::client()?;
-                let pending = oauth::begin_login().await?;
+                let pending = oauth::begin_login_with_hint(hint.as_deref()).await?;
                 if crate::windows_open_url(&pending.open_url).is_err() {
                     oauth::cancel_login(Some(&pending.login_id));
                     bail!("未能打开 Google 授权页面");
                 }
                 let (email, cred) = oauth::finish_login(&http, &pending.login_id).await?;
+                if let Some(expected_id) = target {
+                    ensure!(
+                        store::account_id(&email) == expected_id,
+                        "浏览器登录的账号（{}）与所选账号不一致，请在 Google 页面选择该账号重新授权",
+                        store::mask_email(&email)
+                    );
+                }
                 engine::check_mode(ctx)?;
                 vault.upsert(&email, &cred, store::AccountSource::OauthLogin,
                     crate::gateway::subscriptions::oauth::now_ms())?;
