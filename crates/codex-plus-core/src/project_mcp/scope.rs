@@ -207,7 +207,8 @@ pub fn change_scope(
     }
 
     let before_common = settings.relay_context_config_contents.clone();
-    let publish = || -> anyhow::Result<()> {
+    let mut created_backups: Vec<PathBuf> = Vec::new();
+    let mut publish = || -> anyhow::Result<()> {
         for config in configs.values() { config.unchanged()?; }
         // Remove the source before enabling the destination. Restore it if the second write fails.
         let first = remove_source.then(|| &configs[&source_path]);
@@ -221,6 +222,7 @@ pub fn change_scope(
             atomic_write(&directory.join("source-path.txt"), path.as_bytes())
                 .and_then(|_| atomic_write(&directory.join("source.toml"), contents.as_bytes()))
                 .map_err(|_| anyhow::anyhow!("无法备份 MCP 源配置"))?;
+            created_backups.push(directory.clone());
             Some(directory)
         } else { None };
         if let Some(config) = first { config.write()?; }
@@ -231,12 +233,6 @@ pub fn change_scope(
             }
             return Err(error);
         }
-        // 迁移已成功提交后立即清理含明文凭据的临时备份目录。
-        if let Some(directory) = recovery {
-            let _ = std::fs::remove_file(directory.join("source-path.txt"));
-            let _ = std::fs::remove_file(directory.join("source.toml"));
-            let _ = std::fs::remove_dir(&directory);
-        }
         Ok(())
     };
     if sync_common {
@@ -244,6 +240,12 @@ pub fn change_scope(
         settings.settings_revision = store.save_with_commit(&settings, |_| publish())?;
     } else {
         publish()?;
+    }
+    // 仅在文件发布与 settings.json 提交全部成功后才清理含明文凭据的临时备份目录。
+    for directory in created_backups {
+        let _ = std::fs::remove_file(directory.join("source-path.txt"));
+        let _ = std::fs::remove_file(directory.join("source.toml"));
+        let _ = std::fs::remove_dir(&directory);
     }
     Ok((settings.relay_context_config_contents, settings.settings_revision))
 }

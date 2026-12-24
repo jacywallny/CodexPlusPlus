@@ -69,12 +69,8 @@ fn read_workspace_preferences(database: &Path) -> anyhow::Result<Map<String, Val
             conn
         }
         Err(_) => {
-            let encoded = database
-                .to_string_lossy()
-                .replace('%', "%25")
-                .replace('#', "%23")
-                .replace('?', "%3F");
-            rusqlite::Connection::open_with_flags(format!("file:{encoded}?mode=ro&immutable=1"), flags)?
+            let uri = crate::extension_history::sqlite_readonly_immutable_uri(database);
+            rusqlite::Connection::open_with_flags(uri, flags)?
         }
     };
     let mut query = db.prepare(

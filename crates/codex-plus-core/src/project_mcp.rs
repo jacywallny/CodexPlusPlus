@@ -281,8 +281,11 @@ fn path_key(path: &str) -> String {
             normalized.pop();
         }
         normalized.to_lowercase()
+    } else if path.len() > 1 {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() }
     } else {
-        path.trim_end_matches('/').to_owned()
+        path.to_owned()
     }
 }
 

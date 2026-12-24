@@ -43,9 +43,49 @@ async def serve(args):
         async with stdout_lock:
             emit(response)
 
-    with ExitStack() as stack:
-        catalog = stack.enter_context(create_project_tools(args.state / "catalog"))
+    with ExitStack() as catalog_stack:
+        catalog = catalog_stack.enter_context(create_project_tools(args.state / "catalog"))
+        # thread -> {"session": session, "stack": ExitStack, "active": int, "evicted": bool}
         chats = OrderedDict()
+
+        async def acquire_chat(thread):
+            to_close = []
+            async with chats_lock:
+                if thread in chats:
+                    chats.move_to_end(thread)
+                    entry = chats[thread]
+                    entry["active"] += 1
+                    return entry
+                chat_stack = ExitStack()
+                session = chat_stack.enter_context(create_project_tools(args.state / thread))
+                entry = {"session": session, "stack": chat_stack, "active": 1, "evicted": False}
+                chats[thread] = entry
+                while len(chats) > MAX_CHATS:
+                    victim_key = next((k for k, v in chats.items() if k != thread and v["active"] == 0), None)
+                    if victim_key is None:
+                        victim_key = next(iter(chats))
+                    victim = chats.pop(victim_key)
+                    victim["evicted"] = True
+                    if victim["active"] == 0:
+                        to_close.append(victim["stack"])
+            for dead_stack in to_close:
+                try:
+                    dead_stack.close()
+                except Exception:
+                    pass
+            return entry
+
+        async def release_chat(entry):
+            close_stack = None
+            async with chats_lock:
+                entry["active"] -= 1
+                if entry["evicted"] and entry["active"] <= 0:
+                    close_stack = entry["stack"]
+            if close_stack is not None:
+                try:
+                    close_stack.close()
+                except Exception:
+                    pass
 
         async def handle_request(request):
             if not isinstance(request, dict) or "id" not in request:
@@ -97,16 +137,11 @@ async def serve(args):
                     elif tool_args is not None and not isinstance(tool_args, dict):
                         reply["error"] = {"code": -32602, "message": "Tool arguments must be a JSON object"}
                     else:
-                        async with chats_lock:
-                            if thread in chats:
-                                chats.move_to_end(thread)
-                                session = chats[thread]
-                            else:
-                                session = stack.enter_context(create_project_tools(args.state / thread))
-                                chats[thread] = session
-                                while len(chats) > MAX_CHATS:
-                                    chats.popitem(last=False)
-                        output = await session.call_tool(tool_name, tool_args or {})
+                        entry = await acquire_chat(thread)
+                        try:
+                            output = await entry["session"].call_tool(tool_name, tool_args or {})
+                        finally:
+                            await release_chat(entry)
                         if isinstance(output, tuple):
                             content, structured = output
                         else:
@@ -127,22 +162,29 @@ async def serve(args):
                 reply["error"] = {"code": -32603, "message": str(error)}
             await safe_emit(reply)
 
-        async with anyio.create_task_group() as tg:
-            async for line in anyio.wrap_file(sys.stdin.buffer):
-                if not line.strip():
-                    continue
+        try:
+            async with anyio.create_task_group() as tg:
+                async for line in anyio.wrap_file(sys.stdin.buffer):
+                    if not line.strip():
+                        continue
+                    try:
+                        request = json.loads(line)
+                    except Exception as error:
+                        await safe_emit(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32700, "message": f"Parse error: {error}"},
+                            }
+                        )
+                        continue
+                    tg.start_soon(handle_request, request)
+        finally:
+            for entry in list(chats.values()):
                 try:
-                    request = json.loads(line)
-                except Exception as error:
-                    await safe_emit(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {"code": -32700, "message": f"Parse error: {error}"},
-                        }
-                    )
-                    continue
-                tg.start_soon(handle_request, request)
+                    entry["stack"].close()
+                except Exception:
+                    pass
 
 
 def main():

@@ -32,6 +32,35 @@ pub(crate) const INJECTED_PREFIXES: &[&str] = &[
     "# AGENTS.md instructions",
 ];
 
+pub(crate) fn sqlite_readonly_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        let slash = verbatim.replace('\\', "/");
+        if slash.as_bytes().get(1) == Some(&b':') {
+            format!("/{slash}")
+        } else {
+            slash
+        }
+    } else if raw.starts_with(r"\\") {
+        raw.replace('\\', "/")
+    } else {
+        let slash = raw.replace('\\', "/");
+        if slash.as_bytes().get(1) == Some(&b':') {
+            format!("/{slash}")
+        } else {
+            slash
+        }
+    };
+    let encoded = normalized
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace(' ', "%20");
+    format!("file:{encoded}?mode=ro&immutable=1")
+}
+
 pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(connection) = Connection::open_with_flags(path, flags) {
@@ -41,12 +70,7 @@ pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
         }
     }
     // WAL 模式下只读连接可能因为写不了 -shm 而打不开：退到 immutable（读到的是已落盘的内容）。
-    let encoded = path
-        .to_string_lossy()
-        .replace('%', "%25")
-        .replace('#', "%23")
-        .replace('?', "%3F");
-    let uri = format!("file:{encoded}?mode=ro&immutable=1");
+    let uri = sqlite_readonly_immutable_uri(path);
     Connection::open_with_flags(uri, flags).with_context(|| format!("无法只读打开 {}", path.display()))
 }
 

@@ -1240,7 +1240,12 @@ async fn fetch_models_payload_from_source(
     let safe_base_url = safe_url_for_status(&source.base_url);
     let is_gemini = source.gemini || source.protocol == Some(crate::settings::RelayProtocol::GeminiNative);
     let mut endpoint = if is_gemini {
-        crate::gemini_native::models_url(&safe_base_url)
+        let gemini_base = if source.base_url.trim().ends_with('#') && !safe_base_url.is_empty() {
+            format!("{safe_base_url}#")
+        } else {
+            safe_base_url.clone()
+        };
+        crate::gemini_native::models_url(&gemini_base)
     } else {
         models_endpoint(&source.base_url)
     };
