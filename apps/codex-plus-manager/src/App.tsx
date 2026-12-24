@@ -620,7 +620,7 @@ export function App() {
     percent: 0,
     message: t("尚未运行安装包更新。"),
   });
-  const [ads, setAds] = useState<AdsResult | null>(() => loadCachedAds());
+  const [ads, setAds] = useState<AdsResult | null>(() => (PERSONAL_PROMOTIONS_ENABLED ? loadCachedAds() : null));
   const [scriptMarket, setScriptMarket] = useState<ScriptMarketResult | null>(null);
   const marketRequest = useRef<Promise<ScriptMarketResult | null> | null>(null);
   const inventorySequence = useRef(0);

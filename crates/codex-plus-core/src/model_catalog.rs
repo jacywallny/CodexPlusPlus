@@ -1238,7 +1238,8 @@ async fn fetch_models_payload_from_source(
     timeout: std::time::Duration,
 ) -> (Vec<String>, Value, Option<Value>) {
     let safe_base_url = safe_url_for_status(&source.base_url);
-    let mut endpoint = if source.gemini || source.protocol == Some(crate::settings::RelayProtocol::GeminiNative) {
+    let is_gemini = source.gemini || source.protocol == Some(crate::settings::RelayProtocol::GeminiNative);
+    let mut endpoint = if is_gemini {
         crate::gemini_native::models_url(&safe_base_url)
     } else {
         models_endpoint(&source.base_url)
@@ -1272,11 +1273,11 @@ async fn fetch_models_payload_from_source(
     if !source.api_key.is_empty()
         && !crate::relay_headers::has_authorization(&source.headers)
         && !official_anthropic
-        && !source.gemini
+        && !is_gemini
     {
         request = request.bearer_auth(&source.api_key);
     }
-    if source.gemini {
+    if is_gemini {
         if !source.api_key.is_empty()
             && !has_header(crate::gemini_native::GEMINI_API_KEY_HEADER)
             && !crate::relay_headers::has_authorization(&source.headers)

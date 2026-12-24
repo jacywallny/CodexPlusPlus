@@ -1175,6 +1175,7 @@ fn codex_model_metadata(
         insert_metadata(&mut metadata, model, fields);
     }
     let default_transport = route::codex_transport_model(&binding_default_model(gateway, binding));
+    project_effort_families(&mut metadata, &default_transport);
     if let Some(fields) = metadata.get_mut(&default_transport) {
         fields["codex_plus_agent_default"] = json!(true);
     }
@@ -1182,6 +1183,70 @@ fn codex_model_metadata(
         return String::new();
     }
     serde_json::to_string(&Value::Object(metadata)).unwrap_or_default()
+}
+
+/// 折叠同一供应商下的思考档位兄弟模型（-low/-medium/-high/-xhigh），保留旧会话 slug 兼容与各家独立身份。
+fn project_effort_families(metadata: &mut serde_json::Map<String, Value>, default_model: &str) {
+    let mut families: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for (slug, fields) in metadata.iter() {
+        let Some(id) = fields["codex_plus_group_id"].as_str() else { continue };
+        if id == CODEX_AUTO_GROUP_ID || id == CODEX_GROUPS_GROUP_ID || fields["visibility"] == "hide" {
+            continue;
+        }
+        let Some((base, level)) = super::effort::split(route::strip_self_prefix(id, slug)) else {
+            continue;
+        };
+        families
+            .entry((id.to_string(), base.to_string()))
+            .or_default()
+            .push((slug.clone(), level.to_string()));
+    }
+    for ((_, base), members) in families {
+        let levels: Vec<_> = super::effort::LEVELS
+            .into_iter()
+            .filter(|level| members.iter().any(|(_, effort)| effort.as_str() == *level))
+            .collect();
+        if levels.is_empty() {
+            continue;
+        }
+        let (primary, preferred) = members
+            .iter()
+            .find(|(slug, _)| slug == default_model)
+            .or_else(|| members.iter().find(|(_, level)| level.is_empty()))
+            .or_else(|| members.iter().find(|(_, level)| level == "medium"))
+            .unwrap_or(&members[0]);
+        let favorite = members
+            .iter()
+            .any(|(slug, _)| metadata.get(slug).is_some_and(|m| m["codex_plus_favorite"] == true));
+        for (slug, level) in &members {
+            let fields = metadata.get_mut(slug).expect("member exists");
+            let selected = if level.is_empty() { preferred } else { level };
+            let default = if !selected.is_empty() {
+                selected.as_str()
+            } else if levels.contains(&"medium") {
+                "medium"
+            } else {
+                levels[0]
+            };
+            fields["supported_reasoning_levels"] = json!(levels
+                .iter()
+                .map(|level| json!({"effort": level, "description": level}))
+                .collect::<Vec<_>>());
+            fields["default_reasoning_level"] = json!(default);
+            if slug != primary {
+                fields["visibility"] = json!("hide");
+                continue;
+            }
+            let old = fields["display_name"].as_str().unwrap_or_default();
+            let suffix = old.find(['（', '\u{200B}']).map(|i| &old[i..]).unwrap_or_default();
+            let display = pretty_model_name(&base).replace('-', " ");
+            let label = format!("{display}{suffix}");
+            fields["display_name"] = json!(label);
+            if favorite {
+                fields["codex_plus_favorite"] = json!(true);
+            }
+        }
+    }
 }
 
 /// 这个模型在管理器里收藏过没有（与管理器的 `isFavoriteModel` 一致）：直接收藏过这个名字算；
@@ -4927,7 +4992,23 @@ fn update_provider_in(
     if newapi_access_origin(&relay) != newapi_access_origin(&provider.relay) {
         provider.newapi_access = None;
     }
+    let preserve_shared_gemini = provider.pool_owner() != Some("agy")
+        && relay.protocol == crate::settings::RelayProtocol::GeminiNative
+        && !provider.source.starts_with("agy:")
+        && !provider.source.starts_with("shared:")
+        && !provider.source.starts_with("codex:")
+        && !provider.source.starts_with("claude:")
+        && !provider.source.starts_with("grok:")
+        && !provider.source.starts_with("opencode:")
+        && !provider.source.starts_with("extension:")
+        && !provider.source.starts_with("ccswitch:")
+        && !provider.source.starts_with("claudemom:")
+        && !provider.source.starts_with("magpie:")
+        && provider.source != "preset:nanlab-agy";
     provider.relay = relay;
+    if preserve_shared_gemini {
+        provider.source = format!("shared:{}", provider.source);
+    }
     crate::gateway::credentials::ensure_enabled_credential(provider);
     provider.price = clean_price(input.price.clone());
     if let Some(prices) = &input.model_prices {

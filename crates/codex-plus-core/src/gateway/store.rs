@@ -1345,9 +1345,16 @@ impl GatewaySettings {
     }
 
     pub fn auto_groups_for(&self, agent: &str) -> &BTreeMap<String, AutoGroupSettings> {
-        self.agent_auto_groups
-            .get(group_owner(agent))
-            .unwrap_or(&self.auto_groups)
+        static EMPTY_AUTO_GROUPS: std::sync::LazyLock<BTreeMap<String, AutoGroupSettings>> =
+            std::sync::LazyLock::new(BTreeMap::new);
+        let owner = group_owner(agent);
+        if let Some(groups) = self.agent_auto_groups.get(owner) {
+            groups
+        } else if owner == "agy" {
+            &EMPTY_AUTO_GROUPS
+        } else {
+            &self.auto_groups
+        }
     }
 
     pub fn auto_groups_mut_for(&mut self, agent: Option<&str>) -> &mut BTreeMap<String, AutoGroupSettings> {
@@ -1358,7 +1365,7 @@ impl GatewaySettings {
                 let baseline = &self.auto_groups;
                 self.agent_auto_groups
                     .entry(owner.to_string())
-                    .or_insert_with(|| baseline.clone())
+                    .or_insert_with(|| if owner == "agy" { BTreeMap::new() } else { baseline.clone() })
             }
         }
     }

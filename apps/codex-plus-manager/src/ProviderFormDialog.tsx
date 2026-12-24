@@ -78,7 +78,6 @@ export function ProviderFormDialog({
   resetCredits,
   submitLabel,
   defaultProtocol,
-  poolOwner,
   renderTabs,
   noEnterAnimation,
 }: {

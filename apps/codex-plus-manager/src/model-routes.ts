@@ -177,6 +177,8 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
   if (!active) return false;
   return active.relayMode === "aggregate"
     || active.protocol === "chatCompletions"
+    || active.protocol === "anthropicMessages"
+    || active.protocol === "geminiNative"
     || (active.relayMode === "pureApi" && active.noAuth === true)
     || (active.relayMode === "official" && active.officialMixApiKey)
     || independentProxyEnabled(active)

@@ -38,8 +38,12 @@ pub fn normalize_gemini_base_url(base_url: &str) -> String {
     }
 }
 
-pub(crate) fn models_url(base: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
+fn models_base_url(base: &str) -> String {
+    let trimmed = base.trim();
+    if let Some(exact) = trimmed.strip_suffix('#') {
+        return format!("{}/models", exact.trim_end_matches('/'));
+    }
+    let base = trimmed.trim_end_matches('/');
     if base.ends_with("/v1beta") || base.ends_with("/v1") {
         format!("{base}/models")
     } else {
@@ -47,17 +51,22 @@ pub(crate) fn models_url(base: &str) -> String {
     }
 }
 
+pub(crate) fn models_url(base: &str) -> String {
+    format!("{}?pageSize=1000", models_base_url(base))
+}
+
 pub(crate) fn endpoint(base: &str, model: &str, stream: bool) -> anyhow::Result<String> {
     let model = model.strip_prefix("models/").unwrap_or(model);
     ensure!(!model.is_empty() && model != "." && model != ".."
         && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
         "Gemini 模型 ID 无效，请填上游模型名");
-    let url = reqwest::Url::parse(base).context("Gemini 地址无效")?;
+    let raw_for_parse = base.trim().strip_suffix('#').unwrap_or(base.trim());
+    let url = reqwest::Url::parse(raw_for_parse).context("Gemini 地址无效")?;
     ensure!(matches!(url.scheme(), "http" | "https") && url.username().is_empty()
         && url.password().is_none() && url.query().is_none() && url.fragment().is_none(),
         "请填 Gemini 根地址或 /v1beta 地址，不含密钥和查询参数");
     let method = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
-    Ok(format!("{}/{model}:{method}", models_url(base)))
+    Ok(format!("{}/{model}:{method}", models_base_url(base)))
 }
 
 /// 后台仅为启用了 AGY 档位的供应商补后缀。其他 Gemini 站点的裸名原样发送。

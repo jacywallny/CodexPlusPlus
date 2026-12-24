@@ -2062,11 +2062,16 @@ pub fn save_gateway_header_timeout(
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = (|| {
         let minimum = if scope == "default" { 120 } else { 1 };
+        let maximum = if matches!(scope.as_str(), "firstOutput" | "bodyIdle") {
+            3600
+        } else {
+            codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS
+        };
         let allow_zero = matches!(scope.as_str(), "default" | "firstOutput" | "bodyIdle");
         anyhow::ensure!(
             seconds.is_none_or(|seconds| (allow_zero && seconds == 0)
-                || (minimum..=codex_plus_core::settings::MAX_UPSTREAM_HEADER_TIMEOUT_SECS).contains(&seconds)),
-            "请输入 {minimum}–86400 秒，或留空恢复默认值"
+                || (minimum..=maximum).contains(&seconds)),
+            "请输入 {minimum}–{maximum} 秒，或留空恢复默认值"
         );
         let store = SettingsStore::default();
         let patch = match scope.as_str() {

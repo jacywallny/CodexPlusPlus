@@ -398,7 +398,9 @@ export function autoGroupOrderSyncScope(payload: GatewayPayload | null, agent?: 
   const owner = agent ? groupOwner(agent) : null;
   const view = owner ? payload.agentGroups?.find((item) => item.agent === owner) : undefined;
   const autoGroups = view?.autoGroups ?? payload.autoGroups ?? [];
-  const stored = (owner && payload.gateway.agentAutoGroups?.[owner]) || payload.gateway.autoGroups || {};
+  const stored = owner === "agy"
+    ? (payload.gateway.agentAutoGroups?.[owner] ?? {})
+    : ((owner && payload.gateway.agentAutoGroups?.[owner]) || payload.gateway.autoGroups || {});
   const visibleKeys = new Set<string>();
   let visible = 0;
   for (const group of autoGroups) {

@@ -3131,7 +3131,7 @@ pub fn resolve_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, false, false, None)
+    resolve_plan_with(gateway, agent, requested_model, conversation, true, false, false, None, None)
 }
 
 /// 同 [`resolve_plan`]，再看请求体里有没有图片：模型组设了图像输入模型、请求上下文又带图片时，
@@ -3145,7 +3145,17 @@ pub fn resolve_plan_for_request(
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
     let continuation = request_is_continuation(request);
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, images, continuation, request.get("model").and_then(serde_json::Value::as_str))
+    resolve_plan_with(
+        gateway,
+        agent,
+        requested_model,
+        conversation,
+        true,
+        images,
+        continuation,
+        request.get("model").and_then(serde_json::Value::as_str),
+        super::effort::requested(request),
+    )
 }
 
 /// 只预览：和 [`resolve_plan`] 选出同样的第一个候选，但不推进模型组轮换 / 权重和 Key 轮询的进度。
@@ -3156,7 +3166,7 @@ pub fn preview_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, false, false, None)
+    resolve_plan_with(gateway, agent, requested_model, conversation, false, false, false, None, None)
 }
 
 /// 同 [`preview_plan`]，带图片的请求按图像输入模型预览（与 [`resolve_plan_for_request`] 一致）。
@@ -3169,7 +3179,17 @@ pub fn preview_plan_for_request(
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
     let continuation = request_is_continuation(request);
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, images, continuation, request.get("model").and_then(serde_json::Value::as_str))
+    resolve_plan_with(
+        gateway,
+        agent,
+        requested_model,
+        conversation,
+        false,
+        images,
+        continuation,
+        request.get("model").and_then(serde_json::Value::as_str),
+        super::effort::requested(request),
+    )
 }
 
 pub(super) fn is_codex_review(model: &str) -> bool {
@@ -3187,6 +3207,7 @@ fn resolve_plan_with(
     images: bool,
     continuation: bool,
     source_model: Option<&str>,
+    effort: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
     // 路由组按 Agent 各自一份（#2972）：只按这个 Agent 的路由组展开。
     let scoped = gateway.for_agent(agent);
@@ -3316,6 +3337,25 @@ fn resolve_plan_with(
             }
             (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays)
         };
+    // 在窗口、冷却与 Key 选择之前按 Codex 推理滑杆切换到同供应商的真实档位兄弟模型。
+    if *agent == ToolId::Codex
+        && group_id.is_none()
+        && !mapped_to_default
+        && let Some(level) = effort
+        && let [(relay, upstream)] = relays.as_mut_slice()
+        && let Some((base, current)) = super::effort::split(upstream)
+        && current != level
+        && strip_self_prefix(&relay.id, &model) == upstream.as_str()
+    {
+        let wanted = format!("{base}-{level}");
+        if relay_models(relay).contains(&wanted) {
+            let hidden = unlisted_members(gateway);
+            let qualified = format!("{}/{wanted}", relay.id).to_ascii_lowercase();
+            if !hidden.contains(&wanted.to_ascii_lowercase()) && !hidden.contains(&qualified) {
+                *upstream = wanted;
+            }
+        }
+    }
     if purpose == RequestPurpose::AutoReview {
         sticky_ttl = None;
     }

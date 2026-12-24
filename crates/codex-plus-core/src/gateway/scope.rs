@@ -27,6 +27,10 @@ impl GatewayProvider {
             || self.source.starts_with("grok:")
             || self.source.starts_with("opencode:")
             || self.source.starts_with("shared:")
+            || self.source.starts_with("extension:")
+            || self.source.starts_with("ccswitch:")
+            || self.source.starts_with("claudemom:")
+            || self.source.starts_with("magpie:")
         {
             return None;
         }
@@ -81,11 +85,19 @@ mod tests {
         let native = provider("preset:nanlab-agy", RelayProtocol::GeminiNative);
         let legacy_gemini = provider("custom", RelayProtocol::GeminiNative);
         let shared_gemini = provider("shared:custom", RelayProtocol::GeminiNative);
+        let ext_gemini = provider("extension:my-ext", RelayProtocol::GeminiNative);
+        let imported_gemini = provider("magpie:p1", RelayProtocol::GeminiNative);
         assert_eq!(codex.pool_owner(), Some("codex"));
         assert_eq!(agy.pool_owner(), Some("agy"));
         assert_eq!(native.pool_owner(), Some("agy"));
         assert_eq!(legacy_gemini.pool_owner(), Some("agy"));
         assert_eq!(shared_gemini.pool_owner(), None);
+        assert_eq!(ext_gemini.pool_owner(), None);
+        assert_eq!(imported_gemini.pool_owner(), None);
+        assert!(ext_gemini.available_to("codex"));
+        assert!(!ext_gemini.available_to("agy"));
+        assert!(imported_gemini.available_to("codex"));
+        assert!(!imported_gemini.available_to("agy"));
         assert!(codex.available_to("codex"));
         assert!(!codex.available_to("agy"));
         assert!(agy.available_to("agy"));

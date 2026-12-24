@@ -186,13 +186,20 @@ async fn open_header_backup(
         &format!("{}/{}", target.provider_id, target.model),
         None,
     ).ok()?;
-    let mut candidate = plan.candidates.into_iter().find(|candidate| {
-        candidate.relay.id == target.provider_id
-            && candidate.upstream_model == target.model
-            && candidate.window.is_none_or(|window| window >= estimate_body_tokens(&body))
+    let estimated = estimate_body_tokens(&body);
+    let (mut candidate, slot) = plan.candidates.into_iter().find_map(|candidate| {
+        if candidate.relay.id != target.provider_id
+            || candidate.upstream_model != target.model
+            || candidate.window.is_some_and(|window| window < estimated)
+        {
+            return None;
+        }
+        super::quota::DispatchGate::default()
+            .check_for(&gateway, &candidate.relay, candidate.key.purpose)
+            .ok()?;
+        let slot = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now())?;
+        Some((candidate, slot))
     })?;
-    super::quota::DispatchGate::default().check_for(&gateway, &candidate.relay, candidate.key.purpose).ok()?;
-    let slot = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now())?;
     let slot = AttemptSlot { slot: Some(slot), refund: true };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RESPONSE_BUDGET_SECS);
     candidate.relay = tokio::time::timeout_at(deadline, super::accounts::prepare_relay(&candidate.relay))

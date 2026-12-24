@@ -1840,9 +1840,10 @@ function HeaderTimeoutInput({
   const text = draft ?? saved;
   const seconds = text === "" ? null : Number(text);
   const allowZero = scope === "default" || scope === "firstOutput" || scope === "bodyIdle";
+  const maximum = scope === "firstOutput" || scope === "bodyIdle" ? 3600 : UPSTREAM_HEADER_TIMEOUT_MAX_SECS;
   const invalid = seconds !== null && (!/^\d+$/.test(text)
     || (seconds < minimum && !(allowZero && seconds === 0))
-    || seconds > UPSTREAM_HEADER_TIMEOUT_MAX_SECS);
+    || seconds > maximum);
   const canSave = !invalid && seconds !== value && busy === null;
   return (
     <form className="flex items-center gap-2" onSubmit={async (event) => {
@@ -1860,7 +1861,7 @@ function HeaderTimeoutInput({
         inputMode="numeric"
         onChange={(event) => setDraft(event.currentTarget.value)}
         placeholder={String(fallback)}
-        title={tf("{0}–{1} 秒，留空使用 {2} 秒", [minimum, UPSTREAM_HEADER_TIMEOUT_MAX_SECS, fallback])}
+        title={tf("{0}–{1} 秒，留空使用 {2} 秒", [minimum, maximum, fallback])}
         value={text}
       />
       <button className="cx-secondary" disabled={!canSave} type="submit">{t("保存")}</button>

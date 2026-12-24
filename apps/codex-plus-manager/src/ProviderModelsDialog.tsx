@@ -306,7 +306,7 @@ export function ProviderModelsDialog({
                         <input checked={allChecked} onChange={() => setAdd(toggleFamily(add, ids))} type="checkbox" />
                         <span>
                           {family.name}
-                          {family.members.length > 1 ? (
+                          {family.members.some((m) => Boolean(m.level)) ? (
                             <small style={{ opacity: 0.72 }}> ({family.members.map((m) => m.level).filter(Boolean).join(" / ")})</small>
                           ) : null}
                         </span>
