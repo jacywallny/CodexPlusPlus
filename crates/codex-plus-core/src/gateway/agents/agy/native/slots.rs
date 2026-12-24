@@ -10,7 +10,7 @@ fn dual(version: Option<&str>) -> bool {
         .is_some_and(|v| v >= CodexVersion::parse("2.40.0").unwrap())
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Selection {
     root: PathBuf,
     profile: PathBuf,
