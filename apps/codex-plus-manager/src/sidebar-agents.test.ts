@@ -100,3 +100,24 @@ test("隐藏的 Agent 仍联动过滤会话，MCP 与 Skills 独立使用完整�
     assert.doesNotMatch(usage, /hiddenAgents=|showGrok=/);
   }
 });
+
+test("启动时 list_tools 同步带回隐藏 Agent 列表，避免 load_settings 返回前闪现已隐藏的 Claude", () => {
+  const commands = readSource("../src-tauri/src/commands.rs");
+  assert.match(
+    commands,
+    /pub struct ToolsPayload \{[\s\S]*?pub hidden_sidebar_agents: Vec<String>,[\s\S]*?\}/,
+    "list_tools 返回体必须携带 hidden_sidebar_agents",
+  );
+  assert.match(
+    commands,
+    /hidden_sidebar_agents: settings\.hidden_sidebar_agents\.clone\(\)/,
+    "list_tools 必须直接从 settings 返回隐藏 Agent 列表",
+  );
+
+  const app = readAppSource();
+  assert.match(app, /const hidden = normalizeHiddenSidebarAgents\(result\.hiddenSidebarAgents\);/);
+  assert.match(app, /setToolsHiddenSidebarAgents\(hidden\);/);
+  assert.match(app, /setActiveTool\(visibleActiveTool\(result\.activeTool, hidden\)\);/);
+  assert.match(app, /settings \? settingsForm\.hiddenSidebarAgents : toolsHiddenSidebarAgents/);
+  assert.match(app, /if \(hiddenSidebarAgents\.includes\("claude-desktop"\)\) return;/);
+});

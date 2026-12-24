@@ -265,6 +265,7 @@ type ToolsResult = {
   message: string;
   tools: ToolEntry[];
   activeTool: string;
+  hiddenSidebarAgents?: string[];
 };
 
 /** apply_context_entry：saved 是保存后的设置，liveEntries 是同步后 live config.toml 里的条目（失败的那一步之后为 null）。 */
@@ -646,6 +647,8 @@ export function App() {
   // 左侧 Agent 切换栏的数据源。后端是唯一事实来源，不落 localStorage —— 多窗口
   // 同时开着时才不会各说各话。
   const [toolEntries, setToolEntries] = useState<ToolEntry[]>([]);
+  // list_tools 比 load_settings 更早返回，同步带上隐藏列表，避免首帧先把已隐藏的 Claude 闪现到首页和侧栏。
+  const [toolsHiddenSidebarAgents, setToolsHiddenSidebarAgents] = useState<string[] | null>(null);
   const [activeTool, setActiveTool] = useState<ToolId>("codex");
   useEffect(() => {
     if (!globalNavigationRoutes.includes(route)) lastAgentRoute.set(activeTool, route);
@@ -763,8 +766,10 @@ export function App() {
   const refreshTools = async (silent = true) => {
     const result = await run(() => call<ToolsResult>("list_tools"));
     if (result) {
+      const hidden = normalizeHiddenSidebarAgents(result.hiddenSidebarAgents);
+      setToolsHiddenSidebarAgents(hidden);
       setToolEntries(expandSidebarTools((result.tools ?? []).filter((tool) => !hiddenSidebarTools.has(tool.id))));
-      setActiveTool(visibleActiveTool(result.activeTool));
+      setActiveTool(visibleActiveTool(result.activeTool, hidden));
       if (!silent) showResultNotice(t("工具列表"), result, { silentSuccess: true });
     }
     return result;
@@ -875,7 +880,7 @@ export function App() {
       const normalized = normalizeSettings(result.settings);
       setSettingsForm(normalized);
       // 侧栏聚焦的工具以后端存的为准，避免刷新后跳回 codex。
-      setActiveTool(visibleActiveTool(normalized.activeTool));
+      setActiveTool(visibleActiveTool(normalized.activeTool, normalized.hiddenSidebarAgents));
       setLaunchForm((current) => ({
         ...current,
         appPath: current.appPath || result.settings.codexAppPath || "",
@@ -3953,11 +3958,22 @@ export function App() {
       setClaudeLocalRunBusy(false);
     }
   };
+  const hiddenSidebarAgents = useMemo(
+    () => normalizeHiddenSidebarAgents(
+      settings ? settingsForm.hiddenSidebarAgents : toolsHiddenSidebarAgents,
+    ),
+    [settings, settingsForm.hiddenSidebarAgents, toolsHiddenSidebarAgents],
+  );
+  const claudeLocalProbedRef = useRef(false);
+  const hiddenAgentsReady = settings !== null || toolsHiddenSidebarAgents !== null;
   useEffect(() => {
+    if (claudeLocalProbedRef.current || !hiddenAgentsReady) return;
+    if (hiddenSidebarAgents.includes("claude-desktop")) return;
+    claudeLocalProbedRef.current = true;
     void refreshClaudeLocalRun();
-    // 只在 App 挂载时探测一次；Claude 本地模式的状态变化由动作和页面自己维护。
+    // 仅在 Claude Desktop 可见时探测一次；隐藏时跳过启动探测，之后取消隐藏再自动补测一次。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [hiddenAgentsReady, hiddenSidebarAgents]);
   const claudeRunStatus = claudeLocalRun?.status === "ok" ? claudeLocalRun : null;
   /** 代理活着，或者 Claude 还挂在我们的代理端口上：两种情况都算「在跑」，按钮该是停止。 */
   const claudeAttached = Boolean(claudeRunStatus?.running || claudeRunStatus?.localProcess);
@@ -3988,10 +4004,6 @@ export function App() {
   const pluginConfigEntries = useMemo(
     () => contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "plugin"),
     [settingsForm, liveContextEntries],
-  );
-  const hiddenSidebarAgents = useMemo(
-    () => normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents),
-    [settingsForm.hiddenSidebarAgents],
   );
   const visibleToolEntries = useMemo(
     () => filterVisibleSidebarTools(toolEntries, hiddenSidebarAgents),

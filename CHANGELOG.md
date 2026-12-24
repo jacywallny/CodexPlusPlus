@@ -1,5 +1,15 @@
 # 更新日志
 
+## 2.9.14 - 2026-12-24
+
+修复隐藏 Claude 后启动 Codex++ 瞬间首页右侧与侧栏闪现 Claude 卡片及入口的问题。
+
+### 修复
+
+- **消除启动瞬间闪现已隐藏的 Claude 界面**：
+  - 后端 `list_tools` 在返回工具列表时同步携带 `hiddenSidebarAgents`，前端在首帧收到工具列表时即按用户隐藏配置过滤首页双卡启动台、侧栏 Agent 列表与当前激活工具，不再因 `list_tools` 先于 `load_settings` 返回而在首页右侧与侧栏短暂闪出 Claude 卡片（及 `ClaudeAutoTakeoverRow`）再消失。
+  - 当 `Claude Desktop` 已被用户隐藏时，启动阶段同时跳过冗余的 `claude_local_status` 探测（取消隐藏后自动补测）。
+
 ## 2.9.13 - 2026-12-24
 
 修复 Antigravity（AGY）官方订阅旧授权缺少 `aicode` 桌面权限时反复覆盖系统登录、导致特定账号每次切号后退回登录页并不断复发的问题。

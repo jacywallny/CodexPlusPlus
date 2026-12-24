@@ -1363,6 +1363,7 @@ pub struct ToolEntry {
 pub struct ToolsPayload {
     pub tools: Vec<ToolEntry>,
     pub active_tool: String,
+    pub hidden_sidebar_agents: Vec<String>,
 }
 
 /// 列出所有已注册的工具及其当前状态，供顶栏切换条渲染。
@@ -1391,6 +1392,7 @@ pub fn list_tools() -> CommandResult<ToolsPayload> {
     let payload = ToolsPayload {
         tools,
         active_tool: settings.active_tool.as_str().to_string(),
+        hidden_sidebar_agents: settings.hidden_sidebar_agents.clone(),
     };
     ok("工具列表已加载。", payload)
 }
@@ -17392,6 +17394,7 @@ enabled = true
                 ..RelayProfile::default()
             }],
             active_tool: codex_plus_core::tools::ToolId::Grok,
+            hidden_sidebar_agents: vec!["claude".to_string(), "claude-desktop".to_string()],
             tools: [(
                 codex_plus_core::tools::ToolId::Grok,
                 codex_plus_core::tools::ToolConfig {
@@ -17415,6 +17418,10 @@ enabled = true
 
         assert_eq!(result.status, "ok");
         assert_eq!(result.payload.active_tool, "grok");
+        assert_eq!(
+            result.payload.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
 
         let codex = result
             .payload
