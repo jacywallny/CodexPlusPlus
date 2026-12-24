@@ -1,23 +1,45 @@
 import { modelFamilies } from "./model-efforts";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
 import { CxRow } from "./cx-layout";
 import { appConfirm } from "./app-dialog";
 import { startVisiblePolling } from "./window-visibility";
 
-type Snapshot = {
+export type AgyNativeAccount = {
+  id: string;
+  label: string;
+  slot?: string;
+  available: boolean;
+  saved: boolean;
+};
+
+export type AgyNativeSnapshot = {
   session: string;
   state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated"
     | "noWindow" | "multipleWindows" | "activityUnknown" | "activityUnavailable"
     | "invalidAuth" | "missingEmail" | "unconfirmedTier" | "identityConflict";
   active: string;
   login_slot?: "Unified" | "Classic";
-  accounts: { id: string; label: string; slot?: string; available: boolean; saved: boolean }[];
+  accounts: AgyNativeAccount[];
   models: string[];
 };
 
-function statusText(state?: Snapshot["state"]) {
+export type AgyNativeAction = "refresh" | "recheck" | "login" | "remove" | "switch";
+
+export type AgyNativeController = {
+  snapshot: AgyNativeSnapshot | null;
+  note: string;
+  pending: string;
+  disabled: boolean;
+  isolated: boolean;
+  detail: string;
+  run: (action: AgyNativeAction, id?: string) => Promise<void>;
+  confirm: (action: "login" | "remove" | "switch", account?: AgyNativeAccount) => Promise<void>;
+  cancelLogin: () => void;
+};
+
+function statusText(state?: AgyNativeSnapshot["state"]) {
   switch (state) {
     case "busy": return t("AGY 仍有任务运行中，结束后会自动重新检测。");
     case "noWindow": return t("未检测到 AGY 主窗口，请从托盘打开窗口。");
@@ -32,17 +54,23 @@ function statusText(state?: Snapshot["state"]) {
     case "unsupported": return t("未确认 AGY 个人登录。请核对账号和连接方式。");
     case "unknown": return t("无法确认 AGY 桌面状态，已暂停切换。");
     case "isolated": return t("隔离模式已禁用真实账号操作。");
-    default: return t("仅切换已单独授权的 Google 账号。供应商池中的网关订阅不参与切换。");
+    default: return t("仅切换已单独授权的 Google 官方订阅账号。供应商池中的网关订阅不参与切换。");
   }
 }
 
 const query = (session: string | null = null, target: string | null = null) =>
-  invoke<Snapshot>("agy_native_accounts", { session, target });
+  invoke<AgyNativeSnapshot>("agy_native_accounts", { session, target });
 const manage = (action: "login" | "remove" | "cancel", id: string | null = null) =>
   invoke<void>("agy_native_manage", { action, id });
 
-export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: string | null) => void }) {
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+export function useAgyNativeAccounts({
+  busy,
+  setBusy,
+}: {
+  busy: boolean;
+  setBusy: (value: string | null) => void;
+}): AgyNativeController {
+  const [snapshot, setSnapshot] = useState<AgyNativeSnapshot | null>(null);
   const [note, setNote] = useState("");
   const [pending, setPending] = useState("");
   const generation = useRef(0);
@@ -50,7 +78,7 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
   const waiting = useRef(false);
   const confirming = useRef(false);
 
-  async function run(action: "refresh" | "recheck" | "login" | "remove" | "switch", id?: string) {
+  async function run(action: AgyNativeAction, id?: string) {
     if (working.current || (busy && action !== "refresh")) return;
     const seq = ++generation.current;
     working.current = true;
@@ -138,13 +166,13 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     };
   }, [snapshot?.state, snapshot?.session, busy]);
 
-  async function confirm(action: "login" | "remove" | "switch", account?: Snapshot["accounts"][number]) {
+  async function confirm(action: "login" | "remove" | "switch", account?: AgyNativeAccount) {
     if (working.current || confirming.current || busy) return;
     const seq = generation.current;
     const text = action === "login"
-      ? (snapshot?.login_slot ? `${snapshot.login_slot} · ` : "") + t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于原生切换。")
+      ? (snapshot?.login_slot ? `${snapshot.login_slot} · ` : "") + t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于官方订阅切换。")
       : action === "remove"
-        ? t("仅移除 Codex++ 保存的原生授权。不会退出 AGY，也不会撤销 Google 端授权。")
+        ? t("仅移除 Codex++ 保存的官方订阅授权。不会退出 AGY，也不会撤销 Google 端授权。")
         : (account?.slot ? `${account.slot} · ` : "") + t("请先保存对话和规则草稿，并暂停 CLI 和 IDE 中的任务。AGY 将正常关闭后重新启动，共享登录也会改变。若保持当前窗口，请取消。");
     const button = action === "login" ? t("打开 Google 授权") : action === "remove"
       ? t("移除授权") : t("已保存草稿，切换并重启");
@@ -158,24 +186,42 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     if (seq === generation.current) await run(action, account?.id);
   }
 
+  const cancelLogin = () => {
+    waiting.current = false;
+    void manage("cancel").catch(() => { waiting.current = true; });
+  };
+
   const disabled = busy || !!pending;
   const isolated = snapshot?.state === "isolated";
   const progress = pending === "login" ? t("等待浏览器授权…") : pending === "switch"
     ? t("正在核验账号并重启 AGY，请勿手动启动。") : pending === "refresh" || pending === "remove" ? t("读取中…") : "";
   const detail = progress || [note, !note || snapshot?.state !== "ready" ? statusText(snapshot?.state) : ""].filter(Boolean).join(" ");
+
+  return { snapshot, note, pending, disabled, isolated, detail, run, confirm, cancelLogin };
+}
+
+export function AgyNativeRows({
+  controller,
+  icon,
+  showAccounts = true,
+  title = t("官方订阅"),
+}: {
+  controller: AgyNativeController;
+  icon?: ReactNode;
+  showAccounts?: boolean;
+  title?: string;
+}) {
+  const { snapshot, pending, disabled, isolated, detail, run, confirm, cancelLogin } = controller;
   return <>
-    <CxRow title={t("原生账号")} detail={<span role="status">{detail}</span>}>
-      {pending === "login" ? <button type="button" className="cx-secondary" onClick={() => {
-        waiting.current = false;
-        void manage("cancel").catch(() => { waiting.current = true; });
-      }}>{t("取消登录")}</button> : <>
+    <CxRow icon={icon} title={title} detail={<span role="status">{detail}</span>}>
+      {pending === "login" ? <button type="button" className="cx-secondary" onClick={cancelLogin}>{t("取消登录")}</button> : <>
         <button type="button" className="cx-secondary" disabled={disabled} onClick={() => void run("refresh")}>{t("重新检测")}</button>
         <button type="button" className="cx-secondary" disabled={disabled || !snapshot || isolated} onClick={() => void confirm("login")}>
           {t("添加 Google 账号")}
         </button>
       </>}
     </CxRow>
-    {pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
+    {showAccounts && pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
       detail={!a.saved ? t("仅在 AGY 登录，尚未单独授权") : !a.available ? t("请重新授权") : a.slot || undefined}>
       {a.id === snapshot.active ? <span>{t("使用中")}</span> : a.available ?
         <button type="button" className="cx-secondary" disabled={disabled || snapshot.state !== "ready"}
@@ -187,7 +233,7 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
     </CxRow>)}
     {pending !== "switch" && snapshot?.active ? <div className="cx-row">
       <details className="effort-native">
-        <summary className="effort-header"><strong>{t("AGY 原生模型")}</strong>
+        <summary className="effort-header"><strong>{t("官方订阅模型")}</strong>
           {snapshot.models.length > 0 && <small>{t("思考强度")}</small>}
         </summary>
         <div className="effort-catalog">{snapshot.models.length ? <>
@@ -206,6 +252,11 @@ export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: s
       </details>
     </div> : null}
   </>;
+}
+
+export function AgyNative({ busy, setBusy }: { busy: boolean; setBusy: (value: string | null) => void }) {
+  const controller = useAgyNativeAccounts({ busy, setBusy });
+  return AgyNativeRows({ controller });
 }
 
 /** Standalone page for native AGY account management when the shared gateway is not in use. */

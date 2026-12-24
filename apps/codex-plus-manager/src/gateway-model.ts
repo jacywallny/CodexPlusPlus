@@ -1233,7 +1233,7 @@ export function formatRemaining(ms: number | null | undefined): string {
 /** Claude 供应商列表里网关托管的那一条。 */
 export const GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
 
-export const GATEWAY_AGENT_NAMES: Record<string, string> = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
+export const GATEWAY_AGENT_NAMES: Record<string, string> = { claude: "Claude Code", grok: "Grok", codex: "Codex", agy: "Antigravity" };
 
 /** 内置的三个 Agent：总览、托盘里总是列出。 */
 export const BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];

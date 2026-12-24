@@ -198,6 +198,7 @@ export function PoolProviderEditHost({
         <ProviderFormDialog
           busy={busy}
           accessField={accessField("field")}
+          poolOwner={entry.poolOwner === "agy" ? "agy" : undefined}
           renderFilesField={codexFiles && showProviderFiles(entry)
             ? dirty => <ProviderFilesField busy={busy} dirty={dirty} entry={entry} run={run} />
             : undefined}

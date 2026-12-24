@@ -16,7 +16,6 @@ import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensio
 import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
-import { AgyNativePage } from "./AgyNative";
 import { agentModels, bindingFromDraft, connectedAgents, draftFromBinding, maskAccountName, payloadForAgent, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
 import type { NativeAuthResult } from "./native-auth-model";
 import { ChatGptHistory } from "./ChatGptHistory";
@@ -4518,8 +4517,7 @@ export function App() {
           ) : null}
           {route === "agentCache" ? <AgentCachePanel /> : null}
           {route === "agentCollaboration" ? <AgentCollaborationPage /> : null}
-          {route === "agyNative" ? <AgyNativePage /> : null}
-          {route === "agyProviders" ? <AgyProvidersPage notify={actions.showMessage} /> : null}
+          {route === "agyProviders" || route === "agyNative" ? <AgyProvidersPage notify={actions.showMessage} /> : null}
           {route === "computerUse" ? <ComputerUsePage /> : null}
           {route === "remoteControl" ? <RemoteControlPage running={codexAppRunning} pending={launchPending} onConnect={() => codexAppRunning ? restart() : launch()} /> : null}
           {route === "hub" ? (

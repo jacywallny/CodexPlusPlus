@@ -9,7 +9,7 @@ const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf
 const ui = read("./AgyNative.tsx");
 
 test("AGY 原生账号直接使用内置命令，不要求 Prism 或网关订阅", () => {
-  assert.match(read("./App.tsx"), /route === "agyNative" \? <AgyNativePage\s*\/>/);
+  assert.match(read("./App.tsx"), /route === "agyProviders" \|\| route === "agyNative" \? <AgyProvidersPage/);
   assert.match(read("./routes.ts"), /agyNative/);
   assert.match(ui, /agy_native_manage/);
   assert.match(ui, /agy_native_accounts/);

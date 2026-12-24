@@ -98,6 +98,7 @@ const AGENT_BRANDS: Record<string, string> = {
   "grok-app": "grok",
   zcode: "zai",
   antigravity: "antigravity-color",
+  agy: "antigravity-color",
   workbuddy: "workbuddy-color",
   "workbuddy-ai": "workbuddy-color",
   codebuddy: "codebuddy-color",

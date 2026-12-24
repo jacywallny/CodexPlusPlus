@@ -89,7 +89,7 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   // 跨客户端协作属于应用级能力，各工具下共用同一组任务。
   { id: "agentCollaboration", get label() { return t("Agent 协作"); }, icon: GitBranch },
   { id: "agyProviders", get label() { return t("连接与供应商"); }, icon: Cable },
-  { id: "agyNative", get label() { return t("原生账号"); }, icon: Server },
+  { id: "agyNative", get label() { return t("官方订阅"); }, icon: Server },
   { id: "computerUse", get label() { return t("Computer Use"); }, icon: MousePointerClick },
   // 远程控制：在浏览器或手机上操控 Codex 的会话。和「微信连接」同是「在手机上用 Codex」，挂在侧栏 Codex 下面、紧跟微信连接。
   { id: "remoteControl", get label() { return t("远程控制"); }, icon: Smartphone, tool: "codex" },
@@ -138,7 +138,7 @@ export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gat
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
 export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
 /** ⌘K「全局管理」分组：用量、会话、MCP、Skills、提示词、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
-export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyNative", "agyProviders"];
+export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyProviders"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
 export const navAliasRoute: Partial<Record<Route, Route>> = { requestLog: "gatewayUsage" };
 /** 网关的各个页签由侧栏直接选中，页内不再显示标签条。 */
@@ -233,8 +233,8 @@ export function routeSubtitle(route: Route) {
     pluginMarket: t("Codex 官方插件目录：检索插件，按需下载并安装到 Codex"),
     agentCache: t("扫描 Codex、Claude 与 Codex++ 的已知缓存目录，由你选择清理项目。"),
     agentCollaboration: t("连接 Codex、DeepSeek Harness、Claude Code、Google Antigravity、WorkBuddy Code 与 TRAE CLI，派发任务并查看结果。"),
-    agyNative: t("管理 AGY 桌面原生账号，并查看原生模型菜单和思考强度。"),
-    agyProviders: t("管理仅供 AGY 使用的网关供应商、订阅账号和模型。"),
+    agyNative: t("管理 AGY 桌面官方订阅账号，并查看官方订阅模型菜单和思考强度。"),
+    agyProviders: t("管理 Antigravity 官方订阅账号、API 供应商、连接方式与模型。"),
     computerUse: t("复用 ChatGPT.app 的 Computer Use 与 Chrome 控制，通过 MCP 接给 Claude Code、BaoCode、Antigravity、Claude Desktop、DeepSeek Harness、ZCode、WorkBuddy 与 Devin。"),
     remoteControl: t("在浏览器里查看和操控 Codex 桌面的会话：发消息、停止、审批命令、回答提问"),
     hub: t("任意 Agent 经 Codex++ 接入任意供应商：谁在用、走哪家、是否健康，一屏看全"),

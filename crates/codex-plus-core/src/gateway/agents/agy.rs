@@ -18,7 +18,7 @@ fn path(env: &AgentEnv) -> PathBuf {
 pub const SPEC: AgentSpec = AgentSpec {
     id: "agy",
     preferences: super::Preferences::ReadOnly,
-    name: "Antigravity Desktop / CLI",
+    name: "Antigravity",
     binary: "agy",
     wire: AgentWire::Gemini,
     detect: |env| env.has_binary("agy") || path(env).is_file()

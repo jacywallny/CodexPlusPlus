@@ -525,10 +525,10 @@ export function AppSidebar({
                 <div className="cx-side-subnav-wrap" data-open={expanded} inert={!expanded}>
                   <div className="cx-side-subnav-clip">
                     <div className="cx-side-subnav" role="group" aria-label={t("Agent 页面")}>
-                      {(["agyProviders", "agyNative"] as const).map((routeId) => {
+                      {(["agyProviders"] as const).map((routeId) => {
                         const item = routes.find((candidate) => candidate.id === routeId);
                         if (!item) return null;
-                        const selected = route === routeId;
+                        const selected = route === routeId || route === "agyNative";
                         return (
                           <button
                             aria-current={selected ? "page" : undefined}

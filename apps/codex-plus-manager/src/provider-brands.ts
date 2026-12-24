@@ -27,7 +27,7 @@ const BRAND_RULES: Array<[RegExp, string]> = [
   [/x\.ai\b|\bxai\b/, "xai"],
   [/ollama/, "ollama"],
   [/lm ?studio/, "lmstudio"],
-  [/antigravity/, "antigravity-color"],
+  [/antigravity|\bagy\b/, "antigravity-color"],
   [/vertex/, "vertexai-color"],
   [/gemini/, "gemini-color"],
   [/google/, "google-color"],

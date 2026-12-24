@@ -96,7 +96,7 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   nav.forEach(({ props }) => props.onClick());
   assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
   assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
-  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyNative", "agyProviders"]);
+  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse", "agyProviders"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
   for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
     usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"],
@@ -135,7 +135,7 @@ test("Antigravity 与 Codex 同级，AGY 原生账号和供应商池在 Agent �
   assert.equal(agy["aria-expanded"], true);
   const agyPages = byClass(native, "cx-side-subnav-wrap").filter(({ props }) => !props.inert)
     .flatMap((item) => byClass(item, "cx-side-subitem").map(({ props }) => props["data-agent-page"]));
-  assert.deepEqual(agyPages, ["agyProviders", "agyNative"]);
+  assert.deepEqual(agyPages, ["agyProviders"]);
   const providerPage = byClass(native, "cx-side-subnav-wrap").filter(({ props }) => !props.inert)
     .flatMap((item) => byClass(item, "cx-side-subitem")).find(({ props }) => props["data-agent-page"] === "agyProviders");
   providerPage?.props.onClick();
