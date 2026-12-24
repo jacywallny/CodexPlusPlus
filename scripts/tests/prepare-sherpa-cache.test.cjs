@@ -126,7 +126,8 @@ test("Windows artifact verification repairs native dependencies before Rust test
   const dataStep = job.slice(data).split(/\n      - name:/)[0];
   assert.match(dataStep, /cargo test --locked -p codex-plus-data -- --test-threads=1/);
   const step = job.slice(prepare).split(/\n      - name:/)[0];
-  assert.match(step, /shell: bash/);
+  assert.match(step, /shell: pwsh/);
+  assert.equal(step.match(/if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/g)?.length, 2);
   assert.match(step, /node --test scripts\/tests\/prepare-sherpa-cache\.test\.cjs/);
   assert.match(step, /node scripts\/prepare-sherpa-cache\.mjs/);
   assert.match(step, /cargo clean --package sherpa-onnx-sys/);

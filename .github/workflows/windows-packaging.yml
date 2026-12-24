@@ -46,9 +46,10 @@ jobs:
           save-if: false
 
       - name: Check sherpa-onnx prebuilt cache
-        shell: bash
+        shell: pwsh
         run: |
           node scripts/prepare-sherpa-cache.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clean --package sherpa-onnx-sys --release
 
       - name: Install frontend dependencies
