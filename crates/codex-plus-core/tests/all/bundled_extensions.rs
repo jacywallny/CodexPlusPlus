@@ -1,5 +1,7 @@
 //! 随 Codex++ 发布的官方拓展包（来源 `bundled`）：Agent 桌宠从内置功能改成了拓展包。
-use codex_plus_core::bundled_extensions::{AGENT_PET_KEY, agent_pet_files, agent_pet_settings_html, materialize};
+use codex_plus_core::bundled_extensions::{
+    AGENT_PET_KEY, COMPACT_SESSION_TITLE_KEY, agent_pet_files, agent_pet_settings_html, materialize,
+};
 use codex_plus_core::settings::{AgentPetSettings, BackendSettings};
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
@@ -166,4 +168,34 @@ async fn settings_pages_only_call_declared_extension_page_routes() {
     std::fs::write(temp.path().join("user/other/main.js"), "").unwrap();
     let error = manager.extension_page_route("user:other", "/agent-pet/catalog", &json!({})).await.unwrap_err().to_string();
     assert!(error.contains("没有在清单 permissions.routes 里声明"), "{error}");
+}
+
+#[test]
+fn bundled_compact_session_title_takes_over_duplicate_user_package() {
+    let temp = tempfile::tempdir().unwrap();
+    materialize(&temp.path().join("bundled")).unwrap();
+    let legacy_dir = temp.path().join("user/compact-session-title");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(
+        legacy_dir.join("codexpp.json"),
+        r#"{"id":"compact-session-title","name":"旧版简洁标题","renderer":["main.js"],"engines":{"codexpp":1}}"#,
+    )
+    .unwrap();
+    std::fs::write(legacy_dir.join("main.js"), "").unwrap();
+
+    let manager = manager(temp.path());
+    let bundled = script(&manager, COMPACT_SESSION_TITLE_KEY);
+    assert_eq!(bundled["error"], "", "{bundled}");
+    assert_eq!(bundled["source"], "bundled");
+    assert_eq!(bundled["enabled"], true);
+
+    let legacy = script(&manager, "user:compact-session-title");
+    assert_eq!(legacy["enabled"], false, "内置拓展生效时应自动接管同名旧用户包");
+    assert_eq!(legacy["replacedBy"], COMPACT_SESSION_TITLE_KEY);
+
+    // 停用内置版后，旧用户包自动恢复启用。
+    manager.set_script_enabled(COMPACT_SESSION_TITLE_KEY, false).unwrap();
+    let legacy_after = script(&manager, "user:compact-session-title");
+    assert_eq!(legacy_after["enabled"], true);
+    assert!(legacy_after["replacedBy"].is_null());
 }

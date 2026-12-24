@@ -1905,6 +1905,41 @@ impl UserScriptManager {
                     script.replaced_by = Some(replacer);
                 }
             }
+            // 同名官方拓展包（bundled:<id>）生效时，自动接管旧版手工安装的同名用户拓展包（user:<id>），
+            // 避免升级后两份拓展同时注入抢改会话或重复注册拦截器；除非用户包显式声明 replaces 该包。
+            let active_bundled = scripts
+                .iter()
+                .filter(|script| {
+                    script.enabled
+                        && script.source == crate::bundled_extensions::BUNDLED_SOURCE
+                        && script.replaced_by.is_none()
+                })
+                .filter_map(|script| {
+                    let package = script.package.as_ref().filter(|package| package.error.is_none())?;
+                    Some((package.id.clone(), script.key.clone()))
+                })
+                .collect::<Vec<_>>();
+            for (pkg_id, bundled_key) in active_bundled {
+                for script in scripts.iter_mut() {
+                    if script.source != "user" || !script.enabled || script.replaced_by.is_some() {
+                        continue;
+                    }
+                    let Some(package) = script.package.as_ref().filter(|package| package.error.is_none()) else {
+                        continue;
+                    };
+                    if package.id != pkg_id {
+                        continue;
+                    }
+                    let explicitly_replaces = package
+                        .replaces
+                        .iter()
+                        .any(|item| item == &pkg_id || item == &bundled_key);
+                    if !explicitly_replaces {
+                        script.enabled = false;
+                        script.replaced_by = Some(bundled_key.clone());
+                    }
+                }
+            }
         }
         Ok(scripts)
     }

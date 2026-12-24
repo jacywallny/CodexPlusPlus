@@ -1,0 +1,18 @@
+{
+  "id": "compact-session-title",
+  "name": "简洁会话标题",
+  "version": "1.0.3",
+  "description": "首轮结束后自动整理会话标题，清理 Markdown 标题标记、口语和本机路径。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["title.js", "main.js"],
+  "config": {
+    "maxLength": {
+      "type": "number",
+      "title": "标题最长字符数",
+      "description": "整理后的标题最多保留此长度，建议设置在 12 到 24 之间。",
+      "min": 8,
+      "max": 40,
+      "default": 18
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "sidebar-project-visibility",
+  "name": "侧栏项目隐藏",
+  "version": "1.0.2",
+  "description": "从侧栏隐藏项目，随时恢复显示。项目、聊天及其归属保持原样。",
+  "engines": { "codexpp": 1 },
+  "renderer": ["renderer.js"],
+  "permissions": { "routes": [] }
+}

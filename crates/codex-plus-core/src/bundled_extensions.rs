@@ -35,6 +35,9 @@ pub const USAGE_STATUSLINE_KEY: &str = "bundled:usage-statusline";
 /// 请求状态条拓展包。
 pub const PROXY_REQUEST_STATUS_DIR: &str = "proxy-request-status";
 pub const PROXY_REQUEST_STATUS_KEY: &str = "bundled:proxy-request-status";
+/// 简洁会话标题拓展包。
+pub const COMPACT_SESSION_TITLE_DIR: &str = "compact-session-title";
+pub const COMPACT_SESSION_TITLE_KEY: &str = "bundled:compact-session-title";
 
 /// 改成官方拓展包的内置拓展：(原内置拓展 id, 接替它的官方拓展包 key)。第三方拓展包清单里
 /// `replaces` 写原 id 仍然有效，它启用时对应的官方拓展包让位（见 `UserScriptManager` 的扫描）。
@@ -60,6 +63,9 @@ const USAGE_STATUSLINE_MAIN: &str = include_str!("../../../assets/extensions/usa
 const PROXY_REQUEST_STATUS_MANIFEST: &str = include_str!("../../../assets/extensions/proxy-request-status/codexpp.json");
 const PROXY_REQUEST_STATUS_ENGINE: &str = include_str!("../../../assets/extensions/proxy-request-status/status.js");
 const PROXY_REQUEST_STATUS_MAIN: &str = include_str!("../../../assets/extensions/proxy-request-status/main.js");
+const COMPACT_SESSION_TITLE_MANIFEST: &str = include_str!("../../../assets/extensions/compact-session-title/codexpp.json");
+const COMPACT_SESSION_TITLE_TITLE: &str = include_str!("../../../assets/extensions/compact-session-title/title.js");
+const COMPACT_SESSION_TITLE_MAIN: &str = include_str!("../../../assets/extensions/compact-session-title/main.js");
 
 const AGENT_PET_MANIFEST: &str = include_str!("../../../assets/extensions/agent-pet/codexpp.json");
 const AGENT_PET_PET: &str = include_str!("../../../assets/extensions/agent-pet/pet.js");
@@ -148,6 +154,15 @@ pub fn proxy_request_status_files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// 简洁会话标题拓展包的全部文件。
+pub fn compact_session_title_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("codexpp.json", COMPACT_SESSION_TITLE_MANIFEST.as_bytes().to_vec()),
+        ("title.js", COMPACT_SESSION_TITLE_TITLE.as_bytes().to_vec()),
+        ("main.js", COMPACT_SESSION_TITLE_MAIN.as_bytes().to_vec()),
+    ]
+}
+
 /// 已下架的官方拓展包目录名：`materialize` 时如在 `<配置目录>/bundled_extensions` 发现旧残留目录则自动清理。
 pub const RETIRED_BUNDLED_DIRS: &[&str] = &[USAGE_STATUSLINE_DIR];
 
@@ -158,6 +173,7 @@ pub fn packages() -> Vec<(&'static str, Vec<(&'static str, Vec<u8>)>)> {
         (TYPING_EFFECTS_DIR, typing_effects_files()),
         (IMAGE_OVERLAY_DIR, image_overlay_files()),
         (PROXY_REQUEST_STATUS_DIR, proxy_request_status_files()),
+        (COMPACT_SESSION_TITLE_DIR, compact_session_title_files()),
     ]
 }
 

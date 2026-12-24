@@ -41,7 +41,12 @@ pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
         }
     }
     // WAL 模式下只读连接可能因为写不了 -shm 而打不开：退到 immutable（读到的是已落盘的内容）。
-    let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+    let encoded = path
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    let uri = format!("file:{encoded}?mode=ro&immutable=1");
     Connection::open_with_flags(uri, flags).with_context(|| format!("无法只读打开 {}", path.display()))
 }
 
@@ -62,7 +67,9 @@ fn read_thread_databases<T>(
             continue;
         }
         if let Ok(connection) = open_readonly(&path) {
-            let columns = table_columns(&connection)?;
+            let Ok(columns) = table_columns(&connection) else {
+                continue;
+            };
             if columns.iter().any(|column| column == "id")
                 && columns.iter().any(|column| column == "rollout_path")
                 && let Some(result) = read(path, connection, columns)?
@@ -132,89 +139,127 @@ fn thread_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Option<Stri
     ))
 }
 
-/// 会话列表：`{ search?, archived?, limit?, offset? }`，按更新时间倒序。
+/// 会话列表：`{ search?, archived?, limit?, offset? }`，跨所有可用索引按 id 去重（主库优先）并按更新时间倒序分页。
 pub fn list_sessions(home: &Path, query: &Value) -> anyhow::Result<Value> {
-    let (connection, columns) = thread_db(home)?;
-    let has = |column: &str| columns.iter().any(|existing| existing == column);
     let limit = query.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, MAX_PAGE as u64) as usize;
     let offset = query.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let mut conditions = Vec::new();
-    let mut values: Vec<String> = Vec::new();
-    if has("archived") {
-        match query.get("archived").and_then(Value::as_bool) {
-            Some(true) => conditions.push("archived != 0".to_string()),
-            Some(false) | None => conditions.push("(archived = 0 OR archived IS NULL)".to_string()),
+    let search = query.get("search").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    let archived = query.get("archived").and_then(Value::as_bool);
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut merged: Vec<Value> = Vec::new();
+    let mut has_db = false;
+    read_thread_databases(home, |_, connection, columns| {
+        has_db = true;
+        let has = |column: &str| columns.iter().any(|existing| existing == column);
+        let mut conditions = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        if has("archived") {
+            match archived {
+                Some(true) => conditions.push("archived != 0".to_string()),
+                Some(false) | None => conditions.push("(archived = 0 OR archived IS NULL)".to_string()),
+            }
         }
-    }
-    if let Some(search) = query.get("search").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()) {
-        let fields = ["title", "first_user_message", "cwd"].into_iter().filter(|column| has(column)).collect::<Vec<_>>();
-        if !fields.is_empty() {
-            let pattern = format!("%{}%", search.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-            conditions.push(format!(
-                "({})",
-                fields.iter().map(|column| format!("{column} LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" OR ")
-            ));
-            values.extend(std::iter::repeat_n(pattern, fields.len()));
+        if let Some(search) = search {
+            let fields = ["title", "first_user_message", "cwd"].into_iter().filter(|column| has(column)).collect::<Vec<_>>();
+            if !fields.is_empty() {
+                let pattern = format!("%{}%", search.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+                conditions.push(format!(
+                    "({})",
+                    fields.iter().map(|column| format!("{column} LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" OR ")
+                ));
+                values.extend(std::iter::repeat_n(pattern, fields.len()));
+            }
         }
-    }
-    let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
-    let total: i64 = connection.query_row(&format!("SELECT count(*) FROM threads{filter}"), params_from_iter(values.iter()), |row| row.get(0))?;
-    let sql = format!("SELECT {} FROM threads{filter}{order} LIMIT {limit} OFFSET {offset}", select_list(&columns));
-    let mut statement = connection.prepare(&sql)?;
-    let sessions = statement
-        .query_map(params_from_iter(values.iter()), thread_value)?
-        .filter_map(Result::ok)
-        .map(|(session, _)| session)
-        .collect::<Vec<_>>();
+        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
+        let sql = format!("SELECT {} FROM threads{filter}{order}", select_list(&columns));
+        let mut statement = connection.prepare(&sql)?;
+        for (session, _) in statement.query_map(params_from_iter(values.iter()), thread_value)?.filter_map(Result::ok) {
+            let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            if !id.is_empty() && seen_ids.insert(id) {
+                merged.push(session);
+            }
+        }
+        Ok(None::<()>)
+    })?;
+    anyhow::ensure!(has_db, "没有找到 Codex 的会话数据库");
+    merged.sort_by(|a, b| {
+        let a_ts = a.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+        let b_ts = b.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+        b_ts.cmp(&a_ts).then_with(|| {
+            let a_id = a.get("id").and_then(Value::as_str).unwrap_or_default();
+            let b_id = b.get("id").and_then(Value::as_str).unwrap_or_default();
+            b_id.cmp(a_id)
+        })
+    });
+    let total = merged.len() as i64;
+    let sessions = merged.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
     Ok(json!({ "sessions": sessions, "total": total, "offset": offset, "limit": limit }))
 }
 
-/// 按条件筛会话：条件下推到 SQL，不受「最近 500 条」限制。
+/// 按条件筛会话：跨所有可用索引按 id 去重（主库优先），不受「最近 500 条」限制。
 /// `{ id?, cwd?（前缀）, archived?, createdAfter?, createdBefore?, limit? }`
 fn filter_sessions(home: &Path, options: &Value) -> anyhow::Result<Value> {
-    let (connection, columns) = thread_db(home)?;
-    let has = |column: &str| columns.iter().any(|existing| existing == column);
-    let mut conditions = Vec::new();
-    let mut values: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(id) = options.get("id").and_then(Value::as_str) {
-        conditions.push("id = ?".to_string());
-        values.push(id.to_string().into());
-    }
-    if has("archived") {
-        match options.get("archived").and_then(Value::as_bool) {
-            Some(true) => conditions.push("archived != 0".to_string()),
-            Some(false) => conditions.push("(archived = 0 OR archived IS NULL)".to_string()),
-            // 按 id 精确查时不限归档状态；其余默认只看未归档。
-            None if options.get("id").is_some() => {}
-            None => conditions.push("(archived = 0 OR archived IS NULL)".to_string()),
+    let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).clamp(1, MAX_PAGE as u64) as usize;
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut merged: Vec<Value> = Vec::new();
+    let mut has_db = false;
+    read_thread_databases(home, |_, connection, columns| {
+        has_db = true;
+        let has = |column: &str| columns.iter().any(|existing| existing == column);
+        let mut conditions = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(id) = options.get("id").and_then(Value::as_str) {
+            conditions.push("id = ?".to_string());
+            values.push(id.to_string().into());
         }
-    }
-    if let (Some(cwd), true) = (options.get("cwd").and_then(Value::as_str), has("cwd")) {
-        conditions.push("cwd LIKE ? ESCAPE '\\'".to_string());
-        values.push(format!("{}%", cwd.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")).into());
-    }
-    if has("created_at") {
-        if let Some(after) = options.get("createdAfter").and_then(Value::as_i64) {
-            conditions.push("created_at >= ?".to_string());
-            values.push(after.into());
+        if has("archived") {
+            match options.get("archived").and_then(Value::as_bool) {
+                Some(true) => conditions.push("archived != 0".to_string()),
+                Some(false) => conditions.push("(archived = 0 OR archived IS NULL)".to_string()),
+                // 按 id 精确查时不限归档状态；其余默认只看未归档。
+                None if options.get("id").is_some() => {}
+                None => conditions.push("(archived = 0 OR archived IS NULL)".to_string()),
+            }
         }
-        if let Some(before) = options.get("createdBefore").and_then(Value::as_i64) {
-            conditions.push("created_at < ?".to_string());
-            values.push(before.into());
+        if let (Some(cwd), true) = (options.get("cwd").and_then(Value::as_str), has("cwd")) {
+            conditions.push("cwd LIKE ? ESCAPE '\\'".to_string());
+            values.push(format!("{}%", cwd.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")).into());
         }
-    }
-    let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).clamp(1, MAX_PAGE as u64);
-    let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
-    let sql = format!("SELECT {} FROM threads{filter}{order} LIMIT {limit}", select_list(&columns));
-    let mut statement = connection.prepare(&sql)?;
-    let sessions = statement
-        .query_map(params_from_iter(values.iter()), thread_value)?
-        .filter_map(Result::ok)
-        .map(|(session, _)| session)
-        .collect::<Vec<_>>();
-    Ok(Value::Array(sessions))
+        if has("created_at") {
+            if let Some(after) = options.get("createdAfter").and_then(Value::as_i64) {
+                conditions.push("created_at >= ?".to_string());
+                values.push(after.into());
+            }
+            if let Some(before) = options.get("createdBefore").and_then(Value::as_i64) {
+                conditions.push("created_at < ?".to_string());
+                values.push(before.into());
+            }
+        }
+        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
+        let sql = format!("SELECT {} FROM threads{filter}{order} LIMIT {limit}", select_list(&columns));
+        let mut statement = connection.prepare(&sql)?;
+        for (session, _) in statement.query_map(params_from_iter(values.iter()), thread_value)?.filter_map(Result::ok) {
+            let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            if !id.is_empty() && seen_ids.insert(id) {
+                merged.push(session);
+            }
+        }
+        Ok(None::<()>)
+    })?;
+    anyhow::ensure!(has_db, "没有找到 Codex 的会话数据库");
+    merged.sort_by(|a, b| {
+        let a_ts = a.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+        let b_ts = b.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+        b_ts.cmp(&a_ts).then_with(|| {
+            let a_id = a.get("id").and_then(Value::as_str).unwrap_or_default();
+            let b_id = b.get("id").and_then(Value::as_str).unwrap_or_default();
+            b_id.cmp(a_id)
+        })
+    });
+    merged.truncate(limit);
+    Ok(Value::Array(merged))
 }
 
 fn find_thread(home: &Path, id: &str) -> anyhow::Result<(Value, Option<PathBuf>)> {
@@ -370,7 +415,7 @@ use rollout_cache::cached_rollout_events;
 const ROLLOUT_PATH_CACHE_LIMIT: usize = 256;
 type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
 type DbStamp = (FileStamp, FileStamp);
-type CachedRolloutPath = (PathBuf, DbStamp, PathBuf);
+type CachedRolloutPath = (Vec<(PathBuf, DbStamp)>, PathBuf);
 static ROLLOUT_PATH_CACHE: std::sync::LazyLock<
     std::sync::Mutex<(
         std::collections::HashMap<(PathBuf, String), CachedRolloutPath>,
@@ -389,32 +434,42 @@ fn db_file_stamp(db_path: &Path) -> DbStamp {
     (file_stamp(db_path), file_stamp(Path::new(&wal)))
 }
 
+fn candidate_db_stamps(home: &Path) -> Vec<(PathBuf, DbStamp)> {
+    crate::codex_sqlite::codex_session_db_paths_from_home(home)
+        .into_iter()
+        .map(|path| {
+            let stamp = db_file_stamp(&path);
+            (path, stamp)
+        })
+        .collect()
+}
+
 fn rollout_path_for_thread(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
     let key = (home.to_path_buf(), id.to_string());
     {
         let cache = ROLLOUT_PATH_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((db_path, cached_stamp, rollout_path)) = cache.0.get(&key)
-            && db_file_stamp(db_path) == *cached_stamp
+        if let Some((cached_stamps, rollout_path)) = cache.0.get(&key)
+            && cached_stamps.iter().all(|(path, stamp)| db_file_stamp(path) == *stamp)
             && rollout_path.is_file()
         {
             return Ok(rollout_path.clone());
         }
     }
-    let (db_path, rollout): (_, Option<String>) = query_thread_by_id(home, id, |connection, _| {
+    let stamps = candidate_db_stamps(home);
+    let (_, rollout): (_, Option<String>) = query_thread_by_id(home, id, |connection, _| {
         connection.query_row("SELECT rollout_path FROM threads WHERE id = ?1", [id], |row| row.get(0))
     })?;
     let rollout = rollout
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .with_context(|| format!("会话 {id} 没有 rollout 文件"))?;
-    let stamp = db_file_stamp(&db_path);
     let mut cache = ROLLOUT_PATH_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (map, order) = &mut *cache;
-    if map.insert(key.clone(), (db_path, stamp, rollout.clone())).is_none() {
+    if map.insert(key.clone(), (stamps, rollout.clone())).is_none() {
         order.push_back(key);
     }
     while order.len() > ROLLOUT_PATH_CACHE_LIMIT {
@@ -628,19 +683,35 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
     })
 }
 
-/// 全部会话 id（新到旧），不受单页上限限制。
+/// 全部会话 id（跨可用索引去重、主库优先，按更新时间倒序），不受单页上限限制。
 fn all_session_ids(home: &Path, archived: bool) -> anyhow::Result<Vec<String>> {
-    let (connection, columns) = thread_db(home)?;
-    let has = |column: &str| columns.iter().any(|existing| existing == column);
-    let filter = if has("archived") {
-        if archived { " WHERE archived != 0" } else { " WHERE (archived = 0 OR archived IS NULL)" }
-    } else {
-        ""
-    };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
-    let mut statement = connection.prepare(&format!("SELECT id FROM threads{filter}{order}"))?;
-    let ids = statement.query_map([], |row| row.get::<_, String>(0))?.filter_map(Result::ok).collect();
-    Ok(ids)
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    let mut has_db = false;
+    read_thread_databases(home, |_, connection, columns| {
+        has_db = true;
+        let has = |column: &str| columns.iter().any(|existing| existing == column);
+        let filter = if has("archived") {
+            if archived { " WHERE archived != 0" } else { " WHERE (archived = 0 OR archived IS NULL)" }
+        } else {
+            ""
+        };
+        let ts_col = if has("updated_at") { "updated_at" } else { "0" };
+        let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
+        let mut statement = connection.prepare(&format!("SELECT id, {ts_col} FROM threads{filter}{order}"))?;
+        let fetched = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0))))?
+            .filter_map(Result::ok);
+        for (id, updated_at) in fetched {
+            if !id.is_empty() && seen_ids.insert(id.clone()) {
+                rows.push((updated_at, id));
+            }
+        }
+        Ok(None::<()>)
+    })?;
+    anyhow::ensure!(has_db, "没有找到 Codex 的会话数据库");
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(rows.into_iter().map(|(_, id)| id).collect())
 }
 
 /// 桥接路由 `/extensions/history`：`{ method, params }`。

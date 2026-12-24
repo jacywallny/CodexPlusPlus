@@ -1301,7 +1301,7 @@ fn parse_rollout_usage_window(buffer: &[u8], start: u64, limit: usize) -> Vec<Va
                 | "turn_aborted" | "task_aborted",
             ) => {
                 // 起始标记可能在尾部窗口之外，结束标记仍可确认它前面的用量归属。
-                if let Some(id) = turn_id {
+                if let Some(id) = turn_id.or(current_turn_id.as_deref()) {
                     for event in out.iter_mut().skip(segment_start) {
                         if event.get("turn_id").is_none() {
                             event["turn_id"] = json!(id);
@@ -1309,8 +1309,16 @@ fn parse_rollout_usage_window(buffer: &[u8], start: u64, limit: usize) -> Vec<Va
                     }
                     // 直连官方服务时没有代理请求日志。只在对应轮最后一个用量事件上带出
                     // Codex 记录的首 token 耗时，不重复计算多次工具调用，也不传递消息正文。
+                    let ttft_ms = payload.get("time_to_first_token_ms").and_then(|value| {
+                        value.as_u64().or_else(|| {
+                            value
+                                .as_f64()
+                                .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
+                                .map(|v| v as u64)
+                        })
+                    });
                     if matches!(event_type, Some("task_complete" | "turn_complete" | "turn_completed"))
-                        && let Some(ms) = payload.get("time_to_first_token_ms").and_then(Value::as_u64)
+                        && let Some(ms) = ttft_ms
                         && out.len() > segment_start
                         && let Some(last) = out.back_mut()
                         && last.get("turn_id").and_then(Value::as_str) == Some(id)

@@ -200,7 +200,9 @@ pub fn change_scope(
         replace(&mut configs.get_mut(&source_path).context("找不到源配置")?.doc, id, None);
     }
     replace(&mut configs.get_mut(&scoped_path).context("找不到目标配置")?.doc, id, Some(definition.clone()));
-    if managed {
+    let sync_common = managed
+        || (request.to == Scope::Global && !settings.relay_context_config_contents.trim().is_empty());
+    if sync_common {
         replace(&mut common, id, (request.to == Scope::Global).then_some(definition));
     }
 
@@ -229,9 +231,15 @@ pub fn change_scope(
             }
             return Err(error);
         }
+        // 迁移已成功提交后立即清理含明文凭据的临时备份目录。
+        if let Some(directory) = recovery {
+            let _ = std::fs::remove_file(directory.join("source-path.txt"));
+            let _ = std::fs::remove_file(directory.join("source.toml"));
+            let _ = std::fs::remove_dir(&directory);
+        }
         Ok(())
     };
-    if managed {
+    if sync_common {
         settings.relay_context_config_contents = common.to_string();
         settings.settings_revision = store.save_with_commit(&settings, |_| publish())?;
     } else {

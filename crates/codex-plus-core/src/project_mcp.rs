@@ -271,9 +271,18 @@ fn project_trust(cwd: Option<&Path>, root: Option<&Path>, layers: &[Value], sour
 
 fn path_key(path: &str) -> String {
     if cfg!(windows) {
-        path.replace('/', "\\").trim_start_matches(r"\\?\").to_lowercase()
+        let mut normalized = path.replace('/', "\\");
+        if let Some(unc) = normalized.strip_prefix(r"\\?\UNC\") {
+            normalized = format!(r"\\{unc}");
+        } else if let Some(stripped) = normalized.strip_prefix(r"\\?\") {
+            normalized = stripped.to_owned();
+        }
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        normalized.to_lowercase()
     } else {
-        path.to_owned()
+        path.trim_end_matches('/').to_owned()
     }
 }
 

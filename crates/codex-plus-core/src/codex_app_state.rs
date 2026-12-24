@@ -28,9 +28,11 @@ const GLOBAL_STATE_DB: &str = ".codex-global-state.sqlite";
 /// 根据当前账号的项目选择确定用于配置检查的本地目录。
 pub fn single_active_workspace_root(home: &Path) -> Option<PathBuf> {
     let database = home.join(GLOBAL_STATE_DB);
-    let state: Map<String, Value> = match database.try_exists().ok()? {
-        true => read_workspace_preferences(&database).ok()?,
-        false => serde_json::from_slice(&fs::read(home.join(GLOBAL_STATE_FILE)).ok()?).ok()?,
+    let state: Map<String, Value> = match database.try_exists().ok() {
+        Some(true) => read_workspace_preferences(&database)
+            .ok()
+            .or_else(|| serde_json::from_slice(&fs::read(home.join(GLOBAL_STATE_FILE)).ok()?).ok())?,
+        _ => serde_json::from_slice(&fs::read(home.join(GLOBAL_STATE_FILE)).ok()?).ok()?,
     };
     let owner = state.get(RENDERER_OWNER_KEY).and_then(Value::as_str).filter(|owner| !owner.is_empty());
     let preference = |key: &str| match owner {
@@ -58,8 +60,23 @@ pub fn single_active_workspace_root(home: &Path) -> Option<PathBuf> {
 }
 
 fn read_workspace_preferences(database: &Path) -> anyhow::Result<Map<String, Value>> {
-    let db = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_millis(150))?;
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_URI
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = match rusqlite::Connection::open_with_flags(database, flags) {
+        Ok(conn) => {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(150));
+            conn
+        }
+        Err(_) => {
+            let encoded = database
+                .to_string_lossy()
+                .replace('%', "%25")
+                .replace('#', "%23")
+                .replace('?', "%3F");
+            rusqlite::Connection::open_with_flags(format!("file:{encoded}?mode=ro&immutable=1"), flags)?
+        }
+    };
     let mut query = db.prepare(
         "WITH owner AS (
              SELECT json_extract(value, '$') AS id FROM settings WHERE scope = 'global' AND key = ?1
@@ -76,8 +93,12 @@ fn read_workspace_preferences(database: &Path) -> anyhow::Result<Map<String, Val
     })?;
     let mut state = Map::new();
     for row in rows {
-        let (key, value) = row?;
-        state.insert(key, serde_json::from_str(&value)?);
+        let Ok((key, value)) = row else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str(&value) {
+            state.insert(key, parsed);
+        }
     }
     Ok(state)
 }
