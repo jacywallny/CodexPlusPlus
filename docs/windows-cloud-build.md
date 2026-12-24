@@ -2,6 +2,28 @@
 
 本文记录如何在 `jacywallny/CodexPlusPlus` 使用 GitHub Actions 构建 Windows 成品，适用于只验证云端编译、不改动本机安装的场景。
 
+## 先复用 Windows 验收包
+
+只看 CI 是否通过时，查运行状态和摘要即可。用 PowerShell 7（`pwsh`）运行下方脚本。需要启动隔离实例时用 `-Kind exe`，测试安装过程时用 `-Kind installer`。先在本机查缓存，未命中再查另一台电脑的缓存、该次验收的暂存包或已保留的验收产物。同版本名的不同构建需分别核对运行号、尝试次数和完整提交。
+
+```powershell
+$packageTool = 'D:\github\CodexPlusPlus\scripts\Get-WindowsAcceptancePackage.ps1'
+$build = @{
+    RunId = '<RUN_ID>'
+    Commit = '<40 位构建提交 SHA>'
+    RunAttempt = 1
+    Kind = 'exe'
+}
+& $packageTool @build
+& $packageTool @build -FromDirectory '<已下载的包及校验文件所在目录>'
+```
+
+脚本在 `D:\github\CodexPlusPlus\dist\windows-acceptance-cache` 保存所选文件和两份校验文件。命中时返回已重新核对 SHA-256 的路径。针对 `windows-preview` 构建传入 `-BuildMode preview`。第二次尝试传 `-RunAttempt 2`，以实际运行记录为准。隔离运行时从缓存复制 EXE 到本次的测试目录。
+
+另一台电脑若有同一份包，经局域网 SSH/SCP 复制所需的 EXE、`build-info.json` 和 `SHA256SUMS.txt` 到同一目录，再用 `-FromDirectory` 导入。两台电脑都没有时，从该运行单独下载 `codex-plus-plus-windows-binaries` 或 `codex-plus-plus-windows-installer`，以及小体积的 `codex-plus-plus-windows-build-info`，放在同一目录后导入。若运行只上传了组合产物，例如 `codex-plus-plus-windows-preview`，下载该产物一次并从解包目录导入。缓存独立于验收临时目录。
+
+发版继续在云端传 `windows_build_run_id`。核对 Release 时先比对附件摘要、`SHA256SUMS.txt` 和 `build-info.json`。只有需要实测正式安装或安装到本机时，才取对应附件。如果正式安装包被云端重新打包，要核验该附件自己的摘要。
+
 ## 2.8.3 串行与并行构建对照（2026-11-21）
 
 在同一个个人 fork 提交上，手动触发两个模式；不设置 Rust 测试筛选。验证和打包使用相同定义、Windows runner 类型和缓存设置。串行模式等待完整验证成功后才调度打包 runner；并行模式同时调度。两者都在验证和打包成功后交付正式命名的产物。

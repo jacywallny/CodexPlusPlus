@@ -136,12 +136,23 @@ pub fn parse_version_tag(value: &str) -> anyhow::Result<Vec<u64>> {
 
 fn parse_semver(value: &str) -> anyhow::Result<(Vec<u64>, Option<String>)> {
     let normalized = value.trim().trim_start_matches(['v', 'V']);
-    let without_build = normalized.split('+').next().unwrap_or(normalized);
+    let (without_build, build_raw) = match normalized.split_once('+') {
+        Some((base, build)) => (base, Some(build.trim())),
+        None => (normalized, None),
+    };
     let (core_raw, pre_raw) = match without_build.split_once('-') {
         Some((core, pre)) => (core, Some(pre.trim().to_string()).filter(|s| !s.is_empty())),
         None => (without_build, None),
     };
-    let core = parse_version_tag(core_raw)?;
+    let mut core = parse_version_tag(core_raw)?;
+    if core.len() == 3 && pre_raw.is_none() {
+        if let Some(rev) = build_raw
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| (1..=65535).contains(&n))
+        {
+            core.push(rev);
+        }
+    }
     Ok((core, pre_raw))
 }
 

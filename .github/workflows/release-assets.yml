@@ -725,9 +725,17 @@ jobs:
         run: |
           set -euo pipefail
           gh release view "$TAG" --repo "$REPO" --json assets,body,tagName,url > release.json
+          gh release download "$TAG" --repo "$REPO" --pattern "SHA256SUMS.txt" --clobber
           node <<'NODE'
           const fs = require("fs");
           const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
+          const sha256ByName = new Map();
+          if (fs.existsSync("SHA256SUMS.txt")) {
+            for (const line of fs.readFileSync("SHA256SUMS.txt", "utf8").split(/\r?\n/)) {
+              const match = line.match(/^([a-fA-F0-9]{64})[ \t]+\*?(.+?)\s*$/);
+              if (match) sha256ByName.set(match[2], match[1].toLowerCase());
+            }
+          }
           const repo = process.env.REPO;
           const tag = release.tagName || process.env.TAG;
           const version = tag.replace(/^v/i, "");
@@ -751,7 +759,12 @@ jobs:
             .map((asset) => asset.name)
             .filter((name) => name !== "latest.json")
             .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))
-            .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
+            .map((name) => {
+              const sha256 = sha256ByName.get(name);
+              return sha256
+                ? { name, url: `${baseUrl}/${encodeURIComponent(name)}`, sha256 }
+                : { name, url: `${baseUrl}/${encodeURIComponent(name)}` };
+            });
           const payload = {
             version: `v${version}`,
             // 草稿的 release.url 是临时 untagged 地址，静态元数据必须使用正式 tag 链接。

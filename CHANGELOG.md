@@ -1,6 +1,17 @@
 # 更新日志
 
-## 2.9.14 - 2026-12-24
+## 2.9.19.1 - 2026-12-24
+
+个人版全量质量修复与主线收敛：切回锚定上游的 4 段版本号（恢复 CI 验证包门禁）、重构供应商归属池与思考档位滑杆路由、事务化加固 AGY 2.40+ 原生切号、修复多 SQLite 会话聚合与 Project MCP 并发桥接，并合入内置「简洁会话标题」与无导航栏兼容拓展。
+
+### 修复与架构加固
+
+- **版本与发版门禁回归**：切回锚定上游的 4 段制 `v2.9.19.1`（`2.9.19+1`），消除与上游 `v2.9.10`–`v2.9.19` 的标签与日志冲突；修复 `release-meta.mjs` 跨版本流回退校验、`release.mjs` 远端误指上游与 4 段标签预备推送流程，并在 `latest.json` 中内联资产 `sha256`。
+- **供应商归属池显式化与思考档位滑杆选路**：为 `GatewayProvider` 引入显式 `pool_owner` 持久化字段，修复 `GeminiNative` 协议下编辑/导入/拓展供应商被误划归 AGY 池的问题；恢复 `gateway/apply.rs` 与 `gateway/route.rs` 的思考档位家族折叠与推理滑杆动态切档；前后端统一流式 `firstOutput` / `bodyIdle` 超时上限为 `1–3600` 秒；修复 Gemini `#` 精确基地址与 `pageSize=1000`、备用请求 Zstd 回退及多 Key 轮询、AGY 自动组独立隔离与直连协议重启提示。
+- **AGY 2.40+ 事务化切号与直连同步**：引入 `SwitchRollbackSnapshot`，启动后 45 秒身份核验失败时安全停止新进程并完整回滚切号前凭据与标记（防止未保存活动账号丢失）；放行 Google AI Ultra（`TEAMS_TIER_ULTRA`）并允许从异常层位状态切回正常账号；对齐 `<scope>` 凭据清理、兼容 Windows NTFS 目录联接与盘符大小写；`accounts()` 移出全局互斥锁并在刷新成功时立即落盘轮换 Refresh Token；修复第三方直连态下切换非活跃官方账号与 `config.json` 同步锁。
+- **多 SQLite 历史聚合、Project MCP 并发与个人拓展**：`extension_history.rs` 的 `list_sessions` / `filter_sessions` / `all_session_ids` 全面支持跨双库去重聚合分页与多库指纹缓存；`assets/project-mcp/stdio.py` 增加异常边界与并发任务派发避免长耗时工具阻塞心跳；`project_mcp` 迁回全局同步通用层并清理临时明文备份；合入 `809be927d` 思考档位声明修复、无导航栏设置/拓展入口兜底与第 5 个内置拓展 `compact-session-title`（修复首句切分并自动接管旧版 `user_scripts`）。
+
+## 2.9.14-personal - 2026-12-24
 
 修复隐藏 Claude 后启动 Codex++ 瞬间首页右侧与侧栏闪现 Claude 卡片及入口的问题。
 
@@ -10,7 +21,7 @@
   - 后端 `list_tools` 在返回工具列表时同步携带 `hiddenSidebarAgents`，前端在首帧收到工具列表时即按用户隐藏配置过滤首页双卡启动台、侧栏 Agent 列表与当前激活工具，不再因 `list_tools` 先于 `load_settings` 返回而在首页右侧与侧栏短暂闪出 Claude 卡片（及 `ClaudeAutoTakeoverRow`）再消失。
   - 当 `Claude Desktop` 已被用户隐藏时，启动阶段同时跳过冗余的 `claude_local_status` 探测（取消隐藏后自动补测）。
 
-## 2.9.13 - 2026-12-24
+## 2.9.13-personal - 2026-12-24
 
 修复 Antigravity（AGY）官方订阅旧授权缺少 `aicode` 桌面权限时反复覆盖系统登录、导致特定账号每次切号后退回登录页并不断复发的问题。
 
@@ -23,7 +34,7 @@
   - 「连接与供应商」中所有已保存的 Antigravity 官方订阅账号菜单新增「重新授权」入口；当检测到旧授权缺少 `aicode` 权限时，明确提示「旧授权缺少桌面权限（aicode），请重新授权」并在行内直接提供「重新授权」按钮。
   - 针对指定账号发起重新授权时自动向 Google 授权页传入 `login_hint` 预选对应邮箱，并在回调后校验浏览器实际登录邮箱与目标账号一致，避免误绑其他账号。
 
-## 2.9.12 - 2026-12-24
+## 2.9.12-personal - 2026-12-24
 
 修复 Antigravity（AGY）2.40+ 原生账号切号后被退回登录页、以及前端供应商编辑分片未同步导致 CI 校验失败的问题。
 
@@ -35,7 +46,7 @@
   - 切号时同步更新 `%APPDATA%\Antigravity\app_storage.json` 中的 `agy.onboarding.lastLoginUsername` 并清理旧槽位的 `jetski-standalone-oauth-token*` 备用文件（不新建明文副本）；重启后核验允许 AGY 刷新 `credential-user-scope`。
 - **同步供应商编辑生成分片**：重新生成 `assets/inject/renderer-inject/42-provider-editing.generated.js` 与注入产物，对齐 `relay-profile-editing.ts` 并恢复 PR 构建检查全绿。
 
-## 2.9.11 - 2026-12-24
+## 2.9.11-personal - 2026-12-24
 
 优化 Antigravity（AGY）「连接与供应商」界面布局，对标 Codex 交互体系，并统一官方订阅文案及品牌图标显示。
 
@@ -48,7 +59,7 @@
 - **统一 Antigravity 品牌图标与名称**：
   - 本地服务、总览及默认模型选择器中的 `agy` 标识统一显示彩色 Antigravity 图标与「Antigravity」名称，不再回退为灰色首字母方块或「Antigravity Desktop / CLI」。
 
-## 2.9.10 - 2026-12-24
+## 2.9.10-personal - 2026-12-24
 
 融合 `v2.9.9.49` 个人特性与 `v2.9.9.54` 界面及上游 `v2.9.19` 底座，重构 Codex 与 Antigravity（AGY）双域并列架构并统一 Gemini 协议。
 

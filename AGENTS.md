@@ -35,6 +35,7 @@
 ## 命令执行
 
 - 本用户的 Codex++ 编译、Rust 测试和打包统一在个人 GitHub 仓库的 GitHub Actions 执行。禁止在本机或 WSL 运行 cargo build/test，也不要为了构建安装本机工具链。本机仅做源码检查、触发/跟踪 CI、下载核验云端产物，以及使用产物进行隔离运行验证。云端构建与产物验证要求优先于下文的本地构建启动示例。
+- Windows 实机验收先用 `D:\github\CodexPlusPlus\scripts\Get-WindowsAcceptancePackage.ps1` 查本地包。同一 Actions 运行、尝试次数、提交及包类型可跨会话复用，两台机器之间优先走局域网。仅在两端均缺少时下载需要的单个产物。操作见 `docs/windows-cloud-build.md`「先复用 Windows 验收包」。
 - 不运行未知脚本、不擅自装依赖
 - 测试用 cargo test，不另起工具链
 

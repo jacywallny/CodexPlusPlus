@@ -26,8 +26,15 @@ import {
 
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run");
-const version = (args.find((arg) => !arg.startsWith("--")) || "").replace(/^v/i, "");
+const pushTagFlag = args.includes("--push-tag");
+const allowUpstreamRemote = args.includes("--allow-upstream-remote");
+const remoteFlagIndex = args.indexOf("--remote");
+const explicitRemote = remoteFlagIndex >= 0 ? args[remoteFlagIndex + 1] : process.env.CODEX_PLUS_RELEASE_REMOTE;
+const version = (
+  args.find((arg, idx) => !arg.startsWith("--") && (remoteFlagIndex < 0 || idx !== remoteFlagIndex + 1)) || ""
+).replace(/^v/i, "");
 const packageVersion = packageVersionForRelease(version);
+const isFourPartRelease = packageVersion !== version;
 const tag = `v${version}`;
 
 function fail(message) {
@@ -67,16 +74,40 @@ const dirty = execFileSync("git", ["status", "--porcelain", "-z", "--untracked-f
 if (dirty.length) fail(`有未提交的改动，先提交或还原：\n  ${dirty.join("\n  ")}`);
 step("工作区干净（CHANGELOG.md 除外）");
 
-// 2. 与远端同步：本地不能落后 origin/main，否则推送会被拒或发出旧代码。
-run("git", ["fetch", "origin", "main", "--tags", "--quiet"]);
-if (!tryRun("git", ["merge-base", "--is-ancestor", "origin/main", "HEAD"]).ok) {
-  fail("本地 main 落后于 origin/main，先 git pull --rebase");
+function resolveReleaseRemote() {
+  if (explicitRemote) {
+    const url = tryRun("git", ["remote", "get-url", explicitRemote]);
+    if (!url.ok) fail(`指定的远端 ${explicitRemote} 不存在`);
+    return { name: explicitRemote, url: url.out };
+  }
+  const remotes = run("git", ["remote", "-v"])
+    .split(/\r?\n/)
+    .map((line) => line.match(/^(\S+)\s+(\S+)\s+\(push\)$/))
+    .filter(Boolean)
+    .map(([, name, url]) => ({ name, url }));
+  const personal = remotes.find((entry) => /jacywallny\/CodexPlusPlus(?:\.git)?$/i.test(entry.url));
+  if (personal) return personal;
+  const fallback = remotes.find((entry) => entry.name === "origin") || remotes[0];
+  if (!fallback) fail("未找到可用的 git 推送远端");
+  return fallback;
 }
-step("本地 main 不落后 origin/main");
+
+const releaseRemote = resolveReleaseRemote();
+if (/BigPizzaV3\/CodexPlusPlus(?:\.git)?$/i.test(releaseRemote.url) && !allowUpstreamRemote) {
+  fail(`远端 ${releaseRemote.name} 指向官方上游（${releaseRemote.url}）；请配置指向个人仓的 fork 远端，或显式传入 --remote <name>`);
+}
+step(`发版目标远端：${releaseRemote.name}（${releaseRemote.url}）`);
+
+// 2. 与远端同步：本地不能落后远端 main，否则推送会被拒或发出旧代码。
+run("git", ["fetch", releaseRemote.name, "main", "--quiet"]);
+if (!tryRun("git", ["merge-base", "--is-ancestor", `${releaseRemote.name}/main`, "HEAD"]).ok) {
+  fail(`本地 main 落后于 ${releaseRemote.name}/main，先 git pull --rebase`);
+}
+step(`本地 main 不落后 ${releaseRemote.name}/main`);
 
 // 3. tag 不能已存在。
 if (tryRun("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`]).ok) fail(`本地已有 tag ${tag}`);
-if (run("git", ["ls-remote", "--tags", "origin", `refs/tags/${tag}`])) fail(`远端已有 tag ${tag}`);
+if (run("git", ["ls-remote", "--tags", releaseRemote.name, `refs/tags/${tag}`])) fail(`远端 ${releaseRemote.name} 已有 tag ${tag}`);
 step(`tag ${tag} 尚未使用`);
 
 // 4. 别的版本还有没发的草稿时先停下：多半是上次发版没走完，再升一版会跳号。
@@ -129,23 +160,37 @@ const changelogDirty = run("git", ["status", "--porcelain", "--untracked-files=n
 const toCommit = [...changedFiles, ...(changelogDirty ? ["CHANGELOG.md"] : [])];
 
 if (dryRun) {
-  console.log(`\n[dry-run] 将提交：${toCommit.length ? toCommit.join("、") : "（无改动，直接给 HEAD 打 tag）"}`);
-  console.log(`[dry-run] 将创建并推送 tag ${tag}，CI 随后建草稿 Release、构建附件、自动发布`);
+  console.log(`\n[dry-run] 将提交：${toCommit.length ? toCommit.join("、") : "（无改动）"}`);
+  if (isFourPartRelease && !pushTagFlag) {
+    console.log(`[dry-run] 4 段个人版本将仅推送 main 到 ${releaseRemote.name}（不直推 tag，以遵守 windows_build_run_id 门禁）`);
+  } else {
+    console.log(`[dry-run] 将创建并推送 tag ${tag} 到 ${releaseRemote.name}，CI 随后建草稿 Release、构建附件、自动发布`);
+  }
   console.log(`\n—— Release 说明预览 ——\n${notes}`);
   process.exit(0);
 }
 
-// 7. 提交、打 tag、原子推送（main 和 tag 要么都上去，要么都不上去）。
+// 7. 提交并推送；4 段个人版默认不直推 tag，先走 pr-build.yml 验证后再传 windows_build_run_id 发布。
 if (toCommit.length) {
   run("git", ["add", "--", ...toCommit]);
   run("git", ["commit", "-m", `release: ${tag}`], { stdio: ["ignore", "pipe", "inherit"] });
   step(`已提交 release: ${tag}`);
 }
+
+const slugMatch = releaseRemote.url.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
+const slug = slugMatch ? slugMatch[1] : "jacywallny/CodexPlusPlus";
+
+if (isFourPartRelease && !pushTagFlag) {
+  execFileSync("git", ["push", releaseRemote.name, "HEAD:refs/heads/main"], { cwd: root, stdio: "inherit" });
+  console.log(`\n✓ 已推送 ${tag} 版本号提交到 ${releaseRemote.name}/main（按 4 段版本门禁未直推 tag）。`);
+  console.log(`  1. 触发云端验证构建：gh workflow run pr-build.yml --repo ${slug} --ref main -f platform=windows`);
+  console.log(`  2. 验证通过后发布：  gh workflow run release-assets.yml --repo ${slug} --ref main -f tag=${tag} -f platform=windows -f publish=true -f windows_build_run_id=<RUN_ID>`);
+  process.exit(0);
+}
+
 run("git", ["tag", "-a", tag, "-m", `Codex++ ${tag}`]);
 step(`已打 tag ${tag} → ${run("git", ["rev-parse", "--short", "HEAD"])}`);
-execFileSync("git", ["push", "--atomic", "origin", "HEAD:refs/heads/main", `refs/tags/${tag}`], { cwd: root, stdio: "inherit" });
+execFileSync("git", ["push", "--atomic", releaseRemote.name, "HEAD:refs/heads/main", `refs/tags/${tag}`], { cwd: root, stdio: "inherit" });
 
-const repo = tryRun("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]);
-const slug = repo.ok ? repo.out : "BigPizzaV3/CodexPlusPlus";
-console.log(`\n✓ 已推送 ${tag}。CI 会建草稿 Release → 构建附件 → 附件齐了自动发布（约 10 分钟）：`);
+console.log(`\n✓ 已推送 ${tag} 到 ${releaseRemote.name}。CI 会建草稿 Release → 构建附件 → 附件齐了自动发布（约 10 分钟）：`);
 console.log(`  https://github.com/${slug}/actions/workflows/release-assets.yml`);

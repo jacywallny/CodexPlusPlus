@@ -138,12 +138,7 @@ export function compareVersions(a, b) {
 }
 
 export function isVersionRegression(releaseVersion, currentPackageVersion) {
-  const releasePackageVersion = packageVersionForRelease(releaseVersion);
-  const releaseHotfix = releasePackageVersion !== releaseVersion;
-  const currentHotfix = /^\d+\.\d+\.\d+\+\d+$/.test(currentPackageVersion);
-  const sameVersionStream = releaseHotfix === currentHotfix &&
-    (!releaseHotfix || releasePackageVersion.split("+")[0] === currentPackageVersion.split("+")[0]);
-  return sameVersionStream && compareVersions(releaseVersion, windowsReleaseVersion(currentPackageVersion)) < 0;
+  return compareVersions(releaseVersion, windowsReleaseVersion(currentPackageVersion)) < 0;
 }
 
 function main(argv) {

@@ -13,7 +13,10 @@ test("four-part Windows release tags map to numeric Cargo build metadata", () =>
   assert.ok(compareVersions("2.9.9.50", "2.9.9+49") > 0);
   assert.equal(isVersionRegression("2.9.9.50", "2.9.9+49"), false);
   assert.equal(isVersionRegression("2.9.9.48", "2.9.9+49"), true);
-  assert.equal(isVersionRegression("2.9.9.50", "2.9.15"), false, "absorbed source versions can use the selected personal Windows hotfix stream");
+  assert.equal(isVersionRegression("2.9.19.1", "2.9.14"), false);
+  assert.equal(isVersionRegression("2.9.15", "2.9.19+1"), true, "cannot regress from 4-part personal release to older 3-part version");
+  assert.equal(isVersionRegression("2.9.19.2", "2.9.19+1"), false);
+  assert.equal(isVersionRegression("2.9.20.1", "2.9.19+1"), false);
   assert.equal(isVersionRegression("2.9.14", "2.9.15"), true);
   assert.equal(isVersionRegression("2.9.16", "2.9.15"), false);
 });
