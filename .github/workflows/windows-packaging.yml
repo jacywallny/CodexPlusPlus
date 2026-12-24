@@ -25,6 +25,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Load JACY Rust toolchain
+        if: inputs.runner == 'jacy'
+        shell: pwsh
+        run: |
+          $root = 'E:\codexpp-runner'
+          if (!(Test-Path -LiteralPath "$root\cargo\bin\cargo.exe")) { throw 'Missing JACY Cargo installation' }
+          "$root\cargo\bin" >> $env:GITHUB_PATH
+          "CARGO_HOME=$root\cargo" >> $env:GITHUB_ENV
+          "RUSTUP_HOME=$root\rustup" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$root\target" >> $env:GITHUB_ENV
+          "npm_config_cache=$root\npm-cache" >> $env:GITHUB_ENV
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
