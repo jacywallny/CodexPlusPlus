@@ -1,5 +1,17 @@
 # 更新日志
 
+## 2.9.12 - 2026-12-24
+
+修复 Antigravity（AGY）2.40+ 原生账号切号后被退回登录页、以及前端供应商编辑分片未同步导致 CI 校验失败的问题。
+
+### 修复
+
+- **Antigravity 2.40+ 双槽位原生切号状态同步修复**：
+  - 切换原生官方订阅账号时，同步清理非活跃 Windows 凭据槽位（如切到 Classic 时清理残留的 `gemini:antigravity-unified` 及其 `credential-user-scope` 作用域条目，反之亦然），避免旧 Unified 凭据干扰或导致重启后掉登录。
+  - 统一清理或双路径同步 `.gemini/antigravity-unified-session` 与 `.gemini/antigravity/antigravity-unified-session` 等全部空标记文件，不再因存在多个空标记而阻断切换；切号失败且 AGY 未启动时完整回滚所有槽位与标记。
+  - 切号时同步更新 `%APPDATA%\Antigravity\app_storage.json` 中的 `agy.onboarding.lastLoginUsername` 并清理旧槽位的 `jetski-standalone-oauth-token*` 备用文件（不新建明文副本）；重启后核验允许 AGY 刷新 `credential-user-scope`。
+- **同步供应商编辑生成分片**：重新生成 `assets/inject/renderer-inject/42-provider-editing.generated.js` 与注入产物，对齐 `relay-profile-editing.ts` 并恢复 PR 构建检查全绿。
+
 ## 2.9.11 - 2026-12-24
 
 优化 Antigravity（AGY）「连接与供应商」界面布局，对标 Codex 交互体系，并统一官方订阅文案及品牌图标显示。

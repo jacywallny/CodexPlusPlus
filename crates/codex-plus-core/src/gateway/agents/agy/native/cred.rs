@@ -23,11 +23,19 @@ impl Slot {
     pub(super) fn label(self) -> &'static str {
         match self { Self::Classic => "Classic", Self::Unified => "Unified" }
     }
+    pub(super) fn other(self) -> Self {
+        match self { Self::Classic => Self::Unified, Self::Unified => Self::Classic }
+    }
     pub(super) fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Classic => ("gemini:antigravity", "antigravity"),
             Self::Unified => ("gemini:antigravity-unified", "antigravity-unified"),
         }
+    }
+    pub(super) fn scoped_names(self, scope: &str) -> (String, String) {
+        let (_, base) = self.names();
+        let user = format!("{base}-{scope}");
+        (format!("gemini:{user}"), user)
     }
 }
 
@@ -106,6 +114,15 @@ pub trait SystemCredentialStore: Send + Sync {
     fn read_system_raw(&self, slot: Slot) -> anyhow::Result<Option<String>>;
     fn write_system_raw(&self, slot: Slot, payload: &str) -> anyhow::Result<()>;
     fn delete_system(&self, slot: Slot) -> anyhow::Result<()>;
+    fn read_scoped_raw(&self, _slot: Slot, _scope: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    fn write_scoped_raw(&self, _slot: Slot, _scope: &str, _payload: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn delete_scoped(&self, _slot: Slot, _scope: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 pub struct DefaultSystemCredentialStore<'a>(pub &'a Path);
@@ -155,6 +172,50 @@ impl SystemCredentialStore for DefaultSystemCredentialStore<'_> {
         }
         #[cfg(not(windows))]
         {
+            bail!("当前仅支持在 Windows 上恢复 AGY 原生桌面凭据")
+        }
+    }
+
+    fn read_scoped_raw(&self, slot: Slot, scope: &str) -> anyhow::Result<Option<String>> {
+        #[cfg(windows)]
+        {
+            let (target, _) = slot.scoped_names(scope);
+            let Some(bytes) = crate::windows_integration::read_generic_credential(&target)? else {
+                return Ok(None);
+            };
+            let text = String::from_utf8(bytes)
+                .context("Windows 凭据管理器中的 AGY 作用域凭据不是有效 UTF-8")?;
+            Ok(Some(text))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (slot, scope);
+            Ok(None)
+        }
+    }
+
+    fn write_scoped_raw(&self, slot: Slot, scope: &str, payload: &str) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            let (target, user) = slot.scoped_names(scope);
+            crate::windows_integration::write_generic_credential(&target, &user, payload.as_bytes())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (slot, scope, payload);
+            bail!("当前仅支持在 Windows 上写入 AGY 原生桌面凭据")
+        }
+    }
+
+    fn delete_scoped(&self, slot: Slot, scope: &str) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            let (target, _) = slot.scoped_names(scope);
+            crate::windows_integration::delete_generic_credential(&target)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (slot, scope);
             bail!("当前仅支持在 Windows 上恢复 AGY 原生桌面凭据")
         }
     }
@@ -252,6 +313,28 @@ pub(super) fn replace_checked(
         None => store.delete_system(slot)?,
     }
     ensure!(store.read_system_raw(slot)?.as_deref() == new, "AGY 登录写入后核对失败");
+    Ok(())
+}
+
+pub(super) fn replace_scoped_checked(
+    store: &dyn SystemCredentialStore,
+    slot: Slot,
+    scope: &str,
+    expected: Option<&str>,
+    new: Option<&str>,
+) -> anyhow::Result<()> {
+    ensure!(
+        store.read_scoped_raw(slot, scope)?.as_deref() == expected,
+        "AGY 作用域登录已变化，未覆盖当前登录"
+    );
+    match new {
+        Some(raw) => store.write_scoped_raw(slot, scope, raw)?,
+        None => store.delete_scoped(slot, scope)?,
+    }
+    ensure!(
+        store.read_scoped_raw(slot, scope)?.as_deref() == new,
+        "AGY 作用域登录写入后核对失败"
+    );
     Ok(())
 }
 

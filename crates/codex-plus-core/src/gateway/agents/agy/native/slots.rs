@@ -12,8 +12,12 @@ fn dual(version: Option<&str>) -> bool {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Selection {
+    root: PathBuf,
+    profile: PathBuf,
     primary: PathBuf,
+    sub_primary: PathBuf,
     flags: Vec<PathBuf>,
+    scope: Option<String>,
     dual: bool,
 }
 
@@ -26,8 +30,10 @@ impl Selection {
         let root = resolve_login_root(root)?;
         let sub = root.join("antigravity");
         let primary = root.join("antigravity-unified-session");
+        let sub_primary = sub.join("antigravity-unified-session");
         let mut paths = vec![primary.clone(), root.join("jetski-standalone-oauth-token-unified-session"),
-                             sub.join("antigravity-unified-session")];
+                             sub_primary.clone()];
+        let mut scope_val = None;
         for dir in [profile, sub.as_path()] {
             let file = dir.join("credential-user-scope");
             if !file.try_exists()? { continue; }
@@ -38,6 +44,7 @@ impl Selection {
             if scope.is_empty() { continue; }
             ensure!(scope.len() <= 64 && scope.bytes().all(|b|
                     b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "AGY 用户范围无效");
+            scope_val = Some(scope.to_owned());
             let name = format!("antigravity-{scope}-unified-session");
             paths.push(root.join(&name));
             paths.push(sub.join(name));
@@ -53,42 +60,104 @@ impl Selection {
             ensure!(metadata.is_file(), "AGY 槽位标记异常");
             flags.push(p);
         }
-        Ok(Self { primary, flags, dual: dual(version) })
+        flags.sort();
+        flags.dedup();
+        Ok(Self {
+            root,
+            profile: profile.to_path_buf(),
+            primary,
+            sub_primary,
+            flags,
+            scope: scope_val,
+            dual: dual(version),
+        })
     }
 
     pub fn active(&self) -> Slot {
         if self.flags.is_empty() { Slot::Classic } else { Slot::Unified }
     }
 
+    /// 重启核验仅比对登录根目录、双槽能力与标记文件；新账号登录后 AGY 可能更新 `credential-user-scope`。
+    pub fn matches_post_launch(&self, expected: &Self) -> bool {
+        self.root == expected.root
+            && self.primary == expected.primary
+            && self.flags == expected.flags
+            && self.dual == expected.dual
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    pub fn app_storage_path(&self) -> PathBuf {
+        self.profile.join("app_storage.json")
+    }
+
+    pub fn fallback_token_path(&self, slot: Slot) -> PathBuf {
+        match slot {
+            Slot::Classic => self.root.join("jetski-standalone-oauth-token"),
+            Slot::Unified => self.root.join("jetski-standalone-oauth-token-unified"),
+        }
+    }
+
     pub fn target(&self, slot: Slot) -> anyhow::Result<Self> {
         let mut next = self.clone();
         ensure!(self.dual || (self.active() == Slot::Classic && slot == Slot::Classic),
                 "无法确认 AGY 2.40 或更新版本，未调整 Unified 登录");
-        if self.active() != slot {
-            if slot == Slot::Unified {
-                check_parent(&self.primary)?;
+        if slot == Slot::Unified {
+            check_parent(&self.primary)?;
+            if !next.flags.contains(&self.primary) {
                 next.flags.push(self.primary.clone());
-            } else {
-                ensure!(self.flags.len() == 1, "存在多个 AGY 登录标记，请先在官方客户端核对");
-                check_empty(&self.flags[0])?;
-                next.flags.clear();
             }
+            if fs::symlink_metadata(self.root.join("antigravity")).is_ok_and(|m| m.is_dir())
+                && !next.flags.contains(&self.sub_primary)
+            {
+                next.flags.push(self.sub_primary.clone());
+            }
+            next.flags.sort();
+            next.flags.dedup();
+        } else {
+            for path in &self.flags {
+                check_empty(path)?;
+            }
+            next.flags.clear();
         }
         Ok(next)
     }
 
-    // 两个方向只涉及一个空标记。回滚使用同一检查，绝不删掉携带内容的文件。
+    // 仅操作空标记文件的增删差集。回滚使用同一检查，绝不删掉携带内容的文件。
     pub fn change_to(&self, next: &Self) -> anyhow::Result<()> {
         if self == next { return Ok(()); }
-        if let [path] = self.flags.as_slice() {
-            ensure!(next.flags.is_empty(), "AGY 槽位状态冲突");
+        let to_remove: Vec<&PathBuf> = self.flags.iter().filter(|p| !next.flags.contains(p)).collect();
+        let to_create: Vec<&PathBuf> = next.flags.iter().filter(|p| !self.flags.contains(p)).collect();
+        for path in &to_remove {
             check_empty(path)?;
-            fs::remove_file(path).context("无法切换 AGY 登录标记")?;
-        } else {
-            let [path] = next.flags.as_slice() else { anyhow::bail!("AGY 槽位状态冲突") };
+        }
+        for path in &to_create {
             check_parent(path)?;
-            fs::OpenOptions::new().create_new(true).write(true).open(path)
-                .context("无法建立 AGY 登录标记")?;
+        }
+        let mut removed: Vec<&PathBuf> = Vec::new();
+        let mut created: Vec<&PathBuf> = Vec::new();
+        let res = (|| -> anyhow::Result<()> {
+            for path in to_remove {
+                fs::remove_file(path).context("无法切换 AGY 登录标记")?;
+                removed.push(path);
+            }
+            for path in to_create {
+                fs::OpenOptions::new().create_new(true).write(true).open(path)
+                    .context("无法建立 AGY 登录标记")?;
+                created.push(path);
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            for path in created.into_iter().rev() {
+                let _ = fs::remove_file(path);
+            }
+            for path in removed.into_iter().rev() {
+                let _ = fs::OpenOptions::new().create_new(true).write(true).open(path);
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -218,5 +287,25 @@ mod tests {
         assert!(read().target(Slot::Classic).is_err());
         assert!(old.change_to(&target).is_err());
         assert_eq!(fs::read_to_string(&flag).unwrap(), "foreign");
+    }
+
+    #[test]
+    fn agy_native_syncs_and_clears_multiple_empty_unified_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".gemini");
+        let sub = dir.join("antigravity");
+        fs::create_dir_all(&sub).unwrap();
+        let primary = dir.join("antigravity-unified-session");
+        let sub_flag = sub.join("antigravity-unified-session");
+        let read = || Selection::read(tmp.path(), tmp.path(), Some("2.43.1")).unwrap();
+        let classic = read();
+        let unified = classic.target(Slot::Unified).unwrap();
+        classic.change_to(&unified).unwrap();
+        assert!(primary.is_file() && sub_flag.is_file());
+        assert_eq!(read(), unified);
+        let back = unified.target(Slot::Classic).unwrap();
+        unified.change_to(&back).unwrap();
+        assert!(!primary.exists() && !sub_flag.exists());
+        assert_eq!(read().active(), Slot::Classic);
     }
 }

@@ -24829,7 +24829,7 @@ ${count + 1}`;
     return `${hours}h${minutes % 60 ? `${minutes % 60}m` : ""}`;
   }
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
-  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
+  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex", agy: "Antigravity" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
   var agentDisplayOrder = /* @__PURE__ */ new Map();
   function rememberGatewayAgentOrder(ids) {

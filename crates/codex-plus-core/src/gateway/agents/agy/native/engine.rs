@@ -1,8 +1,11 @@
 //! 原生账号只接受用户主动 OAuth 授权。浏览列表不读取 Windows 的 AGY 凭据。
 //! 先核验目标，再重新核验桌面会话。只在正常退出后提交，只在新会话核对后报告成功。
 use super::super::{desktop, direct_state};
-use super::cred::{DefaultSystemCredentialStore, SystemCredentialStore, encode_desktop_payload, replace_checked};
-use super::cred::{Slot, Metadata, NativeCredential, payload_email};
+use super::cred::{
+    DefaultSystemCredentialStore, Metadata, NativeCredential, Slot, SystemCredentialStore,
+    atomic_write_text, encode_desktop_payload, payload_email, replace_checked,
+    replace_scoped_checked,
+};
 use super::host::{Activity, DaemonLiveHostProbe, LiveHostProbe, LiveHostSnapshot};
 use super::oauth::{self, HttpNativeOAuthClient, NativeOAuthClient, RefreshError};
 use super::store::{NativeAccountVault, account_id, mask_email};
@@ -10,6 +13,7 @@ use super::{NativeAccount, NativeStatus};
 use crate::gateway::apply::ApplyContext;
 use crate::gateway::subscriptions::oauth::now_ms;
 use anyhow::{Context, bail, ensure};
+use std::path::Path;
 use std::time::Duration;
 
 pub(super) fn check_mode(ctx: &ApplyContext) -> anyhow::Result<()> {
@@ -173,6 +177,30 @@ async fn checked_session(desktop: &dyn Desktop, expected: &str, target: &str) ->
     Ok(s)
 }
 
+fn read_optional_regular(path: &Path) -> anyhow::Result<Option<String>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(meta.is_file(), "AGY 登录辅助文件类型异常");
+    Ok(Some(std::fs::read_to_string(path)?))
+}
+
+fn plan_app_storage_email(raw: Option<&str>, email: &str) -> Option<String> {
+    let mut doc: serde_json::Value = serde_json::from_str(raw?).ok()?;
+    let obj = doc.as_object_mut()?;
+    let current = obj.get("agy.onboarding.lastLoginUsername")?;
+    if current.as_str().is_some_and(|v| v.eq_ignore_ascii_case(email)) {
+        return None;
+    }
+    obj.insert(
+        "agy.onboarding.lastLoginUsername".into(),
+        serde_json::Value::String(email.to_owned()),
+    );
+    serde_json::to_string_pretty(&doc).ok()
+}
+
 // 回滚仅限未启动新实例且登录项仍是本次写入的情况。不能为了回滚强行关闭已启动的窗口。
 async fn switch(
     desktop: &dyn Desktop, store: &dyn SystemCredentialStore, google: &dyn NativeOAuthClient,
@@ -181,13 +209,24 @@ async fn switch(
     checked_session(desktop, expected, target).await?;
     let (email, mut cred) = prepare_target(vault, google, target).await?;
     let slot = cred.metadata.slot;
+    let other = slot.other();
     let current = checked_session(desktop, expected, target).await?;
-    // 仅在用户确认后读取相关槽位。当前登录与宿主不一致时，不猜测也不清理另一槽。
+    // 仅在用户确认后读取相关槽位。当前登录与宿主不一致时，不猜测也不改动系统凭据。
     let before = store.selection()?;
     let after = before.target(slot)?;
     let active = before.active();
     let original = store.read_system_raw(active).context("无法确认当前登录，未重启 AGY")?;
     let previous = if active == slot { original.clone() } else { store.read_system_raw(slot)? };
+    let previous_other = if active == other { original.clone() } else { store.read_system_raw(other)? };
+    let scope = before.scope().map(str::to_owned);
+    let previous_other_scoped = match scope.as_deref() {
+        Some(s) => store.read_scoped_raw(other, s)?,
+        None => None,
+    };
+    let previous_target_scoped = match scope.as_deref() {
+        Some(s) => store.read_scoped_raw(slot, s)?,
+        None => None,
+    };
     let current_email = current.live.email().context("无法核实当前账号")?;
     if let Some(raw) = original.as_deref() {
         let live: serde_json::Value = serde_json::from_str(raw).context("当前槽位格式异常，请在 AGY 核对登录")?;
@@ -222,18 +261,69 @@ async fn switch(
     let current = checked_session(desktop, expected, target).await?;
     desktop.close(&current).await?;
     desktop.closed()?;
-    ensure!(store.selection()? == before && store.read_system_raw(active)? == original
-        && store.read_system_raw(slot)? == previous,
+    let scoped_unchanged = match scope.as_deref() {
+        Some(s) => store.read_scoped_raw(other, s)? == previous_other_scoped
+            && store.read_scoped_raw(slot, s)? == previous_target_scoped,
+        None => true,
+    };
+    ensure!(store.selection()? == before
+        && store.read_system_raw(active)? == original
+        && store.read_system_raw(slot)? == previous
+        && store.read_system_raw(other)? == previous_other
+        && scoped_unchanged,
         "退出期间 AGY 登录已改变，未覆盖。请在 AGY 重新核对");
+    let app_storage_path = before.app_storage_path();
+    let app_storage_before = read_optional_regular(&app_storage_path)?;
+    let app_storage_after = plan_app_storage_email(app_storage_before.as_deref(), &email);
+    let active_fallback_path = before.fallback_token_path(slot);
+    let other_fallback_path = before.fallback_token_path(other);
+    let active_fallback_before = read_optional_regular(&active_fallback_path)?;
+    let other_fallback_before = read_optional_regular(&other_fallback_path)?;
+
     let mut selected = false;
+    let mut cleared_other = false;
+    let mut cleared_other_scoped = false;
+    let mut cleared_target_scoped = false;
+    let mut wrote_app_storage = false;
+    let mut wrote_active_fallback = false;
+    let mut removed_other_fallback = false;
     let commit = (|| -> anyhow::Result<()> {
         replace_checked(store, slot, previous.as_deref(), Some(&payload))?;
+        // 同步清理非活跃槽位凭据，严格匹配 AGY 2.40+ 双槽位契约，避免旧 Unified/Classic 凭据劫持或冲突。
+        if previous_other.is_some() {
+            replace_checked(store, other, previous_other.as_deref(), None)?;
+            cleared_other = true;
+        }
+        if let Some(s) = scope.as_deref() {
+            if previous_other_scoped.is_some() {
+                replace_scoped_checked(store, other, s, previous_other_scoped.as_deref(), None)?;
+                cleared_other_scoped = true;
+            }
+            if previous_target_scoped.is_some() {
+                replace_scoped_checked(store, slot, s, previous_target_scoped.as_deref(), None)?;
+                cleared_target_scoped = true;
+            }
+        }
+        if active_fallback_before.is_some() {
+            atomic_write_text(&active_fallback_path, &payload)?;
+            wrote_active_fallback = true;
+        }
+        if other_fallback_before.is_some() {
+            std::fs::remove_file(&other_fallback_path).context("无法清理旧的 AGY 备用凭据文件")?;
+            removed_other_fallback = true;
+        }
         desktop.closed()?;
         ensure!(store.selection()? == before, "登录标记已变化");
         before.change_to(&after)?;
         selected = true;
-        ensure!(store.selection()? == after && store.read_system_raw(slot)?.as_deref() == Some(payload.as_str()),
-                "未能核对 AGY 活动槽位");
+        if let Some(updated) = app_storage_after.as_deref() {
+            atomic_write_text(&app_storage_path, updated)?;
+            wrote_app_storage = true;
+        }
+        ensure!(store.selection()? == after
+            && store.read_system_raw(slot)?.as_deref() == Some(payload.as_str())
+            && store.read_system_raw(other)?.is_none(),
+            "未能核对 AGY 活动槽位");
         Ok(())
     })();
     let started = match commit {
@@ -247,14 +337,49 @@ async fn switch(
             let actual = store.read_system_raw(slot)?;
             ensure!(actual == previous || actual.as_deref() == Some(payload.as_str()),
                     "登录已被其他客户端修改，未自动恢复");
-            if active != slot {
-                ensure!(store.read_system_raw(active)? == original, "原登录已发生变化，未自动恢复");
+            let actual_other = store.read_system_raw(other)?;
+            ensure!(actual_other == previous_other || (cleared_other && actual_other.is_none()),
+                    "原登录已发生变化，未自动恢复");
+            if wrote_app_storage
+                && let (Some(orig), Some(written)) = (app_storage_before.as_deref(), app_storage_after.as_deref())
+                && read_optional_regular(&app_storage_path)?.as_deref() == Some(written)
+            {
+                atomic_write_text(&app_storage_path, orig)
+                    .context("未能恢复 AGY 启动记录，请在 AGY 中核对账号")?;
             }
             if selected {
                 ensure!(store.selection()? == after, "登录标记已变化，未自动恢复");
                 after.change_to(&before)?;
             }
             ensure!(store.selection()? == before, "无法确认原有登录标记");
+            if removed_other_fallback
+                && let Some(orig) = other_fallback_before.as_deref()
+                && read_optional_regular(&other_fallback_path)?.is_none()
+            {
+                atomic_write_text(&other_fallback_path, orig)
+                    .context("未能恢复旧的 AGY 备用凭据文件")?;
+            }
+            if wrote_active_fallback
+                && let Some(orig) = active_fallback_before.as_deref()
+                && read_optional_regular(&active_fallback_path)?.as_deref() == Some(payload.as_str())
+            {
+                atomic_write_text(&active_fallback_path, orig)
+                    .context("未能恢复 AGY 备用凭据文件")?;
+            }
+            if let Some(s) = scope.as_deref() {
+                if cleared_target_scoped && store.read_scoped_raw(slot, s)?.is_none() {
+                    replace_scoped_checked(store, slot, s, None, previous_target_scoped.as_deref())
+                        .context("未能安全恢复原作用域登录，请在 AGY 中核对账号")?;
+                }
+                if cleared_other_scoped && store.read_scoped_raw(other, s)?.is_none() {
+                    replace_scoped_checked(store, other, s, None, previous_other_scoped.as_deref())
+                        .context("未能安全恢复原作用域登录，请在 AGY 中核对账号")?;
+                }
+            }
+            if cleared_other && actual_other != previous_other {
+                replace_checked(store, other, None, previous_other.as_deref())
+                    .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
+            }
             if actual != previous {
                 replace_checked(store, slot, Some(&payload), previous.as_deref())
                     .context("未能安全恢复原登录，请在 AGY 中核对账号")?;
@@ -297,7 +422,7 @@ async fn switch(
             };
             continue;
         }
-        ensure!(store.selection()? == after, "重启后的活动登录槽位不符，请在 AGY 核对");
+        ensure!(store.selection()?.matches_post_launch(&after), "重启后的活动登录槽位不符，请在 AGY 核对");
         let stored = store.read_system_raw(slot)?.context("重启后未找到目标槽位")?;
         let live: serde_json::Value = serde_json::from_str(&stored).context("未能核实重启后的目标凭据")?;
         ensure!(live["token"]["refresh_token"].as_str() == Some(cred.refresh_token.as_str())
@@ -360,6 +485,7 @@ mod tests {
     struct Fixture {
         login: Mutex<Option<String>>,
         unified: Mutex<Option<String>>,
+        scoped: Mutex<std::collections::BTreeMap<(String, String), String>>,
         home: tempfile::TempDir,
         login_page: AtomicBool,
         loading: AtomicBool,
@@ -383,7 +509,8 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             std::fs::create_dir(home.path().join(".gemini")).unwrap();
             Self {
-                home, unified: Mutex::new(None), login_page: false.into(), loading: false.into(), rewritten: false.into(),
+                home, unified: Mutex::new(None), scoped: Mutex::new(std::collections::BTreeMap::new()),
+                login_page: false.into(), loading: false.into(), rewritten: false.into(),
                 launches_observed: 0.into(), stale_observation: 0.into(),
                 login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
@@ -413,6 +540,19 @@ mod tests {
         fn delete_system(&self, slot: Slot) -> anyhow::Result<()> {
             assert_eq!(self.pid.load(SeqCst), 0);
             *self.data(slot).lock().unwrap() = None;
+            Ok(())
+        }
+        fn read_scoped_raw(&self, slot: Slot, scope: &str) -> anyhow::Result<Option<String>> {
+            Ok(self.scoped.lock().unwrap().get(&(slot.label().into(), scope.into())).cloned())
+        }
+        fn write_scoped_raw(&self, slot: Slot, scope: &str, value: &str) -> anyhow::Result<()> {
+            assert_eq!(self.pid.load(SeqCst), 0, "旧进程退出前不得写登录");
+            self.scoped.lock().unwrap().insert((slot.label().into(), scope.into()), value.into());
+            Ok(())
+        }
+        fn delete_scoped(&self, slot: Slot, scope: &str) -> anyhow::Result<()> {
+            assert_eq!(self.pid.load(SeqCst), 0);
+            self.scoped.lock().unwrap().remove(&(slot.label().into(), scope.into()));
             Ok(())
         }
     }
@@ -542,30 +682,56 @@ mod tests {
         let vault = seed(&tmp, now_ms() + 3600000);
         unified(&vault, B);
         let f = Fixture::default();
+        std::fs::write(f.home.path().join("credential-user-scope"), "u1234abcd").unwrap();
+        let storage_path = f.home.path().join("app_storage.json");
+        std::fs::write(&storage_path, serde_json::json!({
+            "agy.onboarding.lastLoginUsername": A,
+            "keep": true
+        }).to_string()).unwrap();
+        let fallback_classic = f.home.path().join(".gemini/jetski-standalone-oauth-token");
+        std::fs::write(&fallback_classic, ORIGINAL).unwrap();
         let writer = "Z".repeat(43);
         let old = serde_json::json!({"unified":true,"writer_id":writer,"auth_method":"consumer_2","id_token_email":B}).to_string();
         *f.unified.lock().unwrap() = Some(old.clone());
+        f.scoped.lock().unwrap().insert(("Classic".into(), "u1234abcd".into()), "stale-scoped".into());
         f.fail_launch.store(true, SeqCst);
         let a = session(&f).await;
         assert!(switch(&f, &f, &f, &vault, &a, &account_id(B), 1).await.is_err());
         assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
         assert_eq!(f.read_system_raw(Slot::Unified).unwrap(), Some(old));
+        assert_eq!(f.read_scoped_raw(Slot::Classic, "u1234abcd").unwrap().as_deref(), Some("stale-scoped"));
         assert_eq!(f.selection().unwrap().active(), Slot::Classic);
+        assert_eq!(std::fs::read_to_string(&fallback_classic).unwrap(), ORIGINAL);
+        let rolled_storage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&storage_path).unwrap()).unwrap();
+        assert_eq!(rolled_storage["agy.onboarding.lastLoginUsername"], A);
 
         let a = session(&f).await;
         let b = switch(&f, &f, &f, &vault, &a, &account_id(B), 2).await.unwrap();
         assert_eq!(b.active, account_id(B));
         assert_eq!(f.selection().unwrap().active(), Slot::Unified);
-        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap(), None);
+        assert_eq!(f.read_scoped_raw(Slot::Classic, "u1234abcd").unwrap(), None);
+        assert!(!fallback_classic.exists());
+        let after_b_storage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&storage_path).unwrap()).unwrap();
+        assert_eq!(after_b_storage["agy.onboarding.lastLoginUsername"], B);
+        assert_eq!(after_b_storage["keep"], true);
         let written = f.read_system_raw(Slot::Unified).unwrap().unwrap();
         let v: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert_eq!(v["writer_id"], writer);
         assert_eq!(v["auth_method"], "consumer_2");
         assert_eq!(v["unified"], true);
+        // 模拟 AGY 在新账号登录后更新了 credential-user-scope，验证复核与回切不受影响。
+        let before_scope_change = f.selection().unwrap();
+        std::fs::write(f.home.path().join("credential-user-scope"), "u9999ffff").unwrap();
+        let after_scope_change = f.selection().unwrap();
+        assert_ne!(before_scope_change, after_scope_change);
+        assert!(after_scope_change.matches_post_launch(&before_scope_change));
         let back = switch(&f, &f, &f, &vault, &b.session, &account_id(A), 2).await.unwrap();
         assert_eq!(back.active, account_id(A));
         assert_eq!(f.selection().unwrap().active(), Slot::Classic);
-        assert_eq!(f.read_system_raw(Slot::Unified).unwrap(), Some(written));
+        assert_eq!(f.read_system_raw(Slot::Unified).unwrap(), None);
+        let after_a_storage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&storage_path).unwrap()).unwrap();
+        assert_eq!(after_a_storage["agy.onboarding.lastLoginUsername"], A);
     }
 
     #[tokio::test]
@@ -591,7 +757,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&f.read_system_raw(Slot::Unified).unwrap().unwrap()).unwrap();
         assert_eq!(v["writer_id"], writer);
         assert_eq!(v["auth_method"], "sign-in.v2");
-        assert_eq!(f.read_system_raw(Slot::Classic).unwrap().as_deref(), Some(ORIGINAL));
+        assert_eq!(f.read_system_raw(Slot::Classic).unwrap(), None);
     }
 
     #[tokio::test]
