@@ -52,7 +52,7 @@ test("GPT-6.2 供应商限定模型保留目录声明的 Ultra 档位", () => {
   assert.deepEqual(effortNames(ctx.codexPlusModelDescriptor(model)), ["low", "medium", "high", "xhigh", "ultra"]);
 });
 
-test("GPT-6.2 空档位声明覆盖已有档位，缺少声明时保留原生档位", () => {
+test("GPT-6.2 空档位声明在新建描述符时不补默认档位，已有原生描述符保留原生档位", () => {
   const emptyModel = "nanlab/gpt-6.2-astra";
   const unspecifiedModel = "gpt-6.2-sol";
   const ctx = modelContext({ [emptyModel]: { supportedReasoningEfforts: [] }, [unspecifiedModel]: {} });
@@ -61,8 +61,8 @@ test("GPT-6.2 空档位声明覆盖已有档位，缺少声明时保留原生档
   const existing = { supportedReasoningEfforts: effortOptions("medium") };
   assert.equal(ctx.applyCodexPlusModelMetadata(existing, unspecifiedModel), false);
   assert.deepEqual(effortNames(existing), ["medium"]);
-  assert.equal(ctx.applyCodexPlusModelMetadata(existing, emptyModel), true);
-  assert.deepEqual(effortNames(existing), []);
+  assert.equal(ctx.applyCodexPlusModelMetadata(existing, emptyModel), false);
+  assert.deepEqual(effortNames(existing), ["medium"]);
 });
 
 test("旧模型沿用 Max 和 Ultra 档位补全", () => {

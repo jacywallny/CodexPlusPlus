@@ -418,15 +418,13 @@
     }
   }
 
-  function usesDeclaredReasoningEfforts(modelName) {
-    return /(?:^|\/)gpt-6\.2-(?:astra|sol)$/i.test(codexServiceTierModelFromValue(modelName));
-  }
-
-  function normalizeModelReasoningEfforts(supported) {
-    // 目录声明存在三种形态：字符串数组（provider 配置）、Codex 原生 {effort} 对象
-    // 与前端 {reasoningEffort} 对象。归一化后再消费，避免 {...entry} 把字符串展开
-    // 成空对象、或 {effort} 条目因缺少 reasoningEffort 字段被界面过滤掉（#3210）。
-    return supported.flatMap((entry) => {
+  function modelReasoningEfforts(modelName) {
+    const supported = codexPlusModelMetadata(modelName)?.supportedReasoningEfforts;
+    const normalizedModel = typeof codexServiceTierModelFromValue === "function"
+      ? codexServiceTierModelFromValue(modelName)
+      : String(modelName || "").trim();
+    const usesDeclared = /(?:^|\/)gpt-6\.2-(?:astra|sol)$/i.test(normalizedModel);
+    const normalize = (list) => list.flatMap((entry) => {
       if (typeof entry === "string") return entry ? [{ reasoningEffort: entry }] : [];
       if (!entry || typeof entry !== "object") return [];
       const effort = typeof entry.reasoningEffort === "string" && entry.reasoningEffort
@@ -437,16 +435,15 @@
       delete next.effort;
       return [next];
     });
-  }
-
-  function modelReasoningEfforts(modelName) {
-    const supported = codexPlusModelMetadata(modelName)?.supportedReasoningEfforts;
     // GPT-6.2 的滑杆和 app-server 校验使用同一份目录档位，不强行补 max/ultra。
-    if (Array.isArray(supported) && usesDeclaredReasoningEfforts(modelName)) {
-      return normalizeModelReasoningEfforts(supported);
+    if (Array.isArray(supported) && usesDeclared) {
+      return normalize(supported);
     }
     if (Array.isArray(supported) && supported.length > 0) {
-      const efforts = normalizeModelReasoningEfforts(supported);
+      // 目录声明存在三种形态：字符串数组（provider 配置）、Codex 原生 {effort} 对象
+      // 与前端 {reasoningEffort} 对象。归一化后再消费，避免 {...entry} 把字符串展开
+      // 成空对象、或 {effort} 条目因缺少 reasoningEffort 字段被界面过滤掉（#3210）。
+      const efforts = normalize(supported);
       if (!efforts.length) {
         return ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
       }
@@ -492,10 +489,9 @@
       descriptor.supportsImageDetailOriginal = original;
       changed = true;
     }
-    if (Array.isArray(metadata.supportedReasoningEfforts)
-      && (metadata.supportedReasoningEfforts.length > 0 || usesDeclaredReasoningEfforts(modelName))) {
+    if (Array.isArray(metadata.supportedReasoningEfforts) && metadata.supportedReasoningEfforts.length > 0) {
       const nextEfforts = modelReasoningEfforts(modelName);
-      if (JSON.stringify(descriptor.supportedReasoningEfforts) !== JSON.stringify(nextEfforts)) {
+      if (JSON.stringify(descriptor.supportedReasoningEfforts || []) !== JSON.stringify(nextEfforts)) {
         descriptor.supportedReasoningEfforts = nextEfforts;
         changed = true;
       }

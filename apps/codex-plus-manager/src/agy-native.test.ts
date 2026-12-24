@@ -20,7 +20,7 @@ test("AGY 原生账号直接使用内置命令，不要求 Prism 或网关订阅
 test("AGY 切号确认草稿并核对目标身份和新会话", () => {
   assert.match(ui, /await appConfirm/);
   assert.match(ui, /已保存草稿/);
-  assert.match(ui, /snapshot.state !== "ready"/);
+  assert.match(ui, /!\["ready", "unconfirmedTier", "identityConflict"\]\.includes\(snapshot\.state\)/);
   assert.match(ui, /next.active !== id/);
   assert.match(ui, /next.session === snapshot\?\.session/);
   assert.match(ui, /隔离模式已禁用真实账号操作/);
@@ -236,12 +236,12 @@ test("忙碌和隔离不可切号，取消确认不发命令，离开页面取�
   assert.deepEqual(ui.busy, ["agy-native", null]);
 });
 
-test("个人身份未核实则提示原因并禁切，已保存的账号类型不决定宿主身份", async () => {
-  for (const [state, reason] of [
-    ["invalidAuth", "有效的登录状态"], ["missingEmail", "有效的账号邮箱"],
-    ["unconfirmedTier", "套餐信息不足"], ["identityConflict", "身份信息冲突"],
-    ["unsupported", "未确认 AGY 个人登录"], ["ready", "已单独授权"],
-  ]) {
+test("个人身份未核实则提示原因，其中异常层位仍允许切回正常账号，已保存的账号类型不决定宿主身份", async () => {
+  for (const [state, reason, allowSwitch] of [
+    ["invalidAuth", "有效的登录状态", false], ["missingEmail", "有效的账号邮箱", false],
+    ["unconfirmedTier", "套餐信息不足", true], ["identityConflict", "身份信息冲突", true],
+    ["unsupported", "未确认 AGY 个人登录", false], ["ready", "已单独授权", true],
+  ] as const) {
     const ui = mount(async () => ({
       ...status("other", "session", state),
       accounts: ["a", "b"].map(id => ({ ...account(id), slot: "Classic" })),
@@ -249,7 +249,7 @@ test("个人身份未核实则提示原因并禁切，已保存的账号类型�
     await flush();
     const view = ui.render();
     assert.ok(view.text.includes(reason), state);
-    assert.equal(view.buttons.get("切换并重启").disabled, state !== "ready");
+    assert.equal(view.buttons.get("切换并重启").disabled, !allowSwitch);
     ui.unmount();
   }
 });
@@ -315,7 +315,7 @@ test("旧授权缺少桌面 aicode 权限时明确提示并绑定目标账号重
   await flush();
   const view = ui.render();
   assert.match(view.text, /旧授权缺少桌面权限（aicode），请重新授权/);
-  view.buttons.get("授权账号").onClick();
+  view.buttons.get("重新授权").onClick();
   await flush();
   assert.deepEqual(calls, [{ action: "login", id: "b" }]);
   ui.unmount();

@@ -82,6 +82,11 @@ export function useAgyNativeAccounts({
   setBusy: (value: string | null) => void;
 }): AgyNativeController {
   const [snapshot, setSnapshot] = useState<AgyNativeSnapshot | null>(null);
+  const snapshotRef = useRef<AgyNativeSnapshot | null>(null);
+  const updateSnapshot = (next: AgyNativeSnapshot | null) => {
+    snapshotRef.current = next;
+    setSnapshot(next);
+  };
   const [note, setNote] = useState("");
   const [pending, setPending] = useState("");
   const generation = useRef(0);
@@ -108,23 +113,24 @@ export function useAgyNativeAccounts({
         setNote(t("已移除本机保存的授权。"));
       }
       if (seq !== generation.current) return;
-      const next = action === "switch" && id && snapshot ? await query(snapshot.session, id) : await query();
+      const currentSnapshot = snapshotRef.current;
+      const next = action === "switch" && id && currentSnapshot ? await query(currentSnapshot.session, id) : await query();
       if (seq !== generation.current) return;
       if (action === "switch") {
         if (!id || next.active !== id || !next.session || next.session === snapshot?.session) {
           throw t("未核实目标账号，请在 AGY 检查登录状态。");
         }
         setNote(t("已核验 AGY 当前登录账号"));
-      } else if (action === "recheck" && snapshot?.session !== next.session) {
+      } else if (action === "recheck" && currentSnapshot?.session !== next.session) {
         setNote("");
       }
-      setSnapshot(next);
+      updateSnapshot(next);
     } catch (error) {
       if (seq !== generation.current) return;
       if (action === "recheck") {
         // 读取失败后旧身份不再有效。保留已保存的账号供显示，但必须等下一次复核才能切换。
-        setSnapshot((prev) => ({ state: "unknown", active: "", session: "", models: [],
-          accounts: prev?.accounts.filter(account => account.saved) ?? [] }));
+        updateSnapshot({ state: "unknown", active: "", session: "", models: [],
+          accounts: snapshotRef.current?.accounts.filter(account => account.saved) ?? [] });
         setNote("");
         return;
       }
@@ -133,9 +139,9 @@ export function useAgyNativeAccounts({
       if (action === "switch") {
         // 失败可能发生在关闭前或重启后。保留报错，只读回实际会话，避免复用旧的切换请求。
         const current = await query().catch(() => null);
-        if (seq === generation.current) setSnapshot(current);
+        if (seq === generation.current) updateSnapshot(current);
       } else if (action === "refresh") {
-        setSnapshot(null);
+        updateSnapshot(null);
       }
     } finally {
       if (seq === generation.current) {
