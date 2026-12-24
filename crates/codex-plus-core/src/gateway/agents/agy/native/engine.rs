@@ -170,7 +170,7 @@ async fn backfill_legacy_scopes(vault: &NativeAccountVault, google: &dyn NativeO
                     next.metadata.inherit(&cred.metadata);
                     cred = next;
                     // 立即落盘可能轮换的 refresh_token，避免后续网络抖动丢新凭据。
-                    let _ = vault.upsert(&account.email, &cred, account.source, now_ms());
+                    let _ = vault.upsert(&account.email, &cred, account.source.clone(), now_ms());
                 }
                 Err(RefreshError::InvalidGrant(_)) => {
                     let _ = vault.mark_auth_invalid(&account.email, "invalid_grant");
@@ -229,7 +229,7 @@ async fn prepare_target(
             Err(_) => bail!("暂时无法刷新目标账号，请检查网络后重试"),
         };
         // 刷新成功立即持久化，防止后续 token_scopes/userinfo 抖动导致轮换后的 refresh_token 丢失。
-        vault.upsert(&account.email, &cred, account.source, now_ms())?;
+        vault.upsert(&account.email, &cred, account.source.clone(), now_ms())?;
     }
     if cred.granted_scopes.is_empty() {
         cred.granted_scopes = google
@@ -316,7 +316,7 @@ async fn switch(
             previous_other_scoped.clone()
         }
     });
-    let current_email = current.live.email().ok().map(str::to_owned);
+    let current_email = current.live.email().map(str::to_owned);
     if current.state() == "ready" {
         let current_email = current_email.as_deref().context("无法核实当前账号")?;
         if let Some(raw) = original.as_deref() {

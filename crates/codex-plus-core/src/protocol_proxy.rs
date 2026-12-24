@@ -10960,7 +10960,9 @@ async fn send_responses_upstream_request(
     let want_zstd = relay.compresses_zstd_request_body()
         && (official_credential.is_none() || official_responses_endpoint(endpoint))
         && !zstd_recently_unsupported(&relay.id)
-        && !HTTP_ATTEMPT.with(|scope| scope.is_backup());
+        && !crate::gateway::http_wait::HTTP_ATTEMPT
+            .try_with(|scope| scope.is_backup())
+            .unwrap_or(false);
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
