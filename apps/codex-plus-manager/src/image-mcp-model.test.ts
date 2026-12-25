@@ -16,7 +16,7 @@ test("按条目 id 认出生图工具行，只收集 Claude Code / Grok 里已�
 });
 
 test("Codex 自带生图，生图工具只给 Claude Code 和 Grok", () => {
-  assert.deepEqual(imageMcpAgents(["codex", "claude", "grok"]), ["claude", "grok"]);
+  assert.deepEqual(imageMcpAgents(["codex", "claude", "grok", "agy"]), ["claude", "grok", "agy"]);
   assert.deepEqual(imageMcpAgents(["codex"]), []);
 });
 

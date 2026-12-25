@@ -455,7 +455,7 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
   const toggle = (row: McpRow, agent: McpAgentId) => void write(async () => {
     const on = mcpOn(row, agent);
     const body = row.byAgent[agent]?.tomlBody ?? row.body;
-    if (agent === "codex" || agent === "opencode") return writeAgent(agent, row.id, enabledBody(body, !on));
+    if (agent === "codex" || agent === "opencode" || agent === "agy") return writeAgent(agent, row.id, enabledBody(body, !on));
     return writeAgent(agent, row.id, on ? null : enabledBody(body, true));
   });
   const toggleDeepseek = (agent: McpAgentId) => {
@@ -465,7 +465,7 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
     if (!on && !deepseek.config.configured) { setDeepseekOpen(true); return; }
     void write(async () => {
       // 打开时总用最新的表体，顺带修好挪过位置的启动路径。
-      if (agent === "codex") return writeAgent("codex", DEEPSEEK_SERVER_ID, enabledBody(deepseek.tomlBody, !on));
+      if (agent === "codex" || agent === "agy") return writeAgent(agent, DEEPSEEK_SERVER_ID, enabledBody(deepseek.tomlBody, !on));
       return writeAgent(agent, DEEPSEEK_SERVER_ID, on ? null : enabledBody(deepseek.tomlBody, true));
     });
   };
@@ -491,9 +491,9 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
     const body = image?.tomlBodies[agent];
     if (!body) return;
     const on = mcpOn(imageRow, agent) && image?.agentModels?.[agent] !== "off";
-    // 打开时总用最新的表体，顺带修好挪过位置的启动路径；关掉就是从这个 Agent 的配置里移除。
+    // 打开时总用最新的表体，顺带修好挪过位置的启动路径；Antigravity 停用时保留条目。
     void write(async () => {
-      const saved = await writeAgent(agent, IMAGE_SERVER_ID, on ? null : enabledBody(body, true));
+      const saved = await writeAgent(agent, IMAGE_SERVER_ID, on && agent !== "agy" ? null : enabledBody(body, !on));
       if (saved && !on && image?.agentModels?.[agent] === "off") {
         setImage(await invoke<ImageMcpStatus>("image_mcp_request", {
           action: "save", bodies: { ...JSON.parse(imageBodiesKey), [agent]: body }, agentModels: { [agent]: "" },
@@ -509,7 +509,7 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
       const entry = imageRow.byAgent[agent];
       const body = image.tomlBodies[agent];
       if (!entry || !body || !agents.includes(agent)) continue;
-      if (!(await writeAgent(agent, IMAGE_SERVER_ID, enabledBody(body, true)))) return false;
+      if (!(await writeAgent(agent, IMAGE_SERVER_ID, enabledBody(body, entry.enabled)))) return false;
     }
     return true;
   });
@@ -851,9 +851,10 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
   const [inlineUrls, setInlineUrls] = useState(status.inlineUrls !== false);
   const [outputDir, setOutputDir] = useState(status.config?.outputDir ?? "");
   const [extraParams, setExtraParams] = useState<ImageExtraParam[]>(() => (status.config?.extraParams ?? []).map((item) => ({ ...item })));
-  const [agentModels, setAgentModels] = useState<Record<"codex" | "claude" | "grok", string>>({
+  const [agentModels, setAgentModels] = useState<Record<"codex" | "claude" | "grok" | "agy", string>>({
     codex: status.agentModels?.codex ?? "",
     claude: status.agentModels?.claude ?? "",
+    agy: status.agentModels?.agy ?? "",
     grok: status.agentModels?.grok ?? "",
   });
   const [saving, setSaving] = useState(false);
@@ -923,7 +924,7 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
     <Action onClick={onClose} disabled={saving}>{t("取消")}</Action>
     <Action primary onClick={() => void save()} disabled={saving}>{saving ? t("保存中…") : t("保存")}</Action>
   </>}>
-    {([["codex"], ["claude", "grok"]] as const).map(group => (
+    {([["codex"], ["claude", "grok", "agy"]] as const).map(group => (
       <section className="mg-field" key={group[0]}>
         <span>{group[0] === "codex" ? t("Codex 原生生图") : t("MCP 生图工具")}</span>
         {group.map((agent) => (

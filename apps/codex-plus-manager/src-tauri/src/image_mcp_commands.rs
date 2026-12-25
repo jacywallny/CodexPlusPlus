@@ -13,9 +13,9 @@ use codex_plus_core::tools::ToolId;
 use serde_json::{Value, json};
 
 /// 生图 MCP 能写进的 Agent：Codex 自带生图，不需要写 MCP 条目（但可以在生图设置里一起指定模型）。
-const AGENTS: [ToolId; 2] = [ToolId::Claude, ToolId::Grok];
+fn agents() -> [ToolId; 3] { [ToolId::Claude, ToolId::Grok, ToolId::parse("agy")] }
 /// 生图设置面板里统一管理的 Agent 列表（含 Codex 原生生图与 MCP 接入的 Claude / Grok）。
-const MODEL_AGENTS: [ToolId; 3] = [ToolId::Codex, ToolId::Claude, ToolId::Grok];
+fn model_agents() -> impl Iterator<Item = ToolId> { std::iter::once(ToolId::Codex).chain(agents()) }
 
 #[tauri::command]
 pub async fn image_mcp_request(
@@ -57,7 +57,7 @@ fn save(
             gateway.image_config = next_config.normalized();
         }
         if let Some(models) = &agent_models {
-            for agent in &MODEL_AGENTS {
+            for agent in model_agents() {
                 if let Some(raw) = models.get(agent.as_str()) {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -79,7 +79,7 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
     let state_dir = codex_plus_core::paths::default_app_state_dir();
     let executable = std::env::current_exe().context("无法定位 Codex++ 程序")?;
     let mut entries = serde_json::Map::new();
-    for agent in &AGENTS {
+    for agent in &agents() {
         entries.insert(
             agent.as_str().to_string(),
             Value::String(image_mcp::mcp_toml_body(&executable, &state_dir, agent)?),
@@ -90,7 +90,7 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
         .iter()
         .filter(|(agent, body)| {
             let agent = ToolId::parse(agent);
-            AGENTS.contains(&agent) && !image_mcp::entry_is_current(body, &executable, &state_dir, &agent)
+            agents().contains(&agent) && !image_mcp::entry_is_current(body, &executable, &state_dir, &agent)
         })
         .map(|(agent, _)| agent)
         .collect();
@@ -105,7 +105,7 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
         }
     }
     let mut agent_models = serde_json::Map::new();
-    for agent in &MODEL_AGENTS {
+    for agent in model_agents() {
         agent_models.insert(
             agent.as_str().to_string(),
             Value::String(with_ext.image_models.get(agent.as_str()).cloned().unwrap_or_default()),

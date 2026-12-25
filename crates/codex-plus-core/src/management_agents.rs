@@ -54,6 +54,7 @@ fn native(env: &AgentEnv) -> Vec<ManagementAgent> {
                 "grok" => Some(crate::grok_config::default_grok_home_dir().join("skills")),
                 "dsh" => Some(config().with_file_name("skills")),
                 "cursor" => Some(env.home_path(".cursor/skills")),
+                "agy" => Some(env.home_path(".gemini/config/mcp_config.json")),
                 "windsurf" => Some(env.home_path(".codeium/windsurf/skills")),
                 "copilot-cli" => Some(copilot().join("skills")),
                 "opencode" | "pi" | "gemini-cli" | "qwen-code" | "droid" | "kimi-code" => {
@@ -341,6 +342,7 @@ mod tests {
             Some(temp.path().join("copilot/mcp-config.json"))
         );
         assert_eq!(find("dsh").skills, Some(temp.path().join("custom-dsh/skills")));
+        assert_eq!(find("agy").mcp, Some(temp.path().join(".gemini/config/mcp_config.json")));
         assert!(find("pencil").mcp.is_none() && find("pencil").skills.is_none());
         assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
     }

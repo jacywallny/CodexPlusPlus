@@ -179,7 +179,7 @@ fn read_json(agent: McpAgent, text: &str, path: &Path) -> anyhow::Result<Vec<Age
         }
         let url_key = match agent.id() {
             "gemini-cli" | "qwen-code" => Some("httpUrl"),
-            "windsurf" => Some("serverUrl"),
+            "windsurf" | "agy" => Some("serverUrl"),
             _ => None,
         };
         if let Some(url) = url_key.and_then(|key| entry.remove(key)) {
@@ -213,7 +213,7 @@ fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, for
         let sse = is_sse(&form.extra_toml)? || entry.contains_key("url") && !entry.contains_key("httpUrl");
         let typed = entry.contains_key("type");
         apply_claude_form(entry, form)?;
-        if entry.contains_key("disabled") {
+        if agent.id() == "agy" || entry.contains_key("disabled") {
             entry.insert("disabled".into(), Value::Bool(!form.enabled));
         }
         if entry.contains_key("enabled") || agent.id() == "opencode" {
@@ -238,12 +238,12 @@ fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, for
             }
             "vscode" | "vscode-insiders" | "vscodium" | "droid" => {}
             "zed" => { entry.remove("type"); }
-            "gemini-cli" | "qwen-code" | "windsurf" => {
+            "gemini-cli" | "qwen-code" | "windsurf" | "agy" => {
                 entry.remove("type");
-                let windsurf = agent.id() == "windsurf";
-                let key = if windsurf { "serverUrl" } else { "httpUrl" };
+                let server_url = matches!(agent.id(), "windsurf" | "agy");
+                let key = if server_url { "serverUrl" } else { "httpUrl" };
                 entry.remove(key);
-                if !local && (windsurf || !sse) {
+                if !local && (server_url || !sse) {
                     entry.remove("url");
                     entry.insert(key.into(), Value::String(form.url.clone()));
                 }
@@ -489,6 +489,24 @@ mod tests {
     const HTTP: &str = "url = \"https://mcp.example.com/mcp\"\nbearer_token = \"abc\"\nhttp_headers = { X-Team = \"core\" }\n";
 
     #[test]
+    fn agy_toggle_preserves_existing_settings_and_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mcp_config.json");
+        let agent = McpAgent::Json { id: "agy", custom: false, local_only: false };
+        let initial = r#"{"mcpServers":{"codex":{"command":"demo","env":{"MODE":"test"},"timeoutSeconds":600,"disabled":false},"other":{"command":"keep"}}}"#;
+        std::fs::write(&path, initial).unwrap();
+        let backup = save_at(agent, &path, "codex", Some("command='demo'\nenv={MODE='test'}\nenabled=false")).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), initial);
+        let config = load_at(agent, &path).unwrap();
+        assert!(!config.entries.iter().find(|entry| entry.id == "codex").unwrap().enabled);
+        save_at(agent, &path, "codex", Some("command='demo'\nenv={MODE='test'}\nenabled=true")).unwrap();
+        let read = || parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(read(), parse_jsonc(initial).unwrap());
+        save_at(agent, &path, "codex", None).unwrap();
+        assert_eq!(read(), serde_json::json!({"mcpServers":{"other":{"command":"keep"}}}));
+    }
+
+    #[test]
     fn native_json_servers_use_client_specific_containers_and_transports() {
         let temp = tempfile::tempdir().unwrap();
         for (id, pointer, http_field) in [
@@ -499,6 +517,7 @@ mod tests {
             ("zed", "/context_servers/tools", "url"),
             ("droid", "/mcpServers/tools", "url"),
             ("kimi-code", "/mcpServers/tools", "url"),
+            ("agy", "/mcpServers/tools", "serverUrl"),
             ("windsurf", "/mcpServers/tools", "serverUrl"),
             ("copilot-cli", "/mcpServers/tools", "url"),
             ("cursor", "/mcpServers/tools", "url"),

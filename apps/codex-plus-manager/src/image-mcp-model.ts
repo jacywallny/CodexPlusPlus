@@ -5,8 +5,8 @@ import type { McpAgentId, McpRow } from "./agent-mcp-model.ts";
 export const IMAGE_SERVER_ID = "codex_plus_image";
 
 /** Codex 自带生图，只给另外两家。 */
-export type ImageMcpAgent = "claude" | "grok";
-export const IMAGE_MCP_AGENTS: readonly ImageMcpAgent[] = ["claude", "grok"];
+export type ImageMcpAgent = "claude" | "grok" | "agy";
+export const IMAGE_MCP_AGENTS: readonly ImageMcpAgent[] = ["claude", "grok", "agy"];
 
 export type ImageExtraParam = {
   key: string;
@@ -60,7 +60,7 @@ export type ImageMcpStatus = {
 
 export const isImageRow = (row: Pick<McpRow, "id">) => row.id === IMAGE_SERVER_ID;
 
-export const isImageMcpAgent = (agent: McpAgentId): agent is ImageMcpAgent => agent === "claude" || agent === "grok";
+export const isImageMcpAgent = (agent: McpAgentId): agent is ImageMcpAgent => IMAGE_MCP_AGENTS.some(id => id === agent);
 
 /** 页面上显示的 Agent 里，能接生图工具的那些。 */
 export const imageMcpAgents = (agents: readonly McpAgentId[]): ImageMcpAgent[] => agents.filter(isImageMcpAgent);
