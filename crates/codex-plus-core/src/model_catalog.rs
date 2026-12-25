@@ -791,6 +791,32 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
             }
         }
     }
+    // 直连模式的单供应商目录没有经过网关聚合生成器，仍要把当前供应商身份写进
+    // modelMetadata。模型选择器依赖这两个字段归属模型，缺失时会退回「其他供应商」。
+    let group_name = profile.name.trim();
+    let group_id = profile.id.trim();
+    if !group_name.is_empty() || !group_id.is_empty() {
+        for model in models {
+            let entry = metadata.entry(model.clone()).or_insert_with(|| json!({}));
+            let Some(fields) = entry.as_object_mut() else { continue };
+            if !group_name.is_empty()
+                && fields
+                    .get("codex_plus_group")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::trim.is_empty)
+            {
+                fields.insert("codex_plus_group".into(), json!(group_name));
+            }
+            if !group_id.is_empty()
+                && fields
+                    .get("codex_plus_group_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::trim.is_empty)
+            {
+                fields.insert("codex_plus_group_id".into(), json!(group_id));
+            }
+        }
+    }
     Value::Object(metadata)
 }
 
@@ -834,6 +860,24 @@ mod window_override_tests {
         let metadata = relay_profile_model_ui_metadata_map(&RelayProfile::default(), &models);
         assert!(metadata["gpt-5.5"]["contextWindow"].as_u64().is_some());
         assert!(metadata.get("vendor-model").is_none());
+    }
+
+    #[test]
+    fn direct_enterprise_profile_catalog_keeps_provider_identity() {
+        let profile = RelayProfile {
+            id: "relay-enterprise-mofang".into(),
+            name: "mofang 企业供应商".into(),
+            model_list: "gpt-6.2-sol\ngpt-6.3-astra".into(),
+            ..Default::default()
+        };
+        let metadata = relay_profile_model_ui_metadata_map(
+            &profile,
+            &["gpt-6.2-sol".into(), "gpt-6.3-astra".into()],
+        );
+        for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+            assert_eq!(metadata[model]["codex_plus_group"], "mofang 企业供应商");
+            assert_eq!(metadata[model]["codex_plus_group_id"], "relay-enterprise-mofang");
+        }
     }
 }
 

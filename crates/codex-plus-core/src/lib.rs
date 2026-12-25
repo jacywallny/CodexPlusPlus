@@ -238,6 +238,12 @@ pub fn windows_ensure_window_clip_children(raw_hwnd: isize) -> bool {
     windows_integration::ensure_window_clip_children(raw_hwnd)
 }
 
+/// 直接通过 Win32 隐藏窗口，并确认真实 HWND 已不可见。
+#[cfg(windows)]
+pub fn windows_force_hide_window(raw_hwnd: isize) -> bool {
+    windows_integration::force_hide_window(raw_hwnd)
+}
+
 /// 单元测试也进家目录沙箱：测试不许碰用户的真实目录（见 [`test_sandbox`]）。
 #[cfg(test)]
 #[ctor::ctor]

@@ -40,6 +40,8 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, ShellLink,
 };
 #[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -2496,6 +2498,23 @@ pub fn ensure_window_clip_children(raw_hwnd: isize) -> bool {
         SetWindowLongW(hwnd, GWL_STYLE, style | clip_children);
     }
     true
+}
+
+/// 直接通过 Win32 隐藏窗口，并用真实 HWND 的可见状态确认结果。
+///
+/// Tauri/Tao 的窗口可见标记可能与 HWND 暂时不同步。关闭按钮路径在调用
+/// `WebviewWindow::hide()` 后使用此兜底，避免第一次点击只更新框架状态而窗口仍可见。
+#[cfg(windows)]
+pub fn force_hide_window(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    // SAFETY: raw_hwnd 来自当前 Tauri 主窗口，ShowWindow 和 IsWindowVisible 仅操作该窗口。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        !IsWindowVisible(hwnd).as_bool()
+    }
 }
 
 #[cfg(windows)]

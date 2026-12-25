@@ -1418,6 +1418,10 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             #[cfg(windows)]
             let _ = close_event_window.show();
             let _ = close_event_window.hide();
+            #[cfg(windows)]
+            if let Ok(hwnd) = close_event_window.hwnd() {
+                let _ = codex_plus_core::windows_force_hide_window(hwnd.0 as isize);
+            }
             sync_webview_visibility(&close_event_window, false);
             set_manager_activation_policy(&close_event_app, false);
             // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。

@@ -1574,10 +1574,28 @@ function ProviderCatalog({
       onClick: () => onPreset(preset),
     }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
+  const chatgptEntries = (payload?.pool ?? []).filter((entry) => entry.account === "chatgpt");
+  // 每个 ChatGPT 身份都保留成独立条目，登录新账号后仍可继续添加并切换。
+  const chatgptItems: CatalogItem[] = chatgptEntries
+    .filter((entry) => hit(entry.name, "ChatGPT", t("订阅")))
+    .map((entry) => ({
+      key: `login:chatgpt:${entry.id}`,
+      name: entry.name || "ChatGPT",
+      sub: t("官方订阅账号，点击可重新登录这个身份"),
+      added: true,
+      onClick: () => onLogin("chatgpt"),
+    }));
+  if (hit("ChatGPT", t("订阅"), t("添加另一个 ChatGPT 账号"))) {
+    chatgptItems.push({
+      key: "login:chatgpt:new",
+      name: chatgptEntries.length ? t("添加另一个 ChatGPT 账号") : "ChatGPT",
+      sub: t("添加官方订阅账号，登录后会保留为单独条目"),
+      added: false,
+      onClick: () => onLogin("chatgpt"),
+    });
+  }
   // 直连模式下保留支持官方直连的 ChatGPT 订阅账号，只隐藏必须经本地服务代登录的订阅（#3475）。
-  const subscriptions: CatalogItem[] = (
-    [
-      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅"), supportsDirect: true },
+  const otherSubscriptions: CatalogItem[] = ([
       { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号"), supportsDirect: false },
       { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅"), supportsDirect: false },
       { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
@@ -1591,6 +1609,7 @@ function ProviderCatalog({
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
+  const subscriptions: CatalogItem[] = [...chatgptItems, ...otherSubscriptions];
   if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
     subscriptions.push({
       key: "login:paste-auth-json",
@@ -1811,7 +1830,7 @@ function ImportDialog({
     { key: "opencode", title: t("OpenCode 里保存的 Key") },
   ];
   const official = payload?.codexOfficial ?? [];
-  const chatgptLoggedIn = Boolean(payload?.pool.some((entry) => entry.account === "chatgpt"));
+  const chatgptLoginCount = payload?.pool.filter((entry) => entry.account === "chatgpt").length ?? 0;
   // 「全选未导入的」就是默认会导的那些：Magpie 只含「当作上游」那一条（它和复制二选一）。
   const pending = pendingImports(payload);
   const allPicked = pending.length > 0 && pending.every((item) => picked.has(keyOf(item)));
@@ -1864,11 +1883,8 @@ function ImportDialog({
                     <strong>{maskAccountName(item.name)}</strong>
                     <small>{t("不能复制：两边共用登录会互相把对方刷失效，需要在本地服务里单独登录一次")}</small>
                   </span>
-                  {chatgptLoggedIn ? (
-                    <em className="gw-import-badge">{t("本地服务已登录 ChatGPT")}</em>
-                  ) : (
-                    <button className="gw-text-button strong" disabled={busy !== null} onClick={onLogin} type="button">{t("去登录")}</button>
-                  )}
+                  {chatgptLoginCount ? <em className="gw-import-badge">{tf("本地服务已登录 {0} 个 ChatGPT 账号", [chatgptLoginCount])}</em> : null}
+                  <button className="gw-text-button strong" disabled={busy !== null} onClick={onLogin} type="button">{t("去登录")}</button>
                 </div>
               ))}
             </section>
