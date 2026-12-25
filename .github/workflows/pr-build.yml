@@ -63,7 +63,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: ${{ inputs.runner != 'jacy' && 'npm' || '' }}
           cache-dependency-path: apps/codex-plus-manager/package-lock.json
 
       - name: Setup Rust
@@ -85,7 +85,7 @@ jobs:
         shell: pwsh
         # 缓存可能只保留 lib 目录；同时失效 build-script 输出，确保首次测试前重新解压。
         run: |
-          node --test scripts/tests/prepare-sherpa-cache.test.cjs
+          node --test scripts/tests/prepare-sherpa-cache.test.cjs scripts/tests/windows-npm-ci.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/prepare-sherpa-cache.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -93,7 +93,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: apps/codex-plus-manager
-        run: npm ci
+        run: node ../../scripts/windows-npm-ci.mjs
 
       - name: Frontend tests
         working-directory: apps/codex-plus-manager

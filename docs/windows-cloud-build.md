@@ -2,6 +2,19 @@
 
 本文记录如何在 `jacywallny/CodexPlusPlus` 使用 GitHub Actions 构建 Windows 成品，适用于只验证云端编译、不改动本机安装的场景。
 
+## JACY 本机构建与失败恢复（2026-12-25）
+
+个人版 Windows 正式验收优先在 JACY 上串行运行，验证全部成功后再打包。通过 GitHub Actions 调度，发布时复用同一提交的成功运行号。
+
+```powershell
+gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=windows-serial -f runner=jacy
+```
+
+- 51624458654 的 Windows 服务找不到 Bash。缓存检查使用 PowerShell，逐项检查外部程序退出码。
+- 51625057095 找不到 Cargo。验证和打包都要在缓存检查前把 JACY 的工具目录写入 GITHUB_PATH，环境变量写入 GITHUB_ENV。交互式 SSH 能运行工具，仍要检查服务账户的环境。
+- 51626229700 的验证遇到 npm ECONNRESET。JACY 复用本机 npm 缓存，安装优先读取缓存，仅对指定网络错误等待 5 秒、10 秒各重试一次。锁文件不一致等错误直接失败。
+- 同次打包上传后 runner 失联，原因未确认。日志 404 时可查 `gh api repos/jacywallny/CodexPlusPlus/check-runs/<JOB_ID>/annotations`。核对 runner 在线、任务结束和提交一致后再重试。已上传安装包不能代替验证与交付成功。
+
 ## 先复用 Windows 验收包
 
 只看 CI 是否通过时，查运行状态和摘要即可。用 PowerShell 7（`pwsh`）运行下方脚本。需要启动隔离实例时用 `-Kind exe`，测试安装过程时用 `-Kind installer`。先在本机查缓存，未命中再查另一台电脑的缓存、该次验收的暂存包或已保留的验收产物。同版本名的不同构建需分别核对运行号、尝试次数和完整提交。
