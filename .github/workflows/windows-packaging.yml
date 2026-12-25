@@ -3,6 +3,9 @@ name: Windows packaging
 on:
   workflow_call:
     inputs:
+      jacy_acceptance:
+        type: boolean
+        default: false
       compact:
         type: boolean
         default: false
@@ -178,7 +181,7 @@ jobs:
           Get-Content -LiteralPath dist/windows/SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
 
       - name: Freeze verified JACY build for LAN acceptance
-        if: inputs.compact
+        if: inputs.compact && !inputs.jacy_acceptance
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -191,6 +194,12 @@ jobs:
           New-Item -ItemType Directory -Path $dest | Out-Null
           tar.exe -czf "$dest\acceptance.tar.gz" -C dist/windows build-info.json SHA256SUMS.txt app/codex-plus-plus.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Run JACY offline acceptance
+        if: inputs.jacy_acceptance
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./scripts/Test-JacyAcceptance.ps1
 
       - name: Upload checked Windows binary once
         if: inputs.compact
@@ -212,6 +221,15 @@ jobs:
             dist/windows/SHA256SUMS.txt
           if-no-files-found: error
           overwrite: true
+
+      - name: Upload JACY acceptance receipt
+        if: inputs.jacy_acceptance
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-plus-plus-jacy-receipt-${{ github.run_attempt }}
+          path: dist/jacy-receipt/verified.json
+          if-no-files-found: error
+          overwrite: false
 
       - name: Upload Windows build for handoff or preview
         if: ${{ !inputs.compact }}

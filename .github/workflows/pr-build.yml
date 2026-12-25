@@ -26,6 +26,10 @@ on:
         default: github
         type: choice
         options: [github, jacy, hybrid]
+      jacy_acceptance:
+        description: "仅限 hybrid + windows。JACY 在交互桌面隔离实测后直接上传"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,10 +41,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-jacy-mode:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.jacy_acceptance &&
+      (inputs.runner != 'hybrid' || inputs.platform != 'windows' || inputs.rust_test_filter ||
+       github.repository != 'jacywallny/CodexPlusPlus' || github.ref != 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::JACY acceptance requires unfiltered personal main, windows and hybrid."
+          exit 1
+
   windows-artifacts:
     if: >-
       github.event_name != 'workflow_dispatch' ||
-      (inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial')) ||
+      (!inputs.jacy_acceptance && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial')) ||
       (inputs.runner == 'hybrid' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.ref == 'refs/heads/main')
     name: Windows artifacts
     # 公开仓库安全守卫：仅仓库维护者手动 workflow_dispatch 且显式选 jacy 时才调度到自托管 Runner，PR 一律走 windows-latest。
@@ -168,6 +183,7 @@ jobs:
     with:
       runner: jacy
       compact: true
+      jacy_acceptance: ${{ inputs.jacy_acceptance }}
 
   windows-hybrid-check:
     name: Verify parallel Windows jobs
@@ -185,10 +201,14 @@ jobs:
             echo "::error::Hybrid requires unfiltered windows on personal main. Tests=$TESTS, JACY=$BUILD."
             exit 1
           fi
-          echo "Cloud tests and JACY build passed for $GITHUB_SHA. Local offline acceptance is still required." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ inputs.jacy_acceptance }}" == "true" ]]; then
+            echo "Cloud tests and JACY offline acceptance passed. Check with node scripts/confirm-windows-hybrid.mjs --jacy $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Cloud tests and JACY build passed for $GITHUB_SHA. Local offline acceptance is still required." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   windows-build:
-    if: github.event_name == 'workflow_dispatch' && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-preview')
+    if: github.event_name == 'workflow_dispatch' && !inputs.jacy_acceptance && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-preview')
     uses: ./.github/workflows/windows-packaging.yml
     with:
       preview: ${{ inputs.platform == 'windows-preview' }}
@@ -196,7 +216,7 @@ jobs:
       runner: ${{ inputs.runner }}
 
   windows-build-serial:
-    if: github.event_name == 'workflow_dispatch' && inputs.runner != 'hybrid' && inputs.platform == 'windows-serial'
+    if: github.event_name == 'workflow_dispatch' && !inputs.jacy_acceptance && inputs.runner != 'hybrid' && inputs.platform == 'windows-serial'
     needs: windows-artifacts
     uses: ./.github/workflows/windows-packaging.yml
     with:

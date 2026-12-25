@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
 import test from "node:test";
-import { confirm } from "../confirm-windows-hybrid.mjs";
+import { confirm, confirmJacy, publishArgs, startJacy } from "../confirm-windows-hybrid.mjs";
 
 const workflow = name => readFileSync(new URL("../../.github/workflows/" + name + ".yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const source = workflow("pr-build");
@@ -43,6 +47,124 @@ test("release still requires matching successful build and local acceptance", ()
 });
 
 const hash = "e".repeat(64);
+
+test("JACY PowerShell entry checks the actual staged and tested EXE before export", {
+  skip: process.platform !== "win32",
+}, () => {
+  const fixture = Buffer.from("test only");
+  const digest = createHash("sha256").update(fixture).digest("hex");
+  const info = {runId: "123", runAttempt: "1", commit: "b".repeat(40), repository: "jacywallny/CodexPlusPlus",
+    buildMode: "checked", runnerOS: "Windows", testFilter: "", version: "fixture"};
+  for (const mode of ["ok", "changed", "stale"]) {
+    const cwd = mkdtempSync(join(tmpdir(), "jacy-entry-"));
+    const stage = join(cwd, "dist/windows");
+    mkdirSync(join(stage, "app"), { recursive: true });
+    writeFileSync(join(stage, "app/codex-plus-plus.exe"), fixture);
+    writeFileSync(join(stage, "build-info.json"), JSON.stringify(info));
+    writeFileSync(join(stage, "SHA256SUMS.txt"), digest + "  codex-plus-plus.exe\n");
+    const scripts = join(cwd, "scripts");
+    mkdirSync(scripts);
+    const entry = join(scripts, "Test-JacyAcceptance.ps1");
+    writeFileSync(entry, readFileSync(new URL("../Test-JacyAcceptance.ps1", import.meta.url), "utf8")
+      .replace(/^Assert-InteractiveDesktop\r?$/gm, "# fixture has no desktop"));
+    copyFileSync(new URL("../Get-WindowsAcceptancePackage.ps1", import.meta.url), join(scripts, "Get-WindowsAcceptancePackage.ps1"));
+    writeFileSync(join(scripts, "Test-OfflinePoolUI.ps1"), "# fixture");
+    writeFileSync(join(scripts, "windows-offline-acceptance.mjs"), `
+      import {mkdirSync, writeFileSync, copyFileSync} from "node:fs";
+      const root = "dist/offline-acceptance/123-check/";
+      mkdirSync(root, {recursive:true});
+      copyFileSync(process.argv[2], root + "codex-plus-plus.exe");
+      if (process.env.MODE === "changed") writeFileSync("dist/windows/app/codex-plus-plus.exe","changed");
+      writeFileSync(root + "toolbar.png", "fixture");
+      writeFileSync(root + "verified.json", JSON.stringify({run:"123",attempt:process.env.MODE==="stale"?"2":"1",
+        commit:process.env.GITHUB_SHA,sha256:process.argv[3],passes:["a","b","c","d","e"]}));
+    `);
+    const result = spawnSync("pwsh.exe", ["-NoProfile", "-File", entry], {cwd, encoding:"utf8",
+      env:{...process.env, GITHUB_EVENT_NAME:"workflow_dispatch", GITHUB_REPOSITORY:info.repository,
+        GITHUB_REF:"refs/heads/main", RUNNER_NAME:"jacy-win-x64", GITHUB_RUN_ID:info.runId,
+        GITHUB_RUN_ATTEMPT:info.runAttempt, GITHUB_SHA:info.commit, MODE:mode}});
+    const output = join(cwd,"dist/jacy-receipt/verified.json");
+    assert.equal(result.status === 0, mode === "ok", result.stderr);
+    assert.equal(existsSync(output), mode === "ok");
+    if (mode === "ok") assert.equal(JSON.parse(readFileSync(output, "utf8")).sha256, digest);
+    else assert.match(result.stderr, mode === "changed" ? /EXE changed/ : /Incomplete JACY/);
+  }
+});
+
+test("one-command build waits for exactly the returned run", () => {
+  const calls = [];
+  assert.equal(startJacy([], args => {
+    calls.push(args);
+    return "https://github.com/jacywallny/CodexPlusPlus/actions/runs/104\n";
+  }), "104");
+  assert.ok(calls[0].includes("jacy_acceptance=true"));
+  assert.deepEqual(calls[1].slice(0, 3), ["run", "watch", "104"]);
+  assert.ok(calls[1].includes("--exit-status"));
+  assert.equal(calls.length, 2);
+});
+
+test("no latest-run fallback or automatic redispatch after an ambiguous response", () => {
+  let calls = 0;
+  assert.throws(() => startJacy(["--publish", "bad"], () => calls++));
+  assert.equal(calls, 0);
+  assert.throws(() => startJacy([], () => { calls++; return ""; }));
+  assert.equal(calls, 1);
+});
+
+test("JACY local mode is opt-in and UI acceptance precedes uploads", () => {
+  assert.match(source, /jacy_acceptance:\n[^]*?type: boolean\n\s+default: false/);
+  assert.match(job("windows-build-hybrid"), /jacy_acceptance: .*inputs.jacy_acceptance/);
+  const packaging = workflow("windows-packaging");
+  assert.match(packaging, /Freeze verified JACY build for LAN acceptance\n\s+if: inputs.compact && !inputs.jacy_acceptance/);
+  assert.match(packaging, /Run JACY offline acceptance\n\s+if: inputs.jacy_acceptance[^]*?Test-JacyAcceptance.ps1[^]*?Upload checked Windows binary once/);
+  assert.match(packaging, /Upload JACY acceptance receipt[^]*?path: dist\/jacy-receipt\/verified.json/);
+});
+
+function jacyFixture() {
+  const [receipt, digest, run, jobs] = fixture();
+  receipt.runner = jobs[1].runner_name = "jacy-win-x64";
+  receipt.passes = ["migration", "MCP", "pools", "switches", "restart"];
+  jobs[1].steps = ["Run JACY offline acceptance", "Upload checked Windows binary once",
+                   "Upload checked Windows manifest", "Upload JACY acceptance receipt"]
+    .map(name => ({name, conclusion: "success"}));
+  const manifest = {repository: run.head_repository.full_name, ref: "refs/heads/main", runnerOS: "Windows",
+    buildMode: "checked", testFilter: "", runId: run.id, runAttempt: run.run_attempt, commit: run.head_sha};
+  return [receipt, manifest, digest + "  codex-plus-plus.exe\r\n", run, jobs];
+}
+
+test("remote verification requires no EXE download", () => {
+  assert.equal(confirmJacy(...jacyFixture()), "2:" + hash);
+});
+
+for (const [name, change] of Object.entries({
+  "stale run": a => { a[1].runId = 97; },
+  "old attempt": a => { a[0].attempt = 1; },
+  "wrong checksum": a => { a[0].sha256 = "f".repeat(64); },
+  "duplicate EXE": a => { a[2] += a[2]; },
+  "failed cloud suite": a => { a[4][0].conclusion = "failure"; },
+  "skipped UI": a => { a[4][1].steps[0].conclusion = "skipped"; },
+  "incomplete checks": a => { a[0].passes.pop(); },
+  "wrong runner": a => { a[4][1].runner_name = "other"; },
+  "filtered tests": a => { a[1].testFilter = "only"; },
+})) {
+  test("JACY rejects " + name, () => {
+    const args = jacyFixture();
+    change(args);
+    assert.throws(() => confirmJacy(...args));
+  });
+}
+
+test("publish uses the verified run, EXE and tag exactly once", () => {
+  const args = jacyFixture();
+  const run = args[3], accepted = confirmJacy(...args);
+  const publish = (tag, sha, refs = []) => publishArgs(tag, "1.2.3+4", run, accepted, sha, refs);
+  const cmd = publish("v1.2.3.4", run.head_sha);
+  for (const value of ["release-assets.yml", "windows_build_run_id=98", "accepted_exe=" + accepted,
+                       "tag=v1.2.3.4", "publish=true"]) assert.ok(cmd.includes(value));
+  assert.throws(() => publish("v1.2.3.5", run.head_sha));
+  assert.throws(() => publish("v1.2.3.4", "b".repeat(40)));
+  assert.throws(() => publish("v1.2.3.4", run.head_sha, [{ ref: "refs/tags/v1.2.3.4" }]));
+});
 function fixture() {
   const receipt = {run: "98", attempt: "2", sha256: hash, commit: "a".repeat(40), passes: ["offline checks"]};
   const run = {id: 98, run_attempt: 2, head_sha: receipt.commit,

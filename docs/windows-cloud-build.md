@@ -13,6 +13,18 @@ if ($LASTEXITCODE) { throw '并行构建调度失败' }
 
 JACY 的 `Freeze verified JACY build for LAN acceptance` 步骤成功后即可按下文执行本机隔离验收。此时的冻结包只用于测试。GitHub 暂存产物回退需要等完整运行成功。两路完成后，`Verify parallel Windows jobs` 检查两项任务是否均为成功。若任一项失败、跳过或取消，停止发布。重试请重新调度完整流程，避免只重跑失败的作业导致产物属于不同尝试。
 
+### 可选的 JACY 编译、隔离实测与直传
+
+JACY 运行器须处于已解锁的 Windows 交互桌面，并具备 WebView2、中文界面和 PowerShell 7。首次验证时先运行以下命令，仅构建和核验。
+
+```powershell
+node scripts/confirm-windows-hybrid.mjs --start-jacy
+```
+
+这会在个人仓 main 上调度 `platform=windows`、`runner=hybrid`、`jacy_acceptance=true`。GitHub 并行跑完整回归。JACY 直接从 dist/windows 导入 EXE，复用隔离 UI 验收脚本，检查迁移、路由、开关、项目 MCP 和重启。验收后核对待上传和实测文件的 SHA-256，再向 GitHub 上传 EXE、清单和小型验收记录。跳过局域网压缩包，不上传桌面截图和配置。调度端需保持在线以跟踪任务，只取回清单和验收记录。桌面不可用、验收失败或校验不一致时停止。
+
+已明确授权正式发布时，用 `node scripts/confirm-windows-hybrid.mjs --start-jacy --publish <v四段版本号>` 一次调度构建、核验和发布。若已有成功运行，改用 `node scripts/confirm-windows-hybrid.mjs --jacy <运行号> --publish <v四段版本号>` 复用该运行。去掉发布参数可仅核验。没有返回唯一运行号时先到 Actions 查证，禁止猜测最新运行或自动重发。正式附件仍由 release-assets.yml 打包，发布调度后继续核对运行结论、标签、正式附件和更新清单。已发版的标签不能覆盖。
+
 ### 旧版串行流程排障记录
 
 - 51624458654 的 Windows 服务找不到 Bash。缓存检查使用 PowerShell，逐项检查外部程序退出码。

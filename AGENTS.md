@@ -159,6 +159,7 @@
 ## 个人版 Windows 正式验收（2026-12-25 用户确认，优先于下方旧示例）
 
 - 个人版正式验收在个人仓库 main 手动运行 `pr-build.yml`，传 `platform=windows`、`runner=hybrid`，测试筛选留空。GitHub Windows 全量检查与 JACY 编译同时开始。不要预推标签。JACY 离线时先恢复连接。
+- 可选 JACY 本机隔离实测与直传。使用 `node scripts/confirm-windows-hybrid.mjs --start-jacy` 调度并确认，替代下方传回本机和本机实测的步骤。仅获本次正式发布授权时追加 `--publish <版本标签>`。已有 JACY 实测运行用 `--jacy <运行号>` 复用。保持完整测试、隔离要求、正式标签与附件核验。详见 docs/windows-cloud-build.md。
 - JACY 冻结包成功后，用 `scripts/Get-WindowsAcceptancePackage.ps1 -FromJacy -RunId <运行号> -RunAttempt <尝试号> -Commit <完整提交>` 取包。云端回归期间可以先做本机隔离验收。核对版本、摘要、提交和尝试号。
 - 在本机独立目录、端口、用户环境、WebView 和模拟数据上离线实测迁移、重启、直连与网关各自增删改、路由、快捷切换及项目 MCP。不得使用日用账号、原配置或替换正在运行的程序。没有完成隔离实测不能发布。
 - 两路全部成功并完成本机验收后，用 `node scripts/confirm-windows-hybrid.mjs <本次 verified.json 路径>` 得到 accepted_exe。传 windows_build_run_id 和 accepted_exe 调度 release-assets.yml，复用原 EXE 生成安装包。核对正式附件、更新清单和标签。失败时重新跑完整流程，禁止混用旧尝试的产物和验收记录。
