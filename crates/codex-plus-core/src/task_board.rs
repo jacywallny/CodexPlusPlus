@@ -528,7 +528,10 @@ pub fn rollout_run_state(path: &Path) -> Turn {
         return IDLE;
     }
     let cache = || CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let known = cache().get(path).cloned();
+    // 小型压缩日志可能在同一文件系统时钟刻度内被等长重写，直接读可避免复用旧状态。
+    let compressed = path.extension().is_some_and(|ext| ext == "zst");
+    let cacheable = !compressed || meta.len() > 4096;
+    let known = cacheable.then(|| cache().get(path).cloned()).flatten();
     if let Some((time, len, turn)) = &known
         && meta.modified().ok() == Some(*time)
         && *len == meta.len()
@@ -536,7 +539,7 @@ pub fn rollout_run_state(path: &Path) -> Turn {
         return turn.clone();
     }
     let Ok(mut file) = std::fs::File::open(path) else { return IDLE };
-    let result = if path.extension().is_some_and(|ext| ext == "zst") {
+    let result = if compressed {
         zstd::stream::read::Decoder::new(file).and_then(|reader| scan_turn(BufReader::new(reader), false))
     } else {
         let start = meta.len().saturating_sub(ROLLOUT_TAIL_BYTES);
@@ -555,8 +558,11 @@ pub fn rollout_run_state(path: &Path) -> Turn {
             tail
         }
     };
-    let Ok(turn) = result else { return IDLE };
-    if let Ok(time) = meta.modified() {
+    let Ok(turn) = result else {
+        cache().remove(path);
+        return IDLE;
+    };
+    if cacheable && let Ok(time) = meta.modified() {
         let mut entries = cache();
         if entries.len() >= 1024 {
             entries.clear();

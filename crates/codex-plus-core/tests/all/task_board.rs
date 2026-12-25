@@ -488,6 +488,29 @@ fn start_opens_a_new_thread_link_and_the_board_reports_linked_runs() {
 }
 
 #[test]
+fn compressed_turn_rewritten_with_same_size_and_timestamp_is_fresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("turn.jsonl.zst");
+    let write = |kind: &str| {
+        let data = event("2099-01-01T00:00:00Z", json!({"type":kind}));
+        let padded = format!("{data:128}");
+        let mut frame = zstd::stream::encode_all(padded.as_bytes(), 1).unwrap();
+        let extra = 512 - frame.len() - 8;
+        // Pad with a standard Zstd skippable frame, keeping both files exactly 512 bytes.
+        frame.extend(0x184D2A50_u32.to_le_bytes());
+        frame.extend((extra as u32).to_le_bytes());
+        frame.resize(512, 0);
+        std::fs::write(&path, frame).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)).unwrap();
+    };
+    write("task_started");
+    assert_eq!(rollout_run_state(&path).0, RunState::Running);
+    write("task_complete");
+    assert_eq!(rollout_run_state(&path).0, RunState::Finished);
+}
+
+#[test]
 fn mixed_links_require_fresh_completion_and_preserve_manual_changes() {
     let _lock = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();
