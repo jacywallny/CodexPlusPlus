@@ -15,6 +15,10 @@ gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=
 - 51626229700 的验证遇到 npm ECONNRESET。JACY 复用本机 npm 缓存，安装优先读取缓存，仅对指定网络错误等待 5 秒、10 秒各重试一次。锁文件不一致等错误直接失败。
 - 同次打包上传后 runner 失联，原因未确认。日志 404 时可查 `gh api repos/jacywallny/CodexPlusPlus/check-runs/<JOB_ID>/annotations`。核对 runner 在线、任务结束和提交一致后再重试。已上传安装包不能代替验证与交付成功。
 
+- 51702302079 暴露了两项迁移失败。连接资料在落盘时以配置文本保存，读取旧快照和 AGY 直连时要恢复运行时字段。回归用例必须实际写入、重开并检查连接可用性。
+- 同次还发现 JACY 的 python3 是 WindowsApps 占位程序，PATH 中的 Codex 是 codex.cmd，默认临时目录未提供 8.3 别名。Windows 使用真实 python，CLI 检查对齐支持的完整文件名。只为短路径用例指定支持 8.3 的临时目录，保留真实别名断言。
+- 51704866451 上述用例全部通过。并发执行时另有诊断日志行数和探针启动时限失败。JACY 通过 RUST_TEST_THREADS=1 隔离用例，保留断言、超时和全部测试范围，编译仍可并行。
+
 ## 先复用 Windows 验收包
 
 只看 CI 是否通过时，查运行状态和摘要即可。用 PowerShell 7（`pwsh`）运行下方脚本。需要启动隔离实例时用 `-Kind exe`，测试安装过程时用 `-Kind installer`。先在本机查缓存，未命中再查另一台电脑的缓存、该次验收的暂存包或已保留的验收产物。同版本名的不同构建需分别核对运行号、尝试次数和完整提交。
