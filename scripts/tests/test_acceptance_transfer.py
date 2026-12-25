@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+from concurrent.futures import Future
 import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -62,11 +64,154 @@ class TransferTests(unittest.TestCase):
         self.out = self.work / "new"
         self.out.mkdir()
 
+    def run_selection(self, responses, count=100, fallback=False):
+        raw = bundle(FILES)
+        calls = []
+
+        def fake_sftp(alias, remote, partial, progress=None):
+            calls.append(transfer.size(partial))
+            if progress:
+                partial.write_bytes(raw[:count])
+                start = time.monotonic()
+                for t in (6, 7, 8, 39, 40):
+                    progress(count, start + t)
+            else:
+                self.assertTrue(fallback)
+                self.assertEqual(partial.read_bytes(), raw[:count])
+            partial.write_bytes(raw)
+
+        def submit(func, *args):
+            f = Future()
+            try:
+                f.set_result(func(*args))
+            except Exception as error:
+                f.set_exception(error)
+            return f
+
+        def github(*args):
+            self.assertEqual(args[5], "source")
+            if fallback:
+                args[6](1000, 1)
+                args[6](999, 1)
+                self.fail("two slow chunks should switch back")
+            (self.out / "github").touch()
+
+        with patch.object(transfer, "sftp", fake_sftp), \
+                patch.object(transfer.ThreadPoolExecutor, "submit", side_effect=submit), \
+                patch.object(transfer, "probe", side_effect=responses) as probe, \
+                patch.object(transfer, "from_github", github):
+            transfer.receive(*BUILD, self.work, self.out)
+        return calls, probe.call_count
+
+    def test_tunnel_running_until_github_ready(self):
+        calls, probes = self.run_selection([ConnectionError(), ("source", 300, 150, 100)])
+        self.assertEqual((calls, probes), ([0], 2))
+        self.assertTrue((self.out / "github").exists())
+        self.assertEqual((self.work / "acceptance.tar.gz.part").stat().st_size, 100)
+
+    def test_nearly_done_tunnel_beats_faster_zip(self):
+        self.run_selection([("source", 300, 1000, 100)] * 2, count=298)
+        self.assertEqual((self.out / transfer.EXE).read_bytes(), BODY)
+
+    def test_slow_github_resumes_same_sftp_prefix(self):
+        calls, _ = self.run_selection([("source", 300, 150, 100)], fallback=True)
+        self.assertEqual(calls, [0, 100])
+        self.assertEqual((self.out / transfer.EXE).read_bytes(), BODY)
+
+    def test_probe_rejects_integrity_failure_even_if_tunnel_works(self):
+        with self.assertRaises(transfer.Invalid):
+            self.run_selection([transfer.Invalid("mismatch")])
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_no_switch_for_marginal_gain(self):
+        self.assertFalse(transfer.faster(81, 100))
+        self.assertFalse(transfer.faster(3, 7))
+        self.assertTrue(transfer.faster(85, 358))
+
+    def test_pause_running_sftp_leaves_contiguous_prefix(self):
+        path = self.work / "acceptance.tar.gz.part"
+        script = ("import sys,time\n"
+                  "sys.stdin.read()\n"
+                  "with open('acceptance.tar.gz.part','wb',buffering=0) as f:\n"
+                  "    for i in range(100):\n"
+                  "        f.write(bytes([i])*4096)\n"
+                  "        time.sleep(0.05)\n")
+
+        def pause(count, now):
+            if count:
+                raise transfer.SwitchRoute
+
+        with patch.object(transfer, "sftp_args", return_value=[sys.executable, "-B", "-c", script]), \
+                self.assertRaises(transfer.SwitchRoute):
+            transfer.sftp("jacy", "remote", path, pause)
+        expected = b"".join(bytes([i])*4096 for i in range(100))
+        self.assertTrue(0 < path.stat().st_size < len(expected))
+        self.assertEqual(path.read_bytes(), expected[:path.stat().st_size])
+
+    def test_adaptive_timeout_does_not_retry_stalled_github(self):
+        with patch.object(transfer, "gh", side_effect=subprocess.TimeoutExpired("gh", 25)) as api, \
+                self.assertRaises(subprocess.TimeoutExpired):
+            transfer.download_zip(item(8, b"abc", "binaries"), self.work, progress=lambda *_: None)
+        self.assertEqual(api.call_count, 1)
+
+    def test_sftp_completion_cancels_background_probe(self):
+        entered = transfer.Event()
+
+        def wait_for_stop(build, work, alias, remote, stop):
+            entered.set()
+            self.assertTrue(stop.wait(3))
+            raise TimeoutError
+
+        def sftp(alias, remote, partial, progress):
+            progress(100, time.monotonic() + 6)
+            self.assertTrue(entered.wait(3))
+            partial.write_bytes(bundle(FILES))
+
+        with patch.object(transfer, "sftp", sftp), patch.object(transfer, "probe", wait_for_stop):
+            transfer.receive(*BUILD, self.work, self.out)
+        self.assertEqual((self.out / transfer.EXE).read_bytes(), BODY)
+
+    def test_fast_lan_skips_github(self):
+        def fast(alias, remote, partial, progress):
+            progress(64 * 1024**2, time.monotonic() + 6)
+            partial.write_bytes(bundle(FILES))
+
+        with patch.object(transfer, "sftp", fast), patch.object(transfer, "probe") as probe:
+            transfer.receive(*BUILD, self.work, self.out)
+        probe.assert_not_called()
+
+    def test_background_probe_keeps_first_real_range(self):
+        data = zip_data({transfer.EXE: BODY})
+        source = (None, item(8, data, "binaries"))
+        listing = b"-rw-****** ? 0 0 61592096 Dec 25 12:38 /test/file"
+        seen = []
+
+        def fetch(aid, start, total, stop):
+            seen.append(start)
+            return start, data[start:start + 32]
+
+        with patch.object(transfer, "github_source", return_value=source), \
+                patch.object(transfer, "capture", return_value=listing), \
+                patch.object(transfer, "fetch_range", fetch):
+            _, length, remaining, rate = transfer.probe(BUILD, self.work, "jacy", "/test/file", transfer.Event())
+            self.assertEqual((length, remaining), (61592096, len(data) - 32))
+            self.assertGreater(rate, 0)
+            self.assertEqual(transfer.download_zip(source[1], self.work).read_bytes(), data)
+        self.assertEqual(seen[:2], [0, 32])
+
+    def test_pending_github_does_not_request_artifacts(self):
+        record = dict(head_sha=SHA, id=123, run_attempt=2, status="in_progress", conclusion=None,
+                      path=".github/workflows/pr-build.yml", event="workflow_dispatch")
+        with patch.object(transfer, "gh", return_value=json.dumps(record)) as api, \
+                self.assertRaises(ConnectionError):
+            transfer.github_source(*BUILD, self.work)
+        self.assertEqual(api.call_count, 1)
+
     def test_lan_to_tunnel_reuses_prefix(self):
         raw = bundle(FILES)
         routes = []
 
-        def sftp(alias, remote, partial):
+        def sftp(alias, remote, partial, progress):
             routes.append(alias)
             self.assertIn("/123-2-" + SHA + "/", remote)
             if len(routes) == 1:
@@ -89,7 +234,7 @@ class TransferTests(unittest.TestCase):
         (self.work / "acceptance.tar.gz.part").write_bytes(b"prefix")
         starts = []
 
-        def api(endpoint, *args):
+        def api(endpoint, *args, stop=None):
             if "attempts/" in endpoint:
                 return json.dumps({"head_sha": SHA, "id": 123, "run_attempt": 2, "conclusion": "success",
                                    "event": "workflow_dispatch", "path": ".github/workflows/pr-build.yml"})
@@ -159,7 +304,7 @@ class TransferTests(unittest.TestCase):
         raw = bundle(FILES)
         partial = self.work / "acceptance.tar.gz.part"
 
-        def interrupted(alias, remote, path):
+        def interrupted(alias, remote, path, progress):
             path.write_bytes(raw[:100])
             raise ConnectionError
 
@@ -168,7 +313,7 @@ class TransferTests(unittest.TestCase):
                 transfer.receive(*BUILD, self.work, self.out)
         self.assertEqual(partial.read_bytes(), raw[:100])
 
-        def resumed(alias, remote, path):
+        def resumed(alias, remote, path, progress):
             self.assertEqual(path.read_bytes(), raw[:100])
             with path.open("ab") as stream:
                 stream.write(raw[100:])
@@ -197,7 +342,7 @@ class TransferTests(unittest.TestCase):
         (self.work / "acceptance_transfer.py").write_text(
             (SCRIPTS / "acceptance_transfer.py").read_text(encoding="utf8").replace(
                 'if __name__ == "__main__":',
-                'def sftp(alias, remote, partial):\n    partial.write_bytes(Path(__file__).with_name("sample").read_bytes())\n\n'
+                'def sftp(alias, remote, partial, progress):\n    partial.write_bytes(Path(__file__).with_name("sample").read_bytes())\n\n'
                 'if __name__ == "__main__":'), encoding="utf8")
         cmd = ["pwsh.exe", "-NoProfile", "-File", str(entry), "-RunId", "123", "-RunAttempt", "2",
                "-Commit", SHA, "-FromJacy", "-CacheRoot", str(self.out)]
