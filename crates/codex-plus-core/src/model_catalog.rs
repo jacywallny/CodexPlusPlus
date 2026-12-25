@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::settings::{BackendSettings, RelayProfile, SettingsStore};
+use crate::settings::{BackendSettings, RelayMode, RelayProfile, SettingsStore};
 use serde_json::{Map, Value, json};
 
 const BASE_URL_ENV_KEYS: &[&str] = &[
@@ -795,7 +795,7 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
     // modelMetadata。模型选择器依赖这两个字段归属模型，缺失时会退回「其他供应商」。
     let group_name = profile.name.trim();
     let group_id = profile.id.trim();
-    if !group_name.is_empty() || !group_id.is_empty() {
+    if profile.relay_mode != RelayMode::Official && (!group_name.is_empty() || !group_id.is_empty()) {
         for model in models {
             let entry = metadata.entry(model.clone()).or_insert_with(|| json!({}));
             let Some(fields) = entry.as_object_mut() else { continue };
@@ -867,6 +867,7 @@ mod window_override_tests {
         let profile = RelayProfile {
             id: "relay-enterprise-mofang".into(),
             name: "mofang 企业供应商".into(),
+            relay_mode: RelayMode::PureApi,
             model_list: "gpt-6.2-sol\ngpt-6.3-astra".into(),
             ..Default::default()
         };
