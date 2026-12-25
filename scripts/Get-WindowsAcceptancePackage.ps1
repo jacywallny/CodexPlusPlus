@@ -88,30 +88,17 @@ if (Test-Path -LiteralPath $entry) {
 
 if ($FromJacy) {
     if ($FromDirectory -or $Kind -ne 'exe' -or $BuildMode -ne 'checked') { throw 'JACY requires a checked EXE.' }
-    $remote = "jacy:E:/codexpp-runner/acceptance/$RunId-$RunAttempt-$Commit/acceptance.tar.gz"
-    $incoming = Join-Path $CacheRoot ("incoming-" + [guid]::NewGuid())
-    $null = [IO.Directory]::CreateDirectory($incoming)
-    $archive = Join-Path $incoming 'acceptance.tar.gz'
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    scp.exe -B -o StrictHostKeyChecking=yes -o ConnectTimeout=15 $remote $archive
-    if ($LASTEXITCODE) { throw "JACY transfer failed ($LASTEXITCODE)" }
-    $watch.Stop()
-    Write-Host ("JACY: {0} bytes in {1:N2} seconds" -f (Get-Item -LiteralPath $archive).Length, $watch.Elapsed.TotalSeconds)
-    $names = @(tar.exe -tzf $archive)
-    if ($LASTEXITCODE -or ($names -join '|') -cne 'build-info.json|SHA256SUMS.txt|app/codex-plus-plus.exe') {
-        throw 'Unexpected JACY archive contents'
-    }
-    tar.exe -xzf $archive -C $incoming
-    if ($LASTEXITCODE) { throw 'Failed to unpack JACY build' }
-    $FromDirectory = $incoming
+    $python = if (Test-Path -LiteralPath 'D:\Python313\python.exe') { 'D:\Python313\python.exe' } else { 'python.exe' }
 }
-if (!$FromDirectory) {
+if (!$FromJacy -and !$FromDirectory) {
     [pscustomobject]@{ Status = 'cache-miss'; RunId = $RunId; RunAttempt = $RunAttempt; Commit = $Commit; Kind = $Kind; CacheDirectory = $entry }
     return
 }
 
-$sourceDirectory = (Get-Item -LiteralPath $FromDirectory).FullName
-$source = Read-VerifiedPackage $sourceDirectory
+if (!$FromJacy) {
+    $sourceDirectory = (Get-Item -LiteralPath $FromDirectory).FullName
+    $source = Read-VerifiedPackage $sourceDirectory
+}
 $null = [IO.Directory]::CreateDirectory($CacheRoot)
 $resolvedRoot = (Resolve-Path -LiteralPath $CacheRoot).ProviderPath
 $pending = Join-Path $resolvedRoot ('.incoming-' + [guid]::NewGuid().ToString('N'))
@@ -123,14 +110,23 @@ foreach ($target in @($pending, $entry)) {
 }
 
 # Publish all three files together so an interrupted copy cannot appear as a cache hit.
-$pendingFiles = @('build-info.json', 'SHA256SUMS.txt', [IO.Path]::GetFileName($source.Path))
+$fileName = if ($FromJacy) { 'codex-plus-plus.exe' } else { [IO.Path]::GetFileName($source.Path) }
+$pendingFiles = @('build-info.json', 'SHA256SUMS.txt', $fileName)
 try {
     $null = [IO.Directory]::CreateDirectory($pending)
-    foreach ($name in @('build-info.json', 'SHA256SUMS.txt')) {
-        [IO.File]::Copy((Join-Path $sourceDirectory $name), (Join-Path $pending $name))
+    if ($FromJacy) {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        & $python -B -X utf8 (Join-Path $PSScriptRoot 'acceptance_transfer.py') $RunId $RunAttempt $Commit $resolvedRoot $pending
+        if ($LASTEXITCODE) { throw "Acceptance transfer failed ($LASTEXITCODE). Retry with the same build identifiers to resume." }
+        $source = Read-VerifiedPackage $pending
+        Write-Host ("Verified {0} bytes in {1:N2} seconds" -f $source.Bytes, $watch.Elapsed.TotalSeconds)
+    } else {
+        foreach ($name in @('build-info.json', 'SHA256SUMS.txt')) {
+            [IO.File]::Copy((Join-Path $sourceDirectory $name), (Join-Path $pending $name))
+        }
+        [IO.File]::Copy($source.Path, (Join-Path $pending $fileName))
+        $null = Read-VerifiedPackage $pending
     }
-    [IO.File]::Copy($source.Path, (Join-Path $pending ([IO.Path]::GetFileName($source.Path))))
-    $null = Read-VerifiedPackage $pending
     try {
         [IO.Directory]::Move($pending, $entry)
     }
