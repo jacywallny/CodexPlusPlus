@@ -803,7 +803,7 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
                 && fields
                     .get("codex_plus_group")
                     .and_then(Value::as_str)
-                    .is_none_or(|value| value.trim().is_empty)
+                    .is_none_or(|value| value.trim().is_empty())
             {
                 fields.insert("codex_plus_group".into(), json!(group_name));
             }
@@ -811,7 +811,7 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
                 && fields
                     .get("codex_plus_group_id")
                     .and_then(Value::as_str)
-                    .is_none_or(|value| value.trim().is_empty)
+                    .is_none_or(|value| value.trim().is_empty())
             {
                 fields.insert("codex_plus_group_id".into(), json!(group_id));
             }
