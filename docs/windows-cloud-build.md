@@ -28,6 +28,8 @@ JACY 的 `Freeze verified JACY build for LAN acceptance` 步骤成功后即可�
 
 使用本次运行号、尝试号和完整提交。正式安装包在发布工作流中生成。验收失败时不发版。
 
+在仓库根目录、中文 Windows 交互桌面运行，保持测试窗口无遮挡。脚本在默认缓存核对来源和摘要，使用模拟配置、独立 WebView2 数据目录和独立端口。每次启动前写入测试目录的 `latest-status.json`，避免恢复逻辑使用日用端口。只对测试进程窗口执行 UI Automation，检查 `toolbar.png` 中两个加号与文字是否同行。若有意外启动或原配置路径参与，停止验收并排查。
+
 ```powershell
 $pkg = & ./scripts/Get-WindowsAcceptancePackage.ps1 -RunId $run -RunAttempt $attempt -Commit $sha -FromJacy
 node scripts/windows-offline-acceptance.mjs $pkg.Path $pkg.Sha256

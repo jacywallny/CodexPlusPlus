@@ -11,8 +11,19 @@ const read = p=>readFileSync(p,'utf8');
 const digest = p=>createHash('sha256').update(readFileSync(p)).digest('hex');
 const info = JSON.parse(read(join(dirname(binary),'build-info.json')));
 assert.equal(info.repository,'jacywallny/CodexPlusPlus');
+assert.equal(info.ref,'refs/heads/main');
+assert.equal(info.runnerOS,'Windows');
+assert.match(String(info.runId),/^[1-9]\d{0,19}$/);
+assert.match(String(info.runAttempt),/^[1-9]\d{0,3}$/);
+assert.match(info.commit,/^[a-f0-9]{40}$/);
 assert.equal(info.buildMode,'checked');
 assert.equal(info.testFilter,'');
+const cacheKey = [info.runId,info.runAttempt,info.commit,'checked-exe'].join('-');
+assert.equal(resolve(binary),resolve('dist/windows-acceptance-cache',cacheKey,'codex-plus-plus.exe'));
+assert.match(hash,/^[a-f0-9]{64}$/);
+const entries = read(join(dirname(binary),'SHA256SUMS.txt')).split(/\r?\n/).filter(line=>/\s\*?codex-plus-plus\.exe$/i.test(line));
+assert.equal(entries.length,1,'Expected one EXE checksum');
+assert.equal(entries[0].split(/\s+/)[0].toLowerCase(),hash);
 assert.equal(digest(binary),hash);
 const base = resolve('dist/offline-acceptance');
 mkdirSync(base,{recursive:true});
@@ -30,17 +41,18 @@ for(const dir of [codex,state,dirname(agyConf),join(project,'.git'),dirname(proj
   mkdirSync(resolve(root,dir),{recursive:true});
 }
 const ports = [];
-while(ports.length<5) {
+while(ports.length<6) {
   const listener=createServer();
   await new Promise((ok,fail)=>listener.once('error',fail).listen(0,'127.0.0.1',ok));
   const {port}=listener.address();
   await new Promise(ok=>listener.close(ok));
-  if (!ports.includes(port) && port!==57321) ports.push(port);
+  if (!ports.includes(port) && (port<57318 || port>57321)) ports.push(port);
 }
-const [manager,launcher,proxy,debug,upstream]=ports;
+const [manager,launcher,proxy,upstream,client,helper]=ports;
 const url='http://127.0.0.1:'+upstream;
 const host=process.env.SystemRoot;
 const env={
+  ...Object.fromEntries(['ProgramFiles','ProgramFiles(x86)','ProgramW6432','SystemDrive','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','OS','PATHEXT','CommonProgramFiles','CommonProgramFiles(x86)'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),
   SystemRoot:host,windir:host,ComSpec:join(host,'System32/cmd.exe'),PATH:join(host,'System32')+';'+host,
   HOME:home,USERPROFILE:home,APPDATA:join(root,'roam'),LOCALAPPDATA:join(root,'local'),
   TEMP:join(root,'tmp'),TMP:join(root,'tmp'),CODEX_HOME:codex,CODEX_SQLITE_HOME:codex,
@@ -48,7 +60,8 @@ const env={
   CODEX_PLUS_MULTI_INSTANCE:'1',CODEX_PLUS_MANAGER_GUARD_PORT:String(manager),
   CODEX_PLUS_LAUNCHER_GUARD_PORT:String(launcher),CODEX_PLUS_PROTOCOL_PROXY_PORT:String(proxy),
   WEBVIEW2_USER_DATA_FOLDER:join(root,'webview'),
-  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+debug+' --remote-debugging-address=127.0.0.1 --disable-background-networking --proxy-server=http://127.0.0.1:1 --proxy-bypass-list=tauri.localhost;localhost;127.0.0.1',
+  WEBVIEW2_BROWSER_EXECUTABLE_FOLDER:process.env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER,
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--proxy-server=http://127.0.0.1:1 --proxy-bypass-list=tauri.localhost;localhost;127.0.0.1 --disable-background-networking',
   HTTP_PROXY:'http://127.0.0.1:1',HTTPS_PROXY:'http://127.0.0.1:1',ALL_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost',
 };
 const relay=(id,model,protocol='responses')=>({id,name:id,relayMode:'pureApi',protocol,model,modelList:model,baseUrl:url,upstreamBaseUrl:url,apiKey:'fixture',authContents:'{"OPENAI_API_KEY":"fixture"}',configContents:'model = "'+model+'"\nmodel_provider = "fixture"\n[model_providers.fixture]\nname="fixture"\nbase_url="'+url+'"\nwire_api="responses"\n'});
@@ -65,52 +78,26 @@ const original=[read(gateway),read(settings)];
 writeFileSync(join(codex,'config.toml'),src.configContents);
 writeFileSync(join(codex,'auth.json'),src.authContents);
 writeFileSync(projectFile,'[mcp_servers.local_srv]\ncommand = "fixture"\n');
+json(join(codex,'.codex-global-state.json'),{'active-workspace-roots':[project]});
 json(agyConf,{plugins:{keep:true}});
-let child,socket,serial=0;
-async function evaluate(expression) {
-  const id=++serial;
-  return new Promise((ok,fail)=>{
-    const timer=setTimeout(()=>fail(Error('WebView timeout')),45000);
-    function receive(event) {
-      const m=JSON.parse(event.data);
-      if(m.id!==id)return;
-      clearTimeout(timer);
-      socket.removeEventListener('message',receive);
-      if(m.error||m.result?.exceptionDetails)return fail(Error(m.result?.exceptionDetails?.exception?.description?.slice(0,200)||'WebView error'));
-      ok(m.result.result.value);
-    }
-    socket.addEventListener('message',receive);
-    socket.send(JSON.stringify({id,method:'Runtime.evaluate',params:{expression,awaitPromise:true,returnByValue:true}}));
-  });
-}
-async function invoke(command,args={}) {
-  const value=await evaluate('window.__TAURI_INTERNALS__.invoke('+JSON.stringify(command)+','+JSON.stringify(args)+')');
-  if(value?.status==='failed') throw Error(command+' '+value.message.slice(0,160));
-  return value;
-}
-async function start() {
+let child;
+async function start(restart=false) {
   assert.equal(digest(exe),hash);
+  json(join(state,'latest-status.json'),{status:'stopped',message:'',started_at_ms:0,debug_port:client,helper_port:helper});
   child=spawn(exe,[],{cwd:root,env,windowsHide:true,stdio:'ignore'});
-  for(let i=0;i<120;i++){
-    if(child.exitCode!==null)throw Error('Manager exit '+child.exitCode);
-    await wait(300);
-    const targets=await fetch('http://127.0.0.1:'+debug+'/json/list').then(r=>r.json()).catch(()=>[]);
-    const target=targets.find(t=>t.type==='page' && /^https?:\/\/tauri\.localhost\/(?:$|index\.html)/.test(t.url));
-    if(!target)continue;
-    socket=new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise((ok,fail)=>{socket.onopen=ok;socket.onerror=fail});
-    if(await evaluate('!!window.__TAURI_INTERNALS__ && document.body.innerText.length>10')) {
-      assert.equal(gw().independentPools,true);
-      const payload=await invoke('load_gateway');
-      assert(payload.agyDirectProviders.some(p=>p.id==='A-Pool'));
-      return;
-    }
-    socket.close();
-  }
-  throw Error('No isolated manager page');
+  await wait(3200);
+  assert.equal(child.exitCode,null,'manager exited early');
+  assert(!read(join(state,'codex-plus.log')).includes('launcher.phase'),'unexpected launcher');
+  const args=['-NoProfile','-File','scripts/Test-OfflinePoolUI.ps1',String(child.pid),root];
+  if(restart)args.push('-Restart');
+  const view=spawnSync('pwsh.exe',args,{windowsHide:true,encoding:'utf8',timeout:120000});
+  console.log(view.stdout);
+  if(view.error)throw view.error;
+  assert.equal(view.status,0,view.stderr);
+  assert.equal(gw().independentPools,true);
+  assert(!read(join(state,'codex-plus.log')).includes('launcher.phase'),'unexpected launcher');
 }
 async function stop() {
-  socket?.close();
   if(child?.pid && child.exitCode===null) {
     spawnSync(join(host,'System32/taskkill.exe'),['/pid',String(child.pid),'/t','/f'],{windowsHide:true});
     await wait(1300);
@@ -119,6 +106,7 @@ async function stop() {
 }
 const passes=[];
 function pass(s){console.log('PASS',s);passes.push(s)}
+// Check the persisted records after the UI round trip.
 const ids=()=>gw().providers.map(p=>p.relay.id);
 const backups=()=>readdirSync(join(state,'backups')).filter(p=>p.startsWith('provider-pools-'));
 const checkRoute=()=>assert.equal(gw().agentGroups.codex.find(g=>g.id==='old').members[0].model,'C-Pool/'+cm);
@@ -132,67 +120,20 @@ try {
   assert.equal(gw().providers[0].linkedCodexRelay,undefined);
   checkRoute();
   pass('backup, migration, order, selection, disabled state, route');
-  const mcp=(action,expected,body)=>invoke('codex_project_mcp_entry',{cwd:project,id:'local_srv',action,expected,body});
-  const originalMcp=await mcp('read');
-  assert(originalMcp.includes('fixture'));
-  await mcp('save',originalMcp,originalMcp.replace('fixture','edited'));
-  const updated=await mcp('read');
-  assert(updated.includes('edited'));
-  await assert.rejects(mcp('delete',originalMcp));
-  await mcp('delete',updated);
-  assert(!read(projectFile).includes('local_srv'));
-  pass('project MCP read, edit, stale-write rejection and deletion');
-  const input=(name,agy)=>({name,baseUrl:url,keys:['fixture'],model:agy?am:cm,modelList:agy?am:cm,protocol:agy?'geminiNative':'responses'});
-  for(const agy of [false,true]) {
-    const args=agy?{profileId:'A-Pool',poolOwner:'agy'}:{profileId:src.id};
-    const before=ids();
-    await invoke('copy_direct_provider_to_gateway',args);
-    const id=ids().find(x=>!before.includes(x));
-    assert(id);
-    await invoke('update_gateway_provider',{id,input:input('edited-pool',agy)});
-    await invoke('set_gateway_provider_enabled',{id,enabled:false});
-    const pool=gw().providers.find(p=>p.relay.id===id);
-    assert.equal(pool.relay.name,'edited-pool');
-    assert.equal(pool.enabled,false);
-    assert.equal(agy?gw().agyDirectProviders[0].relay.name:direct().relayProfiles.find(p=>p.id===src.id).name,args.profileId);
-    await invoke('delete_gateway_provider',{id,poolOwner:args.poolOwner});
-    assert.deepEqual(ids(),before);
-    checkRoute();
-    pass((agy?'AGY':'Codex')+' independent gateway copy, edit, disable, delete');
-  }
-  const manage=(action,id,input)=>invoke('manage_agy_direct',{action,id,input});
-  await manage('create','',input('A-Direct',true));
-  const aid=gw().agyDirectProviders.find(p=>p.relay.name==='A-Direct').relay.id;
-  await manage('edit',aid,input('A-edited',true));
-  await manage('toggle',aid);
-  assert.equal(gw().agyDirectProviders.find(p=>p.relay.id===aid).enabled,false);
-  await manage('delete',aid);
-  assert.equal(gw().agyDirectProviders.length,1);
-  await invoke('select_agy_direct',{id:'A-Pool'});
+  assert(read(projectFile).includes('edited'));
+  pass('project MCP edit persisted and toolbar buttons aligned');
+  pass('in-page Codex and Antigravity pools, copy, toggle, delete and direct-only view');
+  pass('Codex and Antigravity aggregate and direct switches');
   assert.equal(JSON.parse(read(agyConf)).gateway.url,url);
-  pass('AGY direct CRUD and selection');
   await stop();
-  await start();
+  await start(true);
   assert.equal(backups().length,1);
   assert.deepEqual(ids(),['C-Pool','A-Pool','disabled']);
   assert.equal(JSON.parse(read(agyConf)).gateway.url,url);
-  checkRoute();
-  pass('restart without duplicate migration or relinking');
-  for(const agent of ['agy','codex']){
-    const model=agent==='agy'?'A-Pool/'+am:'C-Pool/'+cm;
-    await invoke('save_gateway_binding',{agent,binding:{enabled:true,model}});
-    assert(gw().bindings[agent].enabled);
-    const {preview}=await invoke('preview_gateway_disconnect',{agent});
-    assert(preview.previewToken);
-    await invoke('disable_gateway_binding',{agent,previewToken:preview.previewToken});
-    assert(!gw().bindings[agent]?.enabled);
-    if(agent==='agy')assert.equal(JSON.parse(read(agyConf)).gateway.url,url);
-    pass(agent+' gateway and direct switch');
-  }
-  await invoke('select_agy_direct',{id:null});
-  assert.deepEqual(JSON.parse(read(agyConf)),{plugins:{keep:true}});
   assert.equal(direct().activeRelayId,src.id);
   checkRoute();
+  pass('restart without duplicate migration or relinking');
 } finally {await stop()}
+assert.equal(digest(exe),hash);
 json(join(root,'verified.json'),{run:info.runId,attempt:info.runAttempt,commit:info.commit,sha256:hash,passes});
 console.log('Verified',info.runAttempt+':'+hash);
