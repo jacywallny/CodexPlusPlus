@@ -32,11 +32,10 @@ impl Stamp {
     }
 }
 
-const PROBE: usize = 4096;
-
 struct Recent {
     stamp: Stamp,
     saved: Instant,
+    window_start: u64,
     checksum: u64,
     events: Vec<Value>,
 }
@@ -63,8 +62,8 @@ pub(super) fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>>
         && hit.saved.elapsed() < Duration::from_secs(30)
         && Some(&hit.stamp) == stamp.as_ref()
     {
-        // 活跃写者可能尚未刷新写入时间，额外核对最新一段字节。命中不延长有效期。
-        let tail = read_window(&mut file, len.saturating_sub(PROBE as u64), len)?;
+        // 同长度改写可能保留时间戳。覆盖上次解析的整个有界窗口，包括首行分隔字节。
+        let tail = read_window(&mut file, hit.window_start, len)?;
         if HASHER.hash_one(&tail[..]) == hit.checksum {
             return Ok(hit.events.clone());
         }
@@ -90,7 +89,8 @@ pub(super) fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>>
                 *recent = Some(Recent {
                     stamp,
                     saved: Instant::now(),
-                    checksum: HASHER.hash_one(&bytes[bytes.len().saturating_sub(PROBE)..]),
+                    window_start: start.saturating_sub(1),
+                    checksum: HASHER.hash_one(&bytes[..]),
                     events: events.clone(),
                 });
             }
