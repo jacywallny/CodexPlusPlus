@@ -92,7 +92,18 @@ fn installer_name_helpers_and_legacy_constants_keep_api_compatibility() {
 #[test]
 fn windows_workflows_verify_nsis_and_support_both_program_files_directories() {
     let pr = std::fs::read_to_string("../../.github/workflows/pr-build.yml").unwrap();
-    assert_eq!(pr.matches("uses: ./.github/workflows/windows-packaging.yml").count(), 2);
+    let packaging = "uses: ./.github/workflows/windows-packaging.yml";
+    let jobs = ["windows-build", "windows-build-serial", "windows-build-hybrid"];
+    assert_eq!(pr.matches(packaging).count(), jobs.len());
+    for job in jobs {
+        let header = format!("  {job}:");
+        let body = pr.lines().skip_while(|line| *line != header.as_str()).skip(1);
+        assert!(
+            body.take_while(|line| line.is_empty() || line.starts_with("    "))
+                .any(|line| line.trim() == packaging),
+            "{job} must use the shared Windows packaging workflow"
+        );
+    }
     for workflow in ["windows-packaging.yml", "release-assets.yml"] {
         let text = std::fs::read_to_string(format!("../../.github/workflows/{workflow}"))
             .unwrap()
