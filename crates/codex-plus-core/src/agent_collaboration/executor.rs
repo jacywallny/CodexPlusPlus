@@ -824,6 +824,13 @@ fn validate_session_id(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn cli_timeout_message(runtime_limit: Duration) -> String {
+    format!(
+        "任务超过 {} 分钟上限，已终止 CLI；可在协作设置中调整运行上限，并检查工作区中可能已完成的操作",
+        (runtime_limit.as_secs() / 60).max(1)
+    )
+}
+
 async fn supervise(
     store: &Store,
     task: &TaskRecord,
@@ -871,10 +878,7 @@ async fn supervise(
     let mut last_progress = Instant::now() - Duration::from_secs(1);
     let mut published_progress = String::new();
 
-    let timeout_message = format!(
-        "任务超过 {} 分钟上限，已终止 CLI；可在协作设置中调整运行上限，并检查工作区中可能已完成的操作",
-        (runtime_limit.as_secs() / 60).max(1)
-    );
+    let timeout_message = cli_timeout_message(runtime_limit);
     let stop_reason: Option<(&str, &'static str)> = loop {
         if exit_status.is_some() && stdout_closed && stderr_closed {
             break None;
@@ -1925,6 +1929,22 @@ mod tests {
         (directory, store, task, command)
     }
 
+    const FIXTURE_LIMIT: Duration = Duration::from_secs(30);
+
+    fn retry_fixture(attempt: u8, status: &str, error: &str) -> bool {
+        attempt == 1 && status == "interrupted" && error == cli_timeout_message(FIXTURE_LIMIT)
+    }
+
+    #[test]
+    fn only_retry_first_fake_cli_deadline() {
+        let timeout = cli_timeout_message(FIXTURE_LIMIT);
+        assert!(retry_fixture(1, "interrupted", &timeout));
+        assert!(!retry_fixture(2, "interrupted", &timeout));
+        assert!(!retry_fixture(1, "interrupted", "任务已取消"));
+        assert!(!retry_fixture(1, "failed", &timeout));
+        assert!(!retry_fixture(1, "completed", ""));
+    }
+
     #[tokio::test]
     async fn antigravity_fake_cli_covers_encoded_input_and_terminal_failures() {
         for mode in [
@@ -1940,18 +1960,27 @@ mod tests {
             "invalid-json",
             "oversized",
         ] {
-            let (directory, store, task, mut command) = antigravity_fixture(mode);
-            let outcome = supervise(
-                &store,
-                &task,
-                Provider::Antigravity,
-                command.spawn().unwrap(),
-                // 这里的超时只用来兜底挂死的假 CLI：Windows CI 起 node 加上
-                // 子进程进度事件，5 秒不够时会把本应 completed 的用例判成 interrupted。
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap();
+            // Only retry the isolated Node fixture. Never replay a real task or a failed assertion.
+            let mut attempt = 1;
+            let (directory, task, outcome) = loop {
+                let (directory, store, task, mut command) = antigravity_fixture(mode);
+                let outcome = supervise(
+                    &store,
+                    &task,
+                    Provider::Antigravity,
+                    command.spawn().unwrap(),
+                    FIXTURE_LIMIT,
+                )
+                .await
+                .unwrap();
+                if !retry_fixture(attempt, outcome.status, &outcome.error) {
+                    break (directory, task, outcome);
+                }
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(),
+                    "Antigravity fake CLI {mode} timed out after {FIXTURE_LIMIT:?}, retrying once");
+                attempt += 1;
+            };
             assert_eq!(
                 outcome.status,
                 if matches!(mode, "success" | "child-progress") {
@@ -1959,7 +1988,7 @@ mod tests {
                 } else {
                     "failed"
                 },
-                "{mode}"
+                "{mode} (attempt {attempt}): {}", outcome.error
             );
             let input = std::fs::read_to_string(directory.path().join("input.jsonl")).unwrap();
             assert_eq!(

@@ -1,6 +1,7 @@
 // --start-jacy dispatches a build. Only --publish <tag> requests publication.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { checkAgentPaths } from "./check-agent-paths.mjs";
 import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -107,6 +108,7 @@ export function publishArgs(tag, version, run, accepted, mainSha, refs) {
 export function startJacy(options, gh = args => execFileSync("gh", args, {encoding: "utf8"})) {
   assert.ok(!options.length || (options.length === 2 && options[0] === "--publish" &&
     /^v\d+\.\d+\.\d+(\.[1-9]\d*)?$/.test(options[1])));
+  checkAgentPaths();
   const scope = ["-R", "github.com/" + repo];
   const url = gh(["workflow", "run", "pr-build.yml", ...scope, "--ref", "main",
                   "-f", "platform=windows", "-f", "runner=hybrid", "-f", "jacy_acceptance=true"]);

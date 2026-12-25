@@ -6,6 +6,19 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import test from "node:test";
 import { confirm, confirmJacy, publishArgs, startJacy } from "../confirm-windows-hybrid.mjs";
+import { checkAgentPaths } from "../check-agent-paths.mjs";
+
+test("agent path preflight catches a misplaced or missing Antigravity MCP path", () => {
+  checkAgentPaths();
+  const arm = '"agy" => Some(env.home_path(".gemini/config/mcp_config.json")),';
+  const registry = (skills, mcp) => "let skills = match id {\n" + skills +
+    "\n};\nlet mcp = match id {\n" + mcp + "\n};";
+  assert.throws(() => checkAgentPaths(registry(arm, "")), /under skills/);
+  assert.throws(() => checkAgentPaths(registry(arm, arm)), /under skills/);
+  assert.throws(() => checkAgentPaths(registry("", "// " + arm)), /expected agy/);
+  assert.throws(() => checkAgentPaths(registry("", arm.replace("config/", "old/"))), /expected agy/);
+  checkAgentPaths(registry("", arm).replaceAll("\n", "\r\n"));
+});
 
 const workflow = name => readFileSync(new URL("../../.github/workflows/" + name + ".yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const source = workflow("pr-build");

@@ -9,6 +9,7 @@
 // 发版前先在 CHANGELOG.md 顶部写好「## 2.2.2 - YYYY-MM-DD」这一节（可以不提交，脚本会一起提交）。
 // 版本号早已改好、只差打 tag 的情况（比如草稿一直没发）也能直接用，脚本会跳过改号。
 import { execFileSync } from "node:child_process";
+import { checkAgentPaths } from "./check-agent-paths.mjs";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -61,6 +62,8 @@ function step(message) {
 if (!VERSION_PATTERN.test(version) && packageVersion === version) {
   fail("用法：node scripts/release.mjs <版本号，如 2.2.2> [--dry-run]");
 }
+
+if (isFourPartRelease) checkAgentPaths();
 
 // 1. 工作区：必须在 main 上，除 CHANGELOG.md 外不能有未提交的改动（未跟踪文件不管）。
 const branch = run("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
