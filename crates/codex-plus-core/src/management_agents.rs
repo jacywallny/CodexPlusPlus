@@ -54,7 +54,6 @@ fn native(env: &AgentEnv) -> Vec<ManagementAgent> {
                 "grok" => Some(crate::grok_config::default_grok_home_dir().join("skills")),
                 "dsh" => Some(config().with_file_name("skills")),
                 "cursor" => Some(env.home_path(".cursor/skills")),
-                "agy" => Some(env.home_path(".gemini/config/mcp_config.json")),
                 "windsurf" => Some(env.home_path(".codeium/windsurf/skills")),
                 "copilot-cli" => Some(copilot().join("skills")),
                 "opencode" | "pi" | "gemini-cli" | "qwen-code" | "droid" | "kimi-code" => {
@@ -70,6 +69,7 @@ fn native(env: &AgentEnv) -> Vec<ManagementAgent> {
                 "claude" => Some(claude_code_config_path()),
                 "grok" => Some(crate::grok_config::default_grok_home_dir().join("config.toml")),
                 "cursor" => Some(env.home_path(".cursor/mcp.json")),
+                "agy" => Some(env.home_path(".gemini/config/mcp_config.json")),
                 "windsurf" => Some(env.home_path(".codeium/windsurf/mcp_config.json")),
                 "copilot-cli" => Some(copilot().join("mcp-config.json")),
                 "opencode" | "gemini-cli" | "qwen-code" | "zed" => Some(config()),
@@ -343,6 +343,7 @@ mod tests {
         );
         assert_eq!(find("dsh").skills, Some(temp.path().join("custom-dsh/skills")));
         assert_eq!(find("agy").mcp, Some(temp.path().join(".gemini/config/mcp_config.json")));
+        assert!(find("agy").skills.is_none());
         assert!(find("pencil").mcp.is_none() && find("pencil").skills.is_none());
         assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
     }
