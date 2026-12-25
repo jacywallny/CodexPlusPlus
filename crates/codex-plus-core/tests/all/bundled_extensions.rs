@@ -1,6 +1,7 @@
 //! 随 Codex++ 发布的官方拓展包（来源 `bundled`）：Agent 桌宠从内置功能改成了拓展包。
 use codex_plus_core::bundled_extensions::{
     AGENT_PET_KEY, COMPACT_SESSION_TITLE_KEY, agent_pet_files, agent_pet_settings_html, materialize,
+    materialize_excluding,
 };
 use codex_plus_core::settings::{AgentPetSettings, BackendSettings};
 use codex_plus_core::user_scripts::UserScriptManager;
@@ -120,11 +121,17 @@ fn agent_pet_is_off_for_users_who_never_turned_the_pet_on() {
 }
 
 #[test]
-fn bundled_packages_cannot_be_deleted() {
+fn bundled_packages_can_be_uninstalled_and_restored() {
     let temp = tempfile::tempdir().unwrap();
     materialize(&temp.path().join("bundled")).unwrap();
     let manager = manager(temp.path());
-    assert!(manager.delete_user_script(AGENT_PET_KEY).is_err());
+    let config = manager.delete_user_script(AGENT_PET_KEY).unwrap();
+    assert!(config.uninstalled_bundled.contains("agent-pet"));
+    assert!(!temp.path().join("bundled/agent-pet/codexpp.json").exists());
+    materialize_excluding(&temp.path().join("bundled"), &config.uninstalled_bundled).unwrap();
+    assert!(!temp.path().join("bundled/agent-pet/codexpp.json").exists());
+    let restored = manager.restore_bundled_extensions().unwrap();
+    assert!(restored.uninstalled_bundled.is_empty());
     assert!(temp.path().join("bundled/agent-pet/codexpp.json").exists());
 }
 

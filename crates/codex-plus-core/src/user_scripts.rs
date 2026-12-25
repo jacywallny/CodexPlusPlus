@@ -655,7 +655,7 @@ impl UserScriptManager {
         }
 
         let Some(file_name) = key.strip_prefix("user:").filter(|value| !value.is_empty()) else {
-            anyhow::bail!("only user or bundled scripts can be deleted");
+            anyhow::bail!("only user scripts or bundled extensions can be deleted");
         };
         if file_name.contains(['/', '\\']) || file_name == "." || file_name == ".." {
             anyhow::bail!("invalid user script key");
