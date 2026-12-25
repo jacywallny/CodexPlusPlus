@@ -1749,6 +1749,8 @@ impl GatewayStore {
         let settings_before = read(&settings_path)?;
         let profiles = super::codex_link::codex_profiles_for(&self.path);
         anyhow::ensure!(settings_before.is_none() || profiles.is_some(), "无法读取直连配置，已取消迁移");
+        // parse_store 只反序列化，直连判定依赖从 config/auth 还原的运行时字段。
+        normalize_providers(&mut gateway);
         for provider in &mut gateway.providers {
             if let Some(id) = provider.linked_codex_relay.take() {
                 if let Some(relay) = profiles.as_ref().and_then(|list| list.iter().find(|p| p.id == id))
@@ -1760,6 +1762,7 @@ impl GatewayStore {
                         .context("无法恢复旧直连引用，已取消迁移")?;
                     *provider = serde_json::from_value(saved.clone())?;
                     provider.linked_codex_relay = None;
+                    crate::relay_config::normalize_relay_profile_for_storage(&mut provider.relay)?;
                     anyhow::ensure!(super::codex_link::has_connection(provider), "缺少旧连接资料，已取消迁移");
                     // 失效引用恢复为停用副本，避免重新发送请求。
                     provider.enabled = false;
@@ -2152,7 +2155,7 @@ fn migrate_legacy_v49_settings(settings: &mut GatewaySettings) {
 fn normalize_providers(settings: &mut GatewaySettings) -> bool {
     let mut repaired = false;
     // 地址、默认模型、Key 落盘时存在 config / auth 文本里，读回来要像 settings.json 一样还原出来。
-    for provider in &mut settings.providers {
+    for provider in settings.providers.iter_mut().chain(&mut settings.agy_direct_providers) {
         let mut normalized = provider.relay.clone();
         if crate::relay_config::normalize_relay_profile_for_storage(&mut normalized).is_ok() {
             provider.relay = normalized;
@@ -2393,6 +2396,9 @@ mod tests {
         linked.relay.api_key = "fixture".into();
         linked.relay.model_list = "gpt-6.2-sol".into();
         linked.enabled = false;
+        linked.relay.relay_mode = crate::settings::RelayMode::PureApi;
+        linked.relay.model = linked.relay.model_list.clone();
+        crate::relay_config::normalize_relay_profile_for_storage(&mut linked.relay).unwrap();
         old.providers.push(linked);
         let mut agy = old.providers[0].clone();
         agy.linked_codex_relay = None;
@@ -2403,6 +2409,8 @@ mod tests {
         agy.relay.model_list = "gemini-4-neon".into();
         agy.relay.model = "gemini-4-neon".into();
         agy.enabled = true;
+        agy.relay.config_contents.clear();
+        crate::relay_config::normalize_relay_profile_for_storage(&mut agy.relay).unwrap();
         old.providers.push(agy);
         old.bindings.entry("codex".into()).or_default().pool_exclude.push("fixed".into());
         store.save(&old).unwrap();
@@ -2422,6 +2430,8 @@ mod tests {
         assert_eq!(saved.bindings["codex"].pool_exclude, vec!["fixed"]);
         assert!(saved.providers[0].linked_codex_relay.is_none());
         assert_eq!(saved.agy_direct_providers.len(), 1);
+        assert!(super::super::agents::agy::direct_supported(&saved.agy_direct_providers[0]));
+        assert_eq!(saved.agy_direct_providers[0].relay.base_url, "https://example.invalid");
         reopened.update(|g| {
             g.providers[1].relay.api_key = "gateway-only".into();
             g.agy_direct_providers[0].enabled = false;
@@ -2449,7 +2459,10 @@ mod tests {
         relay.relay_mode = crate::settings::RelayMode::PureApi;
         relay.base_url = "https://example.invalid".into();
         relay.api_key = "fixture".into();
-        relay.model_list = "original-model".into();
+        relay.name = "Original".into();
+        relay.model = "original-model".into();
+        relay.model_list = relay.model.clone();
+        crate::relay_config::normalize_relay_profile_for_storage(&mut relay).unwrap();
         settings.active_relay_id = relay.id.clone();
         settings.relay_profiles = vec![relay];
         let mut old = GatewaySettings::default();
@@ -2459,7 +2472,11 @@ mod tests {
         fs::write(&settings_path, &bytes).unwrap();
         store.separate_provider_pools().unwrap();
         assert_eq!(fs::read(&settings_path).unwrap(), bytes);
-        settings.relay_profiles[0].base_url = "https://changed.invalid".into();
+        let edited = &mut settings.relay_profiles[0];
+        edited.config_contents.clear();
+        edited.upstream_base_url = "https://changed.invalid".into();
+        edited.base_url = edited.upstream_base_url.clone();
+        crate::relay_config::normalize_relay_profile_for_storage(edited).unwrap();
         fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
         store.separate_provider_pools().unwrap();
         let gateway = store.load().unwrap();

@@ -178,6 +178,48 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn independent_direct_crud_and_switch_survive_gateway_deletion() {
+        use crate::gateway::{apply, store::GatewayStore};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ApplyContext::default_paths(57321);
+        ctx.gateway = GatewayStore::at(tmp.path().join("gateway.json"));
+        ctx.backup_root = tmp.path().join("backup");
+        ctx.agent_env = AgentEnv::at(tmp.path());
+        ctx.gateway.separate_provider_pools().unwrap();
+        let mut input = apply::ProviderInput {
+            name: "Gemini fixture".into(),
+            base_url: "https://example.test".into(),
+            keys: vec!["fixture".into()],
+            protocol: RelayProtocol::GeminiNative,
+            model: "gemini-4-neon".into(),
+            model_list: "gemini-4-neon".into(),
+            ..Default::default()
+        };
+        apply::manage_agy_direct(&ctx, "create", "", Some(&input)).unwrap();
+        let direct = ctx.gateway.load().unwrap().agy_direct_providers.remove(0);
+        let id = direct.relay.id.clone();
+        let pool = apply::copy_direct_to_pool(&ctx.gateway, direct.relay, "agy:direct-import:test", None).unwrap();
+        input.name = "Edited".into();
+        apply::manage_agy_direct(&ctx, "edit", &id, Some(&input)).unwrap();
+        apply::manage_agy_direct(&ctx, "toggle", &id, None).unwrap();
+        let saved = ctx.gateway.load().unwrap();
+        assert_eq!(saved.agy_direct_providers[0].relay.name, "Edited");
+        assert!(!saved.agy_direct_providers[0].enabled);
+        assert!(saved.providers[0].enabled);
+        assert_eq!(saved.providers[0].relay.name, "Gemini fixture");
+        assert!(!saved.providers[0].available_to("codex"));
+        apply::manage_agy_direct(&ctx, "toggle", &id, None).unwrap();
+        files::write_file(&path(&ctx.agent_env), Some("{}")).unwrap();
+        select_direct(&ctx, Some(&id)).unwrap();
+        apply::delete_provider(&ctx.gateway, &pool).unwrap();
+        assert_eq!(direct_state(&ctx), ("provider", Some(id.clone())));
+        assert!(apply::manage_agy_direct(&ctx, "delete", &id, None).is_err());
+        select_direct(&ctx, None).unwrap();
+        apply::manage_agy_direct(&ctx, "delete", &id, None).unwrap();
+        assert!(ctx.gateway.load().unwrap().agy_direct_providers.is_empty());
+    }
+
+    #[test]
     fn agy_direct_switch_restore_and_external_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let env = AgentEnv::at(tmp.path());

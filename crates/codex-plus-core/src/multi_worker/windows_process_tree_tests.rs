@@ -284,7 +284,13 @@ impl FixtureGroup {
         let mut group = Self {
             dir: tempfile::Builder::new()
                 .prefix("Codex process safety fixture ")
-                .tempdir()
+                .tempdir_in(if use_short_paths {
+                    std::env::var_os("CODEX_TEST_SHORT_PATH_TEMP")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(std::env::temp_dir)
+                } else {
+                    std::env::temp_dir()
+                })
                 .unwrap(),
             root: None,
             neighbor: None,

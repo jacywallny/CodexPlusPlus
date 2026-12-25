@@ -2477,7 +2477,10 @@ mod tests {
         #[cfg(target_os = "macos")]
         let fallback = macos_startup_executable(None);
         assert!(
-            fallback == "codex" || fallback.to_ascii_lowercase().ends_with("codex.exe"),
+            fallback == "codex" || Path::new(&fallback).file_name().is_some_and(|name| {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                name == "codex.exe" || (cfg!(windows) && matches!(name.as_str(), "codex.cmd" | "codex.bat"))
+            }),
             "{fallback}"
         );
     }

@@ -1795,7 +1795,8 @@ found = module.ion_asar_for(pathlib.Path(sys.argv[2]))
 print(found.name if found else "dir")
 "#;
         let run = |app: &Path| -> Option<String> {
-            let output = std::process::Command::new("python3").arg("-I").arg("-c").arg(probe).arg(&script).arg(app).output().ok()?;
+            let python = if cfg!(windows) { "python" } else { "python3" };
+            let output = std::process::Command::new(python).arg("-I").arg("-c").arg(probe).arg(&script).arg(app).output().ok()?;
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         };

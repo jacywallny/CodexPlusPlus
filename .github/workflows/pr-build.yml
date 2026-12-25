@@ -58,6 +58,11 @@ jobs:
           "RUSTUP_HOME=$root\rustup" >> $env:GITHUB_ENV
           "CARGO_TARGET_DIR=$root\target" >> $env:GITHUB_ENV
           "npm_config_cache=$root\npm-cache" >> $env:GITHUB_ENV
+          # Only the 8.3 regression needs a volume with short names enabled.
+          $shortTemp = Join-Path $env:LOCALAPPDATA 'Temp'
+          if (!(Test-Path -LiteralPath $shortTemp -PathType Container)) { throw 'Missing 8.3 test directory' }
+          "CODEX_TEST_SHORT_PATH_TEMP=$shortTemp" >> $env:GITHUB_ENV
+          python -I -c "import sys; print(sys.version)"
 
       - name: Setup Node
         uses: actions/setup-node@v4
