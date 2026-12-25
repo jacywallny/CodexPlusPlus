@@ -158,7 +158,7 @@
 
 ## 个人版 Windows 正式验收（2026-12-25 用户确认，优先于下方旧示例）
 
-- 个人仓 main 的 Windows 全量手动调度默认 JACY 编译、隔离实测、直接上传。GitHub 两台 Windows 运行器并行跑主测试和单线程数据层全量测试。三路必须全部成功，不预推标签。
+- 个人仓 main 的 Windows 全量手动调度默认 JACY 编译、隔离实测、直接上传。GitHub 三台 Windows 运行器并行执行 Rust 主测试、单线程数据层全量测试、前端与原生脚本回归及 Rust 工作区检查。四路必须全部成功，不预推标签。
 - 用 `node scripts/confirm-windows-hybrid.mjs --start-jacy` 调度并核验，已跑过用 `--jacy <运行号>` 复用。只有获该版本明确发布授权时才追加 `--publish <版本标签>`。详见 docs/windows-cloud-build.md。
 - 仅需要传回本机验收时手动选 `runner=hybrid` 和 `jacy_acceptance=false`，冻结后用 `scripts/Get-WindowsAcceptancePackage.ps1 -FromJacy -RunId <运行号> -RunAttempt <尝试号> -Commit <完整提交>` 取包并执行下方本机实测。
 - 在本机独立目录、端口、用户环境、WebView 和模拟数据上离线实测迁移、重启、直连与网关各自增删改、路由、快捷切换及项目 MCP。不得使用日用账号、原配置或替换正在运行的程序。没有完成隔离实测不能发布。

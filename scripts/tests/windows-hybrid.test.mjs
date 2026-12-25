@@ -39,10 +39,29 @@ test("hybrid jobs start independently, with no JACY verification or duplicate pa
   assert.match(data, /inputs.platform == 'windows' && !inputs.rust_test_filter/);
   assert.match(data, /cargo test --locked -p codex-plus-data -- --test-threads=1/);
   assert.match(tests, /!inputs.rust_test_filter && inputs.runner != 'hybrid'/);
-  assert.match(check, /needs: \[windows-artifacts, windows-data-hybrid, windows-build-hybrid\]/);
+  assert.match(check, /needs: \[windows-artifacts, windows-checks-hybrid, windows-data-hybrid, windows-build-hybrid\]/);
   assert.match(check, /always\(\)/);
-  assert.match(check, /"\$TESTS" != success \|\| "\$DATA" != success \|\| "\$BUILD" != success/);
+  assert.match(check, /CHECKS: .*needs\.windows-checks-hybrid\.result/);
+  assert.match(check, /"\$TESTS" != success \|\| "\$CHECKS" != success \|\| "\$DATA" != success \|\| "\$BUILD" != success/);
   assert.match(check, /exit 1/);
+});
+
+test("split uses the same commands and dispatch condition as the original Windows checks", () => {
+  const core = job("windows-artifacts");
+  const checks = job("windows-checks-hybrid");
+  assert.doesNotMatch(checks, /\bneeds:|continue-on-error/);
+  assert.match(checks, /runs-on: windows-latest/);
+  assert.match(checks, /save-if: "false"/);
+  const normalize = text => text.trim().replace(/\s+/g, " ");
+  const condition = normalize(checks.split("if: >-")[1].split("runs-on:")[0]);
+  assert.equal(condition, normalize(job("windows-data-hybrid").split("if: >-")[1].split("runs-on:")[0]));
+  assert.equal(condition, normalize(core.split("SPLIT_CHECKS: >-")[1].split("{{")[1].split("}}")[0]));
+  const steps = body => body.split("      - name: Install frontend dependencies")[1]
+    .split("      - name: Check Windows live usage cache rewrites")[0].split("\n  #")[0].trim();
+  const guard = "        if: env.SPLIT_CHECKS != 'true'\n";
+  assert.equal(steps(core).split(guard).length - 1, 5);
+  assert.equal(steps(core).replaceAll(guard, ""), steps(checks));
+  assert.match(core, /- name: Build frontend\n        working-directory:/);
 });
 
 test("release still requires matching successful build and local acceptance", () => {
@@ -120,7 +139,7 @@ test("no latest-run fallback or automatic redispatch after an ambiguous response
 
 test("personal Windows runs default to JACY UI acceptance before uploads", () => {
   assert.match(source, /runner:\n[^\n]+\n\s+default: auto/);
-  for (const name of ["windows-artifacts", "windows-data-hybrid", "windows-build-hybrid"]) {
+  for (const name of ["windows-artifacts", "windows-checks-hybrid", "windows-data-hybrid", "windows-build-hybrid"]) {
     assert.match(job(name), /inputs.runner == 'hybrid' \|\| inputs.runner == 'auto'/);
   }
   const auto = "(inputs.runner == 'auto' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main')";
@@ -198,6 +217,32 @@ function fixture() {
 
 test("confirmed local EXE yields the existing release input", () => {
   assert.equal(confirm(...fixture()), "2:" + hash);
+});
+
+test("split Windows checks must be complete and unique, including both frontend builds", () => {
+  const args = jacyFixture();
+  const jobs = args[4];
+  const core = jobs[0];
+  const data = core.steps.pop();
+  const rust = core.steps.pop();
+  const checks = {...core, name: "Windows frontend and workspace checks", steps: core.steps};
+  core.steps = [rust, {...checks.steps.find(s => s.name === "Build frontend")}];
+  jobs.push({...core, name: "Windows data tests", steps: [data]});
+  assert.throws(() => confirmJacy(...args));
+  jobs.push(checks);
+  assert.equal(confirmJacy(...args), "2:" + hash);
+  for (const step of [...checks.steps, ...core.steps]) {
+    step.conclusion = "skipped";
+    assert.throws(() => confirmJacy(...args), { message: step.name });
+    step.conclusion = "success";
+  }
+  for (const bad of [{conclusion: "failure"}, {conclusion: "cancelled"}, {labels: ["ubuntu-latest"]}]) {
+    jobs[jobs.length - 1] = {...checks, ...bad};
+    assert.throws(() => confirmJacy(...args));
+  }
+  jobs[jobs.length - 1] = checks;
+  jobs.push(checks);
+  assert.throws(() => confirmJacy(...args));
 });
 
 test("parallel data suite must succeed on Windows and cannot be skipped or duplicated", () => {

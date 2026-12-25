@@ -59,6 +59,11 @@ jobs:
       (inputs.jacy_acceptance != 'true' && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial')) ||
       ((inputs.runner == 'hybrid' || inputs.runner == 'auto') && inputs.platform == 'windows' && !inputs.rust_test_filter && github.ref == 'refs/heads/main')
     name: Windows artifacts
+    env:
+      SPLIT_CHECKS: >-
+        ${{ github.event_name == 'workflow_dispatch' && (inputs.runner == 'hybrid' || inputs.runner == 'auto') &&
+          github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main' &&
+          inputs.platform == 'windows' && !inputs.rust_test_filter }}
     # 公开仓库安全守卫：仅仓库维护者手动 workflow_dispatch 且显式选 jacy 时才调度到自托管 Runner，PR 一律走 windows-latest。
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.runner == 'jacy') && fromJSON('["self-hosted","Windows","X64","jacy"]') || 'windows-latest' }}
     timeout-minutes: 90
@@ -120,10 +125,12 @@ jobs:
         run: node ../../scripts/windows-npm-ci.mjs
 
       - name: Frontend tests
+        if: env.SPLIT_CHECKS != 'true'
         working-directory: apps/codex-plus-manager
         run: npm test
 
       - name: Native Fast regression tests
+        if: env.SPLIT_CHECKS != 'true'
         run: >-
           node --test
           assets/inject/native-fast-unlock.test.cjs
@@ -134,9 +141,11 @@ jobs:
           scripts/tests/check-native-fast.test.cjs
 
       - name: Check native browser inspector bundle
+        if: env.SPLIT_CHECKS != 'true'
         run: node scripts/assemble-native-browser-inspector.mjs --check
 
       - name: TypeScript check
+        if: env.SPLIT_CHECKS != 'true'
         working-directory: apps/codex-plus-manager
         run: npm run check
 
@@ -145,6 +154,7 @@ jobs:
         run: npm run vite:build
 
       - name: Rust workspace check (fast-fail)
+        if: env.SPLIT_CHECKS != 'true'
         timeout-minutes: 25
         # 先跑一次 --all-targets --keep-going，一轮尽量吐出全部 crate 与 tests/all 编译错误，避免分多轮 CI 返工。
         run: cargo check --workspace --all-targets --locked --keep-going
@@ -175,6 +185,71 @@ jobs:
         timeout-minutes: 60
         # 大行索引用例共享进程级缓冲预算，避免不同夹具并发耗尽预算而提前返回 partial。
         run: cargo test --locked -p codex-plus-data -- --test-threads=1
+
+  # Keep the Tauri frontend build on both runners. The full workspace check needs the same assets.
+  windows-checks-hybrid:
+    name: Windows frontend and workspace checks
+    if: >-
+      github.event_name == 'workflow_dispatch' && (inputs.runner == 'hybrid' || inputs.runner == 'auto') &&
+      github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main' &&
+      inputs.platform == 'windows' && !inputs.rust_test_filter
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/codex-plus-manager/package-lock.json
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          save-if: "false"
+      - name: Check sherpa-onnx prebuilt cache
+        shell: pwsh
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clean --package sherpa-onnx-sys
+      - name: Install frontend dependencies
+        working-directory: apps/codex-plus-manager
+        run: node ../../scripts/windows-npm-ci.mjs
+
+      - name: Frontend tests
+        working-directory: apps/codex-plus-manager
+        run: npm test
+
+      - name: Native Fast regression tests
+        run: >-
+          node --test
+          assets/inject/native-fast-unlock.test.cjs
+          assets/inject/native-fast-module.test.cjs
+          assets/inject/native-fast-settings.test.cjs
+          assets/inject/native-fast-rspack.test.cjs
+          assets/inject/native-predictions.test.cjs
+          scripts/tests/check-native-fast.test.cjs
+
+      - name: Check native browser inspector bundle
+        run: node scripts/assemble-native-browser-inspector.mjs --check
+
+      - name: TypeScript check
+        working-directory: apps/codex-plus-manager
+        run: npm run check
+
+      - name: Build frontend
+        working-directory: apps/codex-plus-manager
+        run: npm run vite:build
+
+      - name: Rust workspace check (fast-fail)
+        timeout-minutes: 25
+        # 先跑一次 --all-targets --keep-going，一轮尽量吐出全部 crate 与 tests/all 编译错误，避免分多轮 CI 返工。
+        run: cargo check --workspace --all-targets --locked --keep-going
 
   # Isolate the shared memory budget without delaying the other workspace tests.
   windows-data-hybrid:
@@ -222,21 +297,22 @@ jobs:
 
   windows-hybrid-check:
     name: Verify parallel Windows jobs
-    needs: [windows-artifacts, windows-data-hybrid, windows-build-hybrid]
+    needs: [windows-artifacts, windows-checks-hybrid, windows-data-hybrid, windows-build-hybrid]
     if: >-
       always() && github.event_name == 'workflow_dispatch' &&
       (inputs.runner == 'hybrid' || (inputs.runner == 'auto' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require both full verification and JACY build
+      - name: Require all three Windows test jobs and JACY build
         env:
           TESTS: ${{ needs.windows-artifacts.result }}
+          CHECKS: ${{ needs.windows-checks-hybrid.result }}
           DATA: ${{ needs.windows-data-hybrid.result }}
           BUILD: ${{ needs.windows-build-hybrid.result }}
         run: |
-          if [[ "$TESTS" != success || "$DATA" != success || "$BUILD" != success ]]; then
-            echo "::error::Hybrid requires unfiltered windows on personal main. Tests=$TESTS, Data=$DATA, JACY=$BUILD."
+          if [[ "$TESTS" != success || "$CHECKS" != success || "$DATA" != success || "$BUILD" != success ]]; then
+            echo "::error::Hybrid requires unfiltered windows on personal main. Tests=$TESTS, Checks=$CHECKS, Data=$DATA, JACY=$BUILD."
             exit 1
           fi
           if [[ "${{ inputs.jacy_acceptance }}" != "false" ]]; then

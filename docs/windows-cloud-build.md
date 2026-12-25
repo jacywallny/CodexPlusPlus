@@ -4,7 +4,7 @@
 
 ## Windows 并行构建与验收
 
-个人仓 main 的 Windows 全量手动调度默认走三路并行。GitHub 第一台 Windows 运行器执行前端、原生脚本、类型检查、Rust 工作区检查和除数据包以外的完整 Rust 回归。第二台独立执行全部 codex-plus-data 测试，仍使用单线程以隔离内存预算。JACY 复用 E 盘缓存，编译同一提交、离线实测并直接上传。三个任务均须成功。其他平台和筛选测试保持云端默认，PR 和普通推送不调度 JACY。
+个人仓 main 的 Windows 全量手动调度默认走四路并行。GitHub 第一台 Windows 运行器执行除数据包以外的完整 Rust 回归。第二台独立执行全部 codex-plus-data 测试，仍使用单线程以隔离内存预算。第三台执行前端和原生脚本回归、浏览器检查器校验、TypeScript 检查及 Rust 工作区全目标检查。第一台和第三台分别构建所需的前端资源。JACY 复用 E 盘缓存，编译同一提交、离线实测并直接上传。四个任务均须成功。其他平台和筛选测试保持云端默认，PR 和普通推送不调度 JACY。
 
 ```powershell
 node scripts/confirm-windows-hybrid.mjs --start-jacy

@@ -24,8 +24,13 @@ export function confirm(receipt, digest, run, jobs) {
   assert.equal(run.conclusion, "success");
   const dataStep = "Data tests (shared memory budget)";
   const dataJobs = jobs.filter(job => job.name === "Windows data tests");
-  const coreSteps = ["Frontend tests", "Native Fast regression tests", "Check native browser inspector bundle",
-    "TypeScript check", "Build frontend", "Rust workspace check (fast-fail)", "Rust tests"];
+  const checks = ["Frontend tests", "Native Fast regression tests", "Check native browser inspector bundle",
+    "TypeScript check", "Rust workspace check (fast-fail)"];
+  const checksJob = "Windows frontend and workspace checks";
+  const split = jobs.some(job => job.name === checksJob);
+  const coreSteps = ["Build frontend", "Rust tests"];
+  if (split) assert.equal(dataJobs.length, 1, "Missing parallel data suite");
+  else coreSteps.push(...checks); // Older runs performed these checks in Windows artifacts.
   if (dataJobs.length) {
     assert.equal(dataJobs.length, 1);
     const [data] = dataJobs;
@@ -38,6 +43,7 @@ export function confirm(receipt, digest, run, jobs) {
   }
   for (const [name, label] of [
     ["Windows artifacts", "windows-latest"],
+    ...(split ? [[checksJob, "windows-latest"]] : []),
     ["windows-build-hybrid / Windows build and package", "jacy"],
     ["Verify parallel Windows jobs", "ubuntu-latest"],
   ]) {
@@ -47,7 +53,7 @@ export function confirm(receipt, digest, run, jobs) {
     assert.equal(job.conclusion, "success", name);
     assert.ok(job.labels.includes(label), label);
     if (label === "windows-latest") {
-      for (const step of coreSteps) {
+      for (const step of name === checksJob ? [...checks, "Build frontend"] : coreSteps) {
         assert.ok(job.steps.some(s => s.name === step && s.conclusion === "success"), step);
       }
     }
