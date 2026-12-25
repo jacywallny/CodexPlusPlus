@@ -22,6 +22,20 @@ export function confirm(receipt, digest, run, jobs) {
   assert.equal(run.path, ".github/workflows/pr-build.yml");
   assert.equal(run.status, "completed");
   assert.equal(run.conclusion, "success");
+  const dataStep = "Data tests (shared memory budget)";
+  const dataJobs = jobs.filter(job => job.name === "Windows data tests");
+  const coreSteps = ["Frontend tests", "Native Fast regression tests", "Check native browser inspector bundle",
+    "TypeScript check", "Build frontend", "Rust workspace check (fast-fail)", "Rust tests"];
+  if (dataJobs.length) {
+    assert.equal(dataJobs.length, 1);
+    const [data] = dataJobs;
+    assert.equal(data.conclusion, "success");
+    assert.ok(data.labels.includes("windows-latest"));
+    assert.ok(data.steps.some(s => s.name === dataStep && s.conclusion === "success"), dataStep);
+  } else {
+    // Older runs only qualify if the original Windows job actually ran the data suite.
+    coreSteps.push(dataStep);
+  }
   for (const [name, label] of [
     ["Windows artifacts", "windows-latest"],
     ["windows-build-hybrid / Windows build and package", "jacy"],
@@ -33,7 +47,7 @@ export function confirm(receipt, digest, run, jobs) {
     assert.equal(job.conclusion, "success", name);
     assert.ok(job.labels.includes(label), label);
     if (label === "windows-latest") {
-      for (const step of ["Frontend tests", "TypeScript check", "Rust tests", "Data tests (shared memory budget)"]) {
+      for (const step of coreSteps) {
         assert.ok(job.steps.some(s => s.name === step && s.conclusion === "success"), step);
       }
     }

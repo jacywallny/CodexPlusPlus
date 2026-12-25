@@ -22,14 +22,15 @@ on:
         default: ""
         required: false
       runner:
-        description: "hybrid 仅用于 main 的 windows 全量运行，GitHub 验证和 JACY 编译并行。github 全云端，jacy 全本机。"
-        default: github
+        description: "auto 仅在个人仓 main 的 Windows 全量任务使用 hybrid，其他任务默认 github。jacy 为串行排障保留。"
+        default: auto
         type: choice
-        options: [github, jacy, hybrid]
+        options: [auto, github, jacy, hybrid]
       jacy_acceptance:
-        description: "仅限 hybrid + windows。JACY 在交互桌面隔离实测后直接上传"
-        type: boolean
-        default: false
+        description: "auto 在 hybrid 下默认 JACY 隔离实测直传。false 改用本机验收，true 强制 JACY 验收"
+        type: choice
+        options: [auto, "true", "false"]
+        default: auto
 
 permissions:
   contents: read
@@ -43,8 +44,8 @@ concurrency:
 jobs:
   check-jacy-mode:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.jacy_acceptance &&
-      (inputs.runner != 'hybrid' || inputs.platform != 'windows' || inputs.rust_test_filter ||
+      github.event_name == 'workflow_dispatch' && inputs.jacy_acceptance == 'true' &&
+      ((inputs.runner != 'hybrid' && inputs.runner != 'auto') || inputs.platform != 'windows' || inputs.rust_test_filter ||
        github.repository != 'jacywallny/CodexPlusPlus' || github.ref != 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
@@ -55,8 +56,8 @@ jobs:
   windows-artifacts:
     if: >-
       github.event_name != 'workflow_dispatch' ||
-      (!inputs.jacy_acceptance && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial')) ||
-      (inputs.runner == 'hybrid' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.ref == 'refs/heads/main')
+      (inputs.jacy_acceptance != 'true' && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial')) ||
+      ((inputs.runner == 'hybrid' || inputs.runner == 'auto') && inputs.platform == 'windows' && !inputs.rust_test_filter && github.ref == 'refs/heads/main')
     name: Windows artifacts
     # 公开仓库安全守卫：仅仓库维护者手动 workflow_dispatch 且显式选 jacy 时才调度到自托管 Runner，PR 一律走 windows-latest。
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.runner == 'jacy') && fromJSON('["self-hosted","Windows","X64","jacy"]') || 'windows-latest' }}
@@ -168,61 +169,101 @@ jobs:
           }
 
       - name: Data tests (shared memory budget)
-        if: ${{ !inputs.rust_test_filter }}
+        if: >-
+          !inputs.rust_test_filter && inputs.runner != 'hybrid' &&
+          !(inputs.runner == 'auto' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main')
         timeout-minutes: 60
         # 大行索引用例共享进程级缓冲预算，避免不同夹具并发耗尽预算而提前返回 partial。
         run: cargo test --locked -p codex-plus-data -- --test-threads=1
 
-  # JACY freezes the same github.sha while windows-artifacts runs the full suite on GitHub.
+  # Isolate the shared memory budget without delaying the other workspace tests.
+  windows-data-hybrid:
+    name: Windows data tests
+    if: >-
+      github.event_name == 'workflow_dispatch' && (inputs.runner == 'hybrid' || inputs.runner == 'auto') &&
+      github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main' &&
+      inputs.platform == 'windows' && !inputs.rust_test_filter
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          save-if: "false"
+      - name: Check sherpa-onnx prebuilt cache
+        shell: pwsh
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clean --package sherpa-onnx-sys
+      - name: Data tests (shared memory budget)
+        timeout-minutes: 60
+        run: cargo test --locked -p codex-plus-data -- --test-threads=1
+
   windows-build-hybrid:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.runner == 'hybrid' &&
+      github.event_name == 'workflow_dispatch' && (inputs.runner == 'hybrid' || inputs.runner == 'auto') &&
       github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main' &&
       inputs.platform == 'windows' && !inputs.rust_test_filter
     uses: ./.github/workflows/windows-packaging.yml
     with:
       runner: jacy
       compact: true
-      jacy_acceptance: ${{ inputs.jacy_acceptance }}
+      jacy_acceptance: ${{ inputs.jacy_acceptance != 'false' }}
 
   windows-hybrid-check:
     name: Verify parallel Windows jobs
-    needs: [windows-artifacts, windows-build-hybrid]
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.runner == 'hybrid' }}
+    needs: [windows-artifacts, windows-data-hybrid, windows-build-hybrid]
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' &&
+      (inputs.runner == 'hybrid' || (inputs.runner == 'auto' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require both full verification and JACY build
         env:
           TESTS: ${{ needs.windows-artifacts.result }}
+          DATA: ${{ needs.windows-data-hybrid.result }}
           BUILD: ${{ needs.windows-build-hybrid.result }}
         run: |
-          if [[ "$TESTS" != success || "$BUILD" != success ]]; then
-            echo "::error::Hybrid requires unfiltered windows on personal main. Tests=$TESTS, JACY=$BUILD."
+          if [[ "$TESTS" != success || "$DATA" != success || "$BUILD" != success ]]; then
+            echo "::error::Hybrid requires unfiltered windows on personal main. Tests=$TESTS, Data=$DATA, JACY=$BUILD."
             exit 1
           fi
-          if [[ "${{ inputs.jacy_acceptance }}" == "true" ]]; then
+          if [[ "${{ inputs.jacy_acceptance }}" != "false" ]]; then
             echo "Cloud tests and JACY offline acceptance passed. Check with node scripts/confirm-windows-hybrid.mjs --jacy $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Cloud tests and JACY build passed for $GITHUB_SHA. Local offline acceptance is still required." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   windows-build:
-    if: github.event_name == 'workflow_dispatch' && !inputs.jacy_acceptance && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-preview')
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.jacy_acceptance != 'true' && inputs.runner != 'hybrid' &&
+      !(inputs.runner == 'auto' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main') &&
+      (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-preview')
     uses: ./.github/workflows/windows-packaging.yml
     with:
       preview: ${{ inputs.platform == 'windows-preview' }}
       rust_test_filter: ${{ inputs.rust_test_filter }}
-      runner: ${{ inputs.runner }}
+      runner: ${{ inputs.runner == 'auto' && 'github' || inputs.runner }}
 
   windows-build-serial:
-    if: github.event_name == 'workflow_dispatch' && !inputs.jacy_acceptance && inputs.runner != 'hybrid' && inputs.platform == 'windows-serial'
+    if: github.event_name == 'workflow_dispatch' && inputs.jacy_acceptance != 'true' && inputs.runner != 'hybrid' && inputs.platform == 'windows-serial'
     needs: windows-artifacts
     uses: ./.github/workflows/windows-packaging.yml
     with:
       compact: ${{ inputs.runner == 'jacy' && !inputs.rust_test_filter }}
       rust_test_filter: ${{ inputs.rust_test_filter }}
-      runner: ${{ inputs.runner }}
+      runner: ${{ inputs.runner == 'auto' && 'github' || inputs.runner }}
 
   windows-delivery:
     # 只有验证和打包都成功，才生成正式发布流程读取的同名产物。

@@ -184,9 +184,14 @@ if (isFourPartRelease && !pushTagFlag) {
   execFileSync("git", ["push", releaseRemote.name, "HEAD:refs/heads/main"], { cwd: root, stdio: "inherit" });
   console.log(`\n✓ 已推送 ${tag} 版本号提交到 ${releaseRemote.name}/main（按 4 段版本门禁未直推 tag）。`);
   const hybrid = slug.toLowerCase() === "jacywallny/codexplusplus";
-  console.log(`  1. gh workflow run pr-build.yml --repo ${slug} --ref main -f platform=windows${hybrid ? " -f runner=hybrid" : ""}`);
+  if (hybrid) {
+    console.log("  1. node scripts/confirm-windows-hybrid.mjs --start-jacy");
+    console.log("  2. 等待云端主测试、数据层回归和 JACY 实测直传全部通过。");
+    console.log(`  3. 仅在获准发布该版本后复用本次运行：node scripts/confirm-windows-hybrid.mjs --jacy <RUN_ID> --publish ${tag}`);
+    process.exit(0);
+  }
+  console.log(`  1. gh workflow run pr-build.yml --repo ${slug} --ref main -f platform=windows`);
   console.log("  2. 按 docs/windows-cloud-build.md 执行本机隔离验收，等待完整运行成功。");
-  if (hybrid) console.log("     node scripts/confirm-windows-hybrid.mjs <本次 verified.json 路径>");
   console.log(`  3. gh workflow run release-assets.yml --repo ${slug} --ref main -f tag=${tag} -f platform=windows -f publish=true -f windows_build_run_id=<RUN_ID> -f accepted_exe=<ATTEMPT:SHA256>`);
   process.exit(0);
 }

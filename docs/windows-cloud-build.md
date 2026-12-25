@@ -4,16 +4,16 @@
 
 ## Windows 并行构建与验收
 
-个人版正式验收通过一次手动调度同时启动两项任务。GitHub 的 Windows 运行器执行前端、原生脚本、类型检查、Rust 工作区检查、完整 Rust 回归和单独串行的数据测试。JACY 复用 E 盘缓存，编译同一提交的 Release 程序，冻结本机验收包并上传压缩 EXE 和校验资料。只支持个人仓库 main 和空测试筛选。其他平台和筛选测试仍用原入口。
+个人仓 main 的 Windows 全量手动调度默认走三路并行。GitHub 第一台 Windows 运行器执行前端、原生脚本、类型检查、Rust 工作区检查和除数据包以外的完整 Rust 回归。第二台独立执行全部 codex-plus-data 测试，仍使用单线程以隔离内存预算。JACY 复用 E 盘缓存，编译同一提交、离线实测并直接上传。三个任务均须成功。其他平台和筛选测试保持云端默认，PR 和普通推送不调度 JACY。
 
 ```powershell
-gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=windows -f runner=hybrid
-if ($LASTEXITCODE) { throw '并行构建调度失败' }
+node scripts/confirm-windows-hybrid.mjs --start-jacy
+if ($LASTEXITCODE) { throw '先核对已调度的运行号和状态' }
 ```
 
-JACY 的 `Freeze verified JACY build for LAN acceptance` 步骤成功后即可按下文执行本机隔离验收。此时的冻结包只用于测试。GitHub 暂存产物回退需要等完整运行成功。两路完成后，`Verify parallel Windows jobs` 检查两项任务是否均为成功。若任一项失败、跳过或取消，停止发布。重试请重新调度完整流程，避免只重跑失败的作业导致产物属于不同尝试。
+手动界面的默认值为 `platform=windows`、`runner=auto`、`jacy_acceptance=auto`。只有选择传回本机时才显式指定 `runner=hybrid` 和 `jacy_acceptance=false`，在冻结后执行下方本机实测。若任何必要任务失败、跳过或取消，停止发布。查询断线时先按原运行号恢复核验。
 
-### 可选的 JACY 编译、隔离实测与直传
+### 默认的 JACY 编译、隔离实测与直传
 
 JACY 运行器须处于已解锁的 Windows 交互桌面，并具备 WebView2、中文界面和 PowerShell 7。首次验证时先运行以下命令，仅构建和核验。
 
@@ -36,7 +36,7 @@ node scripts/confirm-windows-hybrid.mjs --start-jacy
 - 同次还发现 JACY 的 python3 是 WindowsApps 占位程序，PATH 中的 Codex 是 codex.cmd，默认临时目录未提供 8.3 别名。Windows 使用真实 python，CLI 检查对齐支持的完整文件名。只为短路径用例指定支持 8.3 的临时目录，保留真实别名断言。
 - 51704866451 上述用例全部通过。并发执行时另有诊断日志行数和探针启动时限失败。只给主测试程序传 `--test-threads=1`，保留断言和测试范围。51707614589 使用全局 RUST_TEST_THREADS 后，子进程的标准输出协议测试反复等待，不能让子进程继承该变量。
 
-### 本机实测与发布确认
+### 备选的本机实测与发布确认
 
 使用本次运行号、尝试号和完整提交。正式安装包在发布工作流中生成。验收失败时不发版。
 

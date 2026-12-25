@@ -37,7 +37,7 @@
 - 本用户的 Codex++ 编译、Rust 测试和打包统一在个人 GitHub 仓库的 GitHub Actions 执行。禁止在本机或 WSL 运行 cargo build/test，也不要为了构建安装本机工具链。本机仅做源码检查、触发/跟踪 CI、下载核验云端产物，以及使用产物进行隔离运行验证。云端构建与产物验证要求优先于下文的本地构建启动示例。
 - **JACY 自托管加速 Runner（Codex 与 Antigravity 通用，免费）**：个人仓 `jacywallny/CodexPlusPlus` 已挂载 JACY 机器的自托管 Windows Runner（`jacy-win-x64`，标签 `jacy`，全部工具链与持久增量缓存均位于 `E:\codexpp-runner\`，不占 C 盘）。
   - 触发前可用 `gh api repos/jacywallny/CodexPlusPlus/actions/runners --jq '.runners[] | {name,status,busy}'` 检查在线状态；
-  - 在线时优先用 `gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=windows -f runner=jacy` 加速构建（仅手动 `workflow_dispatch` 允许调度到 JACY，外部 PR 一律回退 `windows-latest`）；
+  - 个人版 Windows 默认用 `node scripts/confirm-windows-hybrid.mjs --start-jacy`，仅手动调度到 JACY，外部 PR 只用 GitHub 托管运行器。
   - 若 JACY 离线，改用 `-f runner=github`（或省略 `-f runner`）回退 GitHub 免费云端；
   - 准备发版新 4 段版本时，先执行 `node scripts/release.mjs <新版本号>` 升号并推送，再触发一次 `pr-build.yml`，即可直接复用其 `run_id` 走 `release-assets.yml` 发布，避免重复编译。
 - Windows 实机验收先用 `D:\github\CodexPlusPlus\scripts\Get-WindowsAcceptancePackage.ps1` 查本地包。同一 Actions 运行、尝试次数、提交及包类型可跨会话复用，两台机器之间优先走局域网。仅在两端均缺少时下载需要的单个产物。操作见 `docs/windows-cloud-build.md`「先复用 Windows 验收包」。
@@ -158,11 +158,11 @@
 
 ## 个人版 Windows 正式验收（2026-12-25 用户确认，优先于下方旧示例）
 
-- 个人版正式验收在个人仓库 main 手动运行 `pr-build.yml`，传 `platform=windows`、`runner=hybrid`，测试筛选留空。GitHub Windows 全量检查与 JACY 编译同时开始。不要预推标签。JACY 离线时先恢复连接。
-- 可选 JACY 本机隔离实测与直传。使用 `node scripts/confirm-windows-hybrid.mjs --start-jacy` 调度并确认，替代下方传回本机和本机实测的步骤。仅获本次正式发布授权时追加 `--publish <版本标签>`。已有 JACY 实测运行用 `--jacy <运行号>` 复用。保持完整测试、隔离要求、正式标签与附件核验。详见 docs/windows-cloud-build.md。
-- JACY 冻结包成功后，用 `scripts/Get-WindowsAcceptancePackage.ps1 -FromJacy -RunId <运行号> -RunAttempt <尝试号> -Commit <完整提交>` 取包。云端回归期间可以先做本机隔离验收。核对版本、摘要、提交和尝试号。
+- 个人仓 main 的 Windows 全量手动调度默认 JACY 编译、隔离实测、直接上传。GitHub 两台 Windows 运行器并行跑主测试和单线程数据层全量测试。三路必须全部成功，不预推标签。
+- 用 `node scripts/confirm-windows-hybrid.mjs --start-jacy` 调度并核验，已跑过用 `--jacy <运行号>` 复用。只有获该版本明确发布授权时才追加 `--publish <版本标签>`。详见 docs/windows-cloud-build.md。
+- 仅需要传回本机验收时手动选 `runner=hybrid` 和 `jacy_acceptance=false`，冻结后用 `scripts/Get-WindowsAcceptancePackage.ps1 -FromJacy -RunId <运行号> -RunAttempt <尝试号> -Commit <完整提交>` 取包并执行下方本机实测。
 - 在本机独立目录、端口、用户环境、WebView 和模拟数据上离线实测迁移、重启、直连与网关各自增删改、路由、快捷切换及项目 MCP。不得使用日用账号、原配置或替换正在运行的程序。没有完成隔离实测不能发布。
-- 两路全部成功并完成本机验收后，用 `node scripts/confirm-windows-hybrid.mjs <本次 verified.json 路径>` 得到 accepted_exe。传 windows_build_run_id 和 accepted_exe 调度 release-assets.yml，复用原 EXE 生成安装包。核对正式附件、更新清单和标签。失败时重新跑完整流程，禁止混用旧尝试的产物和验收记录。
+- 传回本机的备选流程用 `node scripts/confirm-windows-hybrid.mjs <本次 verified.json 路径>` 得到 accepted_exe。正式发布后核对附件、更新清单和标签。禁止混用不同提交或尝试的产物和验收记录。
 
 ## 发版
 
