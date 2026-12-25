@@ -203,10 +203,13 @@ test("coordinateMainWindowReady 在前置任务异常或超时时仍按兜底放
   cancelRejected();
 
   let timeoutReadyCount = 0;
+  let notifyReady!: () => void;
+  const ready = new Promise<void>((resolve) => { notifyReady = resolve; });
   const cancelHung = coordinateMainWindowReady({
     waitForPrerequisites: () => new Promise(() => {}),
     onReady: () => {
       timeoutReadyCount += 1;
+      notifyReady();
     },
     prereqTimeoutMs: 10,
     paintDeps: {
@@ -215,7 +218,14 @@ test("coordinateMainWindowReady 在前置任务异常或超时时仍按兜底放
       fallbackMs: 10,
     },
   });
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([ready, new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("窗口兜底未触发")), 2000);
+    })]);
+  } finally {
+    clearTimeout(deadline);
+  }
   assert.equal(timeoutReadyCount, 1);
   cancelHung();
 });

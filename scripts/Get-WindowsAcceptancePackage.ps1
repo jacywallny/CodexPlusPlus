@@ -19,6 +19,7 @@ param(
 
     # An already downloaded artifact directory containing the CI manifest and the requested file.
     [string]$FromDirectory,
+    [switch]$FromJacy,
 
     [string]$CacheRoot = (Join-Path $PSScriptRoot '..\dist\windows-acceptance-cache')
 )
@@ -39,6 +40,7 @@ function Read-VerifiedPackage([string]$Directory) {
         $parsedAttempt -ne $RunAttempt -or
         $buildInfo.commit -ine $Commit -or
         $buildInfo.runnerOS -ine 'Windows' -or
+        ($BuildMode -eq 'checked' -and ($null -eq $buildInfo.testFilter -or $buildInfo.testFilter -ne '')) -or
         $buildInfo.buildMode -ine $BuildMode) {
         throw "Build provenance mismatch for $key at $Directory."
     }
@@ -84,6 +86,25 @@ if (Test-Path -LiteralPath $entry) {
     return
 }
 
+if ($FromJacy) {
+    if ($FromDirectory -or $Kind -ne 'exe' -or $BuildMode -ne 'checked') { throw 'JACY requires a checked EXE.' }
+    $remote = "jacy:E:/codexpp-runner/acceptance/$RunId-$RunAttempt-$Commit/acceptance.tar.gz"
+    $incoming = Join-Path $CacheRoot ("incoming-" + [guid]::NewGuid())
+    $null = [IO.Directory]::CreateDirectory($incoming)
+    $archive = Join-Path $incoming 'acceptance.tar.gz'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    scp.exe -B -o StrictHostKeyChecking=yes -o ConnectTimeout=15 $remote $archive
+    if ($LASTEXITCODE) { throw "JACY transfer failed ($LASTEXITCODE)" }
+    $watch.Stop()
+    Write-Host ("JACY: {0} bytes in {1:N2} seconds" -f (Get-Item -LiteralPath $archive).Length, $watch.Elapsed.TotalSeconds)
+    $names = @(tar.exe -tzf $archive)
+    if ($LASTEXITCODE -or ($names -join '|') -cne 'build-info.json|SHA256SUMS.txt|app/codex-plus-plus.exe') {
+        throw 'Unexpected JACY archive contents'
+    }
+    tar.exe -xzf $archive -C $incoming
+    if ($LASTEXITCODE) { throw 'Failed to unpack JACY build' }
+    $FromDirectory = $incoming
+}
 if (!$FromDirectory) {
     [pscustomobject]@{ Status = 'cache-miss'; RunId = $RunId; RunAttempt = $RunAttempt; Commit = $Commit; Kind = $Kind; CacheDirectory = $entry }
     return

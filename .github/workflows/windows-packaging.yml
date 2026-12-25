@@ -3,6 +3,9 @@ name: Windows packaging
 on:
   workflow_call:
     inputs:
+      compact:
+        type: boolean
+        default: false
       preview:
         type: boolean
         default: false
@@ -76,6 +79,7 @@ jobs:
         run: cargo build --release --locked -p codex-plus-manager
 
       - name: Install NSIS
+        if: ${{ !inputs.compact }}
         shell: pwsh
         run: |
           $makensis = $null
@@ -111,6 +115,7 @@ jobs:
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
 
       - name: Build Windows installer
+        if: ${{ !inputs.compact }}
         shell: pwsh
         run: |
           $packageVersion = (Get-Content -LiteralPath apps/codex-plus-manager/package.json -Raw | ConvertFrom-Json).version
@@ -172,7 +177,44 @@ jobs:
           "Windows $env:BUILD_MODE build: version $appVersion, commit $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
           Get-Content -LiteralPath dist/windows/SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Freeze verified JACY build for LAN acceptance
+        if: inputs.compact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageVersion = (Get-Content apps/codex-plus-manager/package.json -Raw | ConvertFrom-Json).version
+          $version = node scripts/release-meta.mjs windows-version $packageVersion
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/release-meta.mjs check $version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dest = "E:\codexpp-runner\acceptance\$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_SHA"
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          tar.exe -czf "$dest\acceptance.tar.gz" -C dist/windows build-info.json SHA256SUMS.txt app/codex-plus-plus.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Upload checked Windows binary once
+        if: inputs.compact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-plus-plus-windows-binaries
+          path: dist/windows/app/codex-plus-plus.exe
+          compression-level: 6
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload checked Windows manifest
+        if: inputs.compact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-plus-plus-windows-build-info
+          path: |
+            dist/windows/build-info.json
+            dist/windows/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+
       - name: Upload Windows build for handoff or preview
+        if: ${{ !inputs.compact }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.preview && 'codex-plus-plus-windows-preview' || 'codex-plus-plus-windows-staging' }}

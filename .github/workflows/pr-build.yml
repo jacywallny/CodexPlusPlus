@@ -163,6 +163,7 @@ jobs:
     needs: windows-artifacts
     uses: ./.github/workflows/windows-packaging.yml
     with:
+      compact: ${{ inputs.runner == 'jacy' && !inputs.rust_test_filter }}
       rust_test_filter: ${{ inputs.rust_test_filter }}
       runner: ${{ inputs.runner }}
 
@@ -171,7 +172,7 @@ jobs:
     needs: [windows-artifacts, windows-build, windows-build-serial]
     if: >-
       ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.windows-artifacts.result == 'success' &&
-      ((inputs.platform == 'windows-serial' && needs.windows-build-serial.result == 'success') ||
+      ((inputs.platform == 'windows-serial' && (inputs.runner != 'jacy' || inputs.rust_test_filter != '') && needs.windows-build-serial.result == 'success') ||
        ((inputs.platform == 'all' || inputs.platform == 'windows') && needs.windows-build.result == 'success')) }}
     name: Deliver Windows artifacts
     runs-on: ubuntu-latest

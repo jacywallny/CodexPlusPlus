@@ -156,6 +156,13 @@
 - 仅在用户明确要求时创建 PR。
 - 提交信息、PR 描述里不加 `Co-Authored-By: Claude …` 等 AI 署名；本地 `.git/hooks/commit-msg` 也会自动删掉这一行。
 
+## 个人版 Windows 正式验收（2026-12-25 用户确认，优先于下方旧示例）
+
+- 用个人仓库 Actions 的 `platform=windows-serial`、`runner=jacy` 跑全量检查，成功后只上传压缩 EXE 和校验资料。不要预推标签。JACY 离线时先恢复连接。
+- 用 `scripts/Get-WindowsAcceptancePackage.ps1 -FromJacy -RunId <运行号> -RunAttempt <尝试号> -Commit <完整提交>` 从局域网取冻结包。核对同次 Actions 的版本、摘要和未筛选测试状态。
+- 在本机独立目录、端口、用户环境、WebView 和模拟数据上离线实测迁移、重启、直连与网关各自增删改、路由、快捷切换及项目 MCP。不得使用日用账号、原配置或替换正在运行的程序。没有完成隔离实测不能发布。
+- 仅在通过后调度 release-assets.yml，传 windows_build_run_id 和 accepted_exe（尝试号:实测 EXE 的 SHA-256），复用原 EXE 生成安装包。核对正式附件、更新清单和标签。
+
 ## 发版
 
 ### 个人版上游同步

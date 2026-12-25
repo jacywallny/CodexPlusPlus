@@ -30,6 +30,10 @@ on:
         description: "Release 还是草稿时，附件与更新元数据齐备后公开发布"
         default: false
         type: boolean
+      accepted_exe:
+        description: "本机隔离验收通过的运行尝试号和 EXE SHA-256，格式 attempt:sha256"
+        type: string
+        default: ""
       windows_build_run_id:
         description: "可选：复用本仓库已成功且完整测试的 Windows PR build 运行，免于重新编译"
         default: ""
@@ -88,6 +92,9 @@ jobs:
             if (!names.has('codex-plus-plus-windows-binaries') || !names.has('codex-plus-plus-windows-build-info')) {
               throw new Error('缺少已验证的 Windows 产物，不能使用预览包、仅测试运行或已过期的产物');
             }
+            const accepted = context.payload.inputs.accepted_exe || '';
+            if (!/^[1-9]\d*:[a-f0-9]{64}$/i.test(accepted) || Number(accepted.split(':')[0]) !== run.run_attempt)
+              throw new Error('需要本机验收通过的同次构建尝试号和 SHA-256');
             const tag = process.env.RELEASE_TAG;
             const version = /^v\d+\.\d+\.\d+(?:\.([1-9]\d*))?$/.exec(tag);
             if (!version || Number(version[1] || 0) > 65535) throw new Error('需要正式版本标签');
@@ -284,6 +291,7 @@ jobs:
         shell: pwsh
         env:
           SOURCE_RUN_ID: ${{ inputs.windows_build_run_id }}
+          ACCEPTED_EXE: ${{ inputs.accepted_exe }}
         run: |
           $info = Get-Content -LiteralPath dist/windows/source-build/build-info.json -Raw | ConvertFrom-Json
           $version = (Get-Content -LiteralPath apps/codex-plus-manager/package.json -Raw | ConvertFrom-Json).version
@@ -301,6 +309,7 @@ jobs:
           if ($lines.Count -ne 1) { throw "找不到主程序的唯一 SHA-256" }
           $actual = (Get-FileHash -LiteralPath dist/windows/app/codex-plus-plus.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $lines[0].Matches[0].Groups[1].Value) { throw "主程序 SHA-256 不一致" }
+          if ($env:ACCEPTED_EXE -ine "$($info.runAttempt):$actual") { throw "与本机隔离验收产物不一致" }
           $info | Add-Member -NotePropertyName releaseTag -NotePropertyValue $env:RELEASE_TAG
           $info | Add-Member -NotePropertyName releaseRunId -NotePropertyValue $env:GITHUB_RUN_ID
           $info | Add-Member -NotePropertyName releaseWorkflowCommit -NotePropertyValue $env:GITHUB_SHA
