@@ -1,0 +1,37 @@
+name: Windows hybrid Rust dependencies
+description: Keep check metadata separate from test libraries on GitHub-hosted Windows.
+inputs:
+  scope:
+    description: Dependency set to restore (test or check)
+    required: true
+  save-if:
+    description: Only the designated main branch writer may populate this scope
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: deps
+      uses: Swatinem/rust-cache@v2
+      continue-on-error: true
+      with:
+        shared-key: windows-hybrid-${{ inputs.scope }}
+        add-rust-environment-hash-key: "true"
+        cache-bin: "false"
+        cache-workspace-crates: "false"
+        cache-on-failure: "false"
+        save-if: ${{ inputs.save-if == 'true' && github.ref == 'refs/heads/main' }}
+    - name: Isolate partial restores before compiling
+      if: steps.deps.outcome != 'success' || steps.deps.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        CACHE_RUNNER: ${{ runner.environment }}
+      run: |
+        if ($env:CACHE_RUNNER -ne 'github-hosted' -or $env:CARGO_TARGET_DIR) {
+          throw 'Expected a disposable GitHub-hosted workspace with the default target directory'
+        }
+        $target = Join-Path $env:GITHUB_WORKSPACE 'target'
+        if (Test-Path -LiteralPath $target) {
+          $quarantine = Join-Path $env:RUNNER_TEMP "rust-partial-$([guid]::NewGuid())"
+          Move-Item -LiteralPath $target -Destination $quarantine -ErrorAction Stop
+          Write-Host 'Partial target isolated. Cargo will rebuild all dependencies.'
+        }

@@ -51,7 +51,7 @@ test("split uses the same commands and dispatch condition as the original Window
   const checks = job("windows-checks-hybrid");
   assert.doesNotMatch(checks, /\bneeds:|continue-on-error/);
   assert.match(checks, /runs-on: windows-latest/);
-  assert.match(checks, /save-if: "false"/);
+  assert.match(checks, /scope: check\n +save-if: "true"/);
   const normalize = text => text.trim().replace(/\s+/g, " ");
   const condition = normalize(checks.split("if: >-")[1].split("runs-on:")[0]);
   assert.equal(condition, normalize(job("windows-data-hybrid").split("if: >-")[1].split("runs-on:")[0]));
@@ -62,6 +62,41 @@ test("split uses the same commands and dispatch condition as the original Window
   assert.equal(steps(core).split(guard).length - 1, 5);
   assert.equal(steps(core).replaceAll(guard, ""), steps(checks));
   assert.match(core, /- name: Build frontend\n        working-directory:/);
+});
+
+const cacheAction = readFileSync(new URL("../../.github/actions/windows-rust-cache/action.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+
+test("hybrid check and test caches have one main-only writer each, data is read-only", () => {
+  const core = job("windows-artifacts");
+  assert.match(core, /if: env.SPLIT_CHECKS != 'true' && inputs.runner != 'jacy'\n +uses: Swatinem\/rust-cache@v2/);
+  assert.match(core, /if: env.SPLIT_CHECKS == 'true'\n +uses: \.\/\.github\/actions\/windows-rust-cache/);
+  for (const [name, scope, writer] of [
+    ["windows-artifacts", "test", true],
+    ["windows-checks-hybrid", "check", true],
+    ["windows-data-hybrid", "test", false],
+  ]) {
+    const body = job(name);
+    assert.doesNotMatch(body, /continue-on-error/);
+    const pieces = body.split("uses: ./.github/actions/windows-rust-cache");
+    assert.equal(pieces.length, 2);
+    assert.ok(pieces[1].trimStart().startsWith('with:\n          scope: ' + scope + '\n          save-if: "' + writer + '"'));
+    assert.ok(pieces[1].includes("cargo clean --package sherpa-onnx-sys"));
+  }
+  assert.match(cacheAction, /shared-key: windows-hybrid-\$\{\{ inputs.scope \}\}/);
+  assert.match(cacheAction, /inputs.save-if == 'true' && github.ref == 'refs\/heads\/main'/);
+  assert.match(cacheAction, /add-rust-environment-hash-key: "true"/);
+  for (const option of ["cache-workspace-crates", "cache-bin", "cache-on-failure"]) {
+    assert.ok(cacheAction.includes(option + ': "false"'));
+  }
+});
+
+test("only cache restore may fail open, partial targets are isolated on disposable runners", () => {
+  assert.match(cacheAction, /uses: Swatinem\/rust-cache@v2\n +continue-on-error: true/);
+  assert.equal(cacheAction.match(/continue-on-error/g).length, 1);
+  assert.match(cacheAction, /steps.deps.outcome != 'success' \|\| steps.deps.outputs.cache-hit != 'true'/);
+  assert.match(cacheAction, /runner.environment/);
+  assert.match(cacheAction, /CACHE_RUNNER -ne 'github-hosted' -or \$env:CARGO_TARGET_DIR/);
+  assert.match(cacheAction, /Move-Item -LiteralPath \$target -Destination \$quarantine -ErrorAction Stop/);
 });
 
 test("release still requires matching successful build and local acceptance", () => {

@@ -104,11 +104,18 @@ jobs:
       # 这份只有测试用的 dev 产物；发版用的 release 依赖缓存由 release-cache.yml 单独维护。
       # 自托管 jacy runner 直接使用 E:\codexpp-runner\target 持久增量缓存，跳过云端上传下载。
       - name: Cache Rust dependencies
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.runner == 'jacy') }}
+        if: env.SPLIT_CHECKS != 'true' && inputs.runner != 'jacy'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache hybrid Rust test dependencies
+        if: env.SPLIT_CHECKS == 'true'
+        uses: ./.github/actions/windows-rust-cache
+        with:
+          scope: test
+          save-if: "true"
 
       - name: Check sherpa-onnx prebuilt cache
         shell: pwsh
@@ -207,10 +214,10 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/windows-rust-cache
         with:
-          shared-key: windows
-          save-if: "false"
+          scope: check
+          save-if: "true"
       - name: Check sherpa-onnx prebuilt cache
         shell: pwsh
         run: |
@@ -270,9 +277,9 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/windows-rust-cache
         with:
-          shared-key: windows
+          scope: test
           save-if: "false"
       - name: Check sherpa-onnx prebuilt cache
         shell: pwsh

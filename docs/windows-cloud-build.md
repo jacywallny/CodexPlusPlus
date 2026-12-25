@@ -236,7 +236,9 @@ Get-FileHash -LiteralPath '<选定目录>\app\codex-plus-plus.exe' -Algorithm SH
 
 - `actions/setup-node` 缓存 npm 下载内容，键关联 `package-lock.json`；仍执行 `npm ci`。
 - `Swatinem/rust-cache` 缓存 Cargo 依赖和编译依赖产物，结合 Rust 工具链、依赖清单及构建环境区分缓存。
-- Windows 测试 job 保留 `windows` 缓存；打包 job 读取 `release-cache.yml` 在 `main` 预热的 `windows-release`，两个 profile 不混用。预热编译目标与手动打包一致，并复用 npm 缓存；复用现成 EXE 发版时跳过 Rust 缓存下载。
+- Windows 四路验证中，主测试写入 `windows-hybrid-test`，单线程数据测试只读同一份。全目标检查单独写入 `windows-hybrid-check`。仅 main 成功任务可写入。两份缓存沿用 rust-cache 的编译器、编译环境、依赖锁文件和清单哈希，排除工作区包和工具目录。
+- 未精确命中或恢复中断时，GitHub 托管机把残留的 target 移入临时目录，从头编译。隔离失败、语音库刷新失败、编译或测试失败均阻止通过。只有缓存恢复步骤容许失败。精确命中仍刷新 sherpa-onnx-sys，照常编译工作区和运行全部测试。
+- 普通 Windows 验证沿用 `windows`。JACY 使用本机持久目录。云端打包读取 `release-cache.yml` 在 main 预热的 `windows-release`，复用现成 EXE 发版时跳过 Rust 缓存下载。
 - 同一分支的自动推送构建会取消旧的自动运行；手动构建按运行编号独立，不自动互相取消。
 - Windows 发布构建只编译管理器包，Rust 测试仍覆盖整个 workspace。
 
