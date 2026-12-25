@@ -1730,12 +1730,43 @@ pub(crate) fn active_pure_api_uses_external_proxy(
     let Ok(doc) = parse_toml_document(&config) else {
         return false;
     };
-    // 保留的会话身份走根级覆盖。仅信任本次运行的协议代理，不认残留表或历史端口。
-    active_provider_id(&doc).as_deref() == Some("openai")
-        && doc.get(OPENAI_BASE_URL_KEY).and_then(Item::as_str).is_some_and(|url| {
+    // 会话身份和传输分开判断。具名配置可以覆盖根级选择，不能借用未选中的供应商表。
+    let selected = match doc.get("profile") {
+        Some(name) => {
+            let Some(table) = name.as_str()
+                .and_then(|name| doc.get("profiles")?.get(name))
+                .and_then(Item::as_table_like)
+            else {
+                return false;
+            };
+            Some(table)
+        }
+        None => None,
+    };
+    let effective = |key: &str| selected.and_then(|table| table.get(key)).or_else(|| doc.get(key));
+    let Some(provider) = effective("model_provider").and_then(Item::as_str) else {
+        return false;
+    };
+    let matches_transport = if provider == "openai" {
+        effective(OPENAI_BASE_URL_KEY).and_then(Item::as_str).is_some_and(|url| {
             normalize_relay_endpoint(url) == managed_openai_base_url()
         })
-        && crate::protocol_proxy::pure_api_proxy_uses_external_upstreams(settings, &profile)
+    } else if is_custom_provider_id(provider)
+        && provider != MANAGED_SESSION_PROVIDER
+        && provider != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+    {
+        // 原生登录可以和直连 Key 共存。只认当前代理，或与当前纯 API 上游一致的直连地址。
+        active_transport_string(&doc, provider, "base_url").is_some_and(|url| {
+            let endpoint = normalize_relay_endpoint(&url);
+            endpoint == managed_openai_base_url()
+                || (endpoint == normalize_relay_endpoint(&profile.base_url)
+                    && active_transport_string(&doc, provider, "experimental_bearer_token")
+                        .is_some_and(|key| key == profile.api_key.trim()))
+        })
+    } else {
+        false
+    };
+    matches_transport && crate::protocol_proxy::pure_api_proxy_uses_external_upstreams(settings, &profile)
 }
 
 fn update_remote_control_openai_base_url(doc: &mut DocumentMut, enabled: bool) {

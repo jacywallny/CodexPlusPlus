@@ -2060,8 +2060,41 @@ mod dictation_privacy_tests {
 
         std::fs::write(&config, format!("model_provider = 'custom'\nopenai_base_url = '{local_proxy}'\n")).unwrap();
         assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+        let direct = format!(
+            "model_provider = 'custom'\n[model_providers.custom]\nbase_url = '{external_url}/'\n\
+             requires_openai_auth = true\nexperimental_bearer_token = 'fixture-key'\n"
+        );
+        settings.relay_profiles[0].config_contents = direct.clone();
+        std::fs::write(&config, &direct).unwrap();
+        let active = payload(&settings);
+        assert_eq!(active["activeRelaySessionProvider"], "custom");
+        assert_eq!(active["activePureApiUsesExternalProxy"], true);
+        let direct_revision = revision(&settings);
+        settings.relay_profiles[0].model_routes = vec![RelayModelRoute {
+            model: "official-model".into(),
+            target_relay_id: "official".into(),
+            target_model: String::new(),
+        }];
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+        settings.relay_profiles[0].model_routes.clear();
+        for stale in [
+            direct.replace(external_url, "https://other.example.test/v1"),
+            direct.replace("fixture-key", "stale"),
+            direct.replace("fixture-key", ""),
+            direct.replace("'custom'", "'missing'"),
+            format!("profile = 'work'\n{direct}[profiles.work]\nmodel_provider = 'openai'\n"),
+            format!("profile = 'missing'\n{direct}"),
+        ] {
+            std::fs::write(&config, stale).unwrap();
+            assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
+            assert_ne!(revision(&settings), direct_revision);
+        }
+        std::fs::write(&config, direct.replace(external_url, &local_proxy)).unwrap();
+        assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], true);
+        settings.relay_profiles[0].config_contents = official_config.clone();
         std::fs::write(&config, official_config).unwrap();
         assert_eq!(revision(&settings), official_revision);
+        assert_ne!(revision(&settings), direct_revision);
         assert_eq!(payload(&settings)["activePureApiUsesExternalProxy"], false);
     }
 

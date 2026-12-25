@@ -1377,7 +1377,7 @@ return (loaded) => { codexPlusBackendSettingsLoaded = loaded; renderCodexPlusMen
     // 缓存回写、重新注入、观察器清理和混合模式解锁由 official-usage-lifecycle.test.cjs 覆盖。
     const api = new Function("Node", `
       ${rendererSource("isOfficialLowQuotaWindow", "isOfficialLowQuotaSidebarCard", "isOfficialLowQuotaComposerBanner",
-        "isOfficialLowQuotaUpsellBanner", "isOfficialLowQuotaComposerAside", "isOfficialUsageStatus", "isImageGenerationUpsell", "rewriteOfficialUsageStatus")}
+        "isWorkspaceUsageExhausted", "isOfficialLowQuotaUpsellBanner", "isOfficialLowQuotaComposerAside", "isOfficialUsageStatus", "isImageGenerationUpsell", "rewriteOfficialUsageStatus")}
       return { matches: isOfficialLowQuotaWindow, rewrite: rewriteOfficialUsageStatus };
     `)({ ELEMENT_NODE: 1 });
     const banner = (tagName: string, className: string, attrs: Record<string, string> = {}) => ({
@@ -1385,6 +1385,7 @@ return (loaded) => { codexPlusBackendSettingsLoaded = loaded; renderCodexPlusMen
     });
     const labels = { role: "status", "aria-labelledby": "upsell-banner-title-1", "aria-describedby": "upsell-banner-description-1" };
     assert.equal(api.matches(banner("DIV", "", labels)), true);
+    assert.equal(api.matches({ ...banner("DIV", "", labels), textContent: "Your workspace is out of credits until Friday" }), true);
     assert.equal(api.matches(banner("DIV", "", { ...labels, "aria-labelledby": "other" })), false);
     assert.equal(api.matches(banner("ASIDE", "rounded-3xl")), true);
     assert.equal(api.matches(banner("DIV", "rounded-3xl")), false);

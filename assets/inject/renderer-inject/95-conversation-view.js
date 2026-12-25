@@ -58,15 +58,20 @@
     return isOfficialLowQuotaUpsellBanner(node) || isOfficialLowQuotaComposerAside(node);
   }
 
+  function isWorkspaceUsageExhausted(content) {
+    return content.includes("Codex 和工作使用额度已用完")
+      || content.includes("You’re out of Codex and Work usage")
+      || content.includes("You're out of Codex and Work usage")
+      || content.includes("Your workspace is out of credits");
+  }
+
   function isOfficialLowQuotaUpsellBanner(node) {
     if (node?.nodeType !== Node.ELEMENT_NODE || node.getAttribute("role") !== "status") return false;
     const labelledBy = node.getAttribute("aria-labelledby") || "";
     const describedBy = node.getAttribute("aria-describedby") || "";
     if (!labelledBy.startsWith("upsell-banner-title-") || !describedBy.startsWith("upsell-banner-description-")) return false;
     const content = node.textContent || "";
-    return content.includes("Codex 和工作使用额度已用完")
-      || content.includes("You’re out of Codex and Work usage")
-      || content.includes("You're out of Codex and Work usage")
+    return isWorkspaceUsageExhausted(content)
       || content.includes("立即升级以获取更多使用量")
       || content.includes("Upgrade for more now");
   }
@@ -77,9 +82,7 @@
     if (!className.includes("rounded-3xl")) return false;
     const content = node.textContent || "";
     if (content.length > 400) return false;
-    return content.includes("Codex 和工作使用额度已用完")
-      || content.includes("You’re out of Codex and Work usage")
-      || content.includes("You're out of Codex and Work usage");
+    return isWorkspaceUsageExhausted(content);
   }
 
   function isOfficialLowQuotaWindow(node) {

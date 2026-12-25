@@ -69,6 +69,10 @@ test("Team workspace quota banner and draft submission follow the managed API ro
   const f = fixture();
   const banner = f.body.append(new f.Element("aside", "Codex 和工作使用额度已用完"));
   banner.className = "rounded-3xl";
+  const credits = f.body.append(new f.Element("aside", "Your workspace is out of credits until Friday"));
+  credits.className = "rounded-3xl";
+  const image = f.body.append(new f.Element("aside", "Image generation limit reached"));
+  image.className = "rounded-3xl";
   const workspaceLimit = {
     ...usage(),
     plan_type: "team",
@@ -87,13 +91,15 @@ test("Team workspace quota banner and draft submission follow the managed API ro
     api.setBackendSettings({
       relayProfilesEnabled: true,
       activeRelayId: "fixture-api",
-      activeRelaySessionProvider: "openai",
+      activeRelaySessionProvider: standalone ? "openai" : "custom",
       relayProfiles: [{ id: "fixture-api", relayMode: "pureApi" }],
       activePureApiUsesExternalProxy: true,
       codexAppStandaloneQuotaUnlock: standalone,
     });
     api.install();
     assert.equal(banner.display, "none", "workspace banner should be hidden");
+    assert.equal(credits.display, "none", "workspace credit banner should be hidden");
+    assert.equal(image.display, "");
     const before = sent.length;
     trySubmit("");
     trySubmit("busy draft", true);
@@ -104,12 +110,15 @@ test("Team workspace quota banner and draft submission follow the managed API ro
   }
 
   for (const control of [
-    { activePureApiUsesExternalProxy: false },
+    { relayProfilesEnabled: true, activeRelayId: "fixture-api",
+      relayProfiles: [{ id: "fixture-api", relayMode: "pureApi" }],
+      activeRelaySessionProvider: "custom", activePureApiUsesExternalProxy: false },
     settings(false),
   ]) {
     api.setBackendSettings(control);
     api.install();
     assert.equal(banner.display, "", "official workspace quota banner should be visible");
+    assert.equal(credits.display, "");
     assert.equal(f.main.state.data, workspaceLimit, "restore the untouched quota response");
     trySubmit("official route, filled draft");
     assert.deepEqual(sent, ["fixture draft", "fixture draft"]);
