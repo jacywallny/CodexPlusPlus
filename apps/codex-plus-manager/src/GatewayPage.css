@@ -2433,13 +2433,40 @@ body.gw-sorting * {
   color: hsl(var(--status-error));
 }
 
-/* 供应商池顶栏：搜索框和「添加供应商」同高、垂直居中 */
+.shell .gw-provider-search-row:has(> .gw-provider-actions) {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.shell .gw-provider-search-row:has(> .gw-provider-actions) > .gw-sheet-search {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.shell .gw-provider-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.shell .gw-provider-actions > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+}
+
 .shell .gw-provider-search-row .gw-sheet-search,
+.shell .gw-provider-search-row .gw-soft-button,
 .shell .gw-provider-search-row .gw-primary-button {
   box-sizing: border-box;
   height: 34px;
 }
 
+.shell .gw-provider-actions .gw-soft-button,
 .shell .gw-provider-search-row .gw-primary-button {
   margin-top: 0;
   padding-top: 0;

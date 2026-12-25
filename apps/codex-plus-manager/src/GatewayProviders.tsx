@@ -468,16 +468,21 @@ export function ProvidersView({
           <Search className="h-4 w-4" />
           <input onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商")} value={query} />
         </label>
-        {direct.length > 0 && <button className="gw-soft-button" aria-expanded={showDirect} onClick={() => setShowDirect(!showDirect)} type="button">
-          <Plus className="h-4 w-4" />{t("从直连模式导入")}
-        </button>}
-        {pool.length ? (
-          <>
-            <button className="gw-primary-button" onClick={openCatalog} type="button">
-              <Plus className="h-4 w-4" />
-              {t("添加供应商")}
-            </button>
-          </>
+        {direct.length || pool.length ? (
+          <div className="gw-provider-actions">
+            {direct.length > 0 && (
+              <button className="gw-soft-button" aria-expanded={showDirect} onClick={() => setShowDirect(!showDirect)} type="button">
+                <Plus aria-hidden="true" className="h-4 w-4" />
+                {t("从直连模式导入")}
+              </button>
+            )}
+            {pool.length > 0 && (
+              <button className="gw-primary-button" onClick={openCatalog} type="button">
+                <Plus aria-hidden="true" className="h-4 w-4" />
+                {t("添加供应商")}
+              </button>
+            )}
+          </div>
         ) : null}
       </div>
       {showDirect && direct.length > 0 && <div className="gw-pool-lists">
