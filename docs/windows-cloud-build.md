@@ -17,7 +17,17 @@ gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=
 
 - 51702302079 暴露了两项迁移失败。连接资料在落盘时以配置文本保存，读取旧快照和 AGY 直连时要恢复运行时字段。回归用例必须实际写入、重开并检查连接可用性。
 - 同次还发现 JACY 的 python3 是 WindowsApps 占位程序，PATH 中的 Codex 是 codex.cmd，默认临时目录未提供 8.3 别名。Windows 使用真实 python，CLI 检查对齐支持的完整文件名。只为短路径用例指定支持 8.3 的临时目录，保留真实别名断言。
-- 51704866451 上述用例全部通过。并发执行时另有诊断日志行数和探针启动时限失败。JACY 通过 RUST_TEST_THREADS=1 隔离用例，保留断言、超时和全部测试范围，编译仍可并行。
+- 51704866451 上述用例全部通过。并发执行时另有诊断日志行数和探针启动时限失败。只给主测试程序传 `--test-threads=1`，保留断言和测试范围。51707614589 使用全局 RUST_TEST_THREADS 后，子进程的标准输出协议测试反复等待，不能让子进程继承该变量。
+
+JACY 的串行全量流程在验证后冻结压缩包，按运行号、尝试号和提交区分。GitHub 只上传压缩 EXE 和两份校验文件。正式安装包在发布工作流中生成。验收执行以下命令，失败时不发版。
+
+```powershell
+$pkg = & ./scripts/Get-WindowsAcceptancePackage.ps1 -RunId $run -RunAttempt $attempt -Commit $sha -FromJacy
+node scripts/windows-offline-acceptance.mjs $pkg.Path $pkg.Sha256
+if ($LASTEXITCODE) { throw '隔离验收失败' }
+```
+
+核对验收目录中的 verified.json 与待发布的运行、提交、尝试和 EXE 摘要一致后，向 release-assets.yml 传入 windows_build_run_id 和 accepted_exe（尝试号:摘要）。
 
 ## 先复用 Windows 验收包
 

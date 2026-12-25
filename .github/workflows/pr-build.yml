@@ -62,8 +62,6 @@ jobs:
           $shortTemp = Join-Path $env:LOCALAPPDATA 'Temp'
           if (!(Test-Path -LiteralPath $shortTemp -PathType Container)) { throw 'Missing 8.3 test directory' }
           "CODEX_TEST_SHORT_PATH_TEMP=$shortTemp" >> $env:GITHUB_ENV
-          # Shared process environment and child startup deadlines require isolation.
-          "RUST_TEST_THREADS=1" >> $env:GITHUB_ENV
           python -I -c "import sys; print(sys.version)"
 
       - name: Setup Node
@@ -140,6 +138,9 @@ jobs:
         run: |
           if ($env:RUST_TEST_FILTER) {
             cargo test --workspace --locked -- $env:RUST_TEST_FILTER --test-threads=1
+          } elseif ($env:RUNNER_NAME -eq 'jacy-win-x64') {
+            # Keep --nocapture stdio fixture processes on the default libtest output format.
+            cargo test --workspace --locked --exclude codex-plus-data -- --test-threads=1
           } else {
             cargo test --workspace --locked --exclude codex-plus-data
           }
