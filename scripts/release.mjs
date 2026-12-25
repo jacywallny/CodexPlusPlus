@@ -183,8 +183,11 @@ const slug = slugMatch ? slugMatch[1] : "jacywallny/CodexPlusPlus";
 if (isFourPartRelease && !pushTagFlag) {
   execFileSync("git", ["push", releaseRemote.name, "HEAD:refs/heads/main"], { cwd: root, stdio: "inherit" });
   console.log(`\n✓ 已推送 ${tag} 版本号提交到 ${releaseRemote.name}/main（按 4 段版本门禁未直推 tag）。`);
-  console.log(`  1. 触发云端验证构建：gh workflow run pr-build.yml --repo ${slug} --ref main -f platform=windows`);
-  console.log(`  2. 验证通过后发布：  gh workflow run release-assets.yml --repo ${slug} --ref main -f tag=${tag} -f platform=windows -f publish=true -f windows_build_run_id=<RUN_ID>`);
+  const hybrid = slug.toLowerCase() === "jacywallny/codexplusplus";
+  console.log(`  1. gh workflow run pr-build.yml --repo ${slug} --ref main -f platform=windows${hybrid ? " -f runner=hybrid" : ""}`);
+  console.log("  2. 按 docs/windows-cloud-build.md 执行本机隔离验收，等待完整运行成功。");
+  if (hybrid) console.log("     node scripts/confirm-windows-hybrid.mjs <本次 verified.json 路径>");
+  console.log(`  3. gh workflow run release-assets.yml --repo ${slug} --ref main -f tag=${tag} -f platform=windows -f publish=true -f windows_build_run_id=<RUN_ID> -f accepted_exe=<ATTEMPT:SHA256>`);
   process.exit(0);
 }
 

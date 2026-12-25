@@ -2,13 +2,18 @@
 
 本文记录如何在 `jacywallny/CodexPlusPlus` 使用 GitHub Actions 构建 Windows 成品，适用于只验证云端编译、不改动本机安装的场景。
 
-## JACY 本机构建与失败恢复（2026-12-25）
+## Windows 并行构建与验收
 
-个人版 Windows 正式验收优先在 JACY 上串行运行，验证全部成功后再打包。通过 GitHub Actions 调度，发布时复用同一提交的成功运行号。
+个人版正式验收通过一次手动调度同时启动两项任务。GitHub 的 Windows 运行器执行前端、原生脚本、类型检查、Rust 工作区检查、完整 Rust 回归和单独串行的数据测试。JACY 复用 E 盘缓存，编译同一提交的 Release 程序，冻结本机验收包并上传压缩 EXE 和校验资料。只支持个人仓库 main 和空测试筛选。其他平台和筛选测试仍用原入口。
 
 ```powershell
-gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=windows-serial -f runner=jacy
+gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=windows -f runner=hybrid
+if ($LASTEXITCODE) { throw '并行构建调度失败' }
 ```
+
+JACY 的 `Freeze verified JACY build for LAN acceptance` 步骤成功后即可按下文执行本机隔离验收。此时的冻结包只用于测试。GitHub 暂存产物回退需要等完整运行成功。两路完成后，`Verify parallel Windows jobs` 检查两项任务是否均为成功。若任一项失败、跳过或取消，停止发布。重试请重新调度完整流程，避免只重跑失败的作业导致产物属于不同尝试。
+
+### 旧版串行流程排障记录
 
 - 51624458654 的 Windows 服务找不到 Bash。缓存检查使用 PowerShell，逐项检查外部程序退出码。
 - 51625057095 找不到 Cargo。验证和打包都要在缓存检查前把 JACY 的工具目录写入 GITHUB_PATH，环境变量写入 GITHUB_ENV。交互式 SSH 能运行工具，仍要检查服务账户的环境。
@@ -19,7 +24,9 @@ gh workflow run pr-build.yml -R jacywallny/CodexPlusPlus --ref main -f platform=
 - 同次还发现 JACY 的 python3 是 WindowsApps 占位程序，PATH 中的 Codex 是 codex.cmd，默认临时目录未提供 8.3 别名。Windows 使用真实 python，CLI 检查对齐支持的完整文件名。只为短路径用例指定支持 8.3 的临时目录，保留真实别名断言。
 - 51704866451 上述用例全部通过。并发执行时另有诊断日志行数和探针启动时限失败。只给主测试程序传 `--test-threads=1`，保留断言和测试范围。51707614589 使用全局 RUST_TEST_THREADS 后，子进程的标准输出协议测试反复等待，不能让子进程继承该变量。
 
-JACY 的串行全量流程在验证后冻结压缩包，按运行号、尝试号和提交区分。GitHub 只上传压缩 EXE 和两份校验文件。正式安装包在发布工作流中生成。验收执行以下命令，失败时不发版。
+### 本机实测与发布确认
+
+使用本次运行号、尝试号和完整提交。正式安装包在发布工作流中生成。验收失败时不发版。
 
 ```powershell
 $pkg = & ./scripts/Get-WindowsAcceptancePackage.ps1 -RunId $run -RunAttempt $attempt -Commit $sha -FromJacy
@@ -27,7 +34,14 @@ node scripts/windows-offline-acceptance.mjs $pkg.Path $pkg.Sha256
 if ($LASTEXITCODE) { throw '隔离验收失败' }
 ```
 
-核对验收目录中的 verified.json 与待发布的运行、提交、尝试和 EXE 摘要一致后，向 release-assets.yml 传入 windows_build_run_id 和 accepted_exe（尝试号:摘要）。
+记录脚本输出的 `Test root` 目录。等并行运行全部成功后，在本机将本次验收目录赋给 `$testRoot` 再执行以下检查。它重新计算实测 EXE 的 SHA-256，核对验收记录、GitHub 当前尝试号、提交、两台运行器的任务结果和全量测试步骤。检查不触发发布。
+
+```powershell
+$accepted = node scripts/confirm-windows-hybrid.mjs (Join-Path $testRoot 'verified.json')
+if ($LASTEXITCODE -or !$accepted) { throw '验收记录与并行构建不匹配' }
+```
+
+向 `release-assets.yml` 传入同一运行的 `windows_build_run_id=$run` 和 `accepted_exe=$accepted`。完成后核对正式附件、更新清单和标签。原 `platform=windows-serial`、`runner=jacy` 保留用于排障。
 
 ## 跨网络续传 Windows 验收包
 

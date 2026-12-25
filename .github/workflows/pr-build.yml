@@ -22,10 +22,10 @@ on:
         default: ""
         required: false
       runner:
-        description: "Windows 构建执行器：jacy（JACY 本机自托管 E 盘持久缓存，仅手动触发可用）或 github（免费云端）"
+        description: "hybrid 仅用于 main 的 windows 全量运行，GitHub 验证和 JACY 编译并行。github 全云端，jacy 全本机。"
         default: github
         type: choice
-        options: [github, jacy]
+        options: [github, jacy, hybrid]
 
 permissions:
   contents: read
@@ -38,7 +38,10 @@ concurrency:
 
 jobs:
   windows-artifacts:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial'
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-serial')) ||
+      (inputs.runner == 'hybrid' && inputs.platform == 'windows' && !inputs.rust_test_filter && github.ref == 'refs/heads/main')
     name: Windows artifacts
     # 公开仓库安全守卫：仅仓库维护者手动 workflow_dispatch 且显式选 jacy 时才调度到自托管 Runner，PR 一律走 windows-latest。
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.runner == 'jacy') && fromJSON('["self-hosted","Windows","X64","jacy"]') || 'windows-latest' }}
@@ -90,7 +93,7 @@ jobs:
         shell: pwsh
         # 缓存可能只保留 lib 目录；同时失效 build-script 输出，确保首次测试前重新解压。
         run: |
-          node --test scripts/tests/prepare-sherpa-cache.test.cjs scripts/tests/windows-npm-ci.test.mjs
+          node --test scripts/tests/prepare-sherpa-cache.test.cjs scripts/tests/windows-npm-ci.test.mjs scripts/tests/windows-hybrid.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/prepare-sherpa-cache.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -155,8 +158,37 @@ jobs:
         # 大行索引用例共享进程级缓冲预算，避免不同夹具并发耗尽预算而提前返回 partial。
         run: cargo test --locked -p codex-plus-data -- --test-threads=1
 
+  # JACY freezes the same github.sha while windows-artifacts runs the full suite on GitHub.
+  windows-build-hybrid:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.runner == 'hybrid' &&
+      github.repository == 'jacywallny/CodexPlusPlus' && github.ref == 'refs/heads/main' &&
+      inputs.platform == 'windows' && !inputs.rust_test_filter
+    uses: ./.github/workflows/windows-packaging.yml
+    with:
+      runner: jacy
+      compact: true
+
+  windows-hybrid-check:
+    name: Verify parallel Windows jobs
+    needs: [windows-artifacts, windows-build-hybrid]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.runner == 'hybrid' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both full verification and JACY build
+        env:
+          TESTS: ${{ needs.windows-artifacts.result }}
+          BUILD: ${{ needs.windows-build-hybrid.result }}
+        run: |
+          if [[ "$TESTS" != success || "$BUILD" != success ]]; then
+            echo "::error::Hybrid requires unfiltered windows on personal main. Tests=$TESTS, JACY=$BUILD."
+            exit 1
+          fi
+          echo "Cloud tests and JACY build passed for $GITHUB_SHA. Local offline acceptance is still required." >> "$GITHUB_STEP_SUMMARY"
+
   windows-build:
-    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-preview')
+    if: github.event_name == 'workflow_dispatch' && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'windows-preview')
     uses: ./.github/workflows/windows-packaging.yml
     with:
       preview: ${{ inputs.platform == 'windows-preview' }}
@@ -164,7 +196,7 @@ jobs:
       runner: ${{ inputs.runner }}
 
   windows-build-serial:
-    if: github.event_name == 'workflow_dispatch' && inputs.platform == 'windows-serial'
+    if: github.event_name == 'workflow_dispatch' && inputs.runner != 'hybrid' && inputs.platform == 'windows-serial'
     needs: windows-artifacts
     uses: ./.github/workflows/windows-packaging.yml
     with:
@@ -217,7 +249,7 @@ jobs:
           overwrite: true
 
   macos-dmg:
-    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')
+    if: github.event_name == 'workflow_dispatch' && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'macos')
     # 保留上游跨平台打包能力，仅在手动选择 macos 或 all 时运行。
     name: macOS DMG (universal)
     # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
@@ -317,7 +349,7 @@ jobs:
           if-no-files-found: error
 
   linux-deb:
-    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'linux')
+    if: github.event_name == 'workflow_dispatch' && inputs.runner != 'hybrid' && (inputs.platform == 'all' || inputs.platform == 'linux')
     name: Linux DEB (Ubuntu 24.04, amd64)
     runs-on: ubuntu-24.04
     steps:
