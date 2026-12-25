@@ -818,6 +818,16 @@ it("认不出归属的行收进同一个「其他供应商」组，不被有名�
   assert.equal(groups.length, 3);
 });
 
+it("有权威供应商 ID 但缺少显示名时显示供应商 ID", async () => {
+  const source = await readShard();
+  const groupsOf = new Function(
+    `${functionSource(source, "codexPlusModelPickerGroups")}\nreturn codexPlusModelPickerGroups;`,
+  )() as (rows: unknown[]) => Array<{ name: string; id: string }>;
+  const groups = groupsOf([{ name: "model-a", provider: "", groupId: "nanlab-provider", authoritativeGroupId: true }]);
+  assert.equal(groups[0].name, "nanlab-provider");
+  assert.equal(groups[0].id, "nanlab-provider");
+});
+
 it("同一权威分组即使在列表里交错也只生成一个入口", async () => {
   const source = await readShard();
   const groupsOf = new Function(

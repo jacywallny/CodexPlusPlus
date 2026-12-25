@@ -230,15 +230,19 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
 }
 
 /** 供应商绑定只保存引用；当前原生登录由上方独立控件选择。 */
-export function SavedAuthAccountField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+export function SavedAuthAccountField({ value, onChange, label = "供应商登录账号" }: {
+  value: string;
+  onChange: (value: string) => void;
+  label?: string;
+}) {
   const { state, loading, error, reload } = useSavedAuthAccounts();
   return (
     <div className="native-auth-control">
       <div className="native-auth-row">
         <label>
-          <span>{t("供应商登录账号")}</span>
+          <span>{t(label)}</span>
           <AppSelect
-            ariaLabel={t("供应商登录账号")}
+            ariaLabel={t(label)}
             disabled={!state || loading}
             onChange={onChange}
             options={[

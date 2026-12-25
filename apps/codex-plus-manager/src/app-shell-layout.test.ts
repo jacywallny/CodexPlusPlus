@@ -590,7 +590,10 @@ test("直连供应商编辑使用弹窗，多开和连接列表保留在背景�
   const classes = nodes(portal!, ts.isJsxAttribute).filter((attr) => attr.name.getText() === "className" && attr.initializer && ts.isStringLiteral(attr.initializer)).map((attr) => (attr.initializer as ts.StringLiteral).text);
   for (const value of ["gw-modal-backdrop gw-portal", "pf-modal relay-edit-modal", "pf-tabs", "pf-foot relay-edit-modal-foot"]) assert.ok(classes.includes(value), value);
   assert.match(functionSource("RelayProfileEditor"), /<ProviderGatewayProxyFields/);
-  assert.doesNotMatch(functionSource("RelayProfileEditor"), /<SavedAuthAccountField/);
+  const relayEditor = functionSource("RelayProfileEditor");
+  assert.match(relayEditor, /<SavedAuthAccountField/);
+  assert.match(relayEditor, /value=\{profile\.officialAccountRef \|\| ""\}/);
+  assert.match(relayEditor, /updateDraft\(\{ officialAccountRef \}\)/);
   for (const cmd of ["save_gateway_provider_extras", "save_gateway_provider_limits"]) assert.ok(nodes(detail, ts.isStringLiteral).some((node) => node.text === cmd));
 });
 

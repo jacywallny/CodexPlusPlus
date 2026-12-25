@@ -465,6 +465,7 @@
     "供应商已保存": "Provider saved",
     "供应商已切换": "Provider switched",
     "供应商操作": "Provider actions",
+    "供应商独立代理": "Provider-specific proxy",
     "供应商配置已变化，请重新打开会话": "Provider settings changed. Please reopen the session.",
     "供应商配置已在别处被修改，已重新读取，请再改一次。": "Provider configuration was modified elsewhere and has been reloaded. Please make your change again.",
     "供应商配置总开关已关闭：可以编辑，但不会写入 Codex。": "Provider configuration master toggle is off: you can edit settings, but they will not be written to Codex.",

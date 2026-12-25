@@ -1159,7 +1159,7 @@
       if (id) {
         group = identified.get(id);
         if (!group) {
-          group = { key, id, name: entry.provider || defaultProviderName, entries: [] };
+          group = { key, id, name: entry.provider || defaultProviderName || id, entries: [] };
           identified.set(id, group);
           groups.push(group);
         }

@@ -29,7 +29,7 @@ test("OpenAI 会话身份单独触发本地转发，保留并列原因，纯官�
   assert.deepEqual(localProxyReasons(remote), ["OpenAI 会话身份"]);
   assert.equal(relayProviderView(remote), "routing");
   assert.deepEqual(localProxyReasons({ ...remote, stripImageGenerationTool: true }, true),
-    ["旧版独立代理", "OpenAI 会话身份", "移除生图工具"]);
+    ["供应商独立代理", "OpenAI 会话身份", "移除生图工具"]);
   assert.deepEqual(localProxyReasons({ ...remote, relayMode: "official", officialMixApiKey: false }), []);
   assert.deepEqual(localProxyReasons({ ...base, sessionProvider: "custom" }), []);
 });

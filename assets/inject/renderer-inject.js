@@ -1429,6 +1429,7 @@
     "供应商已保存": "Provider saved",
     "供应商已切换": "Provider switched",
     "供应商操作": "Provider actions",
+    "供应商独立代理": "Provider-specific proxy",
     "供应商配置已变化，请重新打开会话": "Provider settings changed. Please reopen the session.",
     "供应商配置已在别处被修改，已重新读取，请再改一次。": "Provider configuration was modified elsewhere and has been reloaded. Please make your change again.",
     "供应商配置总开关已关闭：可以编辑，但不会写入 Codex。": "Provider configuration master toggle is off: you can edit settings, but they will not be written to Codex.",
@@ -4857,6 +4858,7 @@
     "供应商已保存": "供應商已儲存",
     "供应商已切换": "供應商已切換",
     "供应商操作": "供應商操作",
+    "供应商独立代理": "供應商獨立代理",
     "供应商配置已变化，请重新打开会话": "供應商組態已變化，請重新開啟會話",
     "供应商配置已在别处被修改，已重新读取，请再改一次。": "供應商組態已在別處被修改，已重新讀取，請再改一次。",
     "供应商配置总开关已关闭：可以编辑，但不会写入 Codex。": "供應商組態總開關已關閉：可以編輯，但不會寫入 Codex。",
@@ -22311,7 +22313,7 @@ var codexPlusProviderEditing = (() => {
     if (isAggregateRelayProfile(profile)) return ["聚合供应商"];
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
     const reasons = [];
-    if (legacyProxy) reasons.push("旧版独立代理");
+    if (legacyProxy) reasons.push("供应商独立代理");
     if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
     if (profile.protocol !== "responses") reasons.push("协议转换");
     if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
@@ -39188,7 +39190,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (id) {
         group = identified.get(id);
         if (!group) {
-          group = { key, id, name: entry.provider || defaultProviderName, entries: [] };
+          group = { key, id, name: entry.provider || defaultProviderName || id, entries: [] };
           identified.set(id, group);
           groups.push(group);
         }

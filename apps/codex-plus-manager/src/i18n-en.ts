@@ -3686,6 +3686,7 @@ export const EN_PLAIN: Record<string, string> = {
   "转为标准 API": "Convert to standard API",
   "保存后会把这组凭据用于当前供应商的请求；需要配合 ChatGPT 账号或本地账号时，在页面下方的「Codex 登录身份」选择。": "These credentials will be used for requests to this provider; to pair with a ChatGPT account or local account, select it under \"Codex Login Identity\" below.",
   "官方登录账号已整合到供应商列表与页面下方的「Codex 登录身份」，此条目仅保留兼容旧配置。": "Official login accounts are now managed in the provider list and \"Codex Login Identity\" below; this entry is kept only for legacy compatibility.",
+  "为这条官方登录供应商保存对应账号；留空时沿用当前登录身份。": "Save the account for this official-login provider. Leave it empty to use the current login identity.",
   "官方登录 + API 会保留官方账号，同时使用下方 API 连接；不需要再到其他面板勾选。":
     "Official login + API keeps the official account and uses the API connection below; there is no extra checkbox in another panel.",
   "使用 ChatGPT 官方账号，不写入 API 凭据。": "Use the official ChatGPT account without writing API credentials.",

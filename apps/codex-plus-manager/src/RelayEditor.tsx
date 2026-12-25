@@ -66,6 +66,7 @@ import {
 import { ProviderTestDialog } from "./ProviderTestDialog";
 import { ModelReasoningVerify } from "./ModelReasoningVerify";
 import { ModelPicker, type PickerState } from "./ProviderFormDialog";
+import { SavedAuthAccountField } from "./NativeAuthControls";
 import { pendingPickerModels, pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
@@ -1949,9 +1950,14 @@ function RelayProfileEditor({
                 </div>
               </>
             ) : (
-              <div className="relay-mode-note">
+              <div className="relay-mode-note relay-official-account-binding">
                 <ShieldCheck className="h-4 w-4" />
-                <span>{t("官方登录账号已整合到供应商列表与页面下方的「Codex 登录身份」，此条目仅保留兼容旧配置。")}</span>
+                <span>{t("为这条官方登录供应商保存对应账号；留空时沿用当前登录身份。")}</span>
+                <SavedAuthAccountField
+                  label="官方登录账号"
+                  onChange={(officialAccountRef) => updateDraft({ officialAccountRef })}
+                  value={profile.officialAccountRef || ""}
+                />
               </div>
             )}
           </section>
