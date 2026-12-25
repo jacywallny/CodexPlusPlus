@@ -247,6 +247,9 @@ pub struct UserScriptConfig {
     /// 拓展包的配置值，键是脚本 key（`user:<id>`）。只存清单 schema 里声明过的键。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub configs: BTreeMap<String, Map<String, Value>>,
+    /// 用户手动卸载的官方（bundled）拓展目录名，启动时跳过释放，避免重启复活。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub uninstalled_bundled: BTreeSet<String>,
 }
 
 impl UserScriptConfig {
@@ -266,6 +269,7 @@ impl Default for UserScriptConfig {
             skipped_session: false,
             market: BTreeMap::new(),
             configs: BTreeMap::new(),
+            uninstalled_bundled: BTreeSet::new(),
         }
     }
 }
@@ -607,8 +611,51 @@ impl UserScriptManager {
         key: &str,
         trash_dir: &std::path::Path,
     ) -> anyhow::Result<UserScriptConfig> {
+        let bundled_prefix = format!("{}:", crate::bundled_extensions::BUNDLED_SOURCE);
+        if let Some(bundled_id) = key.strip_prefix(&bundled_prefix).filter(|value| !value.is_empty()) {
+            if bundled_id.contains(['/', '\\']) || bundled_id == "." || bundled_id == ".." {
+                anyhow::bail!("invalid bundled extension key");
+            }
+            if let Some(bundled_dir) = &self.bundled_dir {
+                let path = bundled_dir.join(bundled_id);
+                if path.exists() {
+                    let canonical_bundled_dir = bundled_dir.canonicalize().with_context(|| {
+                        format!(
+                            "failed to resolve bundled extension directory {}",
+                            bundled_dir.display()
+                        )
+                    })?;
+                    let canonical_path = path.canonicalize().with_context(|| {
+                        format!("failed to resolve bundled extension {}", path.display())
+                    })?;
+                    if !canonical_path.starts_with(&canonical_bundled_dir) {
+                        anyhow::bail!("refusing to delete extension outside bundled directory");
+                    }
+                    if canonical_path.is_dir() {
+                        crate::gateway::sessions::move_to_trash(&canonical_path, trash_dir)
+                            .with_context(|| {
+                                format!("官方拓展移进废纸篓失败：{}", canonical_path.display())
+                            })?;
+                    } else {
+                        fs::remove_file(&canonical_path).with_context(|| {
+                            format!("failed to delete bundled extension {}", canonical_path.display())
+                        })?;
+                    }
+                }
+            }
+            let _guard = self.lock_for_update()?;
+            let mut config = self.load_config_for_update()?;
+            config.scripts.remove(key);
+            config.claude_scripts.remove(key);
+            config.market.remove(key);
+            config.configs.remove(key);
+            config.uninstalled_bundled.insert(bundled_id.to_string());
+            self.save_config_unlocked(&config)?;
+            return Ok(config);
+        }
+
         let Some(file_name) = key.strip_prefix("user:").filter(|value| !value.is_empty()) else {
-            anyhow::bail!("only user scripts can be deleted");
+            anyhow::bail!("only user or bundled scripts can be deleted");
         };
         if file_name.contains(['/', '\\']) || file_name == "." || file_name == ".." {
             anyhow::bail!("invalid user script key");
@@ -656,6 +703,18 @@ impl UserScriptManager {
         if !file_name.ends_with(".js") {
             // 同名目录以后可能是另一个本地项目，不能继承已删除包的仓库和版本。
             self.community_store().forget_install(file_name)?;
+        }
+        Ok(config)
+    }
+
+    /// 恢复全部已卸载的官方（bundled）拓展包：清空卸载记录并重新释放官方拓展目录。
+    pub fn restore_bundled_extensions(&self) -> anyhow::Result<UserScriptConfig> {
+        let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
+        config.uninstalled_bundled.clear();
+        self.save_config_unlocked(&config)?;
+        if let Some(bundled_dir) = &self.bundled_dir {
+            crate::bundled_extensions::materialize(bundled_dir)?;
         }
         Ok(config)
     }
@@ -2225,7 +2284,8 @@ pub(crate) fn default_user_script_manager_for_settings(settings_path: PathBuf) -
     // 每个进程第一次用到时写出官方拓展包、迁移旧的内置桌宠 / 打字特效 / 背景图 / 用量状态栏 / 请求状态条设置；失败只记日志，不影响别的拓展。
     static BUNDLED_READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     BUNDLED_READY.get_or_init(|| {
-        if let Err(error) = crate::bundled_extensions::materialize(&bundled_dir) {
+        let uninstalled = manager.load_config().uninstalled_bundled;
+        if let Err(error) = crate::bundled_extensions::materialize_excluding(&bundled_dir, &uninstalled) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bundled_extensions.materialize_failed",
                 json!({ "error": format!("{error:#}") }),
@@ -3629,6 +3689,18 @@ fn config_from_object(raw: &Map<String, Value>) -> UserScriptConfig {
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
+    let uninstalled_bundled = raw
+        .get("uninstalled_bundled")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
     UserScriptConfig {
         enabled,
         scripts,
@@ -3645,6 +3717,7 @@ fn config_from_object(raw: &Map<String, Value>) -> UserScriptConfig {
         skipped_session: raw.get("skipped_session").and_then(Value::as_bool).unwrap_or(false),
         market,
         configs,
+        uninstalled_bundled,
     }
 }
 

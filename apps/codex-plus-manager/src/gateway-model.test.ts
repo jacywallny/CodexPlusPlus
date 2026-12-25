@@ -38,6 +38,8 @@ import {
   parseContextWindow,
   parseKeyLimit,
   formatQueueWait,
+  maskAccountName,
+  stripProviderCountSuffix,
   queueWaitMs,
   foreignCompactionDropped,
   FOREIGN_COMPACTION_DROPPED_REASON,
@@ -1059,4 +1061,14 @@ test("代理恢复入口不重写首个 Agent 的供应商或凭据（#3625）",
   const handler = source.slice(source.indexOf("pub async fn start_configured_helper("),source.indexOf("fn load_gateway_blocking("));
   assert.match(handler, /sync_resident_helper\(\)/);
   assert.doesNotMatch(handler, /save_gateway_binding|reconnect|apply::|rotate_gateway_token/);
+});
+
+test("供应商显示名去除尾部数字方括号后缀，弹窗保留单个 ChatGPT 卡片", () => {
+  assert.equal(stripProviderCountSuffix("mofang [2]"), "mofang");
+  assert.equal(maskAccountName("mofang [2]"), "mofang");
+  assert.equal(maskAccountName("molifang"), "molifang");
+  assert.equal(maskAccountName("NaNLab"), "NaNLab");
+  const providersModal = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(providersModal, /t\("添加另一个 ChatGPT 账号"\)/);
+  assert.match(providersModal, /kind:\s*"chatgpt",\s*name:\s*"ChatGPT"/);
 });

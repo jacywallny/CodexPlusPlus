@@ -24026,6 +24026,7 @@ ${key} = ${value}`]);
     speedOf: () => speedOf,
     splitModels: () => splitModels,
     strictTargetAvailable: () => strictTargetAvailable,
+    stripProviderCountSuffix: () => stripProviderCountSuffix,
     subscriptionBlockReason: () => subscriptionBlockReason,
     toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
@@ -25585,8 +25586,13 @@ ${count + 1}`;
   function shortProviderName(name) {
     return name.split("·")[0].trim() || name;
   }
+  function stripProviderCountSuffix(name) {
+    const trimmed = name.trim();
+    const cleaned = trimmed.replace(/\s*\[\d+\]\s*$/, "").trim();
+    return cleaned || trimmed;
+  }
   function maskAccountName(name) {
-    const masked = maskEmailsIn(name);
+    const masked = maskEmailsIn(stripProviderCountSuffix(name));
     const match = /^((?:ChatGPT|Copilot|SuperGrok|GitHub Copilot)[^·]*·\s*)(.+)$/.exec(masked);
     if (!match || match[2].includes("@") || match[2].includes("*")) return masked;
     return match[1] + maskToken(match[2].trim());
@@ -38658,13 +38664,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return state.defaultGroupId || "";
   }
 
-  /** 目录条目里的供应商展示名；没有分组键就退回 description 的「上游 · 供应商」。 */
+  /** 目录条目里的供应商展示名；没有分组键就退回 description 的「上游 · 供应商」，去掉尾部 `[数字]` 后缀。 */
   function providerNameOf(entry) {
-    const direct = typeof entry.codex_plus_group === "string" ? entry.codex_plus_group.trim() : "";
+    const clean = (value) => {
+      const trimmed = String(value || "").trim();
+      return trimmed.replace(/\s*\[\d+\]\s*$/, "").trim() || trimmed;
+    };
+    const direct = typeof entry.codex_plus_group === "string" ? clean(entry.codex_plus_group) : "";
     if (direct) return direct;
     const description = typeof entry.description === "string" ? entry.description : "";
     const separator = description.lastIndexOf(" · ");
-    return separator > 0 ? description.slice(separator + 3).trim() : "";
+    return separator > 0 ? clean(description.slice(separator + 3)) : "";
   }
 
   /**
@@ -39257,7 +39267,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   /** 自定义供应商没有品牌资源时，用稳定的名称头像区分不同账号。 */
   function codexPlusModelPickerProviderIcon(group) {
-    const name = (group.name || codexPlusModelPickerText().unnamed).split(/[·（(]/u)[0].trim();
+    const rawName = String(group.name || "").trim();
+    const cleanedName = rawName.replace(/\s*\[\d+\]\s*$/, "").trim() || rawName;
+    const name = (cleanedName || codexPlusModelPickerText().unnamed).split(/[·（(]/u)[0].trim();
     const words = name.match(/[\p{L}\p{N}]+/gu) || [];
     const letters = words.length > 1
       ? [Array.from(words[0])[0], Array.from(words[1])[0]]
@@ -40047,14 +40059,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const current = !!codexPlusModelPickerSelectedRow(group);
       header.setAttribute("data-current", current ? "true" : "false");
       const label = header.querySelector(".codex-plus-model-group-title");
-      const name = group.name || text.unnamed;
+      const rawName = String(group.name || "").trim();
+      const name = (rawName.replace(/\s*\[\d+\]\s*$/, "").trim() || rawName) || text.unnamed;
       if (label && label.textContent !== name) label.textContent = name;
       const count = header.querySelector(".codex-plus-model-group-count");
       const countText = text.modelCount(group.entries.length, codexPlusModelPickerMemberGroup(group));
       if (count && count.textContent !== countText) count.textContent = countText;
       codexPlusModelPickerSyncDefaultBadge(header, group, text);
       header.setAttribute("aria-label", text.groupAria(name, countText, current, group.isDefault));
-      header.title = `${text.groupTitle(name, group.entries.length)}${current ? ` · ${text.current}` : ""}${group.isDefault ? ` · ${text.defaultBadge}` : ""}`;
+      header.title = `${name}${current ? ` · ${text.current}` : ""}${group.isDefault ? ` · ${text.defaultBadge}` : ""}`;
     }
     return visibleCount;
   }

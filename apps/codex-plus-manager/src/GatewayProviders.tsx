@@ -1574,28 +1574,10 @@ function ProviderCatalog({
       onClick: () => onPreset(preset),
     }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
-  const chatgptEntries = (payload?.pool ?? []).filter((entry) => entry.account === "chatgpt");
-  // 每个 ChatGPT 身份都保留成独立条目，登录新账号后仍可继续添加并切换。
-  const chatgptItems: CatalogItem[] = chatgptEntries
-    .filter((entry) => hit(entry.name, "ChatGPT", t("订阅")))
-    .map((entry) => ({
-      key: `login:chatgpt:${entry.id}`,
-      name: entry.name || "ChatGPT",
-      sub: t("官方订阅账号，点击可重新登录这个身份"),
-      added: true,
-      onClick: () => onLogin("chatgpt"),
-    }));
-  if (hit("ChatGPT", t("订阅"), t("添加另一个 ChatGPT 账号"))) {
-    chatgptItems.push({
-      key: "login:chatgpt:new",
-      name: chatgptEntries.length ? t("添加另一个 ChatGPT 账号") : "ChatGPT",
-      sub: t("添加官方订阅账号，登录后会保留为单独条目"),
-      added: false,
-      onClick: () => onLogin("chatgpt"),
-    });
-  }
+  // 订阅区只保留单个 ChatGPT 卡片（已登录时显示「已添加」），不展开已保存账号卡片或「添加另一个 ChatGPT 账号」。
   // 直连模式下保留支持官方直连的 ChatGPT 订阅账号，只隐藏必须经本地服务代登录的订阅（#3475）。
-  const otherSubscriptions: CatalogItem[] = ([
+  const subscriptions: CatalogItem[] = ([
+      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅"), supportsDirect: true },
       { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号"), supportsDirect: false },
       { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅"), supportsDirect: false },
       { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
@@ -1609,7 +1591,6 @@ function ProviderCatalog({
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
-  const subscriptions: CatalogItem[] = [...chatgptItems, ...otherSubscriptions];
   if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
     subscriptions.push({
       key: "login:paste-auth-json",

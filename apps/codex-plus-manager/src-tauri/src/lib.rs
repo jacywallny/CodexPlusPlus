@@ -771,6 +771,7 @@ pub fn run() {
             commands::extension_manager_backend_call,
             commands::extension_manager_data,
             commands::delete_user_script,
+            commands::restore_bundled_extensions,
             commands::refresh_skill_catalog,
             commands::list_installed_skills,
             commands::list_skill_versions,
@@ -1410,22 +1411,27 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
                 return;
             }
 
-            api.prevent_close();
-            lightweight::remember_geometry(&close_event_window);
-            // Windows 上 Tao 的 VISIBLE 标记可能停在 false（窗口曾被 Win32 直接显示
-            // 或隐藏），此时 hide() 会被框架当成重复操作跳过，窗口既不关闭也不隐藏
-            // （issue #1542）。先强制同步为可见再隐藏，保证 hide() 真正执行。
             #[cfg(windows)]
-            let _ = close_event_window.show();
-            let _ = close_event_window.hide();
-            #[cfg(windows)]
-            if let Ok(hwnd) = close_event_window.hwnd() {
-                let _ = codex_plus_core::windows_force_hide_window(hwnd.0 as isize);
+            {
+                let _ = api;
+                // Windows 主窗口右上角关闭按钮一次点击即完成关闭，避免被误处理成仅隐藏窗口。
+                lightweight::remember_geometry(&close_event_window);
+                record_shutdown_entry("app.main_window_close", shutdown_entry_snapshot(None));
+                APP_EXITING.store(true, Ordering::SeqCst);
+                close_event_app.exit(0);
+                return;
             }
-            sync_webview_visibility(&close_event_window, false);
-            set_manager_activation_policy(&close_event_app, false);
-            // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
-            lightweight::schedule_release(&close_event_app);
+
+            #[cfg(not(windows))]
+            {
+                api.prevent_close();
+                lightweight::remember_geometry(&close_event_window);
+                let _ = close_event_window.hide();
+                sync_webview_visibility(&close_event_window, false);
+                set_manager_activation_policy(&close_event_app, false);
+                // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
+                lightweight::schedule_release(&close_event_app);
+            }
         }
         _ => {}
     });

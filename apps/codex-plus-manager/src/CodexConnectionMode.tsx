@@ -352,10 +352,16 @@ export function CodexProviderList({
   const renderRow = (item: CodexUnifiedProvider, folded: boolean, sortProps?: SortableRowProps) => {
     const { profile, poolEntry: entry } = item;
     const isChatgptAccount = entry?.account === "chatgpt";
+    const isPureOfficialProfile = Boolean(profile && profile.relayMode === "official" && !profile.officialMixApiKey);
+    const boundOfficialAccountRef = isPureOfficialProfile ? (profile?.officialAccountRef?.trim() || "") : "";
+    const officialAccountPending = Boolean(boundOfficialAccountRef) && activeNativeAccountRef !== boundOfficialAccountRef;
+    const boundOfficialEntry = boundOfficialAccountRef
+      ? (payload?.pool ?? []).find((candidate) => candidate.account === "chatgpt" && candidate.id === boundOfficialAccountRef) ?? null
+      : null;
     const enabled = entry ? providerEnabled(entry) : true;
     const aggOn = poolProviderOn(entry, exclude);
     const isDirectActive = profile
-      ? !takenOverByGateway && form.activeRelayId === profile.id
+      ? !takenOverByGateway && form.activeRelayId === profile.id && !officialAccountPending
       : isChatgptAccount && Boolean(entry) && activeOfficialDirect && activeNativeAccountRef === entry!.id;
     const poolEditKind = entry && (!entry.account || entry.account === "chatgpt") ? "edit" : "models";
     const onRowClick = profile
@@ -384,11 +390,18 @@ export function CodexProviderList({
       </>
     ) : null;
     const status = entry && enabled ? memberStatus(payload, entry.id) : null;
-    const detail = entry && (entry.account || !entry.linkedCodexRelay || entry.baseUrl.trim())
-      ? providerRowSubtitle(entry, payload)
-      : profile
-        ? [relayProfileModeLabel(profile), relayProfileConfigBrief(profile)].filter(Boolean).join(" · ")
-        : "";
+    const detail = isPureOfficialProfile
+      ? [
+          relayProfileModeLabel(profile!),
+          boundOfficialEntry
+            ? maskAccountName(boundOfficialEntry.name)
+            : boundOfficialAccountRef || t("使用当前登录身份"),
+        ].filter(Boolean).join(" · ")
+      : entry && (entry.account || !entry.linkedCodexRelay || entry.baseUrl.trim())
+        ? providerRowSubtitle(entry, payload)
+        : profile
+          ? [relayProfileModeLabel(profile), relayProfileConfigBrief(profile)].filter(Boolean).join(" · ")
+          : "";
 
     const muted = folded || (mode === "aggregate" ? !aggOn : (!isChatgptAccount && !enabled));
     const toggleAggregate = async () => {
@@ -424,7 +437,7 @@ export function CodexProviderList({
         )}
         aside={<ProviderRowReadings entry={entry} profile={profile} />}
         detail={[reasonText, detail].filter(Boolean).join(" · ")}
-        icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
+        icon={<Avatar baseUrl={item.baseUrl} name={maskAccountName(item.name)} size="sm" />}
         key={item.key}
         muted={muted}
         onClick={onRowClick}

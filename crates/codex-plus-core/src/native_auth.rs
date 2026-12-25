@@ -6,7 +6,7 @@ use anyhow::Context;
 use serde_json::Value;
 
 use crate::gateway::store::{GatewayProvider, GatewayStore};
-use crate::settings::{BackendSettings, NativeAuthSelection, RelayProfile, SettingsStore};
+use crate::settings::{BackendSettings, NativeAuthSelection, RelayMode, RelayProfile, SettingsStore};
 
 fn jwt_claims(token: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
@@ -524,6 +524,42 @@ pub fn resolve_profile_credentials(profile: &RelayProfile) -> anyhow::Result<Rel
     let mut resolved = profile.clone();
     resolved.auth_contents = gateway_auth(profile.official_account_ref.trim())?;
     Ok(resolved)
+}
+
+/// 切换到绑定了已保存 ChatGPT 账号的纯官方供应商时，同步持久化 `native_auth_selection`，
+/// 确保 `write_codex_live_atomic` 不会用旧的 `native_auth_selection` 覆盖新选中的 auth。
+pub(crate) fn sync_selection_for_official_profile(
+    home: &Path,
+    settings: &mut BackendSettings,
+) -> anyhow::Result<()> {
+    let Some(profile) = settings
+        .relay_profiles
+        .iter()
+        .find(|profile| profile.id == settings.active_relay_id)
+    else {
+        return Ok(());
+    };
+    if profile.relay_mode != RelayMode::Official || profile.official_mix_api_key {
+        return Ok(());
+    }
+    let bound_ref = profile.official_account_ref.trim();
+    if bound_ref.is_empty() {
+        return Ok(());
+    }
+    let selected_auth = gateway_auth(bound_ref)?;
+    if crate::official_login::official_login_from_auth_contents(&selected_auth).is_none() {
+        anyhow::bail!("所选供应商没有可用的 ChatGPT 登录凭据");
+    }
+    if is_default_home(home) {
+        let gateway = GatewayStore::default();
+        let live = read_auth(home)?.unwrap_or_default();
+        preserve_auth(&gateway, settings, &live)?;
+        remember_projection(&gateway, bound_ref, &selected_auth)?;
+    }
+    settings.native_auth_selection = Some(NativeAuthSelection::Account {
+        account_ref: bound_ref.to_string(),
+    });
+    Ok(())
 }
 
 /// Persist a rotated gateway credential only when the expected generation is still current.

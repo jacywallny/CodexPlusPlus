@@ -710,9 +710,8 @@ export function RelayScreen({
   const activeProfile = normalized.relayProfiles.find((profile) => profile.id === normalized.activeRelayId) ?? null;
   const activeOfficialDirect = !takenOverByGateway && activeProfile?.relayMode === "official" && !activeProfile.officialMixApiKey;
   const activeNativeAccountRef = !normalized.chatgptCompatEnabled
-    ? (normalized.nativeAuthSelection?.mode === "account"
-      ? normalized.nativeAuthSelection.accountRef
-      : activeProfile?.officialAccountRef?.trim() || null)
+    && normalized.nativeAuthSelection?.mode === "account"
+    ? normalized.nativeAuthSelection.accountRef
     : null;
   const matchesPoolChatgpt = Boolean(
     activeNativeAccountRef && sharedEntries.some((entry) => entry.account === "chatgpt" && entry.id === activeNativeAccountRef),

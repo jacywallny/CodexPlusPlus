@@ -114,6 +114,7 @@ pub fn switch_relay_profile_in_home_resolving_conflict(
             }
         }
     }
+    crate::native_auth::sync_selection_for_official_profile(home, &mut selected_settings)?;
     crate::codex_app_state::capture_app_state_snapshot_nonfatal(home, "relay_switch.before");
 
     let committed_revision = store

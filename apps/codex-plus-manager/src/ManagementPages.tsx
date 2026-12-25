@@ -514,7 +514,48 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
     return true;
   });
   const imageAgents = imageMcpAgents(writable);
-  const imageVisible = kind === "mcp" && Boolean(image) && (agents.includes("codex") || imageAgents.length > 0) && matchesManagementQuery([IMAGE_SERVER_ID, "image", t("生图工具"), t("生成图片"), ...(image?.imageModels ?? [])], query);
+  const [uninstalledOfficialMcps, setUninstalledOfficialMcps] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("codex-plus.uninstalled-official-mcps.v1");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  const persistUninstalledOfficialMcps = (next: string[]) => {
+    setUninstalledOfficialMcps(next);
+    try { localStorage.setItem("codex-plus.uninstalled-official-mcps.v1", JSON.stringify(next)); } catch { /* ignore */ }
+  };
+  const uninstallOfficialMcp = (serverId: typeof DEEPSEEK_SERVER_ID | typeof IMAGE_SERVER_ID, label: string) => void write(async () => {
+    const ok = await appConfirm(
+      tf("卸载官方 MCP「{0}」？会从已接入的 Agent 配置中移除该条目，重启后不再自动显示（可随时点击「恢复默认官方 MCP」找回）。", [label]),
+      { title: t("卸载官方 MCP"), confirmText: t("确认卸载"), danger: true },
+    );
+    if (!ok) return false;
+    const row = serverId === DEEPSEEK_SERVER_ID ? deepseekRow : imageRow;
+    for (const agent of writable) {
+      if (row.byAgent[agent]) {
+        if (!(await writeAgent(agent, serverId, null))) return false;
+      }
+    }
+    if (serverId === IMAGE_SERVER_ID && image?.codexEnabled !== false) {
+      setImage(await invoke<ImageMcpStatus>("image_mcp_request", {
+        codexEnabled: false,
+        bodies: JSON.parse(imageBodiesKey),
+      }));
+    }
+    if (!uninstalledOfficialMcps.includes(serverId)) {
+      persistUninstalledOfficialMcps([...uninstalledOfficialMcps, serverId]);
+    }
+    await notify("MCP", tf("已卸载官方 MCP「{0}」。", [label]), "ok");
+    return true;
+  });
+  const restoreOfficialMcps = () => {
+    persistUninstalledOfficialMcps([]);
+    void notify("MCP", t("已恢复默认官方 MCP。"), "ok");
+  };
+  const imageVisible = kind === "mcp" && !uninstalledOfficialMcps.includes(IMAGE_SERVER_ID) && Boolean(image) && (agents.includes("codex") || imageAgents.length > 0) && matchesManagementQuery([IMAGE_SERVER_ID, "image", t("生图工具"), t("生成图片"), ...(image?.imageModels ?? [])], query);
   const renderImageRow = (status: ImageMcpStatus) => {
     const on = imageAgents.filter((agent) => mcpOn(imageRow, agent) && status.agentModels?.[agent] !== "off");
     const nativeOn = agents.includes("codex") && status.codexEnabled !== false;
@@ -536,10 +577,10 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
           return <AgentToggle agent={agent} disabled={busy || !status.tomlBodies[agent]} enabled={on.includes(agent)} key={agent} name={IMAGE_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleImage(agent)} />;
         })}
       </div>
-      <Menu><MenuItem onClick={() => setImageOpen(true)}>{t("生图设置（模型、尺寸与目录）")}</MenuItem><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+      <Menu><MenuItem onClick={() => setImageOpen(true)}>{t("生图设置（模型、尺寸与目录）")}</MenuItem><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}<MenuItem danger onClick={() => uninstallOfficialMcp(IMAGE_SERVER_ID, t("生图工具"))}>{t("删除 / 卸载")}</MenuItem></Menu>
     </CxRow>;
   };
-  const deepseekVisible = kind === "mcp" && agents.length > 0 && Boolean(deepseek) && matchesManagementQuery([DEEPSEEK_SERVER_ID, "DeepSeek", t("DeepSeek 搜索与网页读取"), t("联网搜索"), t("网页读取")], query);
+  const deepseekVisible = kind === "mcp" && !uninstalledOfficialMcps.includes(DEEPSEEK_SERVER_ID) && agents.length > 0 && Boolean(deepseek) && matchesManagementQuery([DEEPSEEK_SERVER_ID, "DeepSeek", t("DeepSeek 搜索与网页读取"), t("联网搜索"), t("网页读取")], query);
   const renderDeepseekRow = (status: DeepseekToolsStatus) => {
     const on = agents.filter((agent) => mcpOn(deepseekRow, agent));
     const stale = status.staleAgents.filter((agent) => agents.includes(agent));
@@ -557,7 +598,7 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
         {agents.map((agent) => <AgentToggle agent={agent} disabled={busy || !writable.includes(agent)} statusUnknown={!writable.includes(agent)} hint={unavailable(agent)} enabled={mcpOn(deepseekRow, agent)} key={agent} name={DEEPSEEK_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleDeepseek(agent)} />)}
       </div>
-      <Menu><MenuItem onClick={() => setDeepseekOpen(true)}>{t("设置 Key 与能力")}</MenuItem>{stale.length ? <MenuItem onClick={updateDeepseekEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+      <Menu><MenuItem onClick={() => setDeepseekOpen(true)}>{t("设置 Key 与能力")}</MenuItem>{stale.length ? <MenuItem onClick={updateDeepseekEntries}>{t("更新启动路径")}</MenuItem> : null}<MenuItem danger onClick={() => uninstallOfficialMcp(DEEPSEEK_SERVER_ID, t("DeepSeek 搜索与网页读取"))}>{t("删除 / 卸载")}</MenuItem></Menu>
     </CxRow>;
   };
   const refreshAll = async () => {
@@ -691,6 +732,9 @@ export function McpPage({ codexScopeConfig, imageSettingsRequested, onImageReque
     </CxRow>;
   };
   return <div className="mg-page cx-page mg-mcp-page"><PageHeader icon={<Server size={20} strokeWidth={1.5} />} title={kind === "mcp" ? "MCP" : t("插件配置")} actions={<>
+    {kind === "mcp" && uninstalledOfficialMcps.length > 0 ? (
+      <button className="cx-secondary" type="button" onClick={restoreOfficialMcps} disabled={busy}>{t("恢复默认官方 MCP")}</button>
+    ) : null}
     <button className="cx-secondary" type="button" onClick={() => void refreshAll()} disabled={busy}><RefreshCw size={14} />{t("刷新本机配置")}</button>
     {canImport && <Menu><MenuItem onClick={() => setImporting(true)} disabled={busy}>{t("导入 JSON")}</MenuItem></Menu>}
   </>} />

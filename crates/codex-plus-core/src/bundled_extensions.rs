@@ -180,6 +180,14 @@ pub fn packages() -> Vec<(&'static str, Vec<(&'static str, Vec<u8>)>)> {
 /// 把官方拓展包写到 `directory`（`<配置目录>/bundled_extensions`）下；内容没变的文件不重写。
 /// 同时清理已下架官方拓展包的旧残留目录。
 pub fn materialize(directory: &Path) -> anyhow::Result<()> {
+    materialize_excluding(directory, &std::collections::BTreeSet::new())
+}
+
+/// 同 [`materialize`]，但跳过用户已手动卸载的官方拓展目录名（若磁盘上仍有残留则一并清理）。
+pub fn materialize_excluding(
+    directory: &Path,
+    skip: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
     for retired in RETIRED_BUNDLED_DIRS {
         let stale = directory.join(retired);
         if stale.exists() {
@@ -188,6 +196,12 @@ pub fn materialize(directory: &Path) -> anyhow::Result<()> {
     }
     for (package, files) in packages() {
         let root = directory.join(package);
+        if skip.contains(package) {
+            if root.exists() {
+                let _ = std::fs::remove_dir_all(&root);
+            }
+            continue;
+        }
         for (relative, content) in files {
             let path = root.join(relative);
             if std::fs::read(&path).is_ok_and(|existing| existing == content) {

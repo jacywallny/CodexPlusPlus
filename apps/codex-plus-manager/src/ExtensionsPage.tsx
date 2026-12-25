@@ -555,6 +555,33 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
           <MenuItem onClick={() => void refreshAllMarket()}>{t("刷新列表")}</MenuItem>
           <MenuItem checked={localEnabled} disabled={!inventory} onClick={() => void actions.setUserScriptsEnabled(!localEnabled, host)}>{switchLabel}</MenuItem>
           {codexHost ? <MenuItem checked={skipNextStart} disabled={!inventory} onClick={() => void actions.setUserScriptsSkipNextStart(!skipNextStart)}>{t("下次启动跳过拓展")}</MenuItem> : null}
+          {codexHost ? (
+            <MenuItem
+              onClick={() => {
+                void (async () => {
+                  const ok = await appConfirm(t("恢复全部已卸载的 Codex++ 官方拓展？已保留的用户拓展与设置不会受影响。"), {
+                    title: t("恢复默认官方拓展"),
+                    confirmText: t("恢复默认"),
+                  });
+                  if (!ok) return;
+                  try {
+                    const result = await invoke<{ status: string; message?: string }>("restore_bundled_extensions");
+                    await actions.refreshUserScriptInventory();
+                    if (result.status === "ok") {
+                      await actions.reloadUserScripts();
+                      void actions.showMessage(t("本地拓展"), result.message || t("已恢复默认官方拓展。"), "ok");
+                    } else {
+                      void actions.showMessage(t("本地拓展"), result.message || t("恢复默认官方拓展失败。"), "failed");
+                    }
+                  } catch (error) {
+                    void actions.showMessage(t("本地拓展"), String(error), "failed");
+                  }
+                })();
+              }}
+            >
+              {t("恢复默认官方拓展")}
+            </MenuItem>
+          ) : null}
           {/* 这两个整体开关在「启动急救」页里也有一份（Codex 打不开时从那里一起处理）。 */}
           {codexHost ? <MenuItem onClick={onOpenRescue}>{t("打开启动急救")}</MenuItem> : null}
         </Menu>
@@ -1023,8 +1050,8 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
   const sourceKind = script.market_id ? t("市场") : script.source === "builtin" ? t("内置")
     : script.source === "bundled" || script.package?.channel === "official" ? t("官方") : script.package?.channel === "curated" ? t("精选")
       : script.package?.channel === "community" ? t("社区") : isPackage ? t("本机源码") : t("用户");
-  // 拓展包是文件夹：后端整个移进废纸篓（可找回，#2919），单文件脚本直接删除。
-  const canDelete = codexHost && script.source === "user";
+  // 拓展包是文件夹：后端整个移进废纸篓（可找回，#2919），单文件脚本直接删除；官方自带拓展（bundled）同样允许卸载，重启后不自动复活。
+  const canDelete = codexHost && (script.source === "user" || script.source === "bundled");
   const state = extensionStateForHost(script, host, globalEnabled, pageStatus);
   const { label, hint } = localScriptStateLabel(state, host, claude);
   const failure = codexHost ? script.error : pageStatus?.error;

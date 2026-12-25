@@ -793,7 +793,7 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
     }
     // 直连模式的单供应商目录没有经过网关聚合生成器，仍要把当前供应商身份写进
     // modelMetadata。模型选择器依赖这两个字段归属模型，缺失时会退回「其他供应商」。
-    let group_name = profile.name.trim();
+    let group_name = strip_provider_count_suffix(profile.name.trim());
     let group_id = profile.id.trim();
     if profile.relay_mode != RelayMode::Official && (!group_name.is_empty() || !group_id.is_empty()) {
         for model in models {
@@ -818,6 +818,23 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
         }
     }
     Value::Object(metadata)
+}
+
+/// 去掉供应商名称尾部的 `[数字]` 后缀（例如 `mofang [2]` -> `mofang`），仅用于展示，保留内部模型数量。
+fn strip_provider_count_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(without_close) = trimmed.strip_suffix(']') {
+        if let Some(open) = without_close.rfind('[') {
+            let digits = &without_close[open + 1..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix = without_close[..open].trim_end();
+                if !prefix.is_empty() {
+                    return prefix;
+                }
+            }
+        }
+    }
+    trimmed
 }
 
 #[cfg(test)]
@@ -878,6 +895,25 @@ mod window_override_tests {
         for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
             assert_eq!(metadata[model]["codex_plus_group"], "mofang 企业供应商");
             assert_eq!(metadata[model]["codex_plus_group_id"], "relay-enterprise-mofang");
+        }
+    }
+
+    #[test]
+    fn direct_profile_group_name_strips_trailing_numeric_bracket_suffix() {
+        let profile = RelayProfile {
+            id: "relay-mofang".into(),
+            name: "mofang [2]".into(),
+            relay_mode: RelayMode::PureApi,
+            model_list: "gpt-6.2-sol\ngpt-6.3-astra".into(),
+            ..Default::default()
+        };
+        let metadata = relay_profile_model_ui_metadata_map(
+            &profile,
+            &["gpt-6.2-sol".into(), "gpt-6.3-astra".into()],
+        );
+        for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+            assert_eq!(metadata[model]["codex_plus_group"], "mofang");
+            assert_eq!(metadata[model]["codex_plus_group_id"], "relay-mofang");
         }
     }
 }

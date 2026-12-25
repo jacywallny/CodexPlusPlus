@@ -9056,6 +9056,21 @@ pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
     }
 }
 
+#[tauri::command]
+pub fn restore_bundled_extensions() -> CommandResult<SettingsPayload> {
+    let manager = default_user_script_manager();
+    let result = manager.restore_bundled_extensions();
+    codex_plus_core::extension_hooks::sync_default(&manager);
+    codex_plus_core::claude_localization::refresh_page_injection();
+    match result {
+        Ok(_) => settings_payload("已恢复默认官方拓展。", "恢复默认官方拓展失败"),
+        Err(error) => failed(
+            &format!("恢复默认官方拓展失败：{error}"),
+            fallback_settings_payload(),
+        ),
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillCatalogPayload {

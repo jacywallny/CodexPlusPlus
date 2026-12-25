@@ -2335,12 +2335,19 @@ export function shortProviderName(name: string): string {
   return name.split("·")[0].trim() || name;
 }
 
+/** 去掉供应商名尾部的数量后缀（如 `mofang [2]` → `mofang`），仅用于界面显示，不改内部模型数量。 */
+export function stripProviderCountSuffix(name: string): string {
+  const trimmed = name.trim();
+  const cleaned = trimmed.replace(/\s*\[\d+\]\s*$/, "").trim();
+  return cleaned || trimmed;
+}
+
 /**
  * 订阅账号的显示名打码：「ChatGPT Pro · me@example.com」「Copilot · octocat」这类名字里的账号部分只露头尾，
- * 名字里出现的邮箱也一样。只在显示时处理，存储的名字不变；普通供应商名不受影响。
+ * 名字里出现的邮箱也一样。只在显示时处理，存储的名字不变；普通供应商名去掉尾部 `[数字]` 后缀。
  */
 export function maskAccountName(name: string): string {
-  const masked = maskEmailsIn(name);
+  const masked = maskEmailsIn(stripProviderCountSuffix(name));
   const match = /^((?:ChatGPT|Copilot|SuperGrok|GitHub Copilot)[^·]*·\s*)(.+)$/.exec(masked);
   // 已经打过码的（带 *）原样返回：名字可能先打码再传给头像等组件，再打一次会变形。
   if (!match || match[2].includes("@") || match[2].includes("*")) return masked;

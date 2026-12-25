@@ -1912,6 +1912,7 @@ ${key} = ${value}`]);
     speedOf: () => speedOf,
     splitModels: () => splitModels,
     strictTargetAvailable: () => strictTargetAvailable,
+    stripProviderCountSuffix: () => stripProviderCountSuffix,
     subscriptionBlockReason: () => subscriptionBlockReason,
     toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
@@ -3471,8 +3472,13 @@ ${count + 1}`;
   function shortProviderName(name) {
     return name.split("·")[0].trim() || name;
   }
+  function stripProviderCountSuffix(name) {
+    const trimmed = name.trim();
+    const cleaned = trimmed.replace(/\s*\[\d+\]\s*$/, "").trim();
+    return cleaned || trimmed;
+  }
   function maskAccountName(name) {
-    const masked = maskEmailsIn(name);
+    const masked = maskEmailsIn(stripProviderCountSuffix(name));
     const match = /^((?:ChatGPT|Copilot|SuperGrok|GitHub Copilot)[^·]*·\s*)(.+)$/.exec(masked);
     if (!match || match[2].includes("@") || match[2].includes("*")) return masked;
     return match[1] + maskToken(match[2].trim());

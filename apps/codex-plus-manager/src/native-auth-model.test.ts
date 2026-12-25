@@ -36,7 +36,7 @@ test("已保存账号显示工作区以区分同名账号", () => {
 });
 
 test("直连纯官方账号时隐藏重复的「Codex 登录身份」选择器，聚合或非官方直连时保留", () => {
-  assert.equal(shouldShowCodexLoginIdentity({ relayProfilesEnabled: true, mode: "direct", activeOfficialDirect: true }), false);
+  assert.equal(shouldShowCodexLoginIdentity({ relayProfilesEnabled: true, mode: "direct", activeOfficialDirect: true }), true);
   assert.equal(shouldShowCodexLoginIdentity({ relayProfilesEnabled: true, mode: "direct", activeOfficialDirect: false }), true);
   assert.equal(shouldShowCodexLoginIdentity({ relayProfilesEnabled: true, mode: "aggregate", activeOfficialDirect: true }), true);
   assert.equal(shouldShowCodexLoginIdentity({ relayProfilesEnabled: false, mode: "direct", activeOfficialDirect: true }), true);

@@ -266,9 +266,9 @@ test("Rust 宿主建窗与主题切换同步 HWND / WebView2 底色并处理最�
   assert.match(libRs, /windows_ensure_window_clip_children/, "Windows 主窗口需补充 WS_CLIPCHILDREN 防止最大化时父窗口背景擦除覆盖 WebView2");
 });
 
-test("Windows 主窗口关闭路径在 Tauri hide 后补充真实 HWND 隐藏（#关闭按钮）", () => {
+test("Windows 主窗口关闭路径一次点击即退出，不拦截为隐藏窗口（#关闭按钮）", () => {
   const libRs = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  assert.match(libRs, /let _ = close_event_window\.hide\(\);[\s\S]*windows_force_hide_window/, "关闭主窗口后必须通过 Win32 兜底隐藏真实 HWND");
+  assert.match(libRs, /WindowEvent::CloseRequested[\s\S]*#\[cfg\(windows\)\][\s\S]*APP_EXITING\.store\(true, Ordering::SeqCst\);[\s\S]*close_event_app\.exit\(0\);/, "Windows 关闭主窗口应直接触发退出而非拦截隐藏");
 });
 
 test("Computer Use 悬浮预览固定深色，首帧主题脚本不改它", () => {
