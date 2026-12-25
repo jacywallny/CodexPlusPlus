@@ -81,7 +81,13 @@ writeFileSync(projectFile,'[mcp_servers.local_srv]\ncommand = "fixture"\n');
 json(join(codex,'.codex-global-state.json'),{'active-workspace-roots':[project]});
 json(agyConf,{plugins:{keep:true}});
 let child;
+function stage(name){console.log('CHECK '+name)}
+process.on('uncaughtExceptionMonitor', error=>{
+  const line=error.stack?.match(/windows-offline-acceptance\.mjs:(\d+):/);
+  if(line) stage('node-failure line '+line[1]);
+});
 async function start(restart=false) {
+  stage(restart?'restart':'initial-start');
   assert.equal(digest(exe),hash);
   json(join(state,'latest-status.json'),{status:'stopped',message:'',started_at_ms:0,debug_port:client,helper_port:helper});
   child=spawn(exe,[],{cwd:root,env,windowsHide:true,stdio:'ignore'});
@@ -92,6 +98,10 @@ async function start(restart=false) {
   if(restart)args.push('-Restart');
   const view=spawnSync('pwsh.exe',args,{windowsHide:true,encoding:'utf8',timeout:120000});
   console.log(view.stdout);
+  if(view.status!==0) {
+    const line=view.stderr?.match(/Test-OfflinePoolUI\.ps1:(\d+)/);
+    if(line) stage('ui-failure line '+line[1]);
+  }
   if(view.error)throw view.error;
   assert.equal(view.status,0,view.stderr);
   assert.equal(gw().independentPools,true);
@@ -100,8 +110,9 @@ async function start(restart=false) {
 async function stop() {
   if(child?.pid && child.exitCode===null) {
     spawnSync(join(host,'System32/taskkill.exe'),['/pid',String(child.pid),'/t','/f'],{windowsHide:true});
-    await wait(1300);
-    assert(child.exitCode!==null,'test manager did not stop');
+    for(let i=0;i<100 && child.exitCode===null && child.signalCode===null;i++) await wait(100);
+    assert(child.exitCode!==null || child.signalCode!==null,'test manager did not stop');
+    stage('manager-exited');
   }
 }
 const passes=[];
@@ -112,6 +123,7 @@ const backups=()=>readdirSync(join(state,'backups')).filter(p=>p.startsWith('pro
 const checkRoute=()=>assert.equal(gw().agentGroups.codex.find(g=>g.id==='old').members[0].model,'C-Pool/'+cm);
 try {
   await start();
+  stage('backup-and-migration');
   assert.equal(backups().length,1);
   assert.deepEqual(['gateway.json','settings.json'].map(f=>read(join(state,'backups',backups()[0],f))),original);
   assert.deepEqual(ids(),['C-Pool','A-Pool','disabled']);
@@ -120,6 +132,7 @@ try {
   assert.equal(gw().providers[0].linkedCodexRelay,undefined);
   checkRoute();
   pass('backup, migration, order, selection, disabled state, route');
+  stage('project-and-direct-state');
   assert(read(projectFile).includes('edited'));
   pass('project MCP edit persisted and toolbar buttons aligned');
   pass('in-page Codex and Antigravity pools, copy, toggle, delete and direct-only view');
@@ -127,6 +140,7 @@ try {
   assert.equal(JSON.parse(read(agyConf)).gateway.url,url);
   await stop();
   await start(true);
+  stage('verify-restart');
   assert.equal(backups().length,1);
   assert.deepEqual(ids(),['C-Pool','A-Pool','disabled']);
   assert.equal(JSON.parse(read(agyConf)).gateway.url,url);

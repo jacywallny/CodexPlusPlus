@@ -26,8 +26,11 @@ if ((Get-FileHash -LiteralPath $staged).Hash -ine $pkg.Sha256) { throw 'Staged E
 $base = [IO.Path]::GetFullPath('dist/offline-acceptance')
 $existing = @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)
 if (!(Test-Path -LiteralPath "$PSScriptRoot/Test-OfflinePoolUI.ps1" -PathType Leaf)) { throw 'Missing UI acceptance suite' }
-& node "$PSScriptRoot/windows-offline-acceptance.mjs" $pkg.Path $pkg.Sha256 *> $null
-if ($LASTEXITCODE) { throw "JACY isolated acceptance failed ($LASTEXITCODE). Inspect the isolated test directory on JACY." }
+& node "$PSScriptRoot/windows-offline-acceptance.mjs" $pkg.Path $pkg.Sha256 2>&1 | ForEach-Object {
+    # Forward only fixed stage identifiers and source line numbers, never window contents.
+    if ([string]$_ -cmatch '^CHECK [a-z0-9-]{1,40}( line [0-9]{1,5})?$') { Write-Host ([string]$_) }
+}
+if ($LASTEXITCODE) { throw "JACY isolated acceptance failed ($LASTEXITCODE). See the last CHECK step." }
 Assert-InteractiveDesktop
 $roots = @(Get-ChildItem -LiteralPath $base -Directory -Filter "$run-*" | Where-Object { $_.FullName -notin $existing })
 if ($roots.Count -ne 1) { throw 'Expected one new acceptance directory' }

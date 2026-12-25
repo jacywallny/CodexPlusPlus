@@ -4,6 +4,15 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 $app=Get-Process -Id $ProcessId
 if ($app.Path -ine (Join-Path $Root 'codex-plus-plus.exe') -or $app.Path -notlike '*\dist\offline-acceptance\*') { throw 'Unexpected window' }
+trap {
+  Write-Output "CHECK ui-error line $($_.InvocationInfo.ScriptLineNumber)"
+  break
+}
+foreach ($i in 1..80) {
+  $app.Refresh()
+  if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
+  Start-Sleep -Milliseconds 125
+}
 $window=[System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
 function Get-Controls {
   $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
@@ -17,7 +26,7 @@ function Show-Controls {
   }
 }
 function Invoke-Control([string]$Pattern,[int]$Index=0) {
-  foreach ($i in 1..4) {
+  foreach ($i in 1..15) {
     $items=@(Get-Controls | Where-Object { $_.Current.Name -match $Pattern -and $_.Current.IsEnabled -and $_.Current.ControlType.ProgrammaticName -match 'Button|TabItem|MenuItem|CheckBox|ListItem' })
     if($items.Count -gt $Index) {
       $item=$items[$Index]
@@ -41,6 +50,13 @@ function Open-Pool {
   Invoke-Control '^供应商池$'
 }
 function Read-Pools { Get-Content (Join-Path $Root 'state/gateway.json') -Raw | ConvertFrom-Json }
+function Wait-Binding([string]$Agent,[bool]$Enabled) {
+  foreach ($i in 1..50) {
+    if ((Read-Pools).bindings.$Agent.enabled -eq $Enabled) { return }
+    Start-Sleep -Milliseconds 100
+  }
+  throw "Timed out waiting for $Agent binding"
+}
 function Check-Original {
   $g=Read-Pools
   if(($g.providers.relay.id -join ',') -ne 'C-Pool,A-Pool,disabled' -or !$g.providers[0].enabled -or !$g.providers[1].enabled -or $g.providers[2].enabled -or !$g.agyDirectProviders[0].enabled) { throw 'Original pool changed' }
@@ -49,6 +65,7 @@ function Check-Original {
 }
 Check-Original
 if (!$Restart) {
+  Write-Output 'CHECK project-mcp'
   if ((Get-Controls).Current.Name -contains '稍后设置') { Invoke-Control '^稍后设置$' }
   Invoke-Control '^工具与提示词$'
   Invoke-Control '^MCP$'
@@ -79,6 +96,7 @@ if (!$Restart) {
   if (!(Get-Content (Join-Path $Root 'home/project/.codex/config.toml') -Raw).Contains('edited')) { throw 'MCP save' }
   Write-Output 'Project MCP edited'
 }
+Write-Output 'CHECK open-pool'
 Open-Pool
 Invoke-Control '^Codex$'
 if (!((Get-Controls).Current.Name -match '给 Codex 用 C-Direct') -or ((Get-Controls).Current.Name -match '编辑 A-Pool')) { throw 'Codex pool mismatch' }
@@ -103,6 +121,7 @@ try {
 }
 Write-Output "Toolbar $($left.Height) / $($right.Height)"
 if ([math]::Abs($left.Height-$right.Height) -gt 1 -or [math]::Abs($left.Top-$right.Top) -gt 1 -or $left.Right -ge $right.Left) { throw 'Provider action alignment' }
+Write-Output 'CHECK copy-codex'
 Invoke-Control '从直连模式导入'
 Invoke-Control '^复制到网关池$' 1
 Invoke-Control '^供应商操作$' 2
@@ -112,6 +131,7 @@ Invoke-Control '^供应商操作$' 2
 Invoke-Control '^删除供应商$'
 Invoke-Control '^删除$'
 Check-Original
+Write-Output 'CHECK copy-agy'
 Invoke-Control '^Antigravity$' 1
 if (((Get-Controls).Current.Name -match '给 Codex 用 C-Direct') -or !((Get-Controls).Current.Name -match '编辑 A-Pool')) { throw 'AGY pool mismatch' }
 Invoke-Control '从直连模式导入'
@@ -126,6 +146,7 @@ Invoke-Control '^详情$' 1
 Invoke-Control '^删除$'
 Invoke-Control '^删除$' 1
 Check-Original
+Write-Output 'CHECK switch-agy'
 Invoke-Control '^Antigravity$'
 Invoke-Control '^使用$'
 Invoke-Control '^确认切换$'
@@ -133,17 +154,21 @@ $agyFile=Join-Path $Root 'home/.gemini/config/config.json'
 $directUrl=(Get-Content $agyFile -Raw | ConvertFrom-Json).gateway.url
 if ($directUrl -notmatch '^http://127.0.0.1:') {throw 'AGY direct failed'}
 Invoke-Control '^聚合$'
-if (!(Read-Pools).bindings.agy.enabled) {throw 'AGY enable'}
+Wait-Binding agy $true
 Invoke-Control '^直连$'
 Invoke-Control '^断开并还原$'
+Wait-Binding agy $false
 if ((Read-Pools).bindings.agy.enabled -or (Get-Content $agyFile -Raw | ConvertFrom-Json).gateway.url -ne $directUrl) {throw 'AGY return'}
+Write-Output 'CHECK switch-codex'
 Invoke-Control '^Codex ·'
 if ((Get-Controls).Current.Name -match '给 Codex 用|已停用 Responses') {throw 'Gateway records in direct list'}
 Invoke-Control '^聚合$'
-if (!(Read-Pools).bindings.codex.enabled) {Show-Controls | Select-Object -Last 12;throw 'Codex enable'}
+Wait-Binding codex $true
 Invoke-Control '^直连$'
+Write-Output 'CHECK restore-codex'
 if ((Get-Controls).Current.Name -contains '预览断开并还原' -and (Get-Controls).Current.Name -notcontains '完整切换并断开') { Invoke-Control '^预览断开并还原$' }
 Invoke-Control '^完整切换并断开$'
-if ((Read-Pools).bindings.codex.enabled) {throw 'Codex return'}
+Wait-Binding codex $false
 Check-Original
+Write-Output 'CHECK ui-complete'
 Write-Output 'Pool UI verified'
