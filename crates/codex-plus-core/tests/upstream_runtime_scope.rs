@@ -80,7 +80,10 @@ fn reused_clients_are_scoped_to_their_runtime() {
             let client =
                 codex_plus_core::http_client::proxied_client_for_relay(user_agent, &relay)
                     .unwrap();
-            client.get(url).send().await.unwrap().text().await.unwrap()
+            let text = client.get(url).send().await.unwrap().text().await.unwrap();
+            // 让单线程运行时把 hyper 的空闲 keep-alive 连接归还连接池，避免繁忙机器上下一次 block_on 误建新连接。
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            text
         })
     };
     let (first, second) = (runtime(), runtime());

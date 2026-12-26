@@ -115,7 +115,7 @@ test("only cache restore may fail open, partial targets are isolated on disposab
 test("release still requires matching successful build and local acceptance", () => {
   const release = workflow("release-assets");
   assert.match(release, /run.conclusion !== 'success'/);
-  assert.match(release, /Number\(accepted.split\(':'\)\[0\]\) !== run.run_attempt/);
+  assert.match(release, /acceptedAttempt < 1 \|\| acceptedAttempt > run.run_attempt/);
   assert.match(release, /Get-FileHash .*codex-plus-plus\.exe.*SHA256/);
   assert.match(release, /\$env:ACCEPTED_EXE/);
 });
@@ -218,9 +218,20 @@ test("remote verification requires no EXE download", () => {
   assert.equal(confirmJacy(...jacyFixture()), "2:" + hash);
 });
 
+test("rerun --failed reuses an earlier JACY attempt when receipt, manifest, and JACY job all match", () => {
+  const args = jacyFixture();
+  args[0].attempt = "1";
+  args[1].runAttempt = "1";
+  args[4][1].run_attempt = 1;
+  assert.equal(confirmJacy(...args), "1:" + hash);
+  args[4][1].run_attempt = 2;
+  assert.throws(() => confirmJacy(...args), /JACY job attempt mismatch/);
+});
+
 for (const [name, change] of Object.entries({
   "stale run": a => { a[1].runId = 97; },
-  "old attempt": a => { a[0].attempt = 1; },
+  "mismatched manifest attempt": a => { a[0].attempt = 1; },
+  "future attempt": a => { a[0].attempt = 3; a[1].runAttempt = 3; },
   "wrong checksum": a => { a[0].sha256 = "f".repeat(64); },
   "duplicate EXE": a => { a[2] += a[2]; },
   "failed cloud suite": a => { a[4][0].conclusion = "failure"; },
@@ -314,7 +325,8 @@ test("parallel data suite must succeed on Windows and cannot be skipped or dupli
 for (const [name, change] of Object.entries({
   "changed executable": args => { args[1] = "f".repeat(64); },
   "empty local report": ([receipt]) => { receipt.passes = []; },
-  "wrong attempt": ([receipt]) => { receipt.attempt = "1"; },
+  "future attempt": ([receipt]) => { receipt.attempt = "3"; },
+  "zero attempt": ([receipt]) => { receipt.attempt = "0"; },
   "wrong commit": ([receipt]) => { receipt.commit = "c".repeat(40); },
   "cancelled verification": args => { args[2].conclusion = "cancelled"; },
   "skipped data suite": args => { args[3][0].steps.at(-1).conclusion = "skipped"; },

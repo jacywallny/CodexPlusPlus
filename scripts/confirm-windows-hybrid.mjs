@@ -15,7 +15,9 @@ export function confirm(receipt, digest, run, jobs) {
   assert.equal(receipt.sha256, digest, "Offline EXE changed");
   assert.ok(Array.isArray(receipt.passes) && receipt.passes.length > 0, "No offline checks");
   assert.equal(String(receipt.run), String(run.id));
-  assert.equal(String(receipt.attempt), String(run.run_attempt));
+  const receiptAttempt = Number(receipt.attempt);
+  const runAttempt = Number(run.run_attempt);
+  assert.ok(Number.isInteger(receiptAttempt) && receiptAttempt >= 1 && receiptAttempt <= runAttempt, "Receipt attempt out of range");
   assert.equal(receipt.commit, run.head_sha);
   assert.equal(run.head_repository?.full_name, repo);
   assert.equal(run.head_branch, "main");
@@ -53,13 +55,16 @@ export function confirm(receipt, digest, run, jobs) {
     const [job] = matches;
     assert.equal(job.conclusion, "success", name);
     assert.ok(job.labels.includes(label), label);
+    if (label === "jacy" && job.run_attempt != null) {
+      assert.equal(String(receipt.attempt), String(job.run_attempt), "JACY job attempt mismatch");
+    }
     if (label === "windows-latest") {
       for (const step of name === checksJob ? [...checks, "Build frontend"] : coreSteps) {
         assert.ok(job.steps.some(s => s.name === step && s.conclusion === "success"), step);
       }
     }
   }
-  return String(run.run_attempt) + ":" + digest;
+  return String(receipt.attempt) + ":" + digest;
 }
 
 export function confirmJacy(receipt, manifest, checksums, run, jobs) {
@@ -77,7 +82,7 @@ export function confirmJacy(receipt, manifest, checksums, run, jobs) {
   assert.equal(manifest.testFilter, "");
   assert.equal(manifest.commit, run.head_sha);
   assert.equal(String(manifest.runId), String(run.id));
-  assert.equal(String(manifest.runAttempt), String(run.run_attempt));
+  assert.equal(String(manifest.runAttempt), String(receipt.attempt));
   assert.ok(Array.isArray(receipt.passes) && new Set(receipt.passes).size >= 5);
   const matches = [...checksums.matchAll(/^([a-f0-9]{64})[ \t]+\*?codex-plus-plus\.exe\r?$/gmi)];
   assert.equal(matches.length, 1);
@@ -126,11 +131,11 @@ function jacy(runId, options) {
   const parent = resolve("dist/jacy-verification");
   mkdirSync(parent, { recursive: true });
   const dir = mkdtempSync(join(parent, runId + "-"));
-  for (const name of ["codex-plus-plus-jacy-receipt-" + run.run_attempt, "codex-plus-plus-windows-build-info"]) {
-    execFileSync("gh", ["run", "download", runId, "-R", "github.com/" + repo, "-n", name, "-D", dir]);
-  }
+  execFileSync("gh", ["run", "download", runId, "-R", "github.com/" + repo, "-n", "codex-plus-plus-windows-build-info", "-D", dir]);
   const read = name => readFileSync(join(dir, name), "utf8");
   const manifest = JSON.parse(read("build-info.json"));
+  assert.match(String(manifest.runAttempt), /^[1-9]\d{0,3}$/);
+  execFileSync("gh", ["run", "download", runId, "-R", "github.com/" + repo, "-n", "codex-plus-plus-jacy-receipt-" + manifest.runAttempt, "-D", dir]);
   const accepted = confirmJacy(JSON.parse(read("verified.json")), manifest, read("SHA256SUMS.txt"), run, jobs);
   if (!options.length) return console.log(accepted);
   const tag = options[1];

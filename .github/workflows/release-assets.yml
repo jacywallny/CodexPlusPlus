@@ -93,7 +93,8 @@ jobs:
               throw new Error('缺少已验证的 Windows 产物，不能使用预览包、仅测试运行或已过期的产物');
             }
             const accepted = context.payload.inputs.accepted_exe || '';
-            if (!/^[1-9]\d*:[a-f0-9]{64}$/i.test(accepted) || Number(accepted.split(':')[0]) !== run.run_attempt)
+            const acceptedAttempt = Number(accepted.split(':')[0]);
+            if (!/^[1-9]\d*:[a-f0-9]{64}$/i.test(accepted) || acceptedAttempt < 1 || acceptedAttempt > run.run_attempt)
               throw new Error('需要本机验收通过的同次构建尝试号和 SHA-256');
             const tag = process.env.RELEASE_TAG;
             const version = /^v\d+\.\d+\.\d+(?:\.([1-9]\d*))?$/.exec(tag);

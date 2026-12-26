@@ -155,23 +155,24 @@
 
 ## 个人版 Windows 发版流程（Codex 和 Antigravity 共用）
 
-个人仓 `jacywallny/CodexPlusPlus` 的 `main` 默认采用 A+B。两端共用本节和 [Windows 构建与验收手册](docs/windows-cloud-build.md)。跨会话接手先查同一提交的运行和发布状态，由一个会话负责调度。禁止重复构建、重复发布或预推标签。
+个人仓 `jacywallny/CodexPlusPlus` 的 `main` **默认采用路线 B（JACY 物理机直测与直发，`scripts/jacy-dev.mjs`）**，18127 仅作为控制台发命令，所有 Rust 测试、编译、NSIS 打包均在 JACY（`E:\codexpp-preflight\`，复用 `E:\codexpp-runner\cargo` 缓存，不与 CI runner 的 `target` 抢锁）完成，全程约 3–5 分钟，无需等待 GitHub `windows-latest` 排队。
 
-### 四路并行与 Rust 双缓存
+### 日常开发与极速发版（路线 B，默认）
 
-- JACY 用 E 盘持久缓存增量编译，在已解锁的交互桌面离线验收，通过后直接上传实测 EXE、清单和回执。调度端只需下载清单和回执。
-- GitHub 三台 Windows 运行器分别执行 Rust 主测试、单线程全量 `codex-plus-data` 测试、前端与原生脚本回归及浏览器检查器、类型和 Rust 工作区全目标检查。保留全部测试，筛选运行不得用于发布。
-- 主测试写 `windows-hybrid-test`，数据测试只读同一份，工作区检查单独写 `windows-hybrid-check`。仅 main 成功任务可写。缓存恢复失败或未精确命中时，托管机隔离残留 target 后重新编译。保留语音依赖刷新，不得忽略隔离、编译或测试错误。
-- 实测一律使用独立目录、端口、用户环境、WebView2 和模拟数据，覆盖迁移、重启、直连与网关独立增删改、路由、快捷切换和项目 MCP。不得使用日用账号、改动原配置或替换正在运行的程序。
+1. **改完 Rust 先在 JACY 秒测**：
+   - `node scripts/jacy-dev.mjs test -p codex-plus-core --test all <模块名>::`（或 `--lib` / `--test gateway_e2e`），15–40 秒返回结果，不碰 GitHub。
+2. **需要本地实测 EXE（1–2 分钟）**：
+   - `node scripts/jacy-dev.mjs build --pull`，在 JACY 增量编出 Release EXE 并拉回 `dist/jacy-dev/codex-plus-plus.exe`。
+3. **正式发版（3–5 分钟直发 GitHub Release）**：
+   - 更新 `CHANGELOG.md` → `node scripts/release.mjs X.Y.Z.N` 提交并推送 `fork/main`（不加 `--push-tag`）→ 用户授权后执行：
+     `node scripts/jacy-dev.mjs release vX.Y.Z.N`
+   - 脚本在 JACY 跑完前后端全量测试、编译 EXE、打 NSIS 安装包与便携 ZIP、生成 `build-info.json` / `SHA256SUMS.txt` / `latest.json`，并自动发布到 `jacywallny/CodexPlusPlus` Release。发布后核对 `gh release view vX.Y.Z.N`。
 
-### 调度与发布
+### 备选：云端四路混合构建（A+B）
 
-1. 只验证时不升号、不打标签、不加 `--publish`。准备新版本时先更新 `CHANGELOG.md`，按授权用 `node scripts/release.mjs X.Y.Z.N` 提交四段版本并推送 main，禁止加 `--push-tag`。执行上文预检与版本校验。
-2. 无可复用运行时用 `node scripts/confirm-windows-hybrid.mjs --start-jacy`。已有运行或跟踪断线时先查原运行，完成后用 `node scripts/confirm-windows-hybrid.mjs --jacy <运行号>` 核验。运行号不明确时先查 Actions，禁止猜测或重复调度。
-3. 四路及汇总均须成功。核对同一运行号、尝试号、完整提交、实测 EXE 的 SHA-256、清单和验收回执。必要任务失败、跳过、取消，或实测缺失、摘要不符、main 已变化时停止发布。
-4. 仅用户明确授权该版本发布后，用 `node scripts/confirm-windows-hybrid.mjs --jacy <运行号> --publish vX.Y.Z.N` 复用已验收产物。脚本向 `release-assets.yml` 传入 `windows_build_run_id` 和 `accepted_exe`。核验发布结果、标签指向、附件、校验和及 `latest.json`，不得覆盖已发布标签。
-
-仅需传回本机验收时显式选 `runner=hybrid` 和 `jacy_acceptance=false`。冻结后用 `scripts/Get-WindowsAcceptancePackage.ps1 -FromJacy -RunId <运行号> -RunAttempt <尝试号> -Commit <完整提交>` 优先复用同轮包，按手册在 JACYWALLN 隔离实测。用 `node scripts/confirm-windows-hybrid.mjs <本次 verified.json 路径>` 得到 `accepted_exe`，遵守相同的全量测试、授权和发布后核验要求。
+若需公开云端 Actions 审计记录，仍可使用原有的四路混合构建与 JACY 离线验收（已支持同提交偶发失败时 `gh run rerun --failed` 局部重跑）：
+- 触发与验收：`node scripts/confirm-windows-hybrid.mjs --start-jacy`，完成后 `node scripts/confirm-windows-hybrid.mjs --jacy <运行号> --publish vX.Y.Z.N`。
+- 详情见 [Windows 构建与验收手册](docs/windows-cloud-build.md)。
 
 ## 发版
 
