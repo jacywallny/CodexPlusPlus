@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  buildBundleArgs,
+  buildNsisArgs,
+  buildReleaseTestBlock,
+  computeSyncFingerprint,
+  detectChangedTestPackages,
+  selectBuildProfile,
+  shouldUseNextest,
+} from "../jacy-dev.mjs";
+
+test("computeSyncFingerprint changes when HEAD or dirty diff changes", () => {
+  const a = computeSyncFingerprint("aaa", "diff1");
+  const b = computeSyncFingerprint("aaa", "diff1");
+  const c = computeSyncFingerprint("aaa", "diff2");
+  const d = computeSyncFingerprint("bbb", "diff1");
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.notEqual(a, d);
+});
+
+test("buildBundleArgs uses incremental range when remote HEAD is an ancestor", () => {
+  const remoteHead = "1111111111111111111111111111111111111111";
+  const head = "2222222222222222222222222222222222222222";
+  assert.deepEqual(
+    buildBundleArgs("tmp/head.bundle", { head, remoteHead, isRemoteAncestor: true }),
+    ["bundle", "create", "tmp/head.bundle", `${remoteHead}..HEAD`]
+  );
+  assert.deepEqual(
+    buildBundleArgs("tmp/head.bundle", { head, remoteHead, isRemoteAncestor: false }),
+    ["bundle", "create", "tmp/head.bundle", "HEAD"]
+  );
+  assert.deepEqual(
+    buildBundleArgs("tmp/head.bundle", { head, remoteHead: "", isRemoteAncestor: false }),
+    ["bundle", "create", "tmp/head.bundle", "HEAD"]
+  );
+});
+
+test("shouldUseNextest falls back to cargo test for --doc, passthrough --, or --cargo-test", () => {
+  assert.equal(shouldUseNextest(["-p", "codex-plus-core", "--lib"]), true);
+  assert.equal(shouldUseNextest(["-p", "codex-plus-core", "--test", "all", "relay_config::"]), true);
+  assert.equal(shouldUseNextest(["-p", "codex-plus-core", "--doc"]), false);
+  assert.equal(shouldUseNextest(["-p", "codex-plus-data", "--", "--test-threads=1"]), false);
+  assert.equal(shouldUseNextest(["-p", "codex-plus-core", "--lib"], { forceCargoTest: true }), false);
+});
+
+test("selectBuildProfile supports fast-release for local testing and release by default", () => {
+  assert.deepEqual(selectBuildProfile(["--pull"]), {
+    cargoFlags: ["--release"],
+    targetSubdir: "release",
+    label: "release",
+  });
+  assert.deepEqual(selectBuildProfile(["--pull", "--fast"]), {
+    cargoFlags: ["--profile", "fast-release"],
+    targetSubdir: "fast-release",
+    label: "fast-release",
+  });
+});
+
+test("Cargo.toml defines release & fast-release profiles, NSIS supports FAST_COMPRESS, and nextest.toml serializes codex-plus-data", () => {
+  const cargoToml = readFileSync(new URL("../../Cargo.toml", import.meta.url), "utf8");
+  assert.match(cargoToml, /\[profile\.release\]/);
+  assert.match(cargoToml, /incremental = true/);
+  assert.match(cargoToml, /\[profile\.fast-release\]/);
+  assert.match(cargoToml, /inherits = "release"/);
+  const nsi = readFileSync(new URL("../installer/windows/CodexPlusPlus.nsi", import.meta.url), "utf8");
+  assert.match(nsi, /!ifdef FAST_COMPRESS/);
+  assert.match(nsi, /SetCompressor zlib/);
+  const nextestToml = readFileSync(new URL("../../.config/nextest.toml", import.meta.url), "utf8");
+  assert.match(nextestToml, /package\(codex-plus-data\)/);
+  assert.match(nextestToml, /max-threads = 1/);
+});
+
+test("detectChangedTestPackages scopes manager-only changes and falls back to workspace for core", () => {
+  assert.deepEqual(detectChangedTestPackages(["apps/codex-plus-manager/src-tauri/src/lib.rs"]), ["codex-plus-manager"]);
+  assert.deepEqual(detectChangedTestPackages(["crates/codex-plus-data/src/lib.rs"]), ["codex-plus-data", "codex-plus-manager"]);
+  assert.equal(detectChangedTestPackages(["crates/codex-plus-core/src/lib.rs"]), null);
+  assert.deepEqual(detectChangedTestPackages(["CHANGELOG.md"]), ["codex-plus-manager"]);
+});
+
+test("buildNsisArgs enables FAST_COMPRESS by default and supports lzma override", () => {
+  assert.ok(buildNsisArgs({ version: "2.9.20.1", viVersion: "2.9.20.1", fastCompress: true }).includes("/DFAST_COMPRESS"));
+  assert.ok(!buildNsisArgs({ version: "2.9.20.1", viVersion: "2.9.20.1", fastCompress: false }).includes("/DFAST_COMPRESS"));
+});
+
+test("buildReleaseTestBlock waits safely on exited frontend process and supports scoped packages", () => {
+  const block = buildReleaseTestBlock({
+    skipTests: false,
+    skipFrontendTests: false,
+    forceCargoTest: false,
+    packages: ["codex-plus-manager"],
+  });
+  assert.match(block, /\$feProc\.WaitForExit\(\)/);
+  assert.doesNotMatch(block, /Wait-Process -Id \$feProc\.Id/);
+  assert.match(block, /cargo nextest run -p codex-plus-manager --locked/);
+});

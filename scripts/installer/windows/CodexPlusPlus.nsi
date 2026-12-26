@@ -20,7 +20,11 @@ InstallDir "$LOCALAPPDATA\Programs\Codex++"
 ; 沿用旧安装目录登记，覆盖升级继续安装到原目录。
 InstallDirRegKey HKCU "Software\Codex++" "InstallDir"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+!ifdef FAST_COMPRESS
+  SetCompressor zlib
+!else
+  SetCompressor /SOLID lzma
+!endif
 Var ExistingInstall
 Var HadDesktopEntry
 Var LegacyDeleteTries

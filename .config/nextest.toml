@@ -1,0 +1,10 @@
+# cargo-nextest 配置：全量测试并行跑，codex-plus-data 保持单线程串行。
+[test-groups.serial-data]
+max-threads = 1
+
+[profile.default]
+fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'package(codex-plus-data)'
+test-group = 'serial-data'

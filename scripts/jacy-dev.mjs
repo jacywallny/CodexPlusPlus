@@ -1,16 +1,18 @@
 #!/usr/bin/env node
-// 18127 控制台 -> JACY 物理机快速 Rust 单测、增量构建与直发 Release（路线 B）。
+// 18127 控制台 -> JACY 物理机快速 Rust 检查、单测、增量构建与直发 Release（路线 B）。
 // 用法：
 //   node scripts/jacy-dev.mjs sync
-//   node scripts/jacy-dev.mjs test [cargo test 参数...]
-//   node scripts/jacy-dev.mjs build [--pull]
-//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests]
+//   node scripts/jacy-dev.mjs check [cargo check 参数...]
+//   node scripts/jacy-dev.mjs test [--cargo-test] [cargo test / nextest 参数...]
+//   node scripts/jacy-dev.mjs build [--pull] [--fast] [--skip-frontend]
+//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests] [--skip-frontend-tests] [--changed-tests] [--cargo-test] [--lzma] [--local-upload]
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkAgentPaths } from "./check-agent-paths.mjs";
 import { windowsReleaseVersion } from "./release-meta.mjs";
 
@@ -21,6 +23,15 @@ const JACY_REPO = `${JACY_ROOT}\\repo`;
 const JACY_TARGET = `${JACY_ROOT}\\target`;
 const JACY_RUNNER_ROOT = "E:\\codexpp-runner";
 const JACY_NSIS = "D:\\DevTools\\NSIS\\makensis.exe";
+
+const FRONTEND_INPUT_PATHS = [
+  "apps/codex-plus-manager/src",
+  "apps/codex-plus-manager/index.html",
+  "apps/codex-plus-manager/package.json",
+  "apps/codex-plus-manager/package-lock.json",
+  "apps/codex-plus-manager/vite.config.ts",
+  "assets/inject",
+];
 
 function runLocal(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, { encoding: "utf8", stdio: opts.stdio ?? "pipe", ...opts });
@@ -91,28 +102,97 @@ function psQuote(value) {
   return `'${String(value).replaceAll("'", "''")}'`;
 }
 
+export function buildBundleArgs(bundlePath, { head, remoteHead, isRemoteAncestor }) {
+  if (remoteHead && remoteHead !== head && isRemoteAncestor) {
+    return ["bundle", "create", bundlePath, `${remoteHead}..HEAD`];
+  }
+  return ["bundle", "create", bundlePath, "HEAD"];
+}
+
+export function shouldUseNextest(cargoArgs, { forceCargoTest = false } = {}) {
+  if (forceCargoTest) return false;
+  if (cargoArgs.includes("--doc")) return false;
+  if (cargoArgs.includes("--")) return false;
+  return true;
+}
+
+export function selectBuildProfile(flags) {
+  const fast = flags.includes("--fast");
+  return fast
+    ? { cargoFlags: ["--profile", "fast-release"], targetSubdir: "fast-release", label: "fast-release" }
+    : { cargoFlags: ["--release"], targetSubdir: "release", label: "release" };
+}
+
+export function computeSyncFingerprint(head, dirtyPatch) {
+  return createHash("sha256").update(String(head || "")).update("\0").update(String(dirtyPatch || "")).digest("hex");
+}
+
+function parseSyncProbe(output) {
+  const lines = String(output || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const hasHead = lines.includes("HAS_HEAD");
+  const isAtHead = lines.includes("AT_HEAD");
+  const headLine = lines.find((line) => line.startsWith("REMOTE_HEAD="));
+  const remoteHead = headLine ? headLine.slice("REMOTE_HEAD=".length).trim() : "";
+  const fpLine = lines.find((line) => line.startsWith("SYNC_FP="));
+  const remoteSyncFp = fpLine ? fpLine.slice("SYNC_FP=".length).trim() : "";
+  return {
+    hasHead,
+    isAtHead,
+    remoteHead: /^[0-9a-f]{40}$/i.test(remoteHead) ? remoteHead : "",
+    remoteSyncFp,
+  };
+}
+
+function computeFrontendFingerprint() {
+  const tree = runLocal("git", ["ls-tree", "-r", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout;
+  const diff = runLocal("git", ["diff", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout;
+  return createHash("sha256").update(tree).update("\0").update(diff).digest("hex");
+}
+
 function syncToJacy({ includeDirty = true } = {}) {
   const head = runLocal("git", ["rev-parse", "HEAD"]).stdout.trim();
   const dirtyPatch = includeDirty ? runLocal("git", ["diff", "HEAD", "--binary"]).stdout : "";
+  const syncFp = computeSyncFingerprint(head, dirtyPatch);
   const tmpDir = join(tmpdir(), `jacy-sync-${process.pid}`);
   mkdirSync(tmpDir, { recursive: true });
   const bundlePath = join(tmpDir, "head.bundle");
   const patchPath = join(tmpDir, "dirty.patch");
 
   try {
-    // 检查 JACY 是否已有当前 HEAD；缺失时传 git bundle 增量同步
-    const hasHead = runJacyPwsh(
+    // 检查 JACY 是否已有当前 HEAD、远端 HEAD 及上次同步指纹，指纹一致时跳过 reset/apply 以保住 Cargo mtime 缓存
+    const probeOut = runJacyPwsh(
       `$ErrorActionPreference = 'SilentlyContinue'\n` +
+      `$fpFile = '${JACY_ROOT}\\sync-state.sha256'\n` +
+      `if (Test-Path -LiteralPath $fpFile) { Write-Output ('SYNC_FP=' + (Get-Content -LiteralPath $fpFile -Raw).Trim()) }\n` +
       `if (Test-Path -LiteralPath '${JACY_REPO}\\.git') {\n` +
+      `  $cur = git -C '${JACY_REPO}' rev-parse HEAD 2>$null\n` +
+      `  if ($LASTEXITCODE -eq 0 -and $cur) {\n` +
+      `    $curTrim = $cur.Trim()\n` +
+      `    Write-Output ('REMOTE_HEAD=' + $curTrim)\n` +
+      `    if ($curTrim -eq '${head}') { Write-Output 'AT_HEAD' }\n` +
+      `  }\n` +
       `  git -C '${JACY_REPO}' cat-file -e '${head}^{commit}' 2>$null\n` +
       `  if ($LASTEXITCODE -eq 0) { Write-Output 'HAS_HEAD'; exit 0 }\n` +
       `}\nWrite-Output 'NEED_SYNC'`,
       { stream: false }
-    ).stdout.trim();
+    ).stdout;
 
-    if (!hasHead.includes("HAS_HEAD")) {
-      console.error(`[jacy-dev] 同步提交 ${head.slice(0, 9)} 到 JACY...`);
-      runLocal("git", ["bundle", "create", bundlePath, "HEAD"]);
+    const { hasHead, isAtHead, remoteHead, remoteSyncFp } = parseSyncProbe(probeOut);
+
+    if (isAtHead && remoteSyncFp === syncFp) {
+      console.error(`[jacy-dev] JACY 工作区与本地完全一致 (${head.slice(0, 9)})，跳过同步与 reset 以保留增量缓存`);
+      return head;
+    }
+
+    if (!hasHead) {
+      const isRemoteAncestor = Boolean(
+        remoteHead &&
+        runLocal("git", ["merge-base", "--is-ancestor", remoteHead, head], { allowFail: true }).status === 0
+      );
+      const bundleArgs = buildBundleArgs(bundlePath, { head, remoteHead, isRemoteAncestor });
+      const modeLabel = isRemoteAncestor ? `增量 (${remoteHead.slice(0, 9)}..${head.slice(0, 9)})` : `全量 (${head.slice(0, 9)})`;
+      console.error(`[jacy-dev] 同步提交到 JACY [${modeLabel}]...`);
+      runLocal("git", bundleArgs);
       runJacyPwsh(`New-Item -ItemType Directory -Force -Path '${JACY_ROOT}' | Out-Null`, { stream: false });
       runLocal("scp", ["-q", bundlePath, `${JACY_HOST}:E:/codexpp-preflight/head.bundle`]);
       runJacyPwsh(
@@ -142,8 +222,14 @@ function syncToJacy({ includeDirty = true } = {}) {
       runJacyPwsh(
         `$ErrorActionPreference = 'Stop'\n` +
         `git -C '${JACY_REPO}' apply --whitespace=nowarn '${JACY_ROOT}\\dirty.patch'\n` +
-        `Remove-Item -LiteralPath '${JACY_ROOT}\\dirty.patch' -Force -ErrorAction SilentlyContinue`,
+        `Remove-Item -LiteralPath '${JACY_ROOT}\\dirty.patch' -Force -ErrorAction SilentlyContinue\n` +
+        `Set-Content -LiteralPath '${JACY_ROOT}\\sync-state.sha256' -Value ${psQuote(syncFp)} -Encoding utf8NoBOM`,
         { stream: true }
+      );
+    } else {
+      runJacyPwsh(
+        `Set-Content -LiteralPath '${JACY_ROOT}\\sync-state.sha256' -Value ${psQuote(syncFp)} -Encoding utf8NoBOM`,
+        { stream: false }
       );
     }
     return head;
@@ -152,44 +238,92 @@ function syncToJacy({ includeDirty = true } = {}) {
   }
 }
 
-function cmdTest(cargoArgs) {
+function cmdCheck(cargoArgs) {
   syncToJacy({ includeDirty: true });
-  const args = cargoArgs.length ? cargoArgs : ["-p", "codex-plus-core", "--lib"];
+  const args = cargoArgs.length ? cargoArgs : ["--workspace", "--tests"];
   const argArray = args.map(psQuote).join(", ");
-  console.error(`[jacy-dev] 在 JACY 运行: cargo test --locked ${args.join(" ")}`);
+  console.error(`[jacy-dev] 在 JACY 运行: cargo check --locked ${args.join(" ")}`);
   runJacyPwsh(
     `${jacyEnvPrelude()}\n` +
     `Set-Location -LiteralPath $repoDir\n` +
-    `$cargoArgs = @('test', '--locked', ${argArray})\n` +
+    `$cargoArgs = @('check', '--locked', ${argArray})\n` +
     `& cargo @cargoArgs\n` +
+    `exit $LASTEXITCODE`
+  );
+}
+
+function cmdTest(rawArgs) {
+  const forceCargoTest = rawArgs.includes("--cargo-test");
+  const cargoArgs = rawArgs.filter((a) => a !== "--cargo-test");
+  syncToJacy({ includeDirty: true });
+  const args = cargoArgs.length ? cargoArgs : ["-p", "codex-plus-core", "--lib"];
+  const preferNextest = shouldUseNextest(args, { forceCargoTest });
+  const argArray = args.map(psQuote).join(", ");
+  console.error(
+    `[jacy-dev] 在 JACY 运行 (${preferNextest ? "优先 cargo-nextest" : "cargo test"}): ${args.join(" ")}`
+  );
+  runJacyPwsh(
+    `${jacyEnvPrelude()}\n` +
+    `Set-Location -LiteralPath $repoDir\n` +
+    `$preferNextest = ${preferNextest ? "$true" : "$false"}\n` +
+    `$hasNextest = [bool](Get-Command cargo-nextest -ErrorAction SilentlyContinue)\n` +
+    `if ($preferNextest -and $hasNextest) {\n` +
+    `  $nextestArgs = @('nextest', 'run', '--locked', ${argArray})\n` +
+    `  & cargo @nextestArgs\n` +
+    `} else {\n` +
+    `  $cargoArgs = @('test', '--locked', ${argArray})\n` +
+    `  & cargo @cargoArgs\n` +
+    `}\n` +
     `exit $LASTEXITCODE`
   );
 }
 
 function cmdBuild(flags) {
   const pull = flags.includes("--pull");
+  const skipFrontend = flags.includes("--skip-frontend");
+  const profile = selectBuildProfile(flags);
   syncToJacy({ includeDirty: true });
-  console.error("[jacy-dev] 在 JACY 增量构建前端 + Release EXE...");
+  const frontendFp = skipFrontend ? "" : computeFrontendFingerprint();
+  const cargoBuildArgs = ["build", ...profile.cargoFlags, "--locked", "-p", "codex-plus-manager", "--bin", "codex-plus-plus"]
+    .map(psQuote)
+    .join(", ");
+
+  console.error(`[jacy-dev] 在 JACY 增量构建 [${profile.label}] EXE...`);
   runJacyPwsh(
     `${jacyEnvPrelude()}\n` +
     `Set-Location -LiteralPath $repoDir\n` +
     `node scripts/prepare-sherpa-cache.mjs\n` +
     `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `Push-Location apps/codex-plus-manager\n` +
-    `try {\n` +
-    `  if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
-    `  npm run vite:build\n` +
-    `  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `} finally { Pop-Location }\n` +
-    `cargo build --release --locked -p codex-plus-manager\n` +
+    `$skipFe = ${skipFrontend ? "$true" : "$false"}\n` +
+    `$feFp = ${psQuote(frontendFp)}\n` +
+    `$fpFile = Join-Path $preflightRoot 'frontend-dist.sha256'\n` +
+    `$distIndex = Join-Path $repoDir 'apps\\codex-plus-manager\\dist\\index.html'\n` +
+    `if (-not $skipFe -and $feFp -and (Test-Path -LiteralPath $distIndex) -and (Test-Path -LiteralPath $fpFile)) {\n` +
+    `  $prevFp = (Get-Content -LiteralPath $fpFile -Raw).Trim()\n` +
+    `  if ($prevFp -eq $feFp) {\n` +
+    `    Write-Host '[jacy-dev] 前端源码未变化，复用已有 dist，跳过 vite:build'\n` +
+    `    $skipFe = $true\n` +
+    `  }\n` +
+    `}\n` +
+    `if (-not $skipFe) {\n` +
+    `  Push-Location apps/codex-plus-manager\n` +
+    `  try {\n` +
+    `    if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
+    `    npm run vite:build\n` +
+    `    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
+    `  } finally { Pop-Location }\n` +
+    `  if ($feFp) { Set-Content -LiteralPath $fpFile -Value $feFp -Encoding utf8NoBOM }\n` +
+    `}\n` +
+    `$buildArgs = @(${cargoBuildArgs})\n` +
+    `& cargo @buildArgs\n` +
     `exit $LASTEXITCODE`
   );
   if (pull) {
     const outDir = resolve("dist/jacy-dev");
     mkdirSync(outDir, { recursive: true });
     const outExe = join(outDir, "codex-plus-plus.exe");
-    console.error(`[jacy-dev] 拉回 EXE 到 ${outExe}...`);
-    runLocal("scp", [`${JACY_HOST}:E:/codexpp-preflight/target/release/codex-plus-plus.exe`, outExe]);
+    console.error(`[jacy-dev] 拉回 ${profile.label} EXE 到 ${outExe}...`);
+    runLocal("scp", [`${JACY_HOST}:E:/codexpp-preflight/target/${profile.targetSubdir}/codex-plus-plus.exe`, outExe]);
     console.log(outExe);
   }
 }
@@ -198,11 +332,107 @@ function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex").toLowerCase();
 }
 
+export function buildNsisArgs({ version, viVersion, fastCompress = true }) {
+  const args = ["/INPUTCHARSET", "UTF8", `/DVERSION=${version}`, `/DVI_VERSION=${viVersion}`, "/DARCH=x64"];
+  if (fastCompress) args.push("/DFAST_COMPRESS");
+  args.push("CodexPlusPlus.nsi");
+  return args;
+}
+
+export function detectChangedTestPackages(changedFiles) {
+  const pkgs = new Set();
+  for (const raw of changedFiles || []) {
+    const file = String(raw || "").replaceAll("\\", "/").trim();
+    if (!file) continue;
+    if (file.startsWith("crates/codex-plus-core/")) return null; // core 改动影响全工作区
+    if (file.startsWith("crates/codex-plus-data/")) {
+      pkgs.add("codex-plus-data");
+      pkgs.add("codex-plus-manager");
+    } else if (file.startsWith("apps/codex-plus-launcher/")) {
+      pkgs.add("codex-plus-launcher");
+      pkgs.add("codex-plus-manager");
+    } else if (file.startsWith("apps/codex-plus-manager/")) {
+      pkgs.add("codex-plus-manager");
+    }
+  }
+  return pkgs.size > 0 ? [...pkgs] : ["codex-plus-manager"];
+}
+
+export function buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargoTest, packages = null }) {
+  if (skipTests) {
+    return "Write-Host '[jacy-dev] 已按 --skip-tests 跳过全量测试'";
+  }
+  const pkgFlags = Array.isArray(packages) && packages.length > 0
+    ? packages.map((p) => `-p ${p}`).join(" ")
+    : "--workspace";
+  const scopeLabel = Array.isArray(packages) && packages.length > 0
+    ? `变更包 (${packages.join(", ")})`
+    : "全量 Rust 测试 (codex-plus-data 组内串行)";
+  const fallbackCargoBlock = Array.isArray(packages) && packages.length > 0
+    ? packages
+        .map((p) =>
+          p === "codex-plus-data"
+            ? "cargo test --locked -p codex-plus-data -- --test-threads=1; $rustExit = $LASTEXITCODE"
+            : `cargo test --locked -p ${p}; $rustExit = $LASTEXITCODE`
+        )
+        .join("\nif ($rustExit -eq 0) { ") + " }".repeat(Math.max(0, packages.length - 1))
+    : [
+        "cargo test --workspace --locked --exclude codex-plus-data; $rustExit = $LASTEXITCODE",
+        "if ($rustExit -eq 0) { cargo test --locked -p codex-plus-data -- --test-threads=1; $rustExit = $LASTEXITCODE }",
+      ].join("\n");
+
+  const rustTestBlock = forceCargoTest
+    ? fallbackCargoBlock
+    : [
+        "$hasNextest = [bool](Get-Command cargo-nextest -ErrorAction SilentlyContinue)",
+        "if ($hasNextest) {",
+        `  Write-Host '[jacy-dev] 使用 cargo-nextest 并行执行 ${scopeLabel}...'`,
+        `  cargo nextest run ${pkgFlags} --locked; $rustExit = $LASTEXITCODE`,
+        "} else {",
+        fallbackCargoBlock,
+        "}",
+      ].join("\n");
+
+  if (skipFrontendTests) {
+    return [
+      "Write-Host '[jacy-dev] 已按 --skip-frontend-tests 跳过 JACY 侧前端测试'",
+      rustTestBlock,
+      "if ($rustExit -ne 0) { exit $rustExit }",
+    ].join("\n");
+  }
+
+  return [
+    "$feOutLog = Join-Path $preflightRoot 'release-fe-test.out.log'",
+    "$feErrLog = Join-Path $preflightRoot 'release-fe-test.err.log'",
+    "Remove-Item -LiteralPath $feOutLog, $feErrLog -Force -ErrorAction SilentlyContinue",
+    "$feScript = \"Set-Location -LiteralPath '$repoDir\\apps\\codex-plus-manager'; npm run check; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; npm test; exit `$LASTEXITCODE\"",
+    "$feProc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $feScript) -RedirectStandardOutput $feOutLog -RedirectStandardError $feErrLog -PassThru",
+    "Write-Host '[jacy-dev] 前端 check+test 与 Rust 测试并行启动...'",
+    rustTestBlock,
+    "if (-not $feProc.HasExited) { $feProc.WaitForExit() }",
+    "$feExit = $feProc.ExitCode",
+    "Write-Host \"[jacy-dev] 并行测试结束: Rust exit=$rustExit, Frontend exit=$feExit\"",
+    "if ($feExit -ne 0) {",
+    "  Write-Host '--- Frontend stdout ---'",
+    "  if (Test-Path -LiteralPath $feOutLog) { Get-Content -LiteralPath $feOutLog -Tail 80 }",
+    "  Write-Host '--- Frontend stderr ---'",
+    "  if (Test-Path -LiteralPath $feErrLog) { Get-Content -LiteralPath $feErrLog -Tail 80 }",
+    "  exit $feExit",
+    "}",
+    "if ($rustExit -ne 0) { exit $rustExit }",
+  ].join("\n");
+}
+
 function cmdRelease(tag, flags) {
   if (!tag || !/^v\d+\.\d+\.\d+(?:\.[1-9]\d*)?$/.test(tag)) {
     throw new Error("请提供正式版本标签，例如: node scripts/jacy-dev.mjs release v2.9.19.10");
   }
   const skipTests = flags.includes("--skip-tests");
+  const skipFrontendTests = flags.includes("--skip-frontend-tests");
+  const changedTests = flags.includes("--changed-tests");
+  const forceCargoTest = flags.includes("--cargo-test");
+  const fastCompress = !flags.includes("--lzma");
+  const forceLocalUpload = flags.includes("--local-upload");
   checkAgentPaths();
   runLocal("node", ["scripts/release-meta.mjs", "check", tag], { stdio: "inherit" });
   const notes = runLocal("node", ["scripts/release-meta.mjs", "notes", tag]).stdout;
@@ -224,47 +454,96 @@ function cmdRelease(tag, flags) {
     throw new Error(`标签 ${tag} 与 package.json 版本 ${pkgVersion} (v${winVersion}) 不一致。`);
   }
 
-  syncToJacy({ includeDirty: false });
-  const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
-  const testSteps = skipTests
-    ? "Write-Host '[jacy-dev] 已按 --skip-tests 跳过全量测试'"
-    : [
-        "Push-Location apps/codex-plus-manager",
-        "try {",
-        "  npm run check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-        "  npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-        "} finally { Pop-Location }",
-        "cargo test --workspace --locked --exclude codex-plus-data; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-        "cargo test --locked -p codex-plus-data -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-      ].join("\n");
+  let testPackages = null;
+  if (changedTests && !skipTests) {
+    const prevTagRes = runLocal("git", ["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD~1"], { allowFail: true });
+    if (prevTagRes.status === 0 && prevTagRes.stdout.trim()) {
+      const prevTag = prevTagRes.stdout.trim();
+      const diffFiles = runLocal("git", ["diff", "--name-only", `${prevTag}..HEAD`], { allowFail: true })
+        .stdout.split(/\r?\n/)
+        .filter(Boolean);
+      testPackages = detectChangedTestPackages(diffFiles);
+      console.error(
+        `[jacy-dev] --changed-tests (对比 ${prevTag}): ${testPackages ? testPackages.join(", ") : "涉及 core，执行全量"}`
+      );
+    }
+  }
 
-  console.error(`[jacy-dev] 在 JACY 执行路线 B 极速构建与打包 (${tag})...`);
+  syncToJacy({ includeDirty: false });
+  const frontendFp = computeFrontendFingerprint();
+  const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
+  const testSteps = buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargoTest, packages: testPackages });
+  const viVersion = (() => {
+    const m = winVersion.match(/^(\d+\.\d+\.\d+)(?:\.(\d+))?/);
+    return m ? `${m[1]}.${m[2] ?? 0}` : "0.0.0.0";
+  })();
+  const nsisArgArray = buildNsisArgs({ version: winVersion, viVersion, fastCompress }).map(psQuote).join(", ");
+
+  const body = [
+    "此版本为本 fork 的 Windows x64 发布（JACY 物理机直出），提供 Windows 安装包与便携包。",
+    "",
+    "### 本次更新说明",
+    notes.trim(),
+    "",
+  ].join("\n");
+  const setupName = `CodexPlusPlus-${winVersion}-windows-x64-setup.exe`;
+  const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
+  const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
+
+  const canDirectRelease = !forceLocalUpload && runJacyPwsh("gh auth status 2>&1 | Out-Null; exit $LASTEXITCODE", {
+    stream: false,
+    allowFail: true,
+  }).status === 0;
+  if (!canDirectRelease && !forceLocalUpload) {
+    console.error("[jacy-dev] JACY 本机 gh 登录态不可用，打包后将回退到 18127 拉回上传（在 JACY 运行 gh auth login 可开启直传省 4–6 分钟）");
+  }
+
+  console.error(`[jacy-dev] 在 JACY 执行路线 B 极速构建与打包 (${tag}, NSIS=${fastCompress ? "zlib" : "lzma"}, upload=${canDirectRelease ? "jacy-direct" : "local-scp"})...`);
   runJacyPwsh(
     `${jacyEnvPrelude()}\n` +
     `Set-Location -LiteralPath $repoDir\n` +
     `node scripts/prepare-sherpa-cache.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `Push-Location apps/codex-plus-manager\n` +
-    `try {\n` +
-    `  if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
-    `  npm run vite:build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `} finally { Pop-Location }\n` +
+    `$feFp = ${psQuote(frontendFp)}\n` +
+    `$fpFile = Join-Path $preflightRoot 'frontend-dist.sha256'\n` +
+    `$distIndex = Join-Path $repoDir 'apps\\codex-plus-manager\\dist\\index.html'\n` +
+    `$skipFe = $false\n` +
+    `if ($feFp -and (Test-Path -LiteralPath $distIndex) -and (Test-Path -LiteralPath $fpFile)) {\n` +
+    `  if ((Get-Content -LiteralPath $fpFile -Raw).Trim() -eq $feFp) {\n` +
+    `    Write-Host '[jacy-dev] 前端源码未变化，复用已有 dist，跳过 vite:build'\n` +
+    `    $skipFe = $true\n` +
+    `  }\n` +
+    `}\n` +
+    `if (-not $skipFe) {\n` +
+    `  Push-Location apps/codex-plus-manager\n` +
+    `  try {\n` +
+    `    if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
+    `    npm run vite:build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
+    `  } finally { Pop-Location }\n` +
+    `  if ($feFp) { Set-Content -LiteralPath $fpFile -Value $feFp -Encoding utf8NoBOM }\n` +
+    `}\n` +
     `${testSteps}\n` +
-    `cargo build --release --locked -p codex-plus-manager; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
+    `cargo build --release --locked -p codex-plus-manager --bin codex-plus-plus; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
     `if (Test-Path -LiteralPath 'dist/windows') { Remove-Item -LiteralPath 'dist/windows' -Recurse -Force }\n` +
     `New-Item -ItemType Directory -Force -Path 'dist/windows/app' | Out-Null\n` +
     `Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\\codex-plus-plus.exe') -Destination 'dist/windows/app/codex-plus-plus.exe'\n` +
-    `$version = ${psQuote(winVersion)}\n` +
-    `$viVersion = if ($version -match '^(\\d+\\.\\d+\\.\\d+)(?:\\.(\\d+))?') { "$($Matches[1]).$($Matches[2] ?? 0)" } else { '0.0.0.0' }\n` +
-    `Push-Location scripts/installer/windows\n` +
-    `try {\n` +
-    `  & ${psQuote(JACY_NSIS)} '/INPUTCHARSET' 'UTF8' "/DVERSION=$version" "/DVI_VERSION=$viVersion" '/DARCH=x64' 'CodexPlusPlus.nsi'\n` +
-    `  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `} finally { Pop-Location }\n` +
-    `$zipPath = "dist/windows/CodexPlusPlus-$version-windows-x64.zip"\n` +
-    `Compress-Archive -Path 'dist/windows/app/codex-plus-plus.exe' -DestinationPath $zipPath -Force\n` +
-    `$setupPath = "dist/windows/CodexPlusPlus-$version-windows-x64-setup.exe"\n` +
+    `$nsisDir = Join-Path $repoDir 'scripts\\installer\\windows'\n` +
+    `$zipPath = Join-Path $repoDir 'dist\\windows\\${zipName}'\n` +
+    `$setupPath = Join-Path $repoDir 'dist\\windows\\${setupName}'\n` +
+    `$exePath = Join-Path $repoDir 'dist\\windows\\app\\codex-plus-plus.exe'\n` +
+    `$nsisArgs = @(${nsisArgArray})\n` +
+    `Write-Host '[jacy-dev] 并行执行 NSIS 打包与 ZIP 压缩...'\n` +
+    `$nsisProc = Start-Process -FilePath ${psQuote(JACY_NSIS)} -ArgumentList $nsisArgs -WorkingDirectory $nsisDir -NoNewWindow -PassThru\n` +
+    `$hasTar = [bool](Get-Command tar.exe -ErrorAction SilentlyContinue)\n` +
+    `if ($hasTar) {\n` +
+    `  & tar.exe -a -cf $zipPath -C (Join-Path $repoDir 'dist\\windows\\app') 'codex-plus-plus.exe'\n` +
+    `  if ($LASTEXITCODE -ne 0) { throw "tar.exe zip failed ($LASTEXITCODE)" }\n` +
+    `} else {\n` +
+    `  Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Fastest -Force\n` +
+    `}\n` +
+    `if (-not $nsisProc.HasExited) { $nsisProc.WaitForExit() }\n` +
+    `if ($nsisProc.ExitCode -ne 0) { throw "makensis failed ($($nsisProc.ExitCode))" }\n` +
     `if (!(Test-Path -LiteralPath $setupPath)) { throw "Missing NSIS installer: $setupPath" }\n` +
-    `$exeHash = (Get-FileHash -LiteralPath 'dist/windows/app/codex-plus-plus.exe' -Algorithm SHA256).Hash.ToLowerInvariant()\n` +
+    `$exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()\n` +
     `$info = [ordered]@{\n` +
     `  version = ${psQuote(pkgVersion)}\n` +
     `  commit = ${psQuote(head)}\n` +
@@ -282,15 +561,47 @@ function cmdRelease(tag, flags) {
     `$info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
     `Copy-Item -LiteralPath $setupPath -Destination ${psQuote(remoteStage)}\n` +
     `Copy-Item -LiteralPath $zipPath -Destination ${psQuote(remoteStage)}\n` +
+    (canDirectRelease
+      ? [
+          `$notesText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${psQuote(Buffer.from(body, "utf8").toString("base64"))}))`,
+          `$notesPath = Join-Path ${psQuote(remoteStage)} 'release-notes.md'`,
+          `Set-Content -LiteralPath $notesPath -Value $notesText -Encoding utf8NoBOM`,
+          `$assetNames = @(${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json')`,
+          `$shaLines = @()`,
+          `$shaMap = @{}`,
+          `foreach ($n in $assetNames) {`,
+          `  $h = (Get-FileHash -LiteralPath (Join-Path ${psQuote(remoteStage)} $n) -Algorithm SHA256).Hash.ToLowerInvariant()`,
+          `  $shaLines += "$h  $n"`,
+          `  $shaMap[$n] = $h`,
+          `}`,
+          `$sumsPath = Join-Path ${psQuote(remoteStage)} 'SHA256SUMS.txt'`,
+          `Set-Content -LiteralPath $sumsPath -Value (($shaLines -join "\`n") + "\`n") -Encoding utf8NoBOM`,
+          `$latestAssets = @()`,
+          `foreach ($n in @(${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json', 'SHA256SUMS.txt')) {`,
+          `  $item = [ordered]@{ name = $n; url = "${baseUrl}/" + [System.Uri]::EscapeDataString($n) }`,
+          `  if ($shaMap.ContainsKey($n)) { $item.sha256 = $shaMap[$n] }`,
+          `  $latestAssets += $item`,
+          `}`,
+          `$latestObj = [ordered]@{ version = ${psQuote(tag)}; url = "https://github.com/${REPO_SLUG}/releases/tag/${tag}"; body = $notesText; assets = $latestAssets }`,
+          `$latestPath = Join-Path ${psQuote(remoteStage)} 'latest.json'`,
+          `$latestObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM`,
+          `Write-Host '[jacy-dev] 在 JACY 直传 GitHub Release ${tag}...'`,
+          `& gh release create ${psQuote(tag)} --repo ${psQuote(REPO_SLUG)} --target ${psQuote(head)} --title ${psQuote(`Codex++ ${tag} — Windows x64`)} --notes-file $notesPath --latest (Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}) (Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}) (Join-Path ${psQuote(remoteStage)} 'build-info.json') $sumsPath $latestPath`,
+          `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+        ].join("\n") + "\n"
+      : "") +
     `Write-Output "JACY_RELEASE_PACKAGED=$exeHash"`
   );
+
+  if (canDirectRelease) {
+    console.log(`Released ${tag} (jacy-direct) -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
+    return;
+  }
 
   const localStage = resolve("dist/jacy-release", tag);
   if (existsSync(localStage)) rmSync(localStage, { recursive: true, force: true });
   mkdirSync(localStage, { recursive: true });
 
-  const setupName = `CodexPlusPlus-${winVersion}-windows-x64-setup.exe`;
-  const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
   for (const fileName of [setupName, zipName, "build-info.json"]) {
     runLocal("scp", [`${JACY_HOST}:E:/codexpp-preflight/release/${tag}/${fileName}`, join(localStage, fileName)]);
   }
@@ -298,17 +609,8 @@ function cmdRelease(tag, flags) {
   const shaEntries = [setupName, zipName, "build-info.json"].map((name) => [name, sha256File(join(localStage, name))]);
   const checksumsText = shaEntries.map(([name, sha]) => `${sha}  ${name}\n`).join("");
   writeFileSync(join(localStage, "SHA256SUMS.txt"), checksumsText, "utf8");
-
-  const body = [
-    "此版本为本 fork 的 Windows x64 发布（JACY 物理机直出），提供 Windows 安装包与便携包。",
-    "",
-    "### 本次更新说明",
-    notes.trim(),
-    "",
-  ].join("\n");
   writeFileSync(join(localStage, "release-notes.md"), body, "utf8");
 
-  const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
   const shaMap = new Map(shaEntries);
   const latestPayload = {
     version: tag,
@@ -350,17 +652,22 @@ function cmdRelease(tag, flags) {
   console.log(`Released ${tag} -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
 }
 
-const [, , subcmd, ...rest] = process.argv;
-if (subcmd === "sync") {
-  const head = syncToJacy({ includeDirty: true });
-  console.log(`Synced ${head} (+ local diff) to ${JACY_HOST}:${JACY_REPO}`);
-} else if (subcmd === "test") {
-  cmdTest(rest);
-} else if (subcmd === "build") {
-  cmdBuild(rest);
-} else if (subcmd === "release") {
-  cmdRelease(rest[0], rest.slice(1));
-} else {
-  console.error("用法: node scripts/jacy-dev.mjs <sync|test|build|release> [args...]");
-  process.exit(2);
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const [, , subcmd, ...rest] = process.argv;
+  if (subcmd === "sync") {
+    const head = syncToJacy({ includeDirty: true });
+    console.log(`Synced ${head} (+ local diff) to ${JACY_HOST}:${JACY_REPO}`);
+  } else if (subcmd === "check") {
+    cmdCheck(rest);
+  } else if (subcmd === "test") {
+    cmdTest(rest);
+  } else if (subcmd === "build") {
+    cmdBuild(rest);
+  } else if (subcmd === "release") {
+    cmdRelease(rest[0], rest.slice(1));
+  } else {
+    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|build|release> [args...]");
+    process.exit(2);
+  }
 }

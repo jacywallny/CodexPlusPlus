@@ -48,3 +48,17 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# 正式发版档：保持完整运行期优化（opt-level = 2 与 3 在桌面管理器几乎无体感差异），
+# 配合 codegen-units = 64 与 incremental = true 大幅缩短多核编译与升版重编耗时。
+[profile.release]
+opt-level = 2
+codegen-units = 64
+incremental = true
+
+# 本地试测快速发布档：保留基本优化与增量编译，缩短 JACY build --pull --fast 迭代耗时；正式发版仍用 release。
+[profile.fast-release]
+inherits = "release"
+opt-level = 1
+incremental = true
+codegen-units = 64

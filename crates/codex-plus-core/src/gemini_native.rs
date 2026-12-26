@@ -361,8 +361,13 @@ mod tests {
         let entry = &catalog["models"][0];
         assert_eq!(entry["context_window"], 524288);
         assert_eq!(entry["default_reasoning_level"], "medium");
-        assert_eq!(entry["supported_reasoning_levels"].as_array().unwrap().len(), 1);
-        assert_eq!(entry["supported_reasoning_levels"][0]["effort"], "medium");
+        let levels: Vec<&str> = entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["effort"].as_str())
+            .collect();
+        assert_eq!(levels, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(serde_json::to_value(relay.protocol).unwrap(), "geminiNative");
         let req = crate::relay_headers::apply_for_protocol(reqwest::Client::new().post(url), &relay)
             .build().unwrap();
