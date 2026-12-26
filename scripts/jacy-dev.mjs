@@ -38,10 +38,32 @@ function encodePwsh(script) {
 
 function runJacyPwsh(script, { stream = true, allowFail = false } = {}) {
   const b64 = encodePwsh(script);
-  const res = spawnSync("ssh", ["-o", "ConnectTimeout=15", JACY_HOST, `pwsh -NoProfile -EncodedCommand ${b64}`], {
-    encoding: "utf8",
-    stdio: stream ? "inherit" : "pipe",
-  });
+  let res;
+  if (b64.length <= 5000) {
+    res = spawnSync("ssh", ["-o", "ConnectTimeout=15", JACY_HOST, `pwsh -NoProfile -EncodedCommand ${b64}`], {
+      encoding: "utf8",
+      stdio: stream ? "inherit" : "pipe",
+    });
+  } else {
+    const tmpDir = join(tmpdir(), `jacy-pwsh-${Date.now()}-${process.pid}`);
+    mkdirSync(tmpDir, { recursive: true });
+    const localScript = join(tmpDir, "run.ps1");
+    const remoteScriptWin = `${JACY_ROOT}\\run-${process.pid}.ps1`;
+    const remoteScriptScp = `E:/codexpp-preflight/run-${process.pid}.ps1`;
+    try {
+      writeFileSync(localScript, `\uFEFF${script}\n`, "utf8");
+      runLocal("scp", [localScript, `${JACY_HOST}:${remoteScriptScp}`]);
+      const runner = encodePwsh(
+        `try { & '${remoteScriptWin}'; exit $LASTEXITCODE } finally { Remove-Item -LiteralPath '${remoteScriptWin}' -Force -ErrorAction SilentlyContinue }`
+      );
+      res = spawnSync("ssh", ["-o", "ConnectTimeout=15", JACY_HOST, `pwsh -NoProfile -EncodedCommand ${runner}`], {
+        encoding: "utf8",
+        stdio: stream ? "inherit" : "pipe",
+      });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
   if (res.error) throw res.error;
   if (res.status !== 0 && !allowFail) {
     const detail = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
