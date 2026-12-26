@@ -17,6 +17,8 @@ use codex_plus_core::gateway::apply::{
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
+use codex_plus_core::gateway::native_models;
+use codex_plus_core::gateway::usage::{local_day, sessions::SessionUsage, shift_day, usage_range};
 use codex_plus_core::gateway::store::{
     AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
     MultiAgentRouting, new_client_token,
@@ -39,6 +41,9 @@ pub struct GatewayPoolEntry {
     pub protocol: RelayProtocol,
     pub official: bool,
     pub models: Vec<String>,
+    /// 非对话、内部专用模型，不参与原生 ID 选择。只传例外，避免重复传整份目录。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub non_native_models: Vec<String>,
     pub key_count: usize,
     /// 已保存的 Key（打码，#2782）：只有标识和头尾几位，Key 原文不传给界面。订阅账号等不用 Key 的为空。
     pub keys: Vec<apply::ProviderKeyView>,
@@ -57,6 +62,10 @@ pub struct GatewayPoolEntry {
     pub model_windows: std::collections::BTreeMap<String, u64>,
     /// 没单独写窗口的模型用的窗口。
     pub context_window: Option<u64>,
+    /// 按模型的最大输出 tokens（上游模型名 → token）。
+    pub model_max_output_tokens: std::collections::BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的最大输出 tokens。
+    pub max_output_tokens: Option<u64>,
     /// 自动压缩阈值（窗口的百分比，按模型 + 默认值，#3100）；没设时为空。
     pub auto_compact: codex_plus_core::gateway::store::ProviderAutoCompact,
     /// 登录得到的账号：`chatgpt` / `copilot` / `grok`；普通供应商为空。
@@ -340,7 +349,7 @@ fn port() -> u16 {
         .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port)
 }
 
-fn context() -> ApplyContext {
+pub(crate) fn context() -> ApplyContext {
     ApplyContext::default_paths(port())
 }
 
@@ -363,6 +372,7 @@ fn pool_entry(
     >,
     upstream: (Vec<String>, Vec<String>),
 ) -> GatewayPoolEntry {
+    let models = codex_plus_core::gateway::route::relay_models(relay);
     GatewayPoolEntry {
         agy_direct_supported: false,
         pool_owner: None,
@@ -371,7 +381,8 @@ fn pool_entry(
         base_url: relay.base_url.trim().to_string(),
         protocol: relay.protocol,
         official: codex_plus_core::official_login::member_uses_official_login_transport(relay),
-        models: codex_plus_core::gateway::route::relay_models(relay),
+        non_native_models: models.iter().filter(|model| !native_models::is_candidate(model)).cloned().collect(),
+        models,
         key_count: key_pool::expand_keys(relay).len(),
         keys: Vec::new(),
         enabled,
@@ -380,6 +391,8 @@ fn pool_entry(
         model_prices,
         model_windows: Default::default(),
         context_window: None,
+        model_max_output_tokens: Default::default(),
+        max_output_tokens: (relay.anthropic_max_tokens > 0).then_some(relay.anthropic_max_tokens),
         auto_compact: Default::default(),
         model_metadata: relay.model_metadata.clone(),
         image_models: codex_plus_core::gateway::images::provider_image_models(relay),
@@ -582,6 +595,11 @@ fn build_payload(settings: &BackendSettings, mut gateway: GatewaySettings) -> Ga
             subscription_block_reason: codex_plus_core::gateway::quota::dispatch_decision(&gateway, &provider.relay).err().map(|blocked| blocked.message),
             model_windows: provider.model_windows.clone(),
             context_window: provider.context_window,
+            model_max_output_tokens: provider.model_max_output_tokens.clone(),
+            max_output_tokens: provider.max_output_tokens.or_else(|| {
+                (provider.relay.anthropic_max_tokens > 0)
+                    .then_some(provider.relay.anthropic_max_tokens)
+            }),
             auto_compact: provider.auto_compact.clone(),
             key_rpm: provider.key_rpm,
             key_concurrency: provider.key_concurrency,
@@ -736,6 +754,12 @@ fn build_payload(settings: &BackendSettings, mut gateway: GatewaySettings) -> Ga
     );
     let mut gateway = gateway;
     gateway.providers.clear();
+    // 身份摘要只在后端比较，模型选择器复用已脱敏的凭据列表。
+    for binding in gateway.bindings.values_mut() {
+        for choice in binding.native_model_defaults.values_mut() {
+            choice.account_fingerprint.clear();
+        }
+    }
     GatewayPayload {
         image_options,
         image_auto,
@@ -1453,7 +1477,9 @@ fn notify_codex_model_catalog_changed() {
                         if !matches!(codex_plus_core::cdp::extension_cdp_kind(&target), Some("main" | "quick-chat")) {
                             continue;
                         }
-                        let url = target.web_socket_debugger_url.as_deref().expect("injectable target");
+                        let Some(url) = target.web_socket_debugger_url.as_deref() else {
+                            continue;
+                        };
                         codex_plus_core::cdp::validate_cdp_websocket_url(url, port)?;
                         codex_plus_core::bridge::evaluate_script(
                             url,
@@ -1971,6 +1997,29 @@ pub fn save_gateway_multi_agent_routing(
         "保存多智能体角色模型路由失败",
         result,
     )
+}
+
+#[tauri::command]
+pub async fn save_gateway_native_model_default(
+    model: String,
+    provider_id: Option<String>,
+    credential_id: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        let ctx = context();
+        let result = native_models::save_default(
+            &ctx.gateway,
+            &model,
+            provider_id.as_deref(),
+            credential_id.as_deref(),
+        ).and_then(|_| {
+            apply::refresh_enabled_coalesced_wait(&ctx)
+                .context("原生模型设置已保存，但 Agent 配置刷新失败")?;
+            notify_codex_model_catalog_changed();
+            Ok(())
+        });
+        respond("原生模型设置已保存。", "更新原生模型设置失败", result)
+    }).await
 }
 
 #[tauri::command]
@@ -2929,17 +2978,24 @@ pub fn save_gateway_provider_newapi_access(
     )
 }
 
-/// 改供应商的上下文窗口（按模型的和其余模型用的默认值）与自动压缩阈值（#3100，可不传）；
-/// 都写在 Agent 的模型资料里，存完重写 Agent 配置。
+/// 改供应商的上下文窗口（按模型的和其余模型用的默认值）、最大输出 tokens（可不传）
+/// 与自动压缩阈值（#3100，可不传）；都写在 Agent 的模型资料里，存完重写 Agent 配置。
 #[tauri::command]
 pub async fn save_gateway_provider_windows(
     id: String,
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+    max_output_tokens: Option<codex_plus_core::gateway::store::ProviderMaxOutputTokens>,
 ) -> CommandResult<Option<GatewayPayload>> {
     run_provider_save(move || {
-        save_gateway_provider_windows_blocking(id, windows, fallback, auto_compact)
+        save_gateway_provider_windows_blocking(
+            id,
+            windows,
+            fallback,
+            auto_compact,
+            max_output_tokens,
+        )
     })
     .await
 }
@@ -2949,12 +3005,23 @@ fn save_gateway_provider_windows_blocking(
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+    max_output_tokens: Option<codex_plus_core::gateway::store::ProviderMaxOutputTokens>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let store = GatewayStore::default();
     let result = apply::set_provider_windows(&store, &id, windows, fallback)
         .and_then(|saved| match auto_compact {
             // 旧界面不传压缩阈值：原样保留（#3100）。
             Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
+            None => Ok(saved),
+        })
+        .and_then(|saved| match max_output_tokens {
+            // 旧界面不传最大输出 tokens：原样保留。
+            Some(max_output) => apply::set_provider_max_output_tokens(
+                &store,
+                &id,
+                max_output.models,
+                max_output.fallback,
+            ),
             None => Ok(saved),
         })
         .and_then(|saved| {
@@ -3215,19 +3282,38 @@ pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPa
     }
 }
 
+static GATEWAY_WATCH_TASKS: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>> =
+    Mutex::new(Vec::new());
+
 /// 后台任务：启动时补一次价格，之后每小时看一眼，超过一天没检查的供应商重新拉上游模型；
 /// 上游声明的思考档位变了就重写开着的 Agent 的模型目录。另外每 10 分钟查一遍订阅账号的额度。
 pub fn start_model_watch() {
-    tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
+    stop_model_watch();
+    let model_task = tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
         std::thread::spawn(|| {
             if GatewayStore::default().load().is_ok_and(|gateway| gateway.any_enabled()) {
                 let _ = refresh_agents(Ok(()));
             }
         });
     }));
-    tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
+    let quota_task = tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
         GatewayStore::default(),
     ));
+    let mut tasks = GATEWAY_WATCH_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    tasks.push(model_task);
+    tasks.push(quota_task);
+}
+
+/// 进程退出时中止模型与额度后台轮询任务。
+pub fn stop_model_watch() {
+    let mut tasks = GATEWAY_WATCH_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    for handle in tasks.drain(..) {
+        handle.abort();
+    }
 }
 
 /// 按 id 取共享供应商里的中转配置。
@@ -3535,6 +3621,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
         agy_efforts: Default::default(),
     };
@@ -3960,6 +4047,7 @@ fn probe_cli_version(binary: &str) -> Option<String> {
             }
             _ => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
         }
@@ -3987,6 +4075,104 @@ fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn session_usage_ranges_include_both_local_dates() {
+        use serde_json::json;
+        for (range, from, to) in [
+            ("today", Some("2024-03-01"), "2024-03-01"),
+            ("yesterday", Some("2024-02-29"), "2024-02-29"),
+            ("7d", Some("2024-02-24"), "2024-03-01"),
+            ("30d", Some("2024-02-01"), "2024-03-01"),
+            ("all", None, "2024-03-01"),
+        ] {
+            assert_eq!(
+                super::session_usage_query("2024-03-01", range),
+                json!({
+                    "from":from, "to":to, "includeFingerprints":false, "includeSessionMetadata":false
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn session_usage_reads_isolated_rollouts_after_consent() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        const CHILD: &str = "CODEX_PLUS_TEST_SESSION_USAGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gateway_commands::tests::session_usage_reads_isolated_rollouts_after_consent",
+                ])
+                .env(CHILD, "1")
+                .env("CODEX_HOME", temp.path().join("codex"))
+                .env("CODEX_PLUS_STATE_DIR", temp.path().join("state"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let read = || -> Value {
+            let response =
+                tauri::async_runtime::block_on(super::load_codex_session_usage("all".into()));
+            let value = serde_json::to_value(response).unwrap();
+            assert_eq!(value["status"], "ok");
+            value
+        };
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        let settings = codex_plus_core::paths::default_settings_path();
+        let index = settings.with_file_name("usage-history");
+        assert_eq!(read()["enabled"], false);
+        assert!(!index.exists());
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        assert_eq!(read()["enabled"], false);
+        assert!(!index.exists());
+        let session = "00000000-0000-4000-8000-000000003969";
+        let at = format!("{}T12:00:00Z", super::shift_day(&super::usage_today(), -2));
+        let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10});
+        let lines = [
+            json!({"type":"session_meta","timestamp":at,"payload":{"id":session,"model_provider":"custom","source":"cli"}}),
+            json!({"type":"turn_context","timestamp":at,"payload":{"turn_id":"fixture","model":"fixture-model"}}),
+            json!({"type":"event_msg","timestamp":at,"payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}}),
+        ];
+        fs::write(
+            home.join("sessions")
+                .join(format!("rollout-{session}.jsonl")),
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        fs::write(
+            &settings,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut result = read();
+        while result["processing"] == true && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            result = read();
+        }
+        assert_eq!(result["processing"], false);
+        assert_eq!(result["totals"]["inputTokens"], 100);
+        assert_eq!(result["totals"]["cachedTokens"], 20);
+        assert_eq!(result["totals"]["outputTokens"], 10);
+        assert_eq!(result["totals"]["recordCount"], 1);
+        assert_eq!(result["rows"][0]["model"], "fixture-model");
+        assert!(!result.to_string().contains(session));
+        assert!(!settings.with_file_name("gateway-usage.json").exists());
+        fs::write(&settings, "{}").unwrap();
+        assert_eq!(read()["enabled"], false);
+        codex_plus_data::usage_history::clear_history(&home);
+    }
 
     #[test]
     fn auto_group_views_report_order_customized_independently_from_other_settings() {
@@ -4366,6 +4552,46 @@ pub async fn load_local_usage_history(period: String) -> serde_json::Value {
     })
 }
 
+fn usage_today() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or_default();
+    local_day(now)
+}
+
+fn session_usage_query(today: &str, range: &str) -> serde_json::Value {
+    let (end, days) = usage_range(today, range);
+    let start = days.map(|n| shift_day(&end, 1 - i64::from(n)));
+    serde_json::json!({
+        "from": start, "to": end,
+        "includeFingerprints": false, "includeSessionMetadata": false,
+    })
+}
+
+/// 独立读取本机 Codex 会话，包括直连。仅返回日期、角色、模型和计量汇总。
+#[tauri::command]
+pub async fn load_codex_session_usage(range: String) -> CommandResult<Option<SessionUsage>> {
+    match tauri::async_runtime::spawn_blocking(move || load_codex_session_usage_blocking(&range))
+        .await
+    {
+        Ok(Ok(summary)) => ok("", Some(summary)),
+        _ => failed("本机用量历史暂不可用。", None),
+    }
+}
+
+fn load_codex_session_usage_blocking(range: &str) -> anyhow::Result<SessionUsage> {
+    if !SettingsStore::default().usage_history_enabled()? {
+        return Ok(SessionUsage::default());
+    }
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let query = session_usage_query(&usage_today(), range);
+    let history = codex_plus_data::usage_history::query_history(&home, &query);
+    // 价格读取失败时仍可查看 token。只使用本机缓存的公开价格，不触发预热下载。
+    let gateway = GatewayStore::default().load();
+    let catalog = gateway.as_ref().ok().and_then(|_| usage_public_catalog());
+    SessionUsage::from_history(history, &gateway.unwrap_or_default(), catalog.as_deref())
+}
 /// 公开价格表内存缓存：只缓存成功读到的表（绝不缓存 `None`），轮询路径反复命中时不再每次
 /// 同步读盘反序列化数 MB JSON；预热完成后由预热方直接写入缓存，下一次轮询立即可用。
 fn public_catalog_cache(
@@ -4419,17 +4645,13 @@ fn warm_public_catalog() {
 fn load_gateway_usage_blocking(
     range: &str,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
-    use codex_plus_core::gateway::usage::{UsageStore, local_day, usage_range};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or_default();
+    use codex_plus_core::gateway::usage::UsageStore;
     let gateway = GatewayStore::default().load().unwrap_or_default();
     let store = UsageStore::default();
     // 公开价格表（models.dev）兜底（#3464）：单次读用量文件，窗口内真的遇到「已删除且无价格存档」
     // 的供应商行才读价格表缓存（阻塞线程、只读盘不联网）；缓存缺失时只后台预热一次（带冷却），
     // 绝不在轮询路径等待网络。
-    let (end_day, days) = usage_range(&local_day(now), range);
+    let (end_day, days) = usage_range(&usage_today(), range);
     let result = store.summary_with_fallback(&end_day, days, &gateway, || {
         match usage_public_catalog() {
             Some(catalog) => Some(catalog),
@@ -5267,6 +5489,39 @@ pub fn reset_gateway_key_health(relay_id: String) -> CommandResult<Option<Gatewa
     ok("已重置该供应商的 Key 状态。", current_payload())
 }
 
+/// 清掉全部供应商的内存态 Key 状态（含手动临时停用、冷却、异常停用与熔断）。
+#[tauri::command]
+pub fn reset_all_gateway_key_health() -> CommandResult<Option<GatewayPayload>> {
+    key_pool::reset_all();
+    ok("已恢复全部 Key 状态。", current_payload())
+}
+
+/// 手动临时停用或重新启用供应商下的单个 API Key（仅存内存，重启后自动恢复）。
+#[tauri::command]
+pub fn set_gateway_key_temporarily_disabled(
+    relay_id: String,
+    key_id: String,
+    disabled: bool,
+) -> CommandResult<Option<GatewayPayload>> {
+    let gateway = match GatewayStore::default().load() {
+        Ok(gateway) => gateway,
+        Err(error) => return failed(&format!("读取本地服务配置失败：{error}"), current_payload()),
+    };
+    let Some(provider) = gateway.provider(&relay_id) else {
+        return failed(&format!("供应商不存在：{relay_id}"), current_payload());
+    };
+    let Some(runtime_key_id) = key_pool::resolve_runtime_key_id(&provider.relay, &key_id) else {
+        return failed("这个 Key 已经不在了，刷新后再试", current_payload());
+    };
+    key_pool::set_key_manually_disabled(&relay_id, &runtime_key_id, disabled);
+    let message = if disabled {
+        "已临时停用该 Key（重启后自动恢复）。"
+    } else {
+        "已重新启用该 Key。"
+    };
+    ok(message, current_payload())
+}
+
 /// 管理器启动（Tauri setup）时调用：[`start_from_saved_state`] 放到后台线程跑，不阻塞窗口出现。
 ///
 /// Codex 在 WSL 里运行时，重写配置要先查 WSL 虚拟网卡（PowerShell，最多 8 秒）再等监听绑定
@@ -5494,7 +5749,11 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             )),
             "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
             "save_gateway_provider_windows" => to_value(save_gateway_provider_windows_blocking(
-                arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
+                arg(&args, "id")?,
+                arg(&args, "windows")?,
+                arg(&args, "fallback")?,
+                arg(&args, "autoCompact")?,
+                arg(&args, "maxOutputTokens")?,
             )),
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?, arg(&args, "poolOwner")?)),
             "set_gateway_provider_enabled" => {
@@ -5503,6 +5762,12 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "reset_gateway_key_health" => {
                 to_value(reset_gateway_key_health(arg(&args, "relayId")?))
             }
+            "reset_all_gateway_key_health" => to_value(reset_all_gateway_key_health()),
+            "set_gateway_key_temporarily_disabled" => to_value(set_gateway_key_temporarily_disabled(
+                arg(&args, "relayId")?,
+                arg(&args, "keyId")?,
+                arg(&args, "disabled")?,
+            )),
             "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?, arg(&args, "poolOwner")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),
             "replace_gateway_provider_key" => to_value(replace_gateway_provider_key(

@@ -182,15 +182,15 @@ if (toCommit.length) {
 
 const slugMatch = releaseRemote.url.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
 const slug = slugMatch ? slugMatch[1] : "jacywallny/CodexPlusPlus";
+const isPersonalFork = slug.toLowerCase() === "jacywallny/codexplusplus";
 
-if (isFourPartRelease && !pushTagFlag) {
+if ((isFourPartRelease || isPersonalFork) && !pushTagFlag) {
   execFileSync("git", ["push", releaseRemote.name, "HEAD:refs/heads/main"], { cwd: root, stdio: "inherit" });
-  console.log(`\n✓ 已推送 ${tag} 版本号提交到 ${releaseRemote.name}/main（按 4 段版本门禁未直推 tag）。`);
-  const hybrid = slug.toLowerCase() === "jacywallny/codexplusplus";
-  if (hybrid) {
-    console.log("  1. node scripts/confirm-windows-hybrid.mjs --start-jacy");
-    console.log("  2. 等待云端主测试、数据层回归和 JACY 实测直传全部通过。");
-    console.log(`  3. 仅在获准发布该版本后复用本次运行：node scripts/confirm-windows-hybrid.mjs --jacy <RUN_ID> --publish ${tag}`);
+  console.log(`\n✓ 已推送 ${tag} 版本号提交到 ${releaseRemote.name}/main（按个人版门禁未直推 tag）。`);
+  if (isPersonalFork) {
+    console.log("  1. node scripts/jacy-dev.mjs build --pull（或 node scripts/confirm-windows-hybrid.mjs --start-jacy）");
+    console.log("  2. 完成本机隔离验收与测试确认。");
+    console.log(`  3. 仅在获准发布该版本后执行：node scripts/jacy-dev.mjs release ${tag}`);
     process.exit(0);
   }
   console.log(`  1. gh workflow run pr-build.yml --repo ${slug} --ref main -f platform=windows`);

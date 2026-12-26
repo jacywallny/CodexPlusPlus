@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
 import { managerDataRequest } from "./extension-manager-pages";
 import {
   handleManagerRequest,
   isManagerRequest,
-  managerPanelSrcdoc,
+  managerPanelBootstrap,
+  managerPanelId,
   MANAGER_PANEL_MIN_HEIGHT,
   type ManagerTheme,
 } from "./extension-manager-bridge";
@@ -27,7 +28,8 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
   kind?: "manager" | "settings";
 }) {
   const frame = useRef<HTMLIFrameElement | null>(null);
-  const [page, setPage] = useState<{ title: string; html: string } | null>(null);
+  const [page, setPage] = useState<{ title: string; src: string; scriptKey: string; kind: string } | null>(null);
+  const active = useRef<{ token: string; loaded: boolean } | null>(null);
   const [error, setError] = useState("");
   const [height, setHeight] = useState(240);
   const [theme, setTheme] = useState<ManagerTheme>(() => (document.querySelector(".shell")?.classList.contains("dark") ? "dark" : "light"));
@@ -37,11 +39,27 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
 
   useEffect(() => {
     let cancelled = false;
+    // 一次性文档地址和桥接令牌分别生成，URL 不携带令牌或拓展路径。
+    const id = managerPanelId();
+    const session = { token: managerPanelId(), loaded: false };
+    const discard = () => void invoke("discard_extension_panel", { id }).catch(() => {});
+    setPage(null);
     setError("");
-    invoke<{ title: string; html: string }>("extension_manager_page", { key: scriptKey, kind })
-      .then((result) => { if (!cancelled) setPage(result); })
-      .catch((reason) => { if (!cancelled) setError(String(reason)); });
-    return () => { cancelled = true; };
+    invoke<{ title: string }>("extension_manager_page", {
+      key: scriptKey, kind,
+      document: { id, bootstrap: managerPanelBootstrap(session.token), dark: latest.current.theme === "dark" },
+    }).then(({ title }) => {
+      if (cancelled) return discard();
+      active.current = session;
+      setPage({ title, src: convertFileSrc(id, "cpp-panel"), scriptKey, kind });
+    }).catch((reason) => { if (!cancelled) setError(String(reason)); });
+    return () => {
+      cancelled = true;
+      if (active.current === session) {
+        active.current = null;
+        if (!session.loaded) discard();
+      }
+    };
   }, [scriptKey, kind]);
 
   // 主题跟着管理器外壳（.shell.dark）走，变了推给面板页。
@@ -53,7 +71,7 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
     const observer = new MutationObserver(() => {
       const next = read();
       setTheme(next);
-      frame.current?.contentWindow?.postMessage({ __codexPlusManager: 1, event: "theme", value: next }, "*");
+      if (active.current) frame.current?.contentWindow?.postMessage({ __codexPlusManager: 1, event: "theme", value: next }, "*");
     });
     observer.observe(shell, { attributes: true, attributeFilter: ["class"] });
     return () => observer.disconnect();
@@ -61,14 +79,15 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
 
   // 配置在别处改了（设置表单、Codex 页面）也推给面板页。
   useEffect(() => {
-    frame.current?.contentWindow?.postMessage({ __codexPlusManager: 1, event: "config", value: config }, "*");
+    if (active.current) frame.current?.contentWindow?.postMessage({ __codexPlusManager: 1, event: "config", value: config }, "*");
   }, [config]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const target = frame.current?.contentWindow;
-      // 只认本面板 iframe 发来的请求；沙箱页的 origin 是 "null"，靠 source 判断归属。
-      if (!target || event.source !== target || !isManagerRequest(event.data)) return;
+      const session = active.current;
+      // 沙箱页的 origin 是 "null"，靠 source + 每份文档的令牌判断归属。
+      if (!target || !session || event.source !== target || !isManagerRequest(event.data, session.token)) return;
       void handleManagerRequest(event.data, {
         config: () => latest.current.config,
         saveConfig: (values) => latest.current.onSaveConfig(values),
@@ -83,25 +102,34 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
         },
         navigate: (next) => latest.current.onNavigate?.(next) ?? false,
         call: (route, payload) => invoke("extension_page_call", { key: scriptKey, route, payload }),
-      }).then((reply) => target.postMessage(reply, "*"));
+      }).then((reply) => {
+        if (active.current === session && frame.current?.contentWindow === target) target.postMessage(reply, "*");
+      });
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [scriptKey, kind]);
 
-  // srcdoc 只随页面内容变（主题变化经消息推送），否则每次换主题都会重载面板。
-  const srcdoc = useMemo(() => (page ? managerPanelSrcdoc(page.html, latest.current.theme) : ""), [page]);
+  const handleFrameLoad = () => {
+    const session = active.current;
+    if (!session) return;
+    // 同一 iframe 再次 load 即已自导航，连同未返回的后台调用和事件推送一起吊销。
+    if (session.loaded) active.current = null;
+    else session.loaded = true;
+  };
 
-  if (error) return <div className="extension-manager-panel is-error" role="alert">{t("面板加载失败：")}{error}</div>;
-  if (!page) return <div className="extension-manager-panel is-loading">{t("正在加载面板…")}</div>;
+  if (error) return <div className="extension-manager-panel is-error" role="alert">{t("面板加载失败：")}{t(error)}</div>;
+  if (!page || page.scriptKey !== scriptKey || page.kind !== kind) return <div className="extension-manager-panel is-loading">{t("正在加载面板…")}</div>;
   return (
     <div className={`extension-manager-panel${fullPage ? " is-full-page" : ""}`}>
       <iframe
+        key={page.src}
         ref={frame}
         title={page.title}
-        // 允许脚本和表单交互，外发由 CSP 限制；没有同源、弹窗、顶层跳转权限。iframe 自导航仍须信任作者。
+        // 允许脚本和表单交互，外发由 CSP 限制；没有同源、弹窗、顶层跳转权限。自导航后 onLoad 吊销桥接令牌。
         sandbox="allow-scripts allow-forms"
-        srcDoc={srcdoc}
+        onLoad={handleFrameLoad}
+        src={page.src}
         style={{ width: "100%", height: Math.max(fullPage ? 480 : MANAGER_PANEL_MIN_HEIGHT, height), border: 0, display: "block" }}
       />
     </div>

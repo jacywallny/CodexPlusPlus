@@ -51,6 +51,7 @@ import {
   providerEnabled,
   providerInput,
   skippedAgents,
+  withUnlistedMaxOutputTokens,
   quotaSupported,
   subscriptionBlockReason,
   maskAccountText,
@@ -354,7 +355,6 @@ export function ProvidersView({
   const pool = providersForPoolOwner(payload?.pool ?? [], poolOwner);
   const viewPayload = payload ? { ...payload, pool, ...(poolOwner === "agy" ? { codexProviders: [], codexAggregates: [] } : {}) } : payload;
   const direct = (poolOwner === "agy" ? payload?.agyDirectProviders : payload?.codexProviders) ?? [];
-  const [showDirect, setShowDirect] = useState(false);
   // 搜索词、展开的那一家、「已关闭」折叠状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("providers.query", "");
   // 从别的页跳过来指定了供应商：展开那一家并滚到它。读完就清掉。
@@ -454,10 +454,28 @@ export function ProvidersView({
     if (form?.mode !== "edit") return;
     if (await run(`edit:${form.entry.id}`, "update_gateway_provider", { id: form.entry.id, input: providerInput(draft) }, t("保存供应商"))) closeForm();
   };
-  const saveFormWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }) => {
+  const saveFormWindows = async (
+    modelWindows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => {
     if (!editingEntry || !formWindows) return;
     const windows = withUnlistedWindows(editingEntry, formWindows, modelWindows);
-    if (await run(`windows:${editingEntry.id}`, "save_gateway_provider_windows", { id: editingEntry.id, windows, fallback, autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact) }, t("保存上下文窗口"))) setFormWindows(null);
+    if (
+      await run(
+        `windows:${editingEntry.id}`,
+        "save_gateway_provider_windows",
+        {
+          id: editingEntry.id,
+          windows,
+          fallback,
+          autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact),
+          maxOutputTokens: withUnlistedMaxOutputTokens(editingEntry, formWindows, maxOutputTokens),
+        },
+        t("保存上下文窗口"),
+      )
+    ) setFormWindows(null);
   };
 
   return (
@@ -471,13 +489,13 @@ export function ProvidersView({
         {direct.length || pool.length ? (
           <div className="gw-provider-actions">
             {direct.length > 0 && (
-              <button className="gw-soft-button" aria-expanded={showDirect} onClick={() => setShowDirect(!showDirect)} type="button">
+              <button className="gw-soft-button" onClick={() => setAdding("import")} type="button">
                 <Plus aria-hidden="true" className="h-4 w-4" />
                 {t("从直连模式导入")}
               </button>
             )}
             {pool.length > 0 && (
-              <button className="gw-primary-button" onClick={openCatalog} type="button">
+              <button className="cx-primary" onClick={openCatalog} type="button">
                 <Plus aria-hidden="true" className="h-4 w-4" />
                 {t("添加供应商")}
               </button>
@@ -485,14 +503,6 @@ export function ProvidersView({
           </div>
         ) : null}
       </div>
-      {showDirect && direct.length > 0 && <div className="gw-pool-lists">
-        {direct.map(item => <div className="gw-provider-search-row" key={item.id}>
-          <span>{maskAccountName(item.name)}</span>
-          <button type="button" className="gw-soft-button" disabled={busy !== null} onClick={async () => {
-            if (await run(`copy:${item.id}`, "copy_direct_provider_to_gateway", { profileId: item.id, poolOwner: poolOwner ?? null }, t("复制到网关池"))) setShowDirect(false);
-          }}><Plus className="h-4 w-4" />{t("复制到网关池")}</button>
-        </div>)}
-      </div>}
       {pool.length ? (
         !poolOwner && codexPool ? (
           visible.length ? <codexPool.List form={codexPool.form} actions={codexPool.actions}
@@ -525,11 +535,11 @@ export function ProvidersView({
           <strong>{t("供应商池为空")}</strong>
           <div className="gw-pool-empty-actions">
             {pendingImports ? (
-              <button className="gw-primary-button" onClick={() => setAdding("import")} type="button">
+              <button className="cx-primary" onClick={() => setAdding("import")} type="button">
                 {tf("从直连模式导入 {0} 个", [pendingImports])}
               </button>
             ) : null}
-            <button className={pendingImports ? "gw-soft-button" : "gw-primary-button"} onClick={openCatalog} type="button">
+            <button className={pendingImports ? "cx-secondary" : "cx-primary"} onClick={openCatalog} type="button">
               <Plus className="h-4 w-4" />
               {t("添加供应商")}
             </button>
@@ -556,7 +566,7 @@ export function ProvidersView({
           busy={busy !== null}
           entry={{ ...editingEntry, models: formWindows }}
           onCancel={() => setFormWindows(null)}
-          onSave={(modelWindows, fallback, autoCompact) => void saveFormWindows(modelWindows, fallback, autoCompact)}
+          onSave={(modelWindows, fallback, autoCompact, _synced, maxOutputTokens) => void saveFormWindows(modelWindows, fallback, autoCompact, maxOutputTokens)}
         />
       ) : null}
     </>
@@ -640,18 +650,19 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
   };
   /** 登录订阅账号：ChatGPT / ChatGPT API / SuperGrok 走浏览器登录；Copilot 先显示验证码，再等你在 GitHub 上授权。
    * `skip` 是新添加时取消勾选的 Agent；重新登录已有账号时不传。`providerId` 给了时登录的账号加进这一家。 */
-  const login = async (kind: AccountKind, skip?: GatewayAgentId[], providerId?: string) => {
+  const login = async (kind: AccountKind, skip?: GatewayAgentId[], providerId?: string): Promise<boolean> => {
     const subscription = subscriptionOf(payload, kind);
     if (kind.startsWith("sub:")) {
       if (!subscription) {
         await notify(t("登录失败"), t("当前版本不支持这个订阅"), "failed");
-        return;
+        return false;
       }
       settleChooser();
-      return new Promise<void>((resolve) => {
+      await new Promise<void>((resolve) => {
         chooserDone.current = resolve;
         setChoosing({ item: subscription, skip, providerId });
       });
+      return true;
     }
     const id = ++attempt.current;
     const current = () => attempt.current === id;
@@ -665,21 +676,20 @@ export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify
           const result = await invoke<{ status: string; message: string } & Partial<DeviceCode>>("start_gateway_copilot_login");
           if (result.status !== "ok" || !result.userCode || !result.deviceCode) {
             await notify(tf("{0}失败", [title]), result.message, "failed");
-            return;
+            return false;
           }
           code = { deviceCode: result.deviceCode, userCode: result.userCode, verificationUri: result.verificationUri ?? "https://github.com/login/device", interval: result.interval ?? 5, expiresIn: result.expiresIn ?? 900 };
         } catch (error) {
           await notify(t("调用失败"), String(error), "failed");
-          return;
+          return false;
         }
         // 拿验证码期间已经取消了。
-        if (!current()) return;
+        if (!current()) return false;
         setDeviceCode(code);
-        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip, providerId, poolOwner }, title, false, { background: true });
-        return;
+        return Boolean(await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip, providerId, poolOwner }, title, false, { background: true }));
       }
       void notify(title, t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
-      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip || providerId || poolOwner ? { skipAgents: skip, providerId, poolOwner } : undefined, title, false, { background: true });
+      return Boolean(await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip || providerId || poolOwner ? { skipAgents: skip, providerId, poolOwner } : undefined, title, false, { background: true }));
     } finally {
       if (current()) {
         setPending(null);
@@ -779,14 +789,15 @@ export function ProviderAdder({
   scope,
   directOnly = false,
   onSubmitDraft,
+  onChatgptAuthSucceeded,
 }: {
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
   notify: Notify;
   onClose: () => void;
-  /** 「import」：引导卡片点进来，直接打开从直连模式导入。 */
-  startWith?: "catalog" | "import";
+  /** 「import」：引导卡片点进来，直接打开从直连模式导入；「paste-auth」：直接打开粘贴/选择 auth.json 导入弹窗。 */
+  startWith?: "catalog" | "import" | "paste-auth";
   /** 不管「添加供应商时自动加入」怎么设都预先勾上的 Agent（从 Claude 页添加时勾上 Claude Desktop）。 */
   includeAgents?: GatewayAgentId[];
   /** 从哪个 Agent 的页面加的：Claude 页传 `claude`，记进供应商，两边的「显示其他 Agent 的供应商」按它筛。 */
@@ -799,6 +810,8 @@ export function ProviderAdder({
   directOnly?: boolean;
   /** 可选的自定义提交（例如 Codex 原生协议写进直连列表）：返回 "done" 关闭，"cancel" 保持打开，"fallback" 继续走共享池创建。 */
   onSubmitDraft?: (draft: ProviderDraft) => Promise<"done" | "fallback" | "cancel">;
+  /** ChatGPT OAuth 登录或 auth.json 导入成功后的回调（用于在直连列表为空或无官方项时自动创建唯一「官方登录」条目）。 */
+  onChatgptAuthSucceeded?: () => Promise<void> | void;
 }) {
   const effectiveScope = scope ?? owner ?? (poolOwner === "agy" ? "agy" : undefined);
   // 独立模式下按所在页只给当前 Agent 打开（其它 Agent 记入 skipAgents，需要时随时在它自己的页面拨开）；
@@ -814,7 +827,7 @@ export function ProviderAdder({
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
   const [form, setForm] = useState<FormState | null>(null);
-  const [pasteAuthOpen, setPasteAuthOpen] = useState(false);
+  const [pasteAuthOpen, setPasteAuthOpen] = useState(startWith === "paste-auth");
   const [pasteAuthText, setPasteAuthText] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
   const { login, dialog } = useAccountLogin(payload, run, notify, poolOwner);
@@ -846,7 +859,13 @@ export function ProviderAdder({
           onLogin={(kind) => {
             setCatalogOpen(false);
             setLoggingIn(true);
-            void login(kind, skipAgents).finally(onClose);
+            void login(kind, skipAgents)
+              .then(async (ok) => {
+                if (ok && kind === "chatgpt") {
+                  await onChatgptAuthSucceeded?.();
+                }
+              })
+              .finally(onClose);
           }}
           onPasteAuthJson={() => { setCatalogOpen(false); setPasteAuthOpen(true); }}
           onPreset={(preset) => { setCatalogOpen(false); setForm({ mode: "preset", preset }); }}
@@ -866,7 +885,11 @@ export function ProviderAdder({
           onLogin={() => {
             setImportOnly(false);
             setLoggingIn(true);
-            void login("chatgpt", skipAgents).finally(onClose);
+            void login("chatgpt", skipAgents)
+              .then(async (ok) => {
+                if (ok) await onChatgptAuthSucceeded?.();
+              })
+              .finally(onClose);
           }}
           owner={owner}
           poolOwner={poolOwner}
@@ -884,6 +907,7 @@ export function ProviderAdder({
           onClose={() => { setPasteAuthOpen(false); onClose(); }}
           onSubmit={async () => {
             if (await run("add:paste-auth", "import_gateway_chatgpt_auth_json", { authJson: pasteAuthText, skipAgents, poolOwner }, t("导入 auth.json"))) {
+              await onChatgptAuthSucceeded?.();
               setPasteAuthText("");
               setPasteAuthOpen(false);
               onClose();
@@ -1000,8 +1024,14 @@ function PoolRow({
     setReasoningOpen(null);
   };
   const windows = windowSummary(entry);
-  const saveWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }, synced: WindowSyncPick[]) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact }, t("保存上下文窗口")))) return;
+  const saveWindows = async (
+    modelWindows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    synced: WindowSyncPick[],
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => {
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
     if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
     setWindowsOpen(null);
   };
@@ -1171,10 +1201,12 @@ function PoolRow({
           <div className="gw-detail-row">
             <span className="gw-detail-label">{entry.account ? t("套餐") : "Key"}</span>
             <div className="gw-detail-value gw-chip-row">
-              {entry.account ? <span>{entry.plan || t("未知")}</span> : linked && entry.keys?.length ? entry.keys.map((key) => <code className="gw-chip" key={key.id}>{key.masked}</code>) : entry.keys?.length ? <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setTestKey(keyId)} run={run} /> : <KeyCount count={entry.keyCount} />}
+              {entry.account ? <span>{entry.plan || t("未知")}</span> : entry.keys?.length ? <ProviderKeyList busy={busy} entry={entry} healthKeys={payload?.health.keys} onTest={(keyId) => setTestKey(keyId)} readOnly={linked} run={run} /> : <KeyCount count={entry.keyCount} />}
               {failures.map((key) => (
                 <span className="gw-key-failure" key={key.keyId}>
-                  {`${keyLabel(entry.keys, key.keyId)}${t("：")}${[t(failureLabel(key.lastFailure)) || t(key.state === "disabled" ? "已停用" : "冷却中"), formatRemaining(key.remainingMs)].filter(Boolean).join(" · ")}`}
+                  {key.manuallyDisabled
+                    ? `${keyLabel(entry.keys, key.keyId)}${t("：")}${t("已临时停用（重启后自动恢复）")}`
+                    : `${keyLabel(entry.keys, key.keyId)}${t("：")}${[t(failureLabel(key.lastFailure)) || t(key.state === "disabled" ? "已停用" : "冷却中"), formatRemaining(key.remainingMs)].filter(Boolean).join(" · ")}`}
                 </span>
               ))}
             </div>
@@ -1402,7 +1434,7 @@ function PoolRow({
           busy={busy !== null}
           entry={entry}
           onCancel={() => setWindowsOpen(null)}
-          onSave={(modelWindows, fallback, autoCompact, synced) => void saveWindows(modelWindows, fallback, autoCompact, synced)}
+          onSave={(modelWindows, fallback, autoCompact, synced, maxOutputTokens) => void saveWindows(modelWindows, fallback, autoCompact, synced, maxOutputTokens)}
           syncOnOpen={windowsOpen === "sync"}
           upstreamSync={metaSyncable}
         />
@@ -1591,13 +1623,16 @@ function ProviderCatalog({
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
-  if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
+  // 与 ChatGPT 官方订阅一致：Codex 直连模式也保留 auth.json 导入（导入后可直接直连或在「Codex 登录身份」切换）；
+  // Claude Code 直连模式不展示 ChatGPT auth.json（#3936）。
+  const allowPasteAuthJson = Boolean(onPasteAuthJson) && (!directOnly || scope !== "claude");
+  if (allowPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", "json", t("订阅"), t("粘贴导入"))) {
     subscriptions.push({
       key: "login:paste-auth-json",
       name: "ChatGPT auth.json",
       sub: t("粘贴 auth.json / Token"),
       added: false,
-      onClick: onPasteAuthJson,
+      onClick: onPasteAuthJson!,
     });
   }
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
@@ -1758,6 +1793,145 @@ function ImportDialog({
   owner?: "claude";
   poolOwner?: "agy";
 }) {
+  if (poolOwner === "agy") {
+    return (
+      <AgyImportDialog
+        busy={busy}
+        onClose={onClose}
+        payload={payload}
+        run={run}
+      />
+    );
+  }
+  return (
+    <CodexImportDialog
+      agentPicks={agentPicks}
+      busy={busy}
+      onClose={onClose}
+      onLogin={onLogin}
+      owner={owner}
+      payload={payload}
+      poolOwner={poolOwner}
+      run={run}
+      skipAgents={skipAgents}
+    />
+  );
+}
+
+function AgyImportDialog({
+  payload,
+  busy,
+  run,
+  onClose,
+}: {
+  payload: GatewayPayload | null;
+  busy: string | null;
+  run: Run;
+  onClose: () => void;
+}) {
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const agyCandidates = useMemo(() => {
+    const existingNames = new Set(
+      (payload?.pool ?? [])
+        .filter((entry) => entry.poolOwner === "agy")
+        .map((entry) => entry.name.trim().toLowerCase()),
+    );
+    return (payload?.agyDirectProviders ?? []).map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      sub: `${protocolLabel(entry.protocol)} · ${presetHost(entry.baseUrl)}`,
+      imported: existingNames.has(entry.name.trim().toLowerCase()),
+    }));
+  }, [payload?.agyDirectProviders, payload?.pool]);
+  const pendingAgyKeys = () => new Set(agyCandidates.filter((item) => !item.imported).map((item) => item.id));
+  const [picked, setPicked] = useState<Set<string>>(pendingAgyKeys);
+  const toggleAgy = (id: string) => {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+  const chosenAgy = agyCandidates.filter((item) => picked.has(item.id));
+  const pendingList = agyCandidates.filter((item) => !item.imported);
+  const allPicked = pendingList.length > 0 && pendingList.every((item) => picked.has(item.id));
+  const submit = async () => {
+    let ok = true;
+    for (const item of chosenAgy) {
+      const copied = await run("import:batch", "copy_direct_provider_to_gateway", { profileId: item.id, poolOwner: "agy" }, t("导入供应商"));
+      if (!copied) { ok = false; break; }
+    }
+    if (ok && chosenAgy.length > 0) onClose();
+  };
+  return createPortal(
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal gw-import-modal">
+        <header>
+          <strong id={titleId}>{t("从直连模式导入")}</strong>
+          {pendingList.length ? (
+            <button className="gw-text-button" onClick={() => setPicked(allPicked ? new Set() : pendingAgyKeys())} type="button">
+              {allPicked ? t("全不选") : t("全选未导入的")}
+            </button>
+          ) : null}
+          <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
+        </header>
+        <div className="gw-modal-body">
+          <p className="gw-muted gw-import-note">{t("复制一份进本地服务，之后两边各改各的，互不影响。")}</p>
+          {agyCandidates.length > 0 ? (
+            <section>
+              <h4 className="gw-import-title">{t("Antigravity 的供应商")}</h4>
+              {agyCandidates.map((item) => {
+                const on = picked.has(item.id);
+                return (
+                  <button aria-pressed={on} className="gw-import-item" data-on={on} disabled={busy !== null} key={item.id} onClick={() => toggleAgy(item.id)} type="button">
+                    <span className="gw-import-check">{on ? <Check className="h-3.5 w-3.5" /> : null}</span>
+                    <Avatar name={item.name} size="sm" />
+                    <span>
+                      <strong>{maskAccountName(item.name)}</strong>
+                      <small>{item.sub}</small>
+                    </span>
+                    {item.imported ? <em className="gw-import-badge">{t("已在池里")}</em> : null}
+                  </button>
+                );
+              })}
+            </section>
+          ) : (
+            <p className="gw-muted gw-import-empty">{t("直连模式里没有可导入的供应商")}</p>
+          )}
+        </div>
+        <footer className="gw-import-foot">
+          <button className="cx-primary" disabled={busy !== null || chosenAgy.length === 0} onClick={() => void submit()} type="button">
+            {busy === "import:batch" ? t("导入中…") : tf("导入 {0} 个", [chosenAgy.length])}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function CodexImportDialog({
+  payload,
+  busy,
+  run,
+  onClose,
+  onLogin,
+  skipAgents,
+  agentPicks,
+  owner,
+  poolOwner,
+}: {
+  payload: GatewayPayload | null;
+  busy: string | null;
+  run: Run;
+  onClose: () => void;
+  onLogin: () => void;
+  skipAgents: GatewayAgentId[];
+  agentPicks?: ReactNode;
+  owner?: "claude";
+  poolOwner?: "agy";
+}) {
   const titleId = useId();
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const candidates = importCandidates(payload);
@@ -1874,7 +2048,7 @@ function ImportDialog({
         </div>
         <footer className="gw-import-foot">
           {agentPicks}
-          <button className="gw-primary-button" disabled={busy !== null || chosen.length === 0} onClick={() => void submit()} type="button">
+          <button className="cx-primary" disabled={busy !== null || chosen.length === 0} onClick={() => void submit()} type="button">
             {busy === "import:batch" ? t("导入中…") : tf("导入 {0} 个", [chosen.length])}
           </button>
         </footer>
@@ -1914,7 +2088,7 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={onCancel} type="button">{t("取消登录")}</button>
+          <button className="cx-secondary" onClick={onCancel} type="button">{t("取消登录")}</button>
         </footer>
       </div>
     </div>,
@@ -1922,8 +2096,8 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
   );
 }
 
-/** 私有接口订阅登录前的弹窗：选登录方式，粘贴凭据时填内容；附带订阅的说明与风险提示。 */
-function PasteAuthJsonDialog({
+/** 通过粘贴或选择本地 JSON 文件导入已有 ChatGPT 订阅凭据（#2757、#1478、#3936）。 */
+export function PasteAuthJsonDialog({
   busy,
   value,
   onChange,
@@ -1937,21 +2111,59 @@ function PasteAuthJsonDialog({
   onSubmit: () => void;
 }) {
   const titleId = useId();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [fileError, setFileError] = useState("");
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const handleFileChange = async (file: File | undefined) => {
+    if (!file) return;
+    setFileError("");
+    if (file.size > 1024 * 1024) {
+      setFileError(t("文件超过 1 MB，请选择单个 auth.json 凭据文件。"));
+      return;
+    }
+    try {
+      const content = await file.text();
+      onChange(content);
+    } catch (error) {
+      setFileError(tf("读取文件失败：{0}", [String(error)]));
+    }
+  };
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
       <div {...dialogProps} className="gw-modal" style={{ maxWidth: 520 }}>
         <header className="pf-head">
           <div>
             <strong id={titleId}>{t("粘贴 auth.json 导入 ChatGPT 账号")}</strong>
-            <small>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</small>
+            <small>{t("支持标准 auth.json 或顶层含 access_token / refresh_token / id_token / account_id 的 JSON")}</small>
           </div>
-          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button"><X /></button>
+          <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="pf-body" style={{ display: "grid", gap: 10 }}>
-          <p className="pf-note">
-            {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
-          </p>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <p className="pf-note" style={{ margin: 0, flex: "1 1 240px" }}>
+              {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
+            </p>
+            <input
+              ref={fileInputRef}
+              accept=".json,application/json"
+              hidden
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                void handleFileChange(file);
+              }}
+              type="file"
+            />
+            <button
+              className="cx-secondary"
+              disabled={busy !== null}
+              onClick={() => fileInputRef.current?.click()}
+              type="button"
+            >
+              {t("从文件读取…")}
+            </button>
+          </div>
+          {fileError ? <p className="gw-error" role="alert" style={{ margin: 0 }}>{fileError}</p> : null}
           <textarea
             rows={8}
             className="pf-mono"
@@ -1959,12 +2171,15 @@ function PasteAuthJsonDialog({
             placeholder={'{\n  "auth_mode": "chatgpt",\n  "tokens": {\n    "access_token": "...",\n    "refresh_token": "...",\n    "id_token": "..."\n  }\n}'}
             spellCheck={false}
             value={value}
-            onChange={(event) => onChange(event.currentTarget.value)}
+            onChange={(event) => {
+              if (fileError) setFileError("");
+              onChange(event.currentTarget.value);
+            }}
           />
         </div>
         <footer className="pf-foot">
-          <button className="gw-soft-button" onClick={onClose} type="button">{t("取消")}</button>
-          <button className="gw-primary-button" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+          <button className="cx-secondary" onClick={onClose} type="button">{t("取消")}</button>
+          <button className="cx-primary" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
             {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
           </button>
         </footer>
@@ -2015,8 +2230,8 @@ function SubscriptionLoginDialog({
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={() => void requestClose()} type="button">{t("取消")}</button>
-          <button className="gw-primary-button" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
+          <button className="cx-secondary" onClick={() => void requestClose()} type="button">{t("取消")}</button>
+          <button className="cx-primary" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
         </footer>
       </div>
     </div>,

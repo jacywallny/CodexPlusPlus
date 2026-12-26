@@ -299,6 +299,12 @@ export type RelayProfile = {
   vlmApiKey: string;
   vlmModel: string;
   vlmBaseUrl: string;
+  /** 复用已配置供应商 ID 作为 VLM 上游（留空表示使用自定义连接配置）。 */
+  vlmProviderId?: string;
+  /** VLM 辅助请求协议："" / "auto" / "chatCompletions" / "anthropicMessages" / "responses"。 */
+  vlmProtocol?: string;
+  /** VLM 图片编码方式："" / "auto" / "dataUrl" / "base64" / "httpUrl"。 */
+  vlmImageEncoding?: string;
   userAgent: string;
   autoReviewModel?: string;
   /** Multi-Agent 子代理协议（#2683）：空串=自动，v1/v2=供应商级显式选择（目录每模型兜底）。 */
@@ -446,6 +452,7 @@ export type UserScriptInventory = {
       id: string; version: string; description: string; icon?: string | null; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
       author?: string; repo?: string; preview?: string; screenshots?: string[]; readme?: boolean;
       channel?: "community" | "curated" | "official" | "local";
+      filesModified?: boolean | null;
       configSchema?: ExtensionConfigField[]; config?: Record<string, unknown>; backend?: boolean;
       gatewayRequest?: number; gatewayResponse?: number; gatewayError?: number; services?: string[];
       providers?: Array<{ id: string; name: string; models: string[] }>;
@@ -472,6 +479,7 @@ export type UserScriptInventory = {
     /** 非阻塞兼容性提示（如单文件脚本直接改写页面原生文本节点可能触发错误页）；空串表示没有。 */
     compatWarning?: string;
     market_id?: string;
+    filesModified?: boolean | null;
     version?: string;
     installed?: boolean;
     source_url?: string;
@@ -1056,6 +1064,7 @@ export type Actions = {
   refreshUserScriptInventory: () => Promise<SettingsResult | null>;
   reloadUserScripts: () => Promise<void>;
   installMarketScript: (id: string) => Promise<void>;
+  prepareExtensionInstall: (target: { repo: string; id?: string | null; channel?: "curated" | "official" }) => Promise<void>;
   setUserScriptsEnabled: (enabled: boolean, host?: ExtensionHost) => Promise<void>;
   setUserScriptsSkipNextStart: (skip: boolean) => Promise<void>;
   setUserScriptEnabled: (key: string, enabled: boolean, host?: ExtensionHost) => Promise<void>;

@@ -51,6 +51,7 @@ fn direct_wiring(provider: &GatewayProvider) -> anyhow::Result<Wiring> {
                 supports_reasoning: false,
                 default_reasoning_level: None,
                 max_output_tokens: None,
+                provider: None,
             });
         }
     }

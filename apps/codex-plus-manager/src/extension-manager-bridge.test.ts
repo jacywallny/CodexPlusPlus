@@ -4,9 +4,9 @@ import vm from "node:vm";
 import {
   handleManagerRequest,
   isManagerRequest,
-  managerPanelSrcdoc,
+  managerPanelBootstrap,
+  managerPanelId,
   MANAGER_PANEL_BOOTSTRAP,
-  MANAGER_PANEL_CSP,
   MANAGER_PANEL_MAX_HEIGHT,
   MANAGER_PANEL_MIN_HEIGHT,
   type ManagerBridgeDeps,
@@ -71,34 +71,13 @@ test("高度夹在上下限之间；参数不对、未知方法、依赖抛错�
   }
 });
 
-test("srcdoc 把 CSP 与引导脚本放在 head 最前面，资源请求受限制", () => {
-  const page = managerPanelSrcdoc('<!doctype html><html lang="zh"><head><title>x</title></head><body>hi</body></html>', "dark");
-  const head = page.slice(page.indexOf("<head>") + 6);
-  assert.ok(head.startsWith('<meta charset="utf-8"><meta http-equiv="Content-Security-Policy"'), "CSP 在页面自己的内容之前");
-  assert.ok(page.indexOf("window.codexPlusManager") < page.indexOf("<title>x</title>"));
-  assert.match(page, /dataset\.theme="dark"/);
-  assert.match(MANAGER_PANEL_CSP, /default-src 'none'/);
-  assert.doesNotMatch(MANAGER_PANEL_CSP, /connect-src/, "没有放开 connect-src：fetch / WebSocket 都被 default-src 'none' 挡住");
-  assert.match(managerPanelSrcdoc("<p>片段</p>", "light"), /^<!doctype html><html><head>.*<p>片段<\/p><\/head><\/html>$/s);
-  assert.match(managerPanelSrcdoc("<html><body>x</body></html>", "light"), /^<!doctype html><html><head><meta charset/);
-});
-
-test("srcdoc 的可信策略必须先于原始 HTML，不受注释和伪 head 影响", () => {
-  for (const html of [
-    "<!-- <head> --><html><head><title>注释</title></head><body>内容</body></html>",
-    '<script>const bait = "<head>";</script><p>脚本</p>',
-    "<header>页眉</header><p>片段</p>",
-  ]) {
-    const page = managerPanelSrcdoc(html, "light");
-    assert.match(page, /^<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"/);
-    assert.ok(page.indexOf("window.codexPlusManager") < page.indexOf(html), "引导和策略出现在任何拓展内容之前");
-    assert.ok(page.includes(html), "保留原始页面内容");
-  }
-});
-
-test("面板策略禁止表单外发和改写基础 URL", () => {
-  assert.match(MANAGER_PANEL_CSP, /(?:^|; )form-action 'none'(?:;|$)/);
-  assert.match(MANAGER_PANEL_CSP, /(?:^|; )base-uri 'none'(?:;|$)/);
+test("面板文档地址和桥接令牌使用独立的随机值", () => {
+  const id = managerPanelId();
+  const token = managerPanelId();
+  assert.match(id, /^[a-f0-9]{32}$/);
+  assert.match(token, /^[a-f0-9]{32}$/);
+  assert.notEqual(id, token);
+  assert.doesNotMatch(managerPanelBootstrap(token), new RegExp(id));
 });
 
 test("引导脚本在页面里提供 codexPlusManager：请求经 postMessage 发给宿主，只收宿主回的消息", async () => {
@@ -134,4 +113,36 @@ test("引导脚本在页面里提供 codexPlusManager：请求经 postMessage �
   assert.equal(context.document.documentElement.dataset.theme, "light");
   listeners.load({});
   assert.deepEqual(plain(posted.at(-1)), { __codexPlusManager: 1, id: 3, method: "resize", params: { height: 321 } }, "加载完报一次高度");
+});
+
+test("带 bridgeToken 的引导脚本把令牌封进闭包而不暴露在 window，且宿主校验令牌一致", async () => {
+  const token = "tok-secret-123";
+  const script = managerPanelBootstrap(token);
+  assert.ok(script.includes(JSON.stringify(token)));
+  assert.equal(isManagerRequest({ __codexPlusManager: 1, id: 1, method: "config.get", token }, token), true);
+  assert.equal(isManagerRequest({ __codexPlusManager: 1, id: 1, method: "config.get", token: "wrong" }, token), false);
+  assert.equal(isManagerRequest({ __codexPlusManager: 1, id: 1, method: "config.get" }, token), false);
+
+  const posted: any[] = [];
+  const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+  const listeners: Record<string, (event: any) => void> = {};
+  const parent = { postMessage: (message: unknown) => posted.push(message) };
+  const context: Record<string, any> = {
+    parent,
+    document: { documentElement: { dataset: {}, scrollHeight: 120 }, body: null },
+    addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; },
+    setTimeout: () => 0,
+    console,
+    Promise, Map, Set, Object, Error,
+  };
+  context.window = context;
+  let removed = false;
+  context.document.currentScript = { remove() { removed = true; } };
+  vm.runInNewContext(script, context);
+  assert.ok(removed);
+  assert.equal("bridgeToken" in context, false, "bridgeToken 不能挂在 window 上");
+  const req = context.codexPlusManager.theme();
+  assert.deepEqual(plain(posted[0]), { __codexPlusManager: 1, token, id: 1, method: "theme" });
+  listeners.message({ source: parent, data: { __codexPlusManager: 1, id: 1, ok: true, value: "dark" } });
+  assert.equal(await req, "dark");
 });

@@ -37,7 +37,7 @@ import {
   Zap,
 } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { Badge as UiBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -47,7 +47,7 @@ import { selectedContextConfigToml, splitContextConfigText, stripContextEntriesF
 import { AppSelect } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
 import { DIRECT_PROXY, isDirectProxy, parseKeyLimit, proxyAddressError, type GatewayPoolEntry, type GatewayResult } from "./gateway-model";
-import { publishGatewayPayload } from "./gateway-store";
+import { getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { EMPTY_PRICE_ROW, priceRowFromMatch, type PriceRow } from "./provider-form-model";
 import {
   gatewayProxyErrorFromState,
@@ -70,6 +70,7 @@ import { SavedAuthAccountField } from "./NativeAuthControls";
 import { pendingPickerModels, pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
+  autoCompactPercentToTokenLimit,
   builtinEntryToImportDocument,
   builtinRowBackfillValue,
   clearModelMetadataForSlug,
@@ -143,7 +144,7 @@ import { CxLoading } from "./cx-layout";
 import { errorText } from "@/lib/utils";
 import { useModalShell } from "./use-modal-shell";
 import { usePopoverLayer } from "./use-popover-layer";
-import { t, tf } from "@/i18n";
+import { intlLocale, t, tf } from "@/i18n";
 import {
   deriveRelayProfileFromFiles,
   applyRelayProfilePatchToFiles,
@@ -171,6 +172,7 @@ import {
   relaySessionProvider,
   normalizeAnthropicMaxTokens,
 } from "./relay-profile-editing";
+import { authJsonLooksLikeChatGptSubscription } from "./native-auth-model";
 import { vlmTestTranslation } from "./vlm-test-translation";
 import type {
   Actions,
@@ -577,8 +579,15 @@ export function RelayProfileDetail({
   // 行编辑守卫：编辑器里还有未保存的模型行改动时，外部变化（元数据、live 文件、别处保存设置
   // 触发的重渲染）不许把用户的增删覆盖回已保存列表。
   const unsavedRowEditsRef = useRef(false);
+  const hasUnsavedChangesRef = useRef(false);
   const lastDetailProfileIdRef = useRef(profile.id);
   useEffect(() => {
+    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
+    lastDetailProfileIdRef.current = profile.id;
+    // 编辑器里还有未保存改动时，后台 relayFiles 刷新不能把当前草稿无声覆盖掉。
+    if (!switchedProfile && hasUnsavedChangesRef.current) {
+      return;
+    }
     const useLiveFiles = isActive && profileUsesLiveFiles && relayFiles;
     const liveDraft = isAggregateRelayProfile(profile)
       ? normalizeAggregateRelayProfile(profile, form)
@@ -596,8 +605,6 @@ export function RelayProfileDetail({
       ? applyRelayProfilePatchToFiles(liveDraft, { apiKey: storedApiKey })
       : liveDraft;
     setDraft(nextDraft);
-    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
-    lastDetailProfileIdRef.current = profile.id;
     const nextRows = modelWindowRowsFromProfile(nextDraft.modelList, nextDraft.modelWindows || "", nextDraft.modelVlm, nextDraft.modelAutoCompact)
       .map((row) => withModelRowSortId(row));
     // 未保存判断的基线：用载入后的草稿按同样方式序列化，刚打开时不会误报「有未保存修改」。
@@ -685,7 +692,8 @@ export function RelayProfileDetail({
     modelMetadata: profile.modelMetadata || "",
     modelVlm: profile.modelVlm || "",
   }), [currentDraft, profile.modelList, profile.modelWindows, profile.modelAutoCompact, profile.modelMetadata, profile.modelVlm]);
-  // 交给上面的行编辑守卫：有未保存行改动时，外部变化不覆盖模型行。
+  // 交给上面的编辑守卫：有未保存改动时，外部刷新不覆盖草稿与模型行。
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
   unsavedRowEditsRef.current = hasUnsavedModelChanges;
   const saveDraft = async () => {
     if (savingDraft) return;
@@ -788,6 +796,8 @@ export function RelayProfileDetail({
       }
       const savedSettings = await onFormChange(next);
       if (!savedSettings) return;
+      baselineDraftRef.current = JSON.stringify(normalizedDraft);
+      hasUnsavedChangesRef.current = false;
       if (requiresRestart) {
         const restarted = await actions.restart(true);
         if (!restarted) return;
@@ -1017,7 +1027,7 @@ export function RelayProfileDetail({
               <span className="pf-error" role={blockingIssue ? "alert" : undefined}>
                 {blockingIssue || ""}
               </span>
-              <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">
+              <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">
                 {t("取消")}
               </Button>
               <Button
@@ -1205,6 +1215,45 @@ function RelayProfileEditor({
   gatewayProviderBaseUrl?: string;
 }) {
   const [vlmTestOpen, setVlmTestOpen] = useState(false);
+  const gatewayState = useSyncExternalStore(subscribeGatewayState, getGatewayState);
+  const vlmProviderOptions = useMemo(() => {
+    const options: Array<{ value: string; label: string }> = [
+      { value: "", label: t("自定义连接（手动填写地址与 Key）") },
+    ];
+    const seen = new Set<string>();
+    for (const entry of gatewayState.payload?.pool ?? []) {
+      if (!entry.id || entry.protocol === "geminiNative" || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      options.push({
+        value: entry.id,
+        label: `${entry.name}（${t("共享")} · ${relayProtocolShortLabel(entry.protocol)}）`,
+      });
+    }
+    for (const item of form.relayProfiles) {
+      if (
+        !item.id
+        || item.id === CODEX_GATEWAY_RELAY_ID
+        || isAggregateRelayProfile(item)
+        || relayEditorMode(item) === "official"
+        || item.protocol === "geminiNative"
+        || seen.has(item.id)
+      ) continue;
+      seen.add(item.id);
+      options.push({
+        value: item.id,
+        label: `${item.name}（${t("直连")} · ${relayProtocolShortLabel(item.protocol)}）`,
+      });
+    }
+    const currentId = (profile.vlmProviderId || "").trim();
+    if (currentId && !seen.has(currentId)) {
+      options.push({
+        value: currentId,
+        label: tf("已选供应商（{0}）", [currentId]),
+      });
+    }
+    return options;
+  }, [form.relayProfiles, gatewayState.payload?.pool, profile.vlmProviderId]);
+  const vlmUsesProvider = Boolean((profile.vlmProviderId || "").trim());
   // 同一时间只展开一个模型的「验证档位」面板（同时跑两个验证会互相中止）。
   const [verifyModel, setVerifyModel] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
@@ -1953,6 +2002,9 @@ function RelayProfileEditor({
                       );
                     })}
                   </div>
+                  {normalizedApiKeys.apiKeys.length > 1 ? (
+                    <small className="pf-note">{t("多账号与多 Key 自动切换/轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。")}</small>
+                  ) : null}
                 </div>
               </>
             ) : (
@@ -1960,6 +2012,7 @@ function RelayProfileEditor({
                 <ShieldCheck className="h-4 w-4" />
                 <span>{t("为这条官方登录供应商保存对应账号；留空时沿用当前登录身份。")}</span>
                 <SavedAuthAccountField
+                  allowAddAccount
                   label="官方登录账号"
                   onChange={(officialAccountRef) => updateDraft({ officialAccountRef })}
                   value={profile.officialAccountRef || ""}
@@ -2191,6 +2244,10 @@ function RelayProfileEditor({
                         return null;
                       }
                       const slug = row.model.trim();
+                      const compactLimit = autoCompactPercentToTokenLimit(
+                        suffixWindowString(slug) ?? (row.window.trim() || profile.contextWindow),
+                        row.autoCompact.trim() || DEFAULT_AUTO_COMPACT_PERCENT,
+                      );
                         // 面板身份只用 index：slug 双轨（draft 副本 vs 实时输入）曾导致
                         // 改名时面板整体卸载、blur 后重挂抢焦点。
                         const importing = metadataImportTarget?.index === index;
@@ -2309,8 +2366,9 @@ function RelayProfileEditor({
                                 setMetadataImportError("");
                               }}
                               options={autoCompactOptions(row.autoCompact).map((value) => ({ value, label: value }))}
-                              title={t("自动压缩留空时沿用 Codex 默认行为；填写百分比后会按该模型的上下文窗口重新计算阈值。")}
+                              title={t("按该模型的上下文窗口和百分比计算自动压缩阈值。")}
                             />
+                            {compactLimit !== null ? <small className="compact-limit-preview">{compactLimit.toLocaleString(intlLocale())} tokens</small> : null}
                           </div>
                           <div className="relay-model-cell relay-model-cell-image">
                             <span className="relay-model-cell-label">{t("发图方式")}</span>
@@ -2501,6 +2559,9 @@ function RelayProfileEditor({
                               placeholder={t("需要补充供应商模型信息时填写；不填则使用 Codex++ 默认配置（自动压缩 90%、图片原样发送）。从供应商的 models.json 或 model.json 复制，支持多个模型。")}
                               rows={7}
                             />
+                            {importPrefillSource === "builtin" && Boolean(metadataImportPreview?.metadata.base_instructions) ? (
+                              <p className="field-hint">{t("这里预填了内置模型指令。Codex 会按模板生成请求前缀，建议保留默认值。清空并保存会移除自定义覆盖。")}</p>
+                            ) : null}
                             {metadataImportError ? <div className="relay-model-metadata-import-error" role="alert">{metadataImportError}</div> : null}
                             {metadataImportPreview?.contextWindow && row.window.trim() && metadataImportPreview.contextWindow !== row.window.trim() ? (
                               <div className="relay-model-metadata-import-warning" role="status">
@@ -2615,6 +2676,11 @@ function RelayProfileEditor({
                 <p className="pf-hint">
                   {t("自动压缩留空沿用默认；需要自定义 Fast（priority）或元数据，点对应行右侧的配置图标。")}
                 </p>
+                {modelWindowRows.some((row) => row.autoCompact.trim()) ? (
+                  <p className="pf-hint">
+                    {t("Codex 额外估算历史推理时可能提前压缩。经本地代理的请求可在「会话 → Codex → 修复与维护」开启「按上报用量判断压缩（实验）」。如在一轮结束时提前压缩，请检查 Codex++ 设置里的「回合结束后压缩」。")}
+                  </p>
+                ) : null}
             </section>
             {showApiFields ? (
               <section className="pf-section relay-field-model-routes">
@@ -2685,13 +2751,55 @@ function RelayProfileEditor({
                 <h4>{t("Vision Analysis Provider")}</h4>
                 <div className="relay-three-col">
                   <div className="pf-field">
+                    <span>{t("VLM 复用供应商")}</span>
+                    <AppSelect
+                      ariaLabel={t("VLM 复用供应商")}
+                      onChange={(value) => updateDraft({ vlmProviderId: value })}
+                      options={vlmProviderOptions}
+                      size="sm"
+                      value={profile.vlmProviderId || ""}
+                    />
+                  </div>
+                  <div className="pf-field">
+                    <span>{t("VLM 协议")}</span>
+                    <AppSelect
+                      ariaLabel={t("VLM 协议")}
+                      onChange={(value) => updateDraft({ vlmProtocol: value })}
+                      options={[
+                        { value: "", label: t("自动（跟随供应商 / 默认 Chat）") },
+                        { value: "chatCompletions", label: "OpenAI Chat Completions" },
+                        { value: "anthropicMessages", label: "Anthropic Messages" },
+                        { value: "responses", label: "OpenAI Responses" },
+                      ]}
+                      size="sm"
+                      value={profile.vlmProtocol || ""}
+                    />
+                  </div>
+                  <div className="pf-field">
+                    <span>{t("VLM 图片编码")}</span>
+                    <AppSelect
+                      ariaLabel={t("VLM 图片编码")}
+                      onChange={(value) => updateDraft({ vlmImageEncoding: value })}
+                      options={[
+                        { value: "", label: t("自动") },
+                        { value: "dataUrl", label: t("Data URL（base64）") },
+                        { value: "base64", label: t("Anthropic base64 图片块") },
+                        { value: "httpUrl", label: t("仅 HTTP(S) 图片 URL") },
+                      ]}
+                      size="sm"
+                      value={profile.vlmImageEncoding || ""}
+                    />
+                  </div>
+                </div>
+                <div className="relay-three-col">
+                  <div className="pf-field">
                     <span>{t("VLM API Key")}</span>
                     <div className="pf-key">
                       <Input
                         aria-label={t("VLM API Key")}
                         className="pf-mono"
                         onChange={(event) => updateDraft({ vlmApiKey: event.currentTarget.value })}
-                        placeholder="sk-..."
+                        placeholder={vlmUsesProvider ? t("留空沿用所选供应商 Key") : "sk-..."}
                         type={showVlmApiKey ? "text" : "password"}
                         value={profile.vlmApiKey}
                       />
@@ -2712,7 +2820,7 @@ function RelayProfileEditor({
                     <Input
                       className="pf-mono"
                       onChange={(event) => updateDraft({ vlmModel: event.currentTarget.value })}
-                      placeholder="qwen-vl-plus"
+                      placeholder={vlmUsesProvider ? t("留空沿用所选供应商默认模型") : "qwen-vl-plus"}
                       value={profile.vlmModel}
                     />
                   </label>
@@ -2721,16 +2829,16 @@ function RelayProfileEditor({
                     <Input
                       className="pf-mono"
                       onChange={(event) => updateDraft({ vlmBaseUrl: event.currentTarget.value })}
-                      placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+                      placeholder={vlmUsesProvider ? t("留空沿用所选供应商地址") : "https://dashscope.aliyuncs.com/compatible-mode/v1"}
                       value={profile.vlmBaseUrl}
                     />
                   </label>
                 </div>
                 <p className="pf-hint">
-                  {t("若开启 VLM analysis，请确认 VLM 配置项完整且服务可用。")} {t("仅在 Chat Completion 和聚合模式生效。")}
+                  {t("支持直接复用已配置供应商（继承协议、地址、请求头、Key 与代理），或显式指定 VLM 协议与图片编码（例如 OpenCode Go / OpenGateway 使用 Anthropic Messages + base64）。")}
                 </p>
-                {modelWindowRows.some((row) => row.imageHandling === "vlm") && (!profile.vlmApiKey || !profile.vlmModel || !profile.vlmBaseUrl) ? (
-                  <p className="pf-note" data-tone="error">{t("VLM 配置不完整：API Key、Model 和 Base URL 为必填项，否则 VLM 不会生效。")}</p>
+                {modelWindowRows.some((row) => row.imageHandling === "vlm") && !vlmUsesProvider && (!profile.vlmApiKey || !profile.vlmModel || !profile.vlmBaseUrl) ? (
+                  <p className="pf-note" data-tone="error">{t("VLM 配置不完整：请选择要复用的供应商，或填写完整的 API Key、Model 和 Base URL，否则 VLM 不会生效。")}</p>
                 ) : null}
                 <div className="vlm-test-entry">
                   <Button
@@ -2888,7 +2996,7 @@ function RelayProfileEditor({
                     onChange={(event) => promptPrefix.onChange(event.currentTarget.checked)}
                     type="checkbox"
                   />
-                  <span><strong>{t("前缀稳定层")}</strong><small>{t("按供应商稳定可选历史块的顺序并移除成对 image_resize_notice；默认关闭，适合已确认上游支持的缓存场景。")}</small></span>
+                  <span><strong>{t("前缀稳定层")}</strong><small>{t("仅在转为 Chat Completions 时整理历史块顺序、移除 image_resize_notice。使用原生 Responses 时可保持关闭。")}</small></span>
                   <ToggleVisual />
                 </label>
                 <label
@@ -2959,7 +3067,7 @@ function RelayProfileEditor({
         </>
       ) : null}
       {activeTab === "advanced" ? (
-        <section className="pf-section relay-advanced-block">
+        <section className="pf-section">
           <h4>{t("上下文默认值")}<small>{t("留空即沿用全局默认值")}</small></h4>
           <div className="relay-two-col">
             <label className="pf-field relay-field-context-window">
@@ -3015,10 +3123,14 @@ function VlmTestPanel({
   profile,
   onClose,
 }: {
-  profile: Pick<RelayProfile, "vlmApiKey" | "vlmModel" | "vlmBaseUrl">;
+  profile: Pick<
+    RelayProfile,
+    "vlmProviderId" | "vlmProtocol" | "vlmImageEncoding" | "vlmApiKey" | "vlmModel" | "vlmBaseUrl"
+  >;
   onClose: () => void;
 }) {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [imageUrlInput, setImageUrlInput] = useState("");
   const [state, setState] = useState<VlmTestState>({ kind: "idle" });
   const [showRaw, setShowRaw] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -3031,6 +3143,9 @@ function VlmTestPanel({
     try {
       const res = await invoke<TestVlmResult>("test_vlm", {
         request: {
+          providerId: profile.vlmProviderId || "",
+          protocol: profile.vlmProtocol || "",
+          imageEncoding: profile.vlmImageEncoding || "",
           apiKey: profile.vlmApiKey,
           model: profile.vlmModel,
           baseUrl: profile.vlmBaseUrl,
@@ -3081,6 +3196,16 @@ function VlmTestPanel({
     reader.readAsDataURL(file);
   };
 
+  const onTestImageUrl = () => {
+    const trimmed = imageUrlInput.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      setLocalError(t("请输入以 http:// 或 https:// 开头的图片 URL。"));
+      return;
+    }
+    setDataUrl(trimmed);
+    void runTest(trimmed);
+  };
+
   // 复制完整排障信息（诊断 + 原始报文，无 API Key），可直接贴 issue（spec §3）。
   const copyError = async () => {
     if (state.kind !== "done") return;
@@ -3104,7 +3229,8 @@ function VlmTestPanel({
 
   const done = state.kind === "done" ? state.result : null;
   const running = state.kind === "running";
-  const formReady = !!profile.vlmApiKey && !!profile.vlmModel && !!profile.vlmBaseUrl;
+  const formReady = Boolean((profile.vlmProviderId || "").trim())
+    || (Boolean(profile.vlmApiKey) && Boolean(profile.vlmModel) && Boolean(profile.vlmBaseUrl));
   const canRun = !!dataUrl && formReady;
 
   return (
@@ -3113,7 +3239,7 @@ function VlmTestPanel({
         <div>
           <h2>{t("测试 VLM")}</h2>
           <p className="modal-message">
-            {t("选一张图片立即验证当前 VLM 配置（使用表单当前值，无需保存）。")}
+            {t("选一张图片或输入 HTTP(S) 图片 URL 立即验证当前 VLM 配置（使用表单当前值，无需保存）。")}
           </p>
         </div>
         <button className="toast-close" aria-label={t("关闭窗口")} onClick={onClose} type="button">×</button>
@@ -3133,6 +3259,18 @@ function VlmTestPanel({
         <Button disabled={running || !formReady} onClick={() => fileInputRef.current?.click()} size="sm" type="button" variant="secondary">
           {dataUrl ? t("换图并测试") : t("选择图片并测试")}
         </Button>
+        <div className="vlm-test-url-row">
+          <Input
+            aria-label={t("测试图片 URL")}
+            className="pf-mono"
+            onChange={(event) => setImageUrlInput(event.currentTarget.value)}
+            placeholder="https://example.com/sample.png"
+            value={imageUrlInput}
+          />
+          <Button disabled={running || !formReady || !imageUrlInput.trim()} onClick={onTestImageUrl} size="sm" type="button" variant="secondary">
+            {t("测试图片 URL")}
+          </Button>
+        </div>
         {dataUrl ? <img alt={t("图片预览")} className="vlm-test-preview" src={dataUrl} /> : null}
         {running ? (
           <p className="vlm-test-running">
@@ -3149,6 +3287,9 @@ function VlmTestPanel({
           <p className="vlm-test-summary" role="status">
             {vlmTestTranslation(done.vlmStatus, done.httpCode ?? undefined, done.durationMs, tr)}
           </p>
+          {done.vlmStatus !== "ok" && done.error ? (
+            <p className="field-hint warn">{done.error}</p>
+          ) : null}
           {done.description ? (
             <pre className="vlm-test-description">{done.description}</pre>
           ) : null}
@@ -4028,11 +4169,18 @@ function RelayFileEditors({
           <p className="pf-note">
             {isActive
               ? profile.relayMode === "pureApi"
-                ? t("当前使用中：保留此供应商的 auth 存档，避免 Codex 登录密钥覆盖供应商密钥")
+                ? t("当前使用中：仅保留此纯 API 供应商的 API Key 存档；不用于导入或恢复 ChatGPT 订阅登录。已有订阅 auth.json 请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入。")
                 : t("当前使用中：打开时从 Codex 主目录的 auth.json 回填，保存后会作为此供应商 auth 存档")
-              : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
+              : profile.relayMode === "pureApi"
+                ? t("切换到此纯 API 供应商时会写入其 API Key 存档；不用于导入或恢复 ChatGPT 订阅登录。已有订阅 auth.json 请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入。")
+                : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
             {authHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
+          {profile.relayMode === "pureApi" && authJsonLooksLikeChatGptSubscription(profile.authContents) ? (
+            <p className="pf-note pf-note-warn" role="status">
+              {t("检测到 ChatGPT 订阅 OAuth 凭据。纯 API 供应商的 auth.json 不会作为订阅登录生效，请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入并切换。")}
+            </p>
+          ) : null}
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
             displayValue={authHasSecrets && !revealSecrets ? maskedAuthContents : undefined}

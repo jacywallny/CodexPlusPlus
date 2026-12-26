@@ -6,6 +6,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { AppSelect } from "./AppSelect";
 import { ProviderBillingRefresh } from "./ProviderRowReadings";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
@@ -16,11 +17,14 @@ import {
   groupModelId,
   maskAccountName,
   memberStatus,
+  nativeModelOptions,
+  nativeModelTarget,
   payloadForAgent,
   providerEnabled,
   validateDraft,
   type GatewayPayload,
   type GatewayPoolEntry,
+  type NativeModelTarget,
   groupsForAgent,
 } from "./gateway-model";
 import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
@@ -57,7 +61,6 @@ export { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSuppor
 export function ConnectionModeSwitch({
   label,
   mode,
-  actualMode = mode,
   connecting,
   canAggregate = true,
   aggregateTitle,
@@ -67,7 +70,7 @@ export function ConnectionModeSwitch({
 }: {
   label: string;
   mode: CodexConnectionMode;
-  /** 实际是否已接入聚合态（不传时等同 mode）；切「聚合」失败时仅视图停在聚合但未真正接入，此时保持按钮可点以允许重试。 */
+  /** 保留可选参数以兼容既有调用方；顶部分段按钮只切换视图，不直接改实际连接方式。 */
   actualMode?: CodexConnectionMode;
   connecting: boolean;
   canAggregate?: boolean;
@@ -77,13 +80,12 @@ export function ConnectionModeSwitch({
   onDirect: () => void;
 }) {
   const aggregate = mode === "aggregate";
-  const reallyAggregate = actualMode === "aggregate";
   return (
     <div aria-label={label} className="mg-segmented cx-connection-switch" role="radiogroup">
       <button
         aria-checked={aggregate}
         data-active={aggregate}
-        disabled={connecting || (aggregate && reallyAggregate) || !canAggregate}
+        disabled={connecting || aggregate || !canAggregate}
         onClick={onAggregate}
         role="radio"
         title={aggregateTitle}
@@ -142,12 +144,14 @@ export function CodexModeControls({
     <>
       <ConnectionModeSwitch
         actualMode={actualMode}
-        aggregateTitle={canSwitch
-          ? t("聚合：Codex 经 Codex++ 本地服务，供应商池中打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行")
-          : t("先在页面底部「更多设置」里打开供应商配置切换")}
+        aggregateTitle={!canSwitch
+          ? t("先在页面底部「更多设置」里打开供应商配置切换")
+          : actualMode === "direct"
+            ? t("查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务")
+            : t("聚合：Codex 经 Codex++ 本地服务，供应商池中打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行")}
         canAggregate={canSwitch}
         connecting={connecting}
-        directTitle={mode === "aggregate"
+        directTitle={actualMode === "aggregate"
           ? t("查看直连供应商列表，点任一家「使用」即可直接切换过去")
           : t("直连：Codex 直接连一家供应商，关掉 Codex++ 也能用（需协议转换的除外）；换供应商点「使用」")}
         label={t("Codex 的连接方式")}
@@ -155,7 +159,7 @@ export function CodexModeControls({
         onAggregate={onAggregate}
         onDirect={onDirect}
       />
-      {mode === "aggregate" ? (
+      {mode === "aggregate" && actualMode === "aggregate" ? (
         <Suspense fallback={null}>
           <AgentModelPicker agentId="codex" busy={busy} hiddenProviders={hiddenProviders} notify={notify} payload={payload} run={run} />
         </Suspense>
@@ -186,6 +190,7 @@ export function CodexProviderList({
   onFormChange,
   onEditLinked,
   onSwitchProfile,
+  onConnectGateway,
   onDisconnectGateway,
   onSwitchChatgptDirect,
   onAdd,
@@ -214,6 +219,7 @@ export function CodexProviderList({
   onFormChange: (next: BackendSettings) => Promise<unknown> | void;
   /** 打开 Codex 直连供应商编辑页。 */
   onEditLinked: (relayId: string) => boolean;
+  onConnectGateway?: () => void;
   onDisconnectGateway?: () => void;
   /** 直连模式下选择使用某家直连供应商。 */
   onSwitchProfile: (profileId: string) => void;
@@ -530,19 +536,21 @@ export function CodexProviderList({
                   {t("重置 Key 状态")}
                 </MenuItem>
               ) : null}
-              <MenuItem
-                disabled={isAggregateRelayProfile(profile)}
-                onClick={() => {
-                  if (isAggregateRelayProfile(profile)) return;
-                  if (entry && entry.baseUrl.trim()) {
-                    openPoolDialog({ kind: "test", id: entry.id });
-                  } else {
-                    void actions.testRelayProfile(profile);
-                  }
-                }}
-              >
-                {t("测试")}
-              </MenuItem>
+              {!isPureOfficialProfile ? (
+                <MenuItem
+                  disabled={isAggregateRelayProfile(profile)}
+                  onClick={() => {
+                    if (isAggregateRelayProfile(profile)) return;
+                    if (entry && entry.baseUrl.trim()) {
+                      openPoolDialog({ kind: "test", id: entry.id });
+                    } else {
+                      void actions.testRelayProfile(profile);
+                    }
+                  }}
+                >
+                  {t("测试")}
+                </MenuItem>
+              ) : null}
               <MenuSeparator />
               <MenuItem
                 disabled={!multiLaunchSupported(profile) || actions.multiLaunchPending === profile.id}
@@ -550,11 +558,13 @@ export function CodexProviderList({
               >
                 {t("用这个供应商多开")}
               </MenuItem>
-              <MenuItem onClick={() => void onFormChange(duplicateRelayProfile(form, profile.id))}>{t("复制")}</MenuItem>
+              {!isPureOfficialProfile ? (
+                <MenuItem onClick={() => void onFormChange(duplicateRelayProfile(form, profile.id))}>{t("复制")}</MenuItem>
+              ) : null}
               <MenuSeparator />
               <MenuItem
                 danger
-                disabled={form.relayProfiles.length <= 1}
+                disabled={form.relayProfiles.length <= 1 && !isPureOfficialProfile}
                 onClick={() => {
                   const affectedSummary = entry ? gatewayProviderDeleteImpact(payload, entry) : "";
                   void confirmRemoveRelayProfile(form, profile, actions, "relay", {
@@ -624,6 +634,15 @@ export function CodexProviderList({
           />
         </Suspense>
       ) : null}
+      {!takenOverByGateway && mode === "aggregate" ? (
+        <CxBanner title={t("当前仍处于直连模式，点击右侧按钮即可切换到聚合模式")} tone="info">
+          {onConnectGateway ? (
+            <button className="cx-primary" disabled={switching || busy !== null} onClick={() => onConnectGateway()} type="button">
+              {switching ? t("正在切换…") : t("切换到聚合")}
+            </button>
+          ) : null}
+        </CxBanner>
+      ) : null}
       {takenOverByGateway && mode === "direct" ? (
         <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info">
           {onDisconnectGateway ? (
@@ -635,7 +654,7 @@ export function CodexProviderList({
       ) : null}
       {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
         <CxCard>
-          <CxRow title={t("官方 GPT 上下文")} detail={t("含自动聚合，重启 Codex 生效。实际窗口上限取决于上游。")}>
+          <CxRow title={t("官方 GPT 上下文")} detail={t("一键批量覆盖各官方账号「编辑 → 窗口」设置（默认保留各自设置），含自动聚合，重启 Codex 生效；实际窗口上限取决于上游。")}>
             <div className="mg-segmented" role="group" aria-label={t("官方 GPT 上下文")}>
               {([
                 [0, t("默认"), t("恢复各模型原设置")],
@@ -654,6 +673,9 @@ export function CodexProviderList({
             </div>
           </CxRow>
         </CxCard>
+      ) : null}
+      {mode === "aggregate" && payload ? (
+        <NativeModelDefaults busy={busy} entries={entries} payload={payload} run={run} />
       ) : null}
       {showResetPriority ? (
         <CxCard>
@@ -724,6 +746,95 @@ export function CodexProviderList({
         </>
       ) : null}
     </div>
+  );
+}
+
+function NativeModelDefaults({ payload, entries, busy, run }: {
+  payload: GatewayPayload;
+  entries: GatewayPoolEntry[];
+  busy: string | null;
+  run: Run;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [adding, setAdding] = useState("");
+  const binding = payload.gateway.bindings.codex;
+  const saved = Object.entries(binding?.nativeModelDefaults ?? {});
+  const options = useMemo(
+    () => nativeModelOptions(expanded ? entries : [], binding?.poolExclude ?? []),
+    [expanded, entries, binding?.poolExclude],
+  );
+  if (!entries.length && !saved.length) return null;
+  const models = [...options].filter(([key]) => !binding?.nativeModelDefaults?.[key])
+    .map(([value, { model }]) => ({ value, label: model }));
+  const pending = models.find((option) => option.value === adding);
+  const save = async (model: string, target?: NativeModelTarget) => {
+    const ok = await run("nativeModelDefault", "save_gateway_native_model_default", {
+      model, providerId: target?.providerId ?? null, credentialId: target?.credentialId ?? null,
+    }, t("保存原生模型设置"), true);
+    if (ok) setAdding("");
+  };
+  const targetSelect = (model: string, current?: NativeModelTarget) => {
+    const targets: NativeModelTarget[] = options.get(model.toLowerCase())?.targets ?? [];
+    const key = (target: NativeModelTarget) => JSON.stringify([target.providerId, target.credentialId]);
+    return (
+      <div style={{ width: "min(240px, 34vw)" }}>
+        <AppSelect
+          ariaLabel={tf("为 {0} 选择供应商或账号", [model])}
+          disabled={busy !== null || !targets.length}
+          onChange={(value) => {
+            const target = targets.find((item) => key(item) === value);
+            if (target) void save(model, target);
+          }}
+          options={targets.map((target) => ({
+            value: key(target), label: target.label, hint: maskAccountName(target.providerId),
+          }))}
+          placeholder={current?.label ?? t("选择供应商或账号")}
+          size="sm"
+          value={current ? key(current) : ""}
+        />
+      </div>
+    );
+  };
+  const rows = saved.map(([key, choice]) => ({
+    key, choice, current: nativeModelTarget(payload, choice, binding?.poolExclude ?? []),
+  }));
+  return (
+    <CxCard>
+      <CxRow
+        title={t("原生模型 ID")}
+        badges={rows.some((row) => !row.current) ? <CxBadge tone="warn">{t("固定目标不可用")}</CxBadge> : null}
+        detail={t("按模型固定供应商或账号，保留带前缀的入口。固定目标不可用时请求会报错。")}
+      >
+        <button className="cx-secondary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)} type="button">
+          {expanded ? t("收起") : t("配置")}
+        </button>
+      </CxRow>
+      {expanded ? (
+        <>
+          {rows.map(({ key, choice, current }) => (
+            <CxRow key={key} title={choice.upstreamModel}
+              detail={current ? maskAccountName(current.providerId) : tf("{0} 已不可用，请重新选择或移除绑定", [maskAccountName(choice.providerId)])}>
+              {targetSelect(choice.upstreamModel, current)}
+              <button className="cx-secondary" disabled={busy !== null} onClick={() => void save(choice.upstreamModel)} type="button">
+                {t("移除")}
+              </button>
+            </CxRow>
+          ))}
+          {models.length ? (
+            <CxRow title={t("添加模型")}>
+              <div style={{ width: "min(240px, 34vw)" }}>
+                <AppSelect ariaLabel={t("选择模型")} disabled={busy !== null} onChange={setAdding}
+                  options={models} placeholder={t("选择模型")} size="sm" value={pending?.value ?? ""} />
+              </div>
+            </CxRow>
+          ) : null}
+          {pending ? <CxRow title={pending.label}>{targetSelect(pending.label)}</CxRow> : null}
+          {!models.length && !rows.length ? <CxRow title={t("请先为 Codex 启用提供对话模型的供应商")} /> : null}
+          <CxRow title={t("子代理模型目录")}
+            detail={t("保存后同步本地目录。已打开的会话若仍提示未知模型，请重启 Codex 或使用该目录的 app-server。")} />
+        </>
+      ) : null}
+    </CxCard>
   );
 }
 

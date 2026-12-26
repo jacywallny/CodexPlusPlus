@@ -68,6 +68,7 @@ fn deepseek_input() -> ProviderInput {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
         agy_efforts: Default::default(),
     }
@@ -115,6 +116,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
         agy_efforts: Default::default(),
     };
@@ -1748,6 +1750,99 @@ fn codex_rejects_a_pinned_default_with_an_unwritable_provider_id() {
     );
 }
 
+#[test]
+fn local_codex_keeps_custom_groups_and_compaction_limits_across_login_modes() {
+    let _state = crate::common::IsolatedTestState::new();
+    for signed_in in [false, true] {
+        let fixture = fixture(57459);
+        let ctx = &fixture.ctx;
+        std::fs::create_dir_all(&ctx.codex_home).unwrap();
+        ctx.settings
+            .save(&BackendSettings {
+                relay_profiles_enabled: true,
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        if signed_in {
+            std::fs::write(
+                ctx.codex_home.join("auth.json"),
+                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"fixture","access_token":"fixture","refresh_token":"fixture","account_id":"local-test"}}"#,
+            ).unwrap();
+        }
+        let provider = ProviderInput {
+            name: "Relay".into(),
+            base_url: "https://relay.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "model-0".into(),
+            model_list: (0..105)
+                .map(|i| format!("model-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..deepseek_input()
+        };
+        create_provider(&ctx.gateway, &provider, "custom", None).unwrap();
+        ctx.gateway
+            .update(|gateway| {
+                let provider = &mut gateway.providers[0];
+                provider
+                    .model_windows
+                    .insert("deepseek-v4-pro".into(), 288_000);
+                provider
+                    .auto_compact
+                    .models
+                    .insert("deepseek-v4-pro".into(), 90.0);
+                Ok(())
+            })
+            .unwrap();
+        let (_, id) = save_group(
+            &ctx.gateway,
+            &GroupInput {
+                name: "本地组".into(),
+                mode: GroupMode::InOrder,
+                members: vec![GroupMember {
+                    model: "deepseek-v4-pro".into(),
+                    weight: 1,
+                    disabled: false,
+                }],
+                ..GroupInput::default()
+            },
+        )
+        .unwrap();
+        enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+        let config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["model_provider"].as_str() == Some("openai"),
+            signed_in
+        );
+        assert!(config.get("model_auto_compact_token_limit").is_none());
+        let catalog = codex_catalog(ctx);
+        let models = catalog["models"].as_array().unwrap();
+        assert!(models.len() > 100);
+        let slug = codex_plus_core::gateway::route::codex_transport_model(&format!("group/{id}"));
+        let group = models.iter().find(|model| model["slug"] == slug).unwrap();
+        assert_eq!(group["display_name"], "本地组");
+        assert_eq!(group["codex_plus_group_id"], "codex-plus-gateway-groups");
+        assert_eq!(group["visibility"], "list");
+        assert!(
+            group["supported_reasoning_levels"]
+                .as_array()
+                .is_some_and(|levels| !levels.is_empty())
+        );
+        for model in [
+            group,
+            models
+                .iter()
+                .find(|model| model["slug"] == "deepseek-v4-pro")
+                .unwrap(),
+        ] {
+            assert_eq!(model["context_window"], 288_000);
+            assert_eq!(model["auto_compact_token_limit"], 259_200);
+        }
+    }
+}
+
 /// 网关模式给 Codex 的模型目录与直连模式的按模型聚合一样：显示名、推理档位、按供应商分组，
 /// 模型组单独一组。没有内置元数据的模型（第三方的 claude-*）也要有推理档位。
 #[test]
@@ -1777,6 +1872,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             disable_tool_search: None,
             local_compaction_prompt_at_end: None,
             multi_agent: None,
+            max_output_tokens: None,
             custom_headers: None,
             agy_efforts: Default::default(),
         },
@@ -2044,6 +2140,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 disable_tool_search: None,
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
+                max_output_tokens: None,
                 custom_headers: None,
                 agy_efforts: Default::default(),
             },
@@ -2362,6 +2459,179 @@ fn selected_login(account: &str) -> String {
         "tokens":{"id_token":id_token, "access_token":format!("fixture-{account}"),
             "refresh_token":format!("fixture-refresh-{account}"), "account_id":account}
     }).to_string()
+}
+
+fn native_model_fixture() -> Fixture {
+    use codex_plus_core::gateway::store::GatewayProvider;
+    use codex_plus_core::settings::RelayAccount;
+
+    let fixture = fixture(57451);
+    let ctx = &fixture.ctx;
+    ctx.settings.save(&BackendSettings {
+        relay_profiles_enabled: true,
+        native_auth_selection: Some(codex_plus_core::settings::NativeAuthSelection::None),
+        ..Default::default()
+    }).unwrap();
+    let mut gateway = ctx.gateway.load().unwrap();
+    gateway.auto_models = false;
+    let models = "gpt-6.3-astra\ngpt-6.2-sol";
+    gateway.providers.push(GatewayProvider::new(RelayProfile {
+        id: "openapi".into(),
+        name: "API".into(),
+        relay_mode: RelayMode::PureApi,
+        base_url: "https://api.test/v1".into(),
+        api_key: "fixture".into(),
+        model: "gpt-6.3-astra".into(),
+        model_list: models.into(),
+        protocol: RelayProtocol::Responses,
+        ..Default::default()
+    }, "custom"));
+    gateway.providers.push(GatewayProvider::new(RelayProfile {
+        id: "chatgpt".into(),
+        name: "ChatGPT".into(),
+        relay_mode: RelayMode::Official,
+        protocol: RelayProtocol::Responses,
+        auth_contents: selected_login("first"),
+        accounts: vec![RelayAccount {
+            id: "second".into(),
+            name: "Astra".into(),
+            auth_contents: selected_login("second"),
+        }],
+        model: "gpt-6.3-astra".into(),
+        model_list: models.into(),
+        ..Default::default()
+    }, "chatgpt"));
+    ctx.gateway.save(&gateway).unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    fixture
+}
+
+/// #3974：自动建组关闭时，原生 ID 与带前缀入口同时进网关列表和本地子代理目录。
+#[test]
+fn native_model_default_is_independent_of_auto_groups_and_preserves_the_account() {
+    use codex_plus_core::gateway::{credentials, native_models, route::resolve_plan, server::exposed_models};
+    use codex_plus_core::gateway::store::CredentialSettings;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = native_model_fixture();
+    let ctx = &fixture.ctx;
+    let model = "gpt-6.3-astra";
+    let before = ctx.gateway.load().unwrap();
+    assert!(!exposed_models(&before, &ToolId::Codex).contains(&model.to_string()));
+    credentials::set_credential_settings(&ctx.gateway, "chatgpt", "official", CredentialSettings {
+        models: vec!["gpt-6.2-sol".into()],
+        ..Default::default()
+    }).unwrap();
+    assert!(native_models::save_default(&ctx.gateway, model, Some("chatgpt"), None).is_err());
+    assert!(native_models::save_default(&ctx.gateway, model, Some("chatgpt"), Some("official")).is_err());
+    native_models::save_default(&ctx.gateway, model, Some("chatgpt"), Some("second")).unwrap();
+    native_models::save_default(&ctx.gateway, "gpt-6.2-sol", Some("openapi"), None).unwrap();
+    // 旧窗口仍可能用保存前的表单更新 Agent 接入设置。
+    enable_binding(ctx, &ToolId::Codex, before.binding(&ToolId::Codex).unwrap().clone()).unwrap();
+    for auto in [false, true] {
+        ctx.gateway.update(|gateway| {
+            gateway.auto_models = auto;
+            Ok(())
+        }).unwrap();
+        refresh_enabled(ctx).unwrap();
+        let gateway = ctx.gateway.load().unwrap();
+        let listed = exposed_models(&gateway, &ToolId::Codex);
+        let catalog = codex_catalog(ctx);
+        let entries = catalog["models"].as_array().unwrap();
+        for slug in [model, "chatgpt/gpt-6.3-astra", "openapi/gpt-6.3-astra"] {
+            assert_eq!(listed.iter().filter(|item| *item == slug).count(), 1, "{slug}");
+            let entry = entries.iter().find(|entry| entry["slug"] == slug).unwrap();
+            assert_ne!(entry["visibility"], "hide", "{slug}");
+        }
+        let bare = entries.iter().find(|entry| entry["slug"] == model).unwrap();
+        let official = entries.iter().find(|entry| entry["slug"] == "chatgpt/gpt-6.3-astra").unwrap();
+        assert_eq!(bare["codex_plus_group_id"], "chatgpt");
+        assert_eq!(bare["context_window"], official["context_window"]);
+        assert_eq!(bare["supported_reasoning_levels"], official["supported_reasoning_levels"]);
+        assert!(bare["supported_reasoning_levels"].as_array().unwrap()
+            .iter().any(|level| level["effort"] == "ultra"));
+        for slug in [model, "GPT-6.3-ASTRA[1M]"] {
+            let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].relay.id, "chatgpt");
+            assert_eq!(plan.candidates[0].relay.account_id, "second");
+            assert_eq!(plan.candidates[0].upstream_model, model);
+        }
+        for slug in ["openapi/gpt-6.3-astra", "gpt-6.2-sol"] {
+            let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].relay.id, "openapi");
+        }
+    }
+    native_models::save_default(&ctx.gateway, model, None, None).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    assert_eq!(resolve_plan(&gateway, &ToolId::Codex, model, None).unwrap().candidates.len(), 2);
+    assert_eq!(gateway.binding(&ToolId::Codex).unwrap().native_model_defaults.len(), 1);
+}
+
+#[test]
+fn native_model_default_never_hands_off_to_another_account_or_paid_api() {
+    use codex_plus_core::gateway::{credentials, native_models, route::resolve_plan, server::exposed_models};
+    use codex_plus_core::gateway::store::CredentialSettings;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = native_model_fixture();
+    let ctx = &fixture.ctx;
+    let store = &ctx.gateway;
+    let model = "gpt-6.3-astra";
+    native_models::save_default(store, model, Some("chatgpt"), Some("second")).unwrap();
+    native_models::save_default(store, "gpt-6.2-sol", Some("chatgpt"), Some("official")).unwrap();
+    let mut selected = binding();
+    selected.model = model.into();
+    enable_binding(ctx, &ToolId::Codex, selected).unwrap();
+    let assert_blocked = || {
+        let gateway = store.load().unwrap();
+        for name in [model, ""] {
+            let error = resolve_plan(&gateway, &ToolId::Codex, name, None).err().unwrap();
+            assert!(error.to_string().contains("固定"), "{error}");
+        }
+        let listed = exposed_models(&gateway, &ToolId::Codex);
+        assert!(!listed.contains(&model.to_string()));
+        assert!(listed.contains(&format!("openapi/{model}")));
+        assert!(resolve_plan(&gateway, &ToolId::Codex, "openapi/gpt-6.3-astra", None).is_ok());
+    };
+    credentials::set_credential_settings(store, "chatgpt", "second", CredentialSettings {
+        disabled: true,
+        ..Default::default()
+    }).unwrap();
+    assert_blocked();
+    refresh_enabled(ctx).unwrap();
+    assert!(codex_catalog(ctx)["models"].as_array().unwrap().iter()
+        .any(|entry| entry["slug"] == "openapi/gpt-6.3-astra"));
+    credentials::set_credential_settings(store, "chatgpt", "second", Default::default()).unwrap();
+    set_provider_enabled(store, "chatgpt", false).unwrap();
+    assert_blocked();
+    set_provider_enabled(store, "chatgpt", true).unwrap();
+    set_pool_member(store, &[ToolId::Codex], "chatgpt", false).unwrap();
+    assert_blocked();
+    set_pool_member(store, &[ToolId::Codex], "chatgpt", true).unwrap();
+    let promoted = credentials::remove_account(store, "chatgpt", "official").unwrap();
+    let plan = resolve_plan(&promoted, &ToolId::Codex, model, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].relay.id, "chatgpt");
+    assert!(plan.candidates[0].relay.account_id.is_empty());
+    assert!(resolve_plan(&promoted, &ToolId::Codex, "gpt-6.2-sol", None).is_err());
+    let provider = promoted.provider("chatgpt").unwrap().clone();
+    store.update(|gateway| {
+        let relay = &mut gateway.providers.iter_mut().find(|p| p.relay.id == "chatgpt").unwrap().relay;
+        relay.auth_contents = selected_login("replacement");
+        Ok(())
+    }).unwrap();
+    assert_blocked();
+    delete_provider(store, "chatgpt").unwrap();
+    assert_blocked();
+    store.update(|gateway| {
+        gateway.providers.push(provider);
+        Ok(())
+    }).unwrap();
+    assert_blocked();
+    native_models::save_default(store, model, Some("chatgpt"), Some("official")).unwrap();
+    assert!(resolve_plan(&store.load().unwrap(), &ToolId::Codex, model, None).is_ok());
 }
 
 #[test]
@@ -5564,6 +5834,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
         agy_efforts: Default::default(),
     };
@@ -5764,6 +6035,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
         agy_efforts: Default::default(),
     };
@@ -6266,6 +6538,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             disable_tool_search: None,
             local_compaction_prompt_at_end: None,
             multi_agent: None,
+            max_output_tokens: None,
             custom_headers: None,
             agy_efforts: Default::default(),
         },
@@ -7704,6 +7977,78 @@ fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
     assert!(closed_err.to_string().contains("已关闭"), "{closed_err:#}");
 }
 
+/// #3976：供应商前缀和中文供应商的传输别名只改变路由，身份提示词跟随真实上游。
+#[test]
+fn gateway_catalog_uses_upstream_instructions_for_prefixed_api_models() {
+    use codex_plus_core::gateway::route::{codex_transport_model, resolve_plan};
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = fixture(57450);
+    let ctx = &fixture.ctx;
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    // gpt-6-astra 有完整官方模板，能检查不会把其 code_mode_only 一起带给第三方。
+    let models = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-astra"];
+    let mut providers = Vec::new();
+    for (name, protocol) in [
+        ("provider-a", RelayProtocol::Responses),
+        ("本地中转", RelayProtocol::ChatCompletions),
+        ("openai", RelayProtocol::Responses),
+    ] {
+        let (_, id) = create_provider(
+            &ctx.gateway,
+            &ProviderInput {
+                name: name.into(),
+                base_url: "https://relay.test/v1".into(),
+                protocol,
+                model: models[0].into(),
+                model_list: models.join("\n"),
+                multi_agent: Some("v1".into()),
+                ..deepseek_input()
+            },
+            "custom",
+            None,
+        )
+        .unwrap();
+        providers.push((id, protocol));
+    }
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    let catalog = codex_catalog(ctx);
+    let find = |slug: &str| {
+        catalog["models"].as_array().unwrap().iter()
+            .find(|entry| entry["slug"] == slug)
+            .unwrap_or_else(|| panic!("目录缺少 {slug}"))
+    };
+    for model in models {
+        let bare = find(model);
+        for (id, protocol) in &providers {
+            let slug = codex_transport_model(&format!("{id}/{model}"));
+            assert_eq!(slug.starts_with("cpx-route-"), !id.is_ascii());
+            let entry = find(&slug);
+            for pointer in ["/base_instructions", "/model_messages/instructions_template"] {
+                let expected = bare.pointer(pointer).and_then(Value::as_str).unwrap();
+                assert!(expected.contains("based on GPT-6"), "{model} {pointer}");
+                assert!(entry.pointer(pointer) == bare.pointer(pointer), "{slug} {pointer}");
+            }
+            assert_eq!(entry["codex_plus_group_id"], *id);
+            assert_eq!(entry["multi_agent_version"], "v1");
+            assert!(entry["tool_mode"].is_null());
+            assert_eq!(entry["use_responses_lite"], false);
+            assert!(entry.get("codex_plus_instructions_slug").is_none());
+            let plan = resolve_plan(&gateway, &ToolId::Codex, &slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            assert_eq!(plan.candidates[0].relay.id, *id);
+            assert_eq!(plan.candidates[0].relay.protocol, *protocol);
+            assert_eq!(plan.candidates[0].upstream_model, model);
+        }
+    }
+}
+
 /// #3878：网关目录对未命中内置元数据的第三方模型（如 Opengateway 的
 /// `deepseek/deepseek-v4.1-flash-eco`）不应从通用模板借来 `supports_image_detail_original: true`；
 /// 同时，网关供应商开启「移除 Responses 图片 detail 字段」后，其单供应商条目、共享裸名及模型组
@@ -8077,4 +8422,51 @@ supports_websockets = true
         refresh_enabled(ctx).unwrap();
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
     }
+}
+
+#[test]
+fn import_auth_json_flat_format_uses_clean_chatgpt_slug_and_official_transport() {
+    use base64::Engine;
+    let _state = crate::common::IsolatedTestState::new();
+    let dir = std::env::temp_dir().join(format!("codex-import-auth-json-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = GatewayStore::at(dir.join("gateway.json"));
+
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "sub": "user-flat-e2e",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-flat-e2e",
+                "chatgpt_plan_type": "plus"
+            }
+        })
+        .to_string(),
+    );
+    let raw = serde_json::json!({
+        "id_token": format!("{header}.{payload}.sig"),
+        "access_token": "at-flat-e2e",
+        "refresh_token": "rt-flat-e2e",
+        "account_id": "acct-flat-e2e",
+        "last_refresh": "2026-12-23T00:00:00Z",
+        "email": "private-user@example.test",
+        "type": "codex",
+        "expired": "2027-01-01T00:00:00Z"
+    })
+    .to_string();
+
+    let account = codex_plus_core::gateway::accounts::account_from_auth_json(&raw).unwrap();
+    let relay = codex_plus_core::gateway::accounts::chatgpt_relay(&account, &["gpt-5.4".to_string()]);
+    let (gateway, id) = codex_plus_core::gateway::apply::add_provider(&store, relay, "import:auth_json", None).unwrap();
+    assert_eq!(id, "chatgpt", "import:auth_json 应生成干净的 chatgpt slug，不把邮箱带入 id");
+    let provider = gateway.provider(&id).unwrap();
+    assert!(
+        codex_plus_core::official_login::member_uses_official_login_transport(&provider.relay),
+        "导入的平铺 auth.json 应作为官方 ChatGPT 订阅传输通道被识别"
+    );
+    assert!(
+        codex_plus_core::official_login::official_login_from_auth_contents(&provider.relay.auth_contents).is_some(),
+        "导入的凭据应能被原生登录/直连流程识别"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

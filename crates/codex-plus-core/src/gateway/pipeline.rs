@@ -485,10 +485,15 @@ async fn open_candidates(
             let started = Instant::now();
             // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
             trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
-            // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers 时
-            // 改走协议代理链路，鉴权头才由拓展给。
+            // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers，
+            // 或该目标模型配置了图片剥离 / VLM 预处理（#3973）时，改走协议代理链路以确保预处理生效。
+            let needs_image_preprocessing = crate::vision::image_handling_mode(
+                &candidate.upstream_model,
+                &candidate.relay.model_vlm,
+            ) != crate::vision::ImageHandling::SendAsIs;
             let is_native = request.anthropic.is_some()
                 && candidate.relay.protocol == RelayProtocol::AnthropicMessages
+                && !needs_image_preprocessing
                 && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             // 最后一个候选（!has_more）：走 Responses 管道时直接接管 responses_body，走原生 Anthropic 时释放它，
             // 不再为单候选额外克隆整棵几十 MiB 的 JSON 树（#3362）。
@@ -890,6 +895,10 @@ pub(crate) fn stream_cut_off(outcome: &str) -> bool {
         || lower.contains("connection reset")
         || lower.contains("connection closed")
         || lower.contains("unexpected eof")
+        || lower.contains("forcibly closed")
+        || lower.contains("close_notify")
+        || lower.contains("broken pipe")
+        || lower.contains("connection error")
 }
 
 /// 请求日志收尾时调用：流正常结束什么都不做，半途断流补记 Key 失败并撤掉粘性。
@@ -1150,13 +1159,30 @@ async fn attempt_pipeline(
     has_more: bool,
     cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
-    let mut response =
-        send_pipeline(settings, candidate, request, owned_body, has_more, cache_session).await?;
+    let mut response = send_pipeline(
+        settings,
+        candidate,
+        request,
+        owned_body,
+        has_more,
+        cache_session,
+    )
+    .await?;
     if response.is_success() {
         return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
     }
     let class = buffer_failure(&mut response).await;
-    response.response = None;
+    if let Some(body) = response.buffered_body.as_deref()
+        && crate::gateway::opencode::is_zen_free_client_restriction(response.status_code, body)
+    {
+        response.buffered_body = Some(
+            crate::gateway::opencode::format_zen_free_restriction_body(
+                &candidate.upstream_model,
+                body,
+            ),
+        );
+    }
+    // 正文已缓存，保留上游响应头以便把 Retry-After 透传给客户端。
     // 本机内存压力拒绝（序列化失败或本机提交余量不足）：立刻短路，不记候选/测速失败，也不故障转移。
     if response
         .buffered_body
@@ -1194,6 +1220,13 @@ async fn send_pipeline(
     // 由拓展在 upstream 段自己整理（上下文里 official 为 true）；会话头与官方凭据仍由 Codex++ 处理。
     let shaping = !crate::extension_gateway::builtin_replaced("builtin:official-shaping");
     let mut relay = candidate.relay.clone();
+    // 共享供应商显式配置了最大输出 tokens（按模型或默认值）：
+    // - Anthropic 上游：同步到 `relay.anthropic_max_tokens`，与直连模式 `anthropic_bridge::request_options` 保持完全一致；
+    // - 其它非 ChatGPT 官方后端协议：在下方请求体写入 `max_output_tokens`（再由协议桥转为 `max_tokens` / `maxOutputTokens`）。
+    let configured_max_output = candidate.max_output_tokens.filter(|limit| *limit > 0);
+    if let Some(limit) = configured_max_output {
+        relay.anthropic_max_tokens = limit;
+    }
     let chatgpt_prompt = if chatgpt && shaping {
         let home = crate::codex_home::default_codex_home_dir();
         let prompt = crate::gateway::chatgpt_backend::codex_prompt_from_cache(
@@ -1240,6 +1273,17 @@ async fn send_pipeline(
         let mut body = owned_body.unwrap_or_else(|| request.responses_body.clone());
         if auto.is_some() {
             body["model"] = Value::String(candidate.upstream_model.clone());
+        }
+        if let Some(limit) = configured_max_output
+            && !chatgpt
+            && relay.protocol != RelayProtocol::AnthropicMessages
+        {
+            let value = if relay.protocol == RelayProtocol::Responses {
+                super::responses_max_output_tokens(limit)
+            } else {
+                limit
+            };
+            body["max_output_tokens"] = serde_json::json!(value);
         }
         if candidate.relay.protocol == RelayProtocol::Responses {
             anthropic_inbound::strip_unreplayable_reasoning(&mut body);
@@ -1448,12 +1492,15 @@ fn conversation_seed(request: &GatewayRequest<'_>) -> Option<String> {
         return Some(seed.to_string());
     }
     let body = &request.responses_body;
-    if let Some(key) = body
-        .get("prompt_cache_key")
-        .and_then(Value::as_str)
-        .filter(|key| !key.is_empty())
-    {
-        return Some(key.to_string());
+    for key in ["prompt_cache_key", "conversation", "conversation_id"] {
+        if let Some(value) = body
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
     }
     let input = body
         .get("input")
@@ -1470,7 +1517,8 @@ fn conversation_seed(request: &GatewayRequest<'_>) -> Option<String> {
 
 /// 这些错误是请求内容本身不被支持（附件、加密内容、原生搜索、缺视觉配置）或本机内存压力，换上游也一样。
 fn is_request_rejection(error: &anyhow::Error) -> bool {
-    error.is::<crate::responses_websocket::Unsupported>()
+    error.is::<crate::protocol_proxy::buffered_chat::Aborted>()
+        || error.is::<crate::responses_websocket::Unsupported>()
         || error.is::<crate::responses_websocket::RequiresHttp>()
         || error.is::<crate::responses_websocket::ContinuationLost>()
         || error
@@ -1487,7 +1535,11 @@ fn is_request_rejection(error: &anyhow::Error) -> bool {
             .is_some()
         || matches!(
             error.downcast_ref::<crate::vision::VlmPreprocessError>(),
-            Some(crate::vision::VlmPreprocessError::MissingConfiguration)
+            Some(
+                crate::vision::VlmPreprocessError::MissingConfiguration(_)
+                    | crate::vision::VlmPreprocessError::ImageFormatRejected(_)
+                    | crate::vision::VlmPreprocessError::VisionUnsupported(_)
+            )
         )
 }
 
@@ -1557,6 +1609,21 @@ async fn attempt_native(
     let (builder, compressed, mut body_for_fallback) = {
         let mut body = passthrough.body.clone();
         body["model"] = Value::String(candidate.upstream_model.clone());
+        if let Some(limit) = candidate.max_output_tokens.filter(|limit| *limit > 0) {
+            body["max_tokens"] = serde_json::json!(limit);
+            // Anthropic 要求 classic thinking 的 budget_tokens < max_tokens（且至少 1024），
+            // 否则直接 400；按新上限夹取或在放不下时移除 thinking。
+            if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled")
+                && let Some(budget) = body.pointer("/thinking/budget_tokens").and_then(Value::as_u64)
+                && budget >= limit
+            {
+                if limit > 1024 {
+                    body["thinking"]["budget_tokens"] = serde_json::json!(limit - 1);
+                } else if let Some(object) = body.as_object_mut() {
+                    object.remove("thinking");
+                }
+            }
+        }
         anthropic_inbound::sanitize_for_native_anthropic(&mut body);
         let (builder, compressed) =
             build_native_request(&body, relay.compresses_zstd_request_body());
@@ -1722,6 +1789,7 @@ mod window_tests {
             },
             upstream_model: "m".to_string(),
             window,
+            max_output_tokens: None,
             limits: Default::default(),
         }
     }
@@ -1801,6 +1869,7 @@ mod limit_tests {
             },
             upstream_model: "m".to_string(),
             window: None,
+            max_output_tokens: None,
             limits: KeyLimits {
                 rpm: Some(5),
                 concurrency: Some(1),
@@ -1842,6 +1911,10 @@ mod stream_watch_tests {
             "上游在 message_stop 之前结束了响应流",
             "上游响应流空闲超时（300 秒没有任何数据），放弃这次转发",
             "error decoding response body",
+            "An existing connection was forcibly closed by the remote host (os error 10054)",
+            "peer closed connection without sending TLS close_notify",
+            "broken pipe",
+            "hyper::Error(Body, connection error)",
         ] {
             assert!(stream_cut_off(cut), "{cut}");
         }
@@ -1852,6 +1925,7 @@ mod stream_watch_tests {
             "上游返回了流式错误事件",
             "请求已在请求日志中手动取消",
             "客户端已断开",
+            "客户端提前断开",
         ] {
             assert!(!stream_cut_off(not_cut), "{not_cut}");
         }
@@ -2070,6 +2144,152 @@ mod stream_watch_tests {
             0,
             "本地内存压力不应记入候选熔断/失败"
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_chat_completions_pre_output_http_200_cutoff_fails_over_to_backup() {
+        use crate::gateway::route;
+        use crate::gateway::store::{
+            AgentBinding, GatewayGroup, GatewayProvider, GatewaySettings, GroupMember,
+        };
+        use crate::settings::{RelayMode, RelayProfile};
+        use crate::tools::ToolId;
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_task = tokio::spawn(async move {
+            let (mut socket, _) = primary_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+: keepalive\n\n",
+                )
+                .await
+                .unwrap();
+            drop(socket);
+        });
+
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let backup_task = tokio::spawn(async move {
+            let (mut socket, _) = backup_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-gw-ok\",\"choices\":[{\"delta\":{\"content\":\"gw backup ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n",
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let primary_id = "gw-chat-drop-primary";
+        let backup_id = "gw-chat-drop-backup";
+        crate::gateway::key_pool::reset(primary_id);
+        crate::gateway::key_pool::reset(backup_id);
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: primary_id.into(),
+                name: "chat-primary".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::ChatCompletions,
+                base_url: format!("http://{primary_addr}/v1"),
+                api_key: "sk-primary".into(),
+                model_list: "deepseek-v4.1-flash".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: backup_id.into(),
+                name: "chat-backup".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::ChatCompletions,
+                base_url: format!("http://{backup_addr}/v1"),
+                api_key: "sk-backup".into(),
+                model_list: "deepseek-v4.1-flash".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.groups.push(GatewayGroup {
+            id: "chat-drop-group".into(),
+            name: "chat-drop-group".into(),
+            members: vec![
+                GroupMember {
+                    model: format!("{primary_id}/deepseek-v4.1-flash"),
+                    weight: 1,
+                    disabled: false,
+                },
+                GroupMember {
+                    model: format!("{backup_id}/deepseek-v4.1-flash"),
+                    weight: 1,
+                    disabled: false,
+                },
+            ],
+            ..Default::default()
+        });
+        gateway.bindings.insert(
+            "codex".into(),
+            AgentBinding {
+                enabled: true,
+                model: "group/chat-drop-group".into(),
+                ..Default::default()
+            },
+        );
+
+        let plan =
+            route::resolve_plan(&gateway, &ToolId::Codex, "group/chat-drop-group", None).unwrap();
+        let outcome = open(
+            &BackendSettings::default(),
+            &plan,
+            GatewayRequest {
+                responses_body: json!({
+                    "model": "group/chat-drop-group",
+                    "stream": true,
+                    "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+                }),
+                anthropic: None,
+                user_agent: None,
+                session_headers: Default::default(),
+                live_request_id: None,
+                auto_retry: false,
+                is_stream: true,
+                upstream_path: "/responses",
+                client: None,
+                queue_timeout: Duration::ZERO,
+            },
+        )
+        .await
+        .expect("主候选 Chat 流首字前断流应由网关切到备用候选");
+
+        primary_task.await.unwrap();
+        backup_task.await.unwrap();
+
+        assert_eq!(outcome.trace.relay_id, backup_id);
+        match outcome.upstream {
+            GatewayUpstream::Pipeline(mut resp) => {
+                let mut combined = std::mem::take(&mut resp.stream_prefix);
+                combined.extend_from_slice(&resp.read_body().await.unwrap());
+                let body = String::from_utf8_lossy(&combined);
+                assert!(body.contains("gw backup ok"), "{body}");
+            }
+            GatewayUpstream::Native(_) | GatewayUpstream::Cooling(_) => {
+                panic!("expected Pipeline upstream")
+            }
+        }
+        crate::gateway::key_pool::reset(primary_id);
+        crate::gateway::key_pool::reset(backup_id);
     }
 }
 

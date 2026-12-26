@@ -21,6 +21,8 @@ import {
   connectedAgents,
   dispatchStatus,
   draftFromBinding,
+  failureLabel,
+  findKeyHealth,
   formatRemaining,
   keyLabel,
   gatewayPresets,
@@ -35,6 +37,9 @@ import {
   qualifiedProvider,
   prettyModelName,
   modelRoutable,
+  nativeModelOptions,
+  nativeModelTarget,
+  payloadForAgent,
   parseContextWindow,
   parseKeyLimit,
   formatQueueWait,
@@ -258,6 +263,40 @@ test("默认模型选择保留供应商身份，旧裸名与共享选择器保�
   assert.deepEqual(modelDisplay(data, saved.model), { title: "DeepSeek-V4-Pro", sub: "DeepSeek", group: false });
   assert.equal(modelDisplay(data, "deepseek-v4-pro").auto, true);
   assert.equal(draftFromBinding({ ...blankBinding(), model: "deepseek-v4-pro" }).model, "deepseek-v4-pro");
+});
+
+test("原生 ID 只列出已分配模型的账号，并在 Codex 默认模型中保留裸名与前缀入口", () => {
+  const data = payload();
+  const model = "gpt-6.3-astra";
+  data.gateway.autoModels = false;
+  data.pool[0].models = [model, "tts-1"];
+  data.pool[0].nonNativeModels = ["tts-1"];
+  data.pool[1].models = [model.toUpperCase()];
+  data.pool[1].account = "chatgpt";
+  data.pool[1].credentials = [
+    { id: "official", kind: "account", label: "First", plan: "", settings: { models: ["gpt-6.2-sol"] } },
+    { id: "second", kind: "account", label: "Second", plan: "", settings: { models: [model] } },
+    { id: "third", kind: "account", label: "Third", plan: "", settings: { disabled: true } },
+  ];
+  const options = nativeModelOptions(data.pool, []);
+  assert.deepEqual([...options.keys()], [model]);
+  assert.deepEqual(options.get(model)?.targets.map((target) => target.credentialId), [undefined, "second"]);
+  assert.equal(nativeModelOptions(data.pool, ["glm"]).get(model)?.targets.length, 1);
+  const choice = { providerId: "glm", providerSource: "", credentialId: "second", upstreamModel: model };
+  data.gateway.bindings.codex = { ...blankBinding(), nativeModelDefaults: { [model]: choice } };
+  const codex = payloadForAgent(data, "codex")!;
+  const items = pickerSections(codex, "astra", initials).flatMap((section) => section.items);
+  assert.deepEqual(items.map((item) => item.model.toLowerCase()), [`deepseek/${model}`, `glm/${model}`, model]);
+  assert.equal(items[2].providerModel, undefined);
+  assert.equal(bindingFromDraft({ ...draftFromBinding(undefined), model }, undefined, items[2]).defaultModelSelection, null);
+  assert.equal(modelDisplay(codex, model).sub, "Second");
+  assert.equal(modelDisplay(payloadForAgent(data, "claude"), model).auto, true);
+  assert.equal(modelDisplay(payloadForGroupEditor(data, "codex"), model).auto, true);
+  assert.equal(nativeModelTarget(data, choice, ["glm"]), undefined);
+  assert.equal(nativeModelTarget(data, { ...choice, providerRemoved: true }, []), undefined);
+  data.agents = [{ agent: "codex", models: [`deepseek/${model}`] } as GatewayAgentView];
+  assert.equal(nativeModelTarget(data, choice, []), undefined);
+  assert.equal(modelDisplay(payloadForAgent({ ...data }, "codex"), model).issue, "unavailable");
 });
 
 test("明确选择的供应商模型保存来源，冲突时不显示成其他供应商", () => {
@@ -596,6 +635,7 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     localCompactionPromptAtEnd: false,
     multiAgent: "",
     compactionModel: "",
+    maxOutputTokens: 0,
     customHeaders: [],
   });
   // #228：「移除托管生图工具」从池条目读回、原样提交。
@@ -700,6 +740,8 @@ test("网关页接入导航，命令已注册", () => {
     "rotate_gateway_token",
     "save_gateway_options",
     "reset_gateway_key_health",
+    "reset_all_gateway_key_health",
+    "set_gateway_key_temporarily_disabled",
     "create_gateway_provider",
     "update_gateway_provider",
     "add_gateway_provider_key",
@@ -893,13 +935,32 @@ test("共享供应商：编辑在标题栏、各处编辑是图标按钮；已�
   for (const label of ["编辑模型列表", "编辑价格", "编辑上下文窗口", "编辑思考等级", "编辑代理", "编辑限速"]) {
     assert.match(providers, new RegExp(`<EditIcon [^>]*label=\\{t\\("${label}"\\)\\}`), label);
   }
-  assert.match(providers, /<ProviderKeyList busy=\{busy\} entry=\{entry\} onTest=\{\(keyId\) => setTestKey\(keyId\)\} run=\{run\} \/>/);
+  assert.match(providers, /<ProviderKeyList busy=\{busy\} entry=\{entry\} healthKeys=\{payload\?\.health\.keys\} onTest=\{\(keyId\) => setTestKey\(keyId\)\} readOnly=\{linked\} run=\{run\} \/>/);
   const keys = readFileSync(new URL("./ProviderKeyList.tsx", import.meta.url), "utf8");
   assert.match(keys, /"add_gateway_provider_key", \{ id: entry\.id, key \}/);
   assert.match(keys, /"replace_gateway_provider_key", \{ id: entry\.id, keyId: editing\.keyId, key \}/);
   assert.match(keys, /"delete_gateway_provider_key", \{ id: entry\.id, keyId \}/);
+  assert.match(keys, /"set_gateway_key_temporarily_disabled",/);
   assert.match(keys, /type="password"/, "新填的 Key 不明文显示");
   assert.match(keys, /disabled=\{busy !== null \|\| last\}/, "只剩一个 Key 时不能删");
+  const gatewayPage = readFileSync(new URL("./GatewayPage.tsx", import.meta.url), "utf8");
+  assert.match(gatewayPage, /"reset_all_gateway_key_health"/);
+  // 临时停用 Key 的健康状态查找与摘要文案（#3972）。
+  const tempKeys = [
+    { relayId: "deepseek", keyId: "key-1", state: "disabled" as const, lastFailure: "manually_disabled", manuallyDisabled: true },
+    { relayId: "solo", keyId: "primary", state: "disabled" as const, lastFailure: "manually_disabled", manuallyDisabled: true },
+  ];
+  assert.equal(findKeyHealth(tempKeys, "deepseek", "key-1", 2)?.manuallyDisabled, true);
+  assert.equal(findKeyHealth(tempKeys, "deepseek", "key-2", 2), undefined);
+  assert.equal(findKeyHealth(tempKeys, "solo", "default", 1)?.manuallyDisabled, true);
+  assert.equal(failureLabel("manually_disabled"), "临时停用");
+  const tempPayload = payload();
+  tempPayload.health.keys = [
+    { relayId: "deepseek", keyId: "key-1", state: "disabled", lastFailure: "manually_disabled", manuallyDisabled: true },
+  ];
+  assert.deepEqual(memberStatus(tempPayload, "deepseek"), { state: "idle", text: "{0} 个 Key · {1} 个临时停用", args: [2, 1] });
+  tempPayload.health.keys.push({ relayId: "deepseek", keyId: "key-2", state: "disabled", lastFailure: "manually_disabled", manuallyDisabled: true });
+  assert.deepEqual(memberStatus(tempPayload, "deepseek"), { state: "cooling", text: "Key 已全部临时停用", args: [] });
   // 编辑弹窗里已保存的 Key 只列打码后的样子，不再是「留空表示不改」的空输入框。
   const form = readFileSync(new URL("./ProviderFormDialog.tsx", import.meta.url), "utf8");
   assert.match(form, /savedKeys\.map\(\(key\) => <span className="pf-chip" key=\{key\.id\}><span className="pf-mono">\{key\.masked\}<\/span><\/span>\)/);
@@ -1040,6 +1101,7 @@ test("跨重启固定须显式选择，普通会话与缓存固定仍独立", ()
   assert.equal(groupStickyLabel("session"), "整个会话固定");
   assert.match(groupStickyLabel("sessionPersistent"), /重启保留/);
   assert.match(groupStickyDescription("sessionPersistent"), /24 小时.*10 分钟.*不保存密钥/);
+  assert.match(groupStickyDescription("sessionPersistentLong"), /30 天.*10 分钟.*不保存密钥/);
 });
 
 test("接入页跨折叠分组查找 Agent，支持命令 ID 与显示名称", () => {

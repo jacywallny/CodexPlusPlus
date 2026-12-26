@@ -22,20 +22,26 @@ test("规范化隐藏 Agent 列表：过滤未知项与重复项，且不允许�
     normalizeHiddenSidebarAgents(["claude", "claude-desktop", "claude", "unknown"]),
     ["claude", "claude-desktop"],
   );
-  // 三个全传入时至少保留 codex 可见。
+  // 四个全传入时至少保留 codex 可见。
   assert.deepEqual(
-    normalizeHiddenSidebarAgents(["codex", "claude", "claude-desktop"]),
-    ["claude", "claude-desktop"],
+    normalizeHiddenSidebarAgents(["codex", "claude", "claude-desktop", "agy"]),
+    ["claude", "claude-desktop", "agy"],
+  );
+  // 别名 antigravity 归一化为 agy。
+  assert.deepEqual(
+    normalizeHiddenSidebarAgents(["antigravity", "agy"]),
+    ["agy"],
   );
 });
 
 test("切换单个 Agent 的显示状态：最后一个可见 Agent 不允许关掉", () => {
   assert.deepEqual(toggleSidebarAgentHidden([], "claude", false), ["claude"]);
   assert.deepEqual(toggleSidebarAgentHidden(["claude"], "claude-desktop", false), ["claude", "claude-desktop"]);
+  assert.deepEqual(toggleSidebarAgentHidden(["claude", "claude-desktop"], "agy", false), ["claude", "claude-desktop", "agy"]);
   // 只剩 codex 可见，再关 codex 返回 null。
-  assert.equal(toggleSidebarAgentHidden(["claude", "claude-desktop"], "codex", false), null);
+  assert.equal(toggleSidebarAgentHidden(["claude", "claude-desktop", "agy"], "codex", false), null);
   // 重新打开 Claude Code。
-  assert.deepEqual(toggleSidebarAgentHidden(["claude", "claude-desktop"], "claude", true), ["claude-desktop"]);
+  assert.deepEqual(toggleSidebarAgentHidden(["claude", "claude-desktop", "agy"], "claude", true), ["claude-desktop", "agy"]);
 });
 
 test("过滤侧栏工具与回退当前选中 Agent", () => {

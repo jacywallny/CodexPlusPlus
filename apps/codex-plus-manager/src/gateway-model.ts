@@ -15,11 +15,12 @@ export type UnknownModelPolicy = "mapToDefault" | "passthrough";
 export type KeyRotationMode = "sticky" | "roundRobin";
 export type GroupMode = "inOrder" | "rotate" | "weighted" | "usage" | "fast" | "manual";
 /** 同一会话在组里固定用哪个成员：缓存有效期内（默认）/ 整个会话 / 不固定。 */
-export type GroupSticky = "cache" | "session" | "sessionPersistent" | "off";
+export type GroupSticky = "cache" | "session" | "sessionPersistent" | "sessionPersistentLong" | "off";
 
 export type ClaudeRoleModels = { opus: string; sonnet: string; haiku: string; subagent: string };
 
 export type DefaultModelSelection = { providerId: string; upstreamModel: string; providerSource: string; providerRemoved?: boolean };
+export type NativeModelDefault = DefaultModelSelection & { credentialId?: string };
 
 export type MemoryTarget =
   | ({ kind: "provider"; reselect?: boolean } & DefaultModelSelection)
@@ -31,6 +32,7 @@ export type AgentBinding = {
   subscriptionResetPriority?: boolean;
   model: string;
   defaultModelSelection?: DefaultModelSelection | null;
+  nativeModelDefaults?: Record<string, NativeModelDefault>;
   extraModels: string[];
   claudeRoles: ClaudeRoleModels;
   unknownModel: UnknownModelPolicy;
@@ -128,6 +130,7 @@ export type GatewayPoolEntry = {
   protocol: "responses" | "chatCompletions" | "anthropicMessages" | "geminiNative";
   official: boolean;
   models: string[];
+  nonNativeModels?: string[];
   keyCount: number;
   /** 后端旧版没有这两个字段（直连模式里挑出来的供应商列表）。 */
   enabled?: boolean;
@@ -144,6 +147,10 @@ export type GatewayPoolEntry = {
   modelWindows?: Record<string, number>;
   /** 没单独写窗口的模型用的窗口；都没有就用模型自带资料。 */
   contextWindow?: number | null;
+  /** 按模型的最大输出 tokens（上游模型名 → token）；没写的模型用 `maxOutputTokens`。旧版后端没有。 */
+  modelMaxOutputTokens?: Record<string, number>;
+  /** 没单独写最大输出的模型用的最大输出 tokens；都没填时沿用原有默认行为。旧版后端没有。 */
+  maxOutputTokens?: number | null;
   /** 自动压缩阈值（#3100）：窗口的百分比，按模型 + 默认值；没设时为空，用 Codex 默认。旧版后端没有。 */
   autoCompact?: { models?: Record<string, number>; fallback?: number | null } | null;
   /** 网关供应商单独走的 HTTP 代理，空串表示不单独走代理。 */
@@ -531,7 +538,21 @@ export type KeyHealthView = {
   remainingMs?: number | null;
   lastFailure?: string | null;
   lastFailureAtMs?: number | null;
+  manuallyDisabled?: boolean;
 };
+
+/** 查找某个供应商下指定 Key 的运行时健康状态（单 Key 供应商兼容 `primary` 标识）。 */
+export function findKeyHealth(
+  healthKeys: KeyHealthView[] | undefined,
+  relayId: string,
+  keyId: string,
+  totalKeys: number,
+): KeyHealthView | undefined {
+  if (!healthKeys?.length) return undefined;
+  return healthKeys.find(
+    (item) => item.relayId === relayId && (item.keyId === keyId || (totalKeys === 1 && item.keyId === "primary")),
+  );
+}
 
 export type ProviderHealthView = {
   relayId: string;
@@ -720,6 +741,8 @@ export function codexWebsocketPresentation(
 
 export type GatewayPayload = {
   gateway: GatewaySettings;
+  /** 仅在 Codex 视角填充，公共路由编辑器和其他 Agent 仍使用各自的规则。 */
+  nativeModelDefaults?: Record<string, NativeModelDefault>;
   port: number;
   helperRunning: boolean;
   codexProxyPending?: boolean;
@@ -902,6 +925,30 @@ export function parseContextWindow(value: string): number | null {
   return Math.round(base * scale);
 }
 
+/** 最大输出 tokens：空串表示未设置（沿用默认）；支持正整数与 `8k` / `64k` / `1M` 写法（上限 2,000,000），无效返回 NaN。 */
+export function parseMaxOutputTokens(value: string): number | null {
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  const match = /^(\d+(?:\.\d+)?)\s*([km]?)$/.exec(text);
+  if (!match) return Number.NaN;
+  const base = Number(match[1]);
+  const scale = match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1;
+  const tokens = Math.round(base * scale);
+  return Number.isFinite(tokens) && tokens >= 1 && tokens <= 2_000_000 ? tokens : Number.NaN;
+}
+
+/** 弹窗只列了部分模型（编辑弹窗里按编辑中的列表打开）时，没列出的模型原来单独设的最大输出 tokens 照旧带上。 */
+export function withUnlistedMaxOutputTokens(
+  entry: GatewayPoolEntry,
+  shown: string[],
+  maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+): { models: Record<string, number>; fallback: number | null } {
+  const kept = Object.entries(entry.modelMaxOutputTokens ?? {}).filter(
+    ([model]) => !shown.some((item) => item.toLowerCase() === model.toLowerCase()),
+  );
+  return { ...maxOutputTokens, models: { ...Object.fromEntries(kept), ...maxOutputTokens.models } };
+}
+
 /** 主动限速的上限：留空是不限（null），正整数是上限；0、小数、负数或别的写法无效（NaN）。 */
 export function parseKeyLimit(value: string): number | null {
   const text = value.trim();
@@ -1047,14 +1094,15 @@ export function payloadForAgent(payload: GatewayPayload | null, agent: string): 
   const view = payload.agentGroups?.find((item) => item.agent === owner);
   const groups = groupsForAgent(payload, agent);
   const autoGroups = view?.autoGroups ?? payload.autoGroups;
+  const nativeModelDefaults = agent === "codex" ? payload.gateway.bindings.codex?.nativeModelDefaults : undefined;
   const sourcePool = payload.pool ?? [];
   const pool = providersForPoolOwner(sourcePool, owner === "agy" ? "agy" : "codex");
   const samePool = pool.length === sourcePool.length && pool.every((entry, index) => entry === sourcePool[index]);
-  if (groups === payload.groups && autoGroups === payload.autoGroups && samePool) return payload;
+  if (groups === payload.groups && autoGroups === payload.autoGroups && nativeModelDefaults === payload.nativeModelDefaults && samePool) return payload;
   let cache = agentPayloads.get(payload);
   if (!cache) agentPayloads.set(payload, (cache = new Map()));
   let scoped = cache.get(agent);
-  if (!scoped) cache.set(agent, (scoped = { ...payload, groups, autoGroups, pool }));
+  if (!scoped) cache.set(agent, (scoped = { ...payload, groups, autoGroups, nativeModelDefaults, pool }));
   return scoped;
 }
 
@@ -1078,7 +1126,7 @@ export function payloadForGroupEditor(payload: GatewayPayload | null, agent: str
   const scoped = payloadForAgent(payload, agent);
   if (!scoped) return scoped;
   const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
-  return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  return { ...scoped, nativeModelDefaults: undefined, pool: agentPoolProviders(scoped, exclude) };
 }
 
 /** 模型组当作模型时的名字：`group/<组 id>`。 */
@@ -1106,6 +1154,53 @@ export function providerEnabled(entry: GatewayPoolEntry): boolean {
 /** Agent 能用的池内供应商：打开的，再去掉它「挑选」里排除的。 */
 export function agentPoolProviders(payload: GatewayPayload | null, exclude: string[] = []): GatewayPoolEntry[] {
   return (payload?.pool ?? []).filter((entry) => providerEnabled(entry) && !exclude.includes(entry.id));
+}
+
+export type NativeModelTarget = { providerId: string; credentialId?: string; label: string };
+
+function nativeTargets(entry: GatewayPoolEntry, model: string): NativeModelTarget[] {
+  const credentials = entry.credentials ?? [];
+  const usable = credentials.filter(({ settings }) => !settings.disabled &&
+    (!settings.models?.length || settings.models.some((name) => name.trim().toLowerCase() === model.toLowerCase())));
+  const name = maskAccountName(entry.name || entry.id);
+  if (entry.account || entry.official || credentials.some((credential) => credential.kind === "account")) {
+    return usable.filter((credential) => credential.kind === "account").map((credential) => ({
+      providerId: entry.id,
+      credentialId: credential.id,
+      label: maskAccountName(credential.label || name),
+    }));
+  }
+  return credentials.length && !usable.length ? [] : [{ providerId: entry.id, label: name }];
+}
+
+/** 按上游原生名去重。登录账号逐个列出，同一 API 供应商的 Key 池只列一项。 */
+export function nativeModelOptions(entries: GatewayPoolEntry[], exclude: string[]) {
+  const options = new Map<string, { model: string; targets: NativeModelTarget[] }>();
+  for (const entry of entries) {
+    if (!providerEnabled(entry) || exclude.includes(entry.id)) continue;
+    const skip = new Set([...(entry.nonNativeModels ?? []), ...(entry.imageModels ?? [])].map((model) => model.toLowerCase()));
+    for (const model of entry.models) {
+      const key = model.toLowerCase();
+      if (skip.has(key)) continue;
+      skip.add(key);
+      const targets = nativeTargets(entry, model);
+      if (!targets.length) continue;
+      const existing = options.get(key);
+      if (existing) existing.targets.push(...targets);
+      else options.set(key, { model, targets });
+    }
+  }
+  return options;
+}
+
+export function nativeModelTarget(payload: GatewayPayload, choice: NativeModelDefault, exclude: string[]) {
+  const model = choice.upstreamModel;
+  const provider = servingProviders(payload, model, exclude).find((entry) => entry.id === choice.providerId);
+  if (choice.providerRemoved || !provider || (provider.source ?? "") !== choice.providerSource) return;
+  // 账号被替换但槽位没变时，由后端根据身份摘要核对。失效的裸名不会出现在实际目录中。
+  const codex = payload.agents.find((agent) => agent.agent === "codex");
+  if (codex && !codex.models.some((slug) => slug.toLowerCase() === model.toLowerCase())) return;
+  return nativeTargets(provider, model).find((target) => target.credentialId === choice.credentialId);
 }
 
 /** Agent 能用的全部模型：池内供应商的模型（去重，按池顺序）+ 有成员的模型组。与后端 `pool_models` 一致。 */
@@ -1143,6 +1238,8 @@ export function qualifiedProvider(payload: GatewayPayload | null, model: string,
 export function modelRoutable(payload: GatewayPayload | null, model: string, exclude: string[] = []): boolean {
   if (disabledGroup(payload, model)) return false;
   const lower = model.trim().toLowerCase();
+  const native = payload?.nativeModelDefaults?.[lower];
+  if (payload && native) return Boolean(nativeModelTarget(payload, native, exclude));
   return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
 }
 
@@ -1203,6 +1300,8 @@ export function protocolLabel(protocol: GatewayPoolEntry["protocol"]): string {
 /** Key 健康状态里的失败分类 → 中文说明。 */
 export function failureLabel(value: string | null | undefined): string {
   switch (value) {
+    case "manually_disabled":
+      return "临时停用";
     case "rate_limited":
       return "被限流";
     case "quota_exhausted":
@@ -1321,9 +1420,10 @@ export function pickerSections(
       .filter((model) => providerHit || matches(query, model, `${entry.id}/${model}`))
       .flatMap((model) => {
         const groupDisabled = Boolean(disabledGroup(payload, model));
+        const native = payload.nativeModelDefaults?.[model.toLowerCase()];
         const multi = servingProviders(payload, model, exclude).length > 1;
-        if (multi && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
-        const value = multi || groupDisabled ? `${entry.id}/${model}` : model;
+        if (multi && !native && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
+        const value = native || multi || groupDisabled ? `${entry.id}/${model}` : model;
         if (unlisted.has(value.toLowerCase())) return [];
         return [{
           model: value,
@@ -1334,6 +1434,13 @@ export function pickerSections(
       });
     if (items.length) sections.push({ key: `provider:${entry.id}`, title: maskAccountName(entry.name), avatar: avatar(entry.name), items });
   }
+  const nativeItems = Object.values(payload.nativeModelDefaults ?? {}).flatMap((choice) => {
+    const target = nativeModelTarget(payload, choice, exclude);
+    const model = choice.upstreamModel;
+    if (!target || !matches(query, model, target.label, target.providerId)) return [];
+    return [{ model, label: prettyModelName(model), sub: target.label, avatar: avatar(target.label) }];
+  });
+  if (nativeItems.length) sections.push({ key: "native", title: "原生模型 ID", avatar: "", items: nativeItems });
   const autoItems = shared
     .filter((model) => activeAutoGroup(payload, model))
     .map((model) => ({
@@ -1403,6 +1510,14 @@ export function providerDisplayName(payload: GatewayPayload | null, relayId?: st
 export function modelDisplay(payload: GatewayPayload | null, model: string, exclude: string[] = [], selection?: DefaultModelSelection | null): ModelView {
   const title = model.trim() || agentModels(payload, exclude)[0] || "";
   const selectedModel = modelSlugFromRowName(title);
+  const native = payload?.nativeModelDefaults?.[selectedModel.toLowerCase()];
+  if (payload && native) {
+    const target = nativeModelTarget(payload, native, exclude);
+    return {
+      title: prettyModelName(native.upstreamModel), sub: target?.label ?? native.providerId, group: false,
+      ...(!target ? { issue: "unavailable" as const } : {}),
+    };
+  }
   if (selection && selectedModel.toLowerCase() === `${selection.providerId}/${modelSlugFromRowName(selection.upstreamModel)}`.toLowerCase()) {
     const provider = payload?.pool.find((entry) => entry.id === selection.providerId);
     const unavailable = selection.providerRemoved || !provider || !providerEnabled(provider) || exclude.includes(provider.id)
@@ -1515,6 +1630,8 @@ export function groupModeDescription(mode: string): string {
 
 export function groupStickyLabel(sticky: string | undefined): string {
   switch (sticky) {
+    case "sessionPersistentLong":
+      return "整个会话固定（长期保留）";
     case "sessionPersistent":
       return "整个会话固定（重启保留）";
     case "session":
@@ -1528,6 +1645,8 @@ export function groupStickyLabel(sticky: string | undefined): string {
 
 export function groupStickyDescription(sticky: string | undefined): string {
   switch (sticky) {
+    case "sessionPersistentLong":
+      return "重启后仍优先使用同一成员。上次回答后 30 天过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
     case "sessionPersistent":
       return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
     case "session":
@@ -1692,7 +1811,10 @@ export function memberStatus(payload: GatewayPayload | null, relayId: string, no
   const unhealthy = (payload?.health.keys ?? []).filter((key) => key.relayId === relayId && key.state !== "ok");
   if (unhealthy.length >= keyCount && unhealthy.length > 0) {
     const cooling = unhealthy.filter((key) => key.state === "cooling");
-    if (!cooling.length) return { state: "cooling", text: "Key 都已停用", args: [] };
+    if (!cooling.length) {
+      const allManual = unhealthy.every((key) => key.manuallyDisabled);
+      return { state: "cooling", text: allManual ? "Key 已全部临时停用" : "Key 都已停用", args: [] };
+    }
     // 只看还有剩余时间的 Key：剩余时间为 null / 0 的不该把「最快恢复」拉成 0。
     const waits = cooling.map((key) => key.remainingMs ?? 0).filter((ms) => ms > 0);
     const left = waits.length ? formatRemaining(Math.min(...waits)) : "";
@@ -1725,10 +1847,24 @@ export function memberStatus(payload: GatewayPayload | null, relayId: string, no
     .sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
   if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
   if (unhealthy.length) {
-    const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+    const disabledKeys = unhealthy.filter((key) => key.state === "disabled");
+    const disabled = disabledKeys.length;
     const cooling = unhealthy.length - disabled;
-    if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
-    if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+    const allManualDisabled = disabled > 0 && disabledKeys.every((key) => key.manuallyDisabled);
+    if (disabled && !cooling) {
+      return {
+        state: "idle",
+        text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用" : "{0} 个 Key · {1} 个已停用",
+        args: [keyCount, disabled],
+      };
+    }
+    if (disabled && cooling) {
+      return {
+        state: "idle",
+        text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用 · {2} 个冷却中" : "{0} 个 Key · {1} 个已停用 · {2} 个冷却中",
+        args: [keyCount, disabled, cooling],
+      };
+    }
     return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
   }
   return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
@@ -1898,8 +2034,7 @@ const GATEWAY_EXTRA_PRESETS: GatewayPreset[] = [
     section: "vendor",
     apiKeyUrl: "https://console.x.ai",
   },
-  // OpenCode 的模型网关：Go 是按月订阅的开源编码模型，Zen 按量计费。每个模型只在一种协议上提供，
-  // 网关按 models.dev 目录逐个模型选协议，这里的协议只是占位。
+  // Go 按月订阅，Zen 按量计费。网关按目录逐模型选协议，OpenAI 兼容模型会保留用户选定的 Responses。
   {
     key: "opencode-go",
     name: "OpenCode Go",
@@ -2028,11 +2163,13 @@ export type ProviderDraft = {
   localCompactionPromptAtEnd?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
   multiAgent?: string;
+  /** 供应商默认最大输出 tokens（空串表示未设置，沿用默认行为）。 */
+  maxOutputTokens?: string;
   /** 自定义请求头（#3075）：测试、拉模型、实际请求都带上；不带表示不改。 */
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "", maxOutputTokens: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -2071,12 +2208,14 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     compactionModel: entry.compactionModel?.trim() ?? "",
+    maxOutputTokens: entry.maxOutputTokens ? String(entry.maxOutputTokens) : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
   };
 }
 
 /** 提交给后端的 `ProviderInput`。 */
 export function providerInput(draft: ProviderDraft) {
+  const parsedMaxOutput = draft.maxOutputTokens === undefined ? undefined : parseMaxOutputTokens(draft.maxOutputTokens);
   return {
     name: draft.name.trim(),
     baseUrl: draft.baseUrl.trim(),
@@ -2097,6 +2236,9 @@ export function providerInput(draft: ProviderDraft) {
     localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     compactionModel: draft.compactionModel?.trim() ?? "",
+    ...(draft.maxOutputTokens !== undefined
+      ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 }
+      : {}),
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }
@@ -2132,6 +2274,9 @@ export function validateProviderDraft(draft: ProviderDraft, editing = false): st
   if (!/^https?:\/\/\S+$/i.test(draft.baseUrl.trim())) return "地址要以 http:// 或 https:// 开头";
   if (!editing && !draft.keys.trim()) return "请填写 API Key";
   if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
+  if (draft.maxOutputTokens !== undefined && Number.isNaN(parseMaxOutputTokens(draft.maxOutputTokens))) {
+    return "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法";
+  }
   return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
 }
 
@@ -2493,7 +2638,9 @@ export function unlistedModels(payload: GatewayPayload | null): Set<string> {
   };
   for (const group of payload?.groups ?? []) if (!group.disabled && group.hideMembers) add(group);
   if (payload?.gateway.autoModels !== false) {
-    for (const group of payload?.autoGroups ?? []) if (group.hideMembers && !group.hidden) add(group);
+    for (const group of payload?.autoGroups ?? []) {
+      if (group.hideMembers && !group.hidden && !payload?.nativeModelDefaults?.[group.name.toLowerCase()]) add(group);
+    }
   }
   return hidden;
 }

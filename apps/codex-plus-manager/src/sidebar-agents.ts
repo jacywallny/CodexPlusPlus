@@ -1,7 +1,7 @@
 /** 侧栏与首页中可按需隐藏的 Agent 列表及其纯逻辑。 */
 
 /** 用户可以在「设置 → 通用」里按需隐藏的侧栏 Agent（顺序与侧栏一致）。 */
-export const toggleableSidebarAgents = ["codex", "claude", "claude-desktop"] as const;
+export const toggleableSidebarAgents = ["codex", "claude", "claude-desktop", "agy"] as const;
 export type ToggleableSidebarAgent = (typeof toggleableSidebarAgents)[number];
 
 /** 规范化用户隐藏的 Agent 列表：过滤未知项、去重；不允许全隐藏（至少保留一个可见 Agent）。 */
@@ -9,8 +9,9 @@ export function normalizeHiddenSidebarAgents(raw: readonly string[] | null | und
   const allowed = new Set<string>(toggleableSidebarAgents);
   const result: ToggleableSidebarAgent[] = [];
   for (const item of raw ?? []) {
-    if (allowed.has(item) && !result.includes(item as ToggleableSidebarAgent)) {
-      result.push(item as ToggleableSidebarAgent);
+    const normalized = item === "antigravity" ? "agy" : item;
+    if (allowed.has(normalized) && !result.includes(normalized as ToggleableSidebarAgent)) {
+      result.push(normalized as ToggleableSidebarAgent);
     }
   }
   // 防止全隐藏导致侧栏无可用 Agent：至少保留 codex（与后端规则一致）。

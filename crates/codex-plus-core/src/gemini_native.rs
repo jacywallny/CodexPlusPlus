@@ -127,7 +127,7 @@ pub(crate) fn wire_model(relay: &RelayProfile, model: &str, effort: Option<&str>
         "minimal" | "low" => "low",
         "medium" => "medium",
         "high" => "high",
-        "extra" | "extra_high" | "xhigh" | "max" | "persistent" => {
+        "extra" | "extra_high" | "xhigh" | "max" | "persistent" | "ultra" => {
             if model == "gemini-4-carbon" { "high" } else { "xhigh" }
         }
         _ => default.as_str(),

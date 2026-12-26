@@ -1,7 +1,7 @@
 //! 网关的路由：Agent 绑定 → 模型名 → 候选上游（供应商 × Key）列表。
 //!
 //! 只看网关自己的共享供应商和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
-//! - 裸模型名：由自动组路由，默认按池顺序依次尝试提供该模型的供应商；
+//! - 裸模型名：Codex 显式指定的原生 ID 优先，其余由自动组或池顺序路由；
 //! - `<供应商 id>/<模型>`：只发给这个供应商；
 //! - `group/<组 id>`：按模型组的成员与模式展开，成员也可以是另一个组，或带 `*` 的通配符。
 //!
@@ -37,6 +37,8 @@ const MAX_GROUP_DEPTH: usize = 4;
 pub const CACHE_STICKY_TTL: Duration = Duration::from_secs(10 * 60);
 /// 「整个会话固定」也不会永远记着：这么久没用的会话忘掉。
 const SESSION_STICKY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 「整个会话固定（长期保留）」的有效期。
+const LONG_SESSION_STICKY_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// 依次 / 额度优先的组里，前面的成员答不了、换到别的成员回答时只临时固定这么久
 /// （从第一次换过去算起，期间再成功也不续期），之后先回去试排在前面的成员（#2767）。
 pub const FALLBACK_STICKY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -53,6 +55,8 @@ pub struct GatewayCandidate {
     pub upstream_model: String,
     /// 这家这个模型的上下文窗口（共享供应商里写了才有）：请求比它还长时排到最后再试。
     pub window: Option<u64>,
+    /// 这家这个模型的最大输出 tokens（共享供应商里写了才有）：转发给上游时生效。
+    pub max_output_tokens: Option<u64>,
     /// 这家每个 Key 的主动限速上限（没填就是不限）；候选循环发请求前按它占名额。
     pub limits: KeyLimits,
 }
@@ -432,7 +436,7 @@ pub fn active_auto_group(gateway: &GatewaySettings, model: &str) -> Option<Gatew
 
 /// 隐藏了成员的组（自建的、生效中的自动组）里，不再单独出现在 Agent 模型列表里的那些成员。
 /// 只算具体的模型（`<供应商 id>/<模型>` 或裸模型名），通配符和嵌套组不算。
-fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
+fn unlisted_members(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut hidden: Vec<String> = Vec::new();
     let concrete = |member: &GroupMember| {
         let model = member.model.trim();
@@ -444,7 +448,10 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
     }
     if gateway.auto_models {
         for group in auto_groups(gateway) {
-            if group.hide_members && !auto_group_settings(gateway, &group.name).hidden {
+            if group.hide_members
+                && binding.native_model_default(&group.name).is_none()
+                && !auto_group_settings(gateway, &group.name).hidden
+            {
                 hidden.extend(group.members.iter().filter_map(concrete));
             }
         }
@@ -455,7 +462,7 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
 /// Agent 能用的全部模型：池内供应商的模型（去重，按池顺序），再加上有成员的路由组 `group/<id>`。
 pub fn pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models: Vec<String> = Vec::new();
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for relay in binding_pool_relays(gateway, binding) {
         // 生图模型不能聊天，不进 Agent 的模型列表（在「网关设置」的生图模型里选）。
         for model in chat_models(relay) {
@@ -599,13 +606,14 @@ pub fn codex_pinned_default_alias(gateway: &GatewaySettings, binding: &AgentBind
     let model = chat_models(relay)
         .into_iter()
         .find(|model| model.eq_ignore_ascii_case(&upstream))?;
-    (serving_count(&relays, &model) == 1
+    (binding.native_model_default(&model).is_none()
+        && serving_count(&relays, &model) == 1
         && !binding
             .declared_models()
             .iter()
             .any(|declared| declared.eq_ignore_ascii_case(&model))
         && !is_disabled_group_model(gateway, &model)
-        && !unlisted_members(gateway).contains(&model.to_ascii_lowercase())
+        && !unlisted_members(gateway, binding).contains(&model.to_ascii_lowercase())
         && !unavailable_registered_model(gateway, binding, &model)
         && model_is_routable(gateway, binding, &model))
     .then_some(model)
@@ -639,7 +647,7 @@ fn codex_pool_blocks_with_lookup(
     let mut shared: Vec<String> = Vec::new();
     let mut shared_seen: HashSet<String> = HashSet::new();
     // 隐藏了成员的组：成员不再单独列出，只能通过组来选。
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for (relay_idx, relay) in lookup.relays.iter().enumerate() {
         let mut block = Vec::new();
         // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
@@ -664,7 +672,8 @@ fn codex_pool_blocks_with_lookup(
                 }
                 continue;
             }
-            if lookup.serving_count(model) > 1 {
+            // 即使后来只剩一家，也要保留带前缀的入口，避免失效的裸名指向这家。
+            if lookup.serving_count(model) > 1 || binding.native_model_default(model).is_some() {
                 let pinned = if unavailable_registered_model(gateway, binding, model) {
                     let Some(pinned) = qualified_catalog_model(gateway, binding, relay, model)
                     else {
@@ -678,7 +687,8 @@ fn codex_pool_blocks_with_lookup(
                     fresh_entry(&pinned, &mut block, &mut identities);
                 }
                 if shared_seen.insert(model.to_ascii_lowercase()) {
-                    shared.push(model.clone());
+                    let native = binding.native_model_default(model);
+                    shared.push(native.map_or(model, |target| &target.selection.upstream_model).clone());
                 }
             } else if !unlisted.contains(&model.to_ascii_lowercase()) {
                 let entry = match &pinned_default {
@@ -705,11 +715,14 @@ fn codex_pool_blocks_with_lookup(
         }
         blocks.push(block);
     }
-    // 自动组：每个生效中的自动组列一份裸模型名（隐藏了的、或关了自动建组时不列）。
+    // 原生 ID 的显式绑定独立于自动建组。其余裸名只在自动组生效时列出。
     blocks.push(
         shared
             .into_iter()
-            .filter(|model| gateway.auto_models && !auto_group_settings(gateway, model).hidden)
+            .filter(|model| {
+                binding.native_model_default(model).is_some()
+                    || (gateway.auto_models && !auto_group_settings(gateway, model).hidden)
+            })
             .filter(|model| !unlisted.contains(&model.to_ascii_lowercase()))
             .filter(|model| fresh(model))
             .collect(),
@@ -794,6 +807,23 @@ pub fn official_native_window(
         .min()
 }
 
+/// Agent 模型列表里一项的最大输出 tokens：它会发给的各家里写了最大输出的取最小值
+/// （与窗口取最小一致，保证每家都装得下）；都没写返回 None。
+pub fn model_entry_max_output_tokens(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<u64> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .filter_map(|(relay, upstream)| {
+            gateway
+                .provider(&relay.id)
+                .and_then(|provider| provider.max_output_tokens_for(&upstream))
+        })
+        .min()
+}
+
 /// Agent 模型列表里一项的自动压缩百分比（#3100）：它会发给的各家里单独设过的取最小值
 /// （与窗口取最小一致，宁早勿晚）；都没设返回 None，交给 Agent 默认。
 pub fn model_entry_auto_compact(
@@ -854,7 +884,7 @@ pub fn model_entry_members(
         return codex_memory_target_members(gateway, binding, model);
     }
     match selected_provider(gateway, binding, model) {
-        Ok(Some((relay, upstream))) => vec![(relay.clone(), upstream)],
+        Ok(Some(target)) => vec![target],
         Ok(None) => expand_model(gateway, binding, model, 0, &mut Vec::new(), false),
         // 这项明确选择已不可用；目录和子智能体不能把它当成别家的模型。
         Err(_) => Vec::new(),
@@ -983,6 +1013,10 @@ pub(crate) fn codex_model_members(
 pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) -> String {
     let (slug, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
     if !slug.trim().is_empty() {
+        // 显式绑定失效时保留请求身份，让调度给出错误，不能把默认模型悄悄改到另一家。
+        if let Some(target) = binding.native_model_default(&slug) {
+            return target.selection.upstream_model.clone();
+        }
         let selection_unavailable = unavailable_registered_model(gateway, binding, &slug);
         if selection_unavailable
             || retired_codex_model(gateway, binding, &slug)
@@ -999,7 +1033,7 @@ pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) 
             {
                 return model.clone();
             }
-            let unlisted = unlisted_members(gateway);
+            let unlisted = unlisted_members(gateway, binding);
             for model in models {
                 for relay in binding_pool_relays(gateway, binding) {
                     if serves(relay, &model)
@@ -1033,6 +1067,9 @@ pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) 
 
 /// 模型名是否能在池里路由：池里的模型、`group/<id>`，或 `<供应商 id>/<任意模型>`。
 pub fn model_is_routable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if binding.native_model_default(model).is_some() {
+        return selected_provider(gateway, binding, model).is_ok();
+    }
     if is_disabled_group_model(gateway, model) {
         return false;
     }
@@ -1083,7 +1120,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for model in pool_models(gateway, binding) {
         // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
         // 限定名一并列出——客户端历史上选过的那份不应消失（见
@@ -1399,6 +1436,7 @@ pub fn codex_alias_target(
         .into_iter()
         .chain(codex_pinned_default_alias(gateway, binding))
         .chain((!current.is_empty()).then_some(current))
+        .chain(binding.native_model_defaults.values().map(|target| target.selection.upstream_model.clone()))
         .chain(
             binding
                 .model_selections
@@ -1679,20 +1717,22 @@ pub(super) fn subagent_model_on_parent_provider(
     {
         return None;
     }
-    let (relay, _) = selected_provider(gateway, binding, parent)
-        .ok()?
-        .or_else(|| qualified_provider(gateway, binding, parent))?;
+    let resolve = |name: &str| {
+        selected_provider(gateway, binding, name).ok()?.or_else(|| {
+            qualified_provider(gateway, binding, name)
+                .map(|(relay, upstream)| (relay.clone(), upstream))
+        })
+    };
+    let (relay, _) = resolve(parent)?;
     // 限定名本身能路由任意模型，不能据此推断供应商提供它。再排除同名原生模型、选项或组冲突。
-    if !serves(relay, &model) {
+    if !serves(&relay, &model) {
         return None;
     }
     let qualified = format!("{}/{model}", relay.id);
     if group_by_model(gateway, &qualified).is_some() {
         return None;
     }
-    let (target, upstream) = selected_provider(gateway, binding, &qualified)
-        .ok()?
-        .or_else(|| qualified_provider(gateway, binding, &qualified))?;
+    let (target, upstream) = resolve(&qualified)?;
     (target.id == relay.id && upstream == model).then_some(qualified)
 }
 
@@ -1828,11 +1868,16 @@ fn declared_by_any(relays: &[&RelayProfile], model: &str) -> bool {
 }
 
 /// 已登记的选择不能因供应商变化或完整原生名称冲突而改派。
-fn selected_provider<'a>(
-    gateway: &'a GatewaySettings,
+fn selected_provider(
+    gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
-) -> anyhow::Result<Option<(&'a RelayProfile, String)>> {
+) -> anyhow::Result<Option<(RelayProfile, String)>> {
+    if let Some(choice) = binding.native_model_default(model) {
+        return super::native_models::resolve(gateway, binding, model, choice)
+            .map(Some)
+            .with_context(|| format!("原生模型 {model} 的固定供应商或账号不可用，请在「连接与供应商」重新选择"));
+    }
     let Some(selection) = binding.selection_for(model) else {
         return Ok(None);
     };
@@ -1854,7 +1899,7 @@ fn selected_provider<'a>(
     {
         bail!("所选模型 {model} 与其他模型名称冲突，请重新选择模型");
     }
-    Ok(Some((&provider.relay, selection.upstream_model_name())))
+    Ok(Some((provider.relay.clone(), selection.upstream_model_name())))
 }
 
 pub(super) fn check_selected_default(
@@ -2797,8 +2842,8 @@ fn recall_answer(
     now: Instant,
     ttl: Duration,
 ) -> Option<RecalledAnswer> {
-    if group.sticky == GroupSticky::SessionPersistent {
-        return sticky_store::recall(agent, &group.id, conversation);
+    if is_persistent_sticky(group.sticky) {
+        return sticky_store::recall(agent, &group.id, conversation, ttl);
     }
     let table = sticky_table()
         .lock()
@@ -2970,12 +3015,18 @@ fn member_confirmed_quota_recovered(
     })
 }
 
+/// 固定记录是否写进本机数据库、重启后继续用。
+fn is_persistent_sticky(sticky: GroupSticky) -> bool {
+    matches!(sticky, GroupSticky::SessionPersistent | GroupSticky::SessionPersistentLong)
+}
+
 /// 组的固定方式对应的有效期；不固定返回 None。
 fn sticky_ttl(sticky: GroupSticky) -> Option<Duration> {
     match sticky {
         GroupSticky::Off => None,
         GroupSticky::Cache => Some(CACHE_STICKY_TTL),
         GroupSticky::Session | GroupSticky::SessionPersistent => Some(SESSION_STICKY_TTL),
+        GroupSticky::SessionPersistentLong => Some(LONG_SESSION_STICKY_TTL),
     }
 }
 
@@ -3077,8 +3128,8 @@ pub(crate) fn preview_binding_model_targets(
         Ok(selected) => selected,
         Err(_) => return Vec::new(),
     };
-    if let Some((relay, upstream)) = selected {
-        return vec![(relay.clone(), upstream)];
+    if let Some(target) = selected {
+        return vec![target];
     }
     if is_disabled_group_model(gateway, &model) {
         return Vec::new();
@@ -3103,7 +3154,7 @@ pub(crate) fn preview_binding_model_relays(
         Err(_) => return Vec::new(),
     };
     if let Some((relay, _)) = selected {
-        return vec![relay.clone()];
+        return vec![relay];
     }
     if is_disabled_group_model(gateway, &model) {
         return Vec::new();
@@ -3280,7 +3331,7 @@ fn resolve_plan_with(
                 .filter(|_| image_group.is_none())
                 .and_then(|group| sticky_ttl(group.sticky));
             let mut relays = match (selected, image_group.as_ref()) {
-                (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
+                (Some(target), _) => vec![target],
                 (None, Some(group)) => {
                     let relays = expand_image_input_model(gateway, binding, group, advance);
                     if relays.is_empty() {
@@ -3318,7 +3369,7 @@ fn resolve_plan_with(
             if relays.is_empty() && group_id.is_none() {
                 // 原样转发的未知模型：交给默认模型所在的供应商。
                 relays = match selected_provider(gateway, binding, &default_model)? {
-                    Some((relay, upstream)) => vec![(relay.clone(), upstream)],
+                    Some(target) => vec![target],
                     None => expand_model(
                         gateway,
                         binding,
@@ -3349,7 +3400,7 @@ fn resolve_plan_with(
     {
         let wanted = format!("{base}-{level}");
         if relay_models(relay).contains(&wanted) {
-            let hidden = unlisted_members(gateway);
+            let hidden = unlisted_members(gateway, binding);
             let qualified = format!("{}/{wanted}", relay.id).to_ascii_lowercase();
             if !hidden.contains(&wanted.to_ascii_lowercase()) && !hidden.contains(&qualified) {
                 *upstream = wanted;
@@ -3465,7 +3516,10 @@ fn resolve_plan_with(
                     &error.action,
                     &crate::gateway::store::SubscriptionLimitAction::Stop
                 );
-                blocked = Some(error);
+                // NextPermitted 跳过 API 时的 403 只是候选过滤，不能盖掉实际的订阅拦截原因。
+                if error.status != 403 || blocked.is_none() {
+                    blocked = Some(error);
+                }
                 if stop {
                     break;
                 }
@@ -3478,7 +3532,7 @@ fn resolve_plan_with(
         }
     }
     let reset_priority = check_reset_order && sort_subscription_slots(gateway, &mut permitted);
-    if reset_priority {
+    if reset_priority && sticky_ttl != Some(LONG_SESSION_STICKY_TTL) {
         sticky_ttl = Some(SESSION_STICKY_TTL);
     }
     if check_reset_order
@@ -3537,6 +3591,8 @@ fn resolve_plan_with(
     for (relay, upstream_model) in permitted {
         let provider = gateway.provider(&relay.id);
         let window = provider.and_then(|provider| provider.window_for(&upstream_model));
+        let max_output_tokens =
+            provider.and_then(|provider| provider.max_output_tokens_for(&upstream_model));
         // 限速满了的 Key 照样进候选：是否跳过、排队由候选循环在发请求时按实时名额决定。
         let limits = provider
             .filter(|_| !rate_limit_off)
@@ -3564,6 +3620,7 @@ fn resolve_plan_with(
                 key: key.key,
                 upstream_model: upstream_model.clone(),
                 window,
+                max_output_tokens,
                 limits,
             }
         };
@@ -3640,6 +3697,9 @@ fn resolve_plan_with(
             cooling = None;
         }
     }
+    if candidates.is_empty() && waiting_candidates.is_empty() && binding.native_model_default(&model).is_some() {
+        bail!("原生模型 {model} 固定的供应商或账号当前没有可用凭据，请检查账号状态和模型分配");
+    }
     let displaced_remembered = hold_on_switch
         .then_some(recalled_pair)
         .flatten()
@@ -3656,7 +3716,7 @@ fn resolve_plan_with(
         conversation,
         sticky_ttl,
         persistent_sticky: sticky_ttl.is_some() && group.as_ref().is_some_and(|group| {
-            group.sticky == GroupSticky::SessionPersistent && group.mode != GroupMode::Manual
+            is_persistent_sticky(group.sticky) && group.mode != GroupMode::Manual
         }),
         preferred,
         hold_on_switch,
@@ -3719,6 +3779,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,
@@ -4834,8 +4896,8 @@ mod tests {
         assert_eq!(reloaded.candidates[0].relay.id, "kimi");
         remember_answer(&reloaded, &reloaded.candidates[0]);
         assert_eq!(times().1, start + 60_000);
-        assert!(sticky_store::recall(&ToolId::Codex, "fast", session).is_none());
-        assert!(sticky_store::recall(&ToolId::Claude, "fast", "another").is_none());
+        assert!(sticky_store::recall(&ToolId::Codex, "fast", session, SESSION_STICKY_TTL).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", "another", SESSION_STICKY_TTL).is_none());
         db().execute("UPDATE bindings SET expires=0", []).unwrap();
         assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
         remember_answer(&first, fallback);
@@ -4843,11 +4905,11 @@ mod tests {
         assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
         store.save(&settings).unwrap();
         settings.providers[1].enabled = true;
-        assert!(sticky_store::recall(&ToolId::Claude, "fast", session).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", session, SESSION_STICKY_TTL).is_none());
         remember_answer(&first, fallback);
         settings.groups[0].sticky = GroupSticky::Session;
         store.save(&settings).unwrap();
-        assert!(sticky_store::recall(&ToolId::Claude, "fast", session).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", session, SESSION_STICKY_TTL).is_none());
     }
 
     #[test]
@@ -4880,6 +4942,58 @@ mod tests {
         assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
         sticky_store::forget(&ToolId::Claude, id, "test-auto-3850", "ds", model);
         assert_eq!(plan(&settings).candidates[0].relay.id, "mirror");
+    }
+
+    #[test]
+    fn long_persistent_sticky_is_opt_in_and_expires_after_30_days() {
+        use crate::gateway::store::{GatewayPathTestScope, GatewayStore};
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(dir.path());
+        let store = GatewayStore::default();
+        let mut settings = gateway("deepseek-v4-pro");
+        let model = "deepseek-v4-pro";
+        let session = "long-session-3913";
+        settings.auto_models = true;
+        settings.auto_groups.insert(model.into(), AutoGroupSettings {
+            sticky: GroupSticky::SessionPersistentLong, mode: GroupMode::InOrder,
+            ..Default::default()
+        });
+        let plan = |settings: &GatewaySettings| {
+            preview_plan(settings, &ToolId::Claude, model, Some(session)).unwrap()
+        };
+        let first = plan(&settings);
+        assert_eq!(first.sticky_ttl, Some(LONG_SESSION_STICKY_TTL));
+        assert!(first.persistent_sticky);
+        let group_id = first.group_id.as_deref().unwrap();
+        let chosen = &first.candidates[0];
+        remember_answer(&first, chosen);
+        let db = rusqlite::Connection::open(dir.path().join(sticky_store::FILE)).unwrap();
+        let (updated, expires): (u64, u64) = db.query_row(
+            "SELECT updated,expires FROM bindings", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(expires - updated, LONG_SESSION_STICKY_TTL.as_millis() as u64);
+        // Long affinity still uses the original short deadline for temporary fallback.
+        let secondary = &first.candidates[1];
+        remember_answer(&first, secondary);
+        let fallback_ttl: u64 = db.query_row(
+            "SELECT expires-updated FROM bindings", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(fallback_ttl, FALLBACK_STICKY_TTL.as_millis() as u64);
+        sticky_store::forget(&ToolId::Claude, group_id, session, &secondary.relay.id, &secondary.upstream_model);
+        remember_answer(&first, chosen);
+        // Simulate inactivity beyond the original 24h period without waiting.
+        db.execute("UPDATE bindings SET updated=?1,expires=?2",
+            [updated - 2 * SESSION_STICKY_TTL.as_millis() as u64,
+             expires - 2 * SESSION_STICKY_TTL.as_millis() as u64]).unwrap();
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, LONG_SESSION_STICKY_TTL).is_some());
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, SESSION_STICKY_TTL).is_none());
+        db.execute("UPDATE bindings SET expires=0", []).unwrap();
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, LONG_SESSION_STICKY_TTL).is_none());
+        remember_answer(&first, chosen);
+        settings.auto_groups.get_mut(model).unwrap().sticky = GroupSticky::Off;
+        store.save(&settings).unwrap();
+        assert!(!plan(&settings).persistent_sticky);
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, LONG_SESSION_STICKY_TTL).is_none());
     }
 
     #[test]
@@ -6181,6 +6295,33 @@ mod tests {
         assert!(plan(&settings, "codex-auto-review").is_err(), "显式停用仍生效");
         key_pool::reset(id);
         quota::forget(id);
+    }
+
+    #[test]
+    fn auto_group_subscription_limit_skips_sticky_account_and_keeps_quota_error() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "auto-quota-switch";
+        let mut gw = reset_gateway(model, vec![
+            reset_subscription("quota-first", model, 100_000),
+            reset_subscription("quota-second", model, 200_000),
+            provider("quota-paid-api", model),
+        ]);
+        gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+        let plan = |gw: &GatewaySettings| resolve_plan(gw, &ToolId::Codex, model, Some("quota-switch"));
+        let initial = plan(&gw).unwrap();
+        remember_answer(&initial, &initial.candidates[0]);
+        let limit = SubscriptionPolicy {
+            default_used_percent_limit: Some(0),
+            on_limit: SubscriptionLimitAction::NextPermitted,
+            ..Default::default()
+        };
+        gw.providers[0].subscription_policy = Some(limit.clone());
+        assert_eq!(reset_ids(&plan(&gw).unwrap()), ["quota-second"]);
+        gw.providers[1].subscription_policy = Some(limit);
+        let error = plan(&gw).unwrap_err();
+        assert_eq!(error.downcast_ref::<SubscriptionBlocked>().unwrap().status, 429);
     }
 
     #[test]

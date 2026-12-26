@@ -206,7 +206,7 @@ mod tests {
             models: vec![ModelEntry {
                 id: model.into(), display_name: model.into(), context_window: None,
                 reasoning_levels: Vec::new(), input_modalities: vec!["text".into(), "image".into()],
-                supports_reasoning: false, default_reasoning_level: None, max_output_tokens: None,
+                supports_reasoning: false, default_reasoning_level: None, max_output_tokens: None, provider: None,
             }],
         };
         let mut files = FileSet::new();

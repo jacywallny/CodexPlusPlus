@@ -32,8 +32,13 @@ async fn mock_upstream(responses: Vec<(u16, &'static str, String)>) -> (String, 
             sink.lock().unwrap().push((head, body));
             let (status, content_type, body) = responses[index.min(responses.len() - 1)].clone();
             index += 1;
+            let retry_after = if matches!(status, 402 | 429) {
+                "Retry-After: 23\r\n"
+            } else {
+                ""
+            };
             let response = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n{retry_after}connection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
@@ -98,10 +103,14 @@ fn relay(
 }
 
 fn chat_sse(text: &str) -> String {
+    chat_sse_with_usage(text, json!({"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}))
+}
+
+fn chat_sse_with_usage(text: &str, usage: Value) -> String {
     [
         json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]}),
         json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-        json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}),
+        json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[],"usage":usage}),
     ]
     .iter()
     .map(|chunk| format!("data: {chunk}\n\n"))
@@ -144,6 +153,8 @@ fn providers(relays: Vec<RelayProfile>) -> Vec<GatewayProvider> {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,
@@ -661,13 +672,14 @@ async fn concurrent_large_codex_requests(port: u16, gateway: &GatewaySettings) {
     .expect("两份大请求未能同时到达上游并完成响应");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gateway_end_to_end() {
+#[test]
+fn gateway_end_to_end() {
     let state_dir = tempfile::tempdir().unwrap();
     let codex_home = state_dir.path().join("codex-home");
     let sqlite_home = state_dir.path().join("codex-sqlite");
     std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::create_dir_all(&sqlite_home).unwrap();
+    // 在启动 tokio 多线程运行时之前设置进程环境变量，避免与其他工作线程并发改写环境。
     unsafe {
         std::env::set_var(
             codex_plus_core::paths::STATE_DIR_ENV,
@@ -678,6 +690,12 @@ async fn gateway_end_to_end() {
         std::env::set_var("APPDATA", state_dir.path());
         std::env::set_var("XDG_CONFIG_HOME", state_dir.path());
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
     assert_eq!(
         codex_plus_core::user_scripts::default_user_scripts_config_dir(),
         state_dir.path().join("Codex++"),
@@ -1053,6 +1071,118 @@ async fn gateway_end_to_end() {
         assert_eq!(keys, vec!["sk-one", "sk-two", "sk-two"]);
     }
 
+    // 缓存错误正文并释放上游连接后，仍应向 Codex 透传重试时间。
+    for (status, error) in [
+        (402, json!({"code":"insufficient_balance","estimatedOutputTokens":42,
+            "message":"Balance reservation failed"})),
+        (429, json!({"code":"rate_limit_exceeded","message":"Slow down"})),
+    ] {
+        let model = format!("error-{status}");
+        let (error_base, error_seen) = mock_upstream(vec![(
+            status,
+            "application/json",
+            json!({"error":error}).to_string(),
+        )]).await;
+        gateway.providers = providers(vec![relay(
+            &model, &error_base, "fixture-key", RelayProtocol::ChatCompletions, &model,
+        )]);
+        let codex_token = "cpx-gw-codex-e2e";
+        gateway.bindings.insert("codex".into(), binding(&model, codex_token));
+        save(&gateway);
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+            .bearer_auth(codex_token)
+            .json(&json!({"model":model,"input":"fixture","stream":false}))
+            .send().await.unwrap();
+        let actual_status = response.status().as_u16();
+        let retry_after = response.headers().get("retry-after").cloned();
+        let body = response.text().await.unwrap();
+        assert_eq!(actual_status, status, "{body}");
+        assert_eq!(retry_after.as_ref().and_then(|header| header.to_str().ok()), Some("23"),
+            "HTTP {status}: {body}");
+        assert_eq!(error_seen.lock().unwrap().len(), 1);
+    }
+
+    // 余额预留失败后切换 Key，新会话的小请求仍可使用原 Key。
+    let reservation_model = "balance-reservation-model";
+    let (reservation_base, reservation_seen) = mock_upstream(vec![
+        (
+            402,
+            "application/json",
+            json!({
+                "code": "insufficient_balance",
+                "estimatedOutputTokens": 131072,
+                "error": "Insufficient balance"
+            })
+            .to_string(),
+        ),
+        (200, "text/event-stream", chat_sse("backup fixture")),
+        (200, "text/event-stream", chat_sse("smaller fixture")),
+    ])
+    .await;
+    let mut reservation = relay(
+        "balance-reservation",
+        &reservation_base,
+        "fixture-primary",
+        RelayProtocol::ChatCompletions,
+        reservation_model,
+    );
+    reservation.api_keys = vec![
+        RelayApiKey {
+            id: "primary".into(),
+            name: "primary".into(),
+            api_key: "fixture-primary".into(),
+        },
+        RelayApiKey {
+            id: "backup".into(),
+            name: "backup".into(),
+            api_key: "fixture-backup".into(),
+        },
+    ];
+    reservation.active_api_key_id = "primary".into();
+    gateway.providers = providers(vec![reservation]);
+    let codex_token = "cpx-gw-codex-e2e";
+    gateway
+        .bindings
+        .insert("codex".into(), binding(reservation_model, codex_token));
+    save(&gateway);
+    let client = reqwest::Client::new();
+    for (session, budget, expected) in [
+        ("reservation-large", 131072, "backup fixture"),
+        ("reservation-small", 256, "smaller fixture"),
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+            .bearer_auth(codex_token)
+            .header("session_id", session)
+            .json(&json!({
+                "model": reservation_model,
+                "input": "fixture",
+                "max_output_tokens": budget,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(expected), "{body}");
+    }
+    {
+        let seen = reservation_seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for ((head, _), key) in seen
+            .iter()
+            .zip(["fixture-primary", "fixture-backup", "fixture-primary"])
+        {
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {key}\r\n"))
+            );
+        }
+    }
+
     // —— 6. 路由组：400 不切换；5xx 切到下一个成员 ——
     let (bad_base, _) = mock_upstream(vec![
         (
@@ -1418,6 +1548,29 @@ async fn gateway_end_to_end() {
         ..codex_plus_core::settings::RelayProfile::default()
     };
     chatgpt.model = "gpt-6.1-sol".into();
+    // HTTP Responses 在订阅额度策略拦截时应保留 429，不能给 Codex 返回可重试的 502。
+    let mut limited = GatewaySettings {
+        providers: providers(vec![chatgpt.clone()]),
+        ..Default::default()
+    };
+    limited.providers[0].subscription_policy = Some(codex_plus_core::gateway::store::SubscriptionPolicy {
+        default_used_percent_limit: Some(0),
+        ..Default::default()
+    });
+    let quota_token = "cpx-gw-codex-quota";
+    limited.bindings.insert("codex".into(), binding("gpt-6.1-sol", quota_token));
+    save(&limited);
+    let denied = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+        .bearer_auth(quota_token)
+        .json(&json!({"model": "gpt-6.1-sol", "input": "test", "stream": true}))
+        .send().await.unwrap();
+    assert_eq!(denied.status(), 429);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "usage_limit_reached");
+    assert_eq!(body["error"]["code"], "usage_limit_reached");
+    assert!(official_seen.lock().unwrap().is_empty());
+
     gateway.providers = providers(vec![chatgpt]);
     gateway
         .bindings
@@ -2080,14 +2233,18 @@ async fn gateway_end_to_end() {
 
     // —— 8f. 通用 Agent（OpenCode）：Chat Completions 与 Gemini 入站都经网关转给 Chat 上游 ——
     let (generic_base, generic_seen) = mock_upstream(vec![
-        (200, "text/event-stream", chat_sse("通用流式")),
+        (200, "text/event-stream", chat_sse_with_usage("通用流式", json!({
+            "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25,
+            "prompt_tokens_details": {"cached_tokens": 7}
+        }))),
         (
             200,
             "application/json",
             json!({
                 "id": "c9", "object": "chat.completion", "model": "up",
                 "choices": [{ "index": 0, "message": { "role": "assistant", "content": "通用整段" }, "finish_reason": "stop" }],
-                "usage": { "prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12 }
+                "usage": { "prompt_tokens": 117609, "completion_tokens": 3155,
+                    "prompt_tokens_details": {"cached_tokens": 433920} }
             })
             .to_string(),
         ),
@@ -2137,7 +2294,8 @@ async fn gateway_end_to_end() {
         .collect();
     assert_eq!(streamed, "通用流式");
     assert!(
-        chunks.iter().any(|chunk| chunk["usage"]["total_tokens"].as_u64() == Some(25)),
+        chunks.iter().any(|chunk| chunk["usage"]["total_tokens"] == 25
+            && chunk["usage"]["prompt_tokens"] == 20 && chunk["usage"]["prompt_tokens_details"]["cached_tokens"] == 7),
         "{text}"
     );
     {
@@ -2158,6 +2316,23 @@ async fn gateway_end_to_end() {
     let completion: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(completion["object"], "chat.completion");
     assert_eq!(completion["choices"][0]["message"]["content"], "通用整段");
+    assert_eq!(completion["usage"]["prompt_tokens"], 551_529);
+    assert_eq!(completion["usage"]["total_tokens"], 554_684);
+    // 流式与非流式的实际网关日志都要保留总输入，不能用中间格式的普通输入覆盖。
+    let mut logged = Vec::new();
+    for _ in 0..50 {
+        logged = codex_plus_core::request_log::read_request_logs(100).unwrap()
+            .into_iter()
+            .filter(|entry| entry.relay_id == "generic" && entry.agent.as_deref() == Some("opencode"))
+            .filter_map(|entry| entry.usage.map(|usage| (usage.input_tokens, usage.cached_tokens)))
+            .collect();
+        if logged.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    logged.sort_unstable();
+    assert_eq!(logged, [(20, 7), (551_529, 433_920)]);
     // 工具调用：tool_calls 增量、finish_reason = tool_calls。
     let (status, text) = post(
         port,
@@ -2418,6 +2593,7 @@ async fn gateway_end_to_end() {
 
     skydive_local_connector(port).await;
     stop_during_helper_replacement(port);
+    });
 }
 
 fn stop_during_helper_replacement(old_port: u16) {
