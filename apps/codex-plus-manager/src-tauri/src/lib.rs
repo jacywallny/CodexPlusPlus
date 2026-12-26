@@ -48,7 +48,7 @@ mod windows_crash_summary;
 pub mod weixin_connect_bridge;
 pub mod dream_skin_bridge;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -70,6 +70,10 @@ static SHOW_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// 二次启动的显示请求；用户关窗后，此前的请求作废（#3955）。
 static ACTIVATION_REQUESTS: activation_requests::ActivationRequests =
     activation_requests::ActivationRequests::new();
+/// 主窗口最近一次主动隐藏到托盘的时间（毫秒），用于忽略 Windows 上隐藏瞬间的滞后 Focused(true)，
+/// 避免刚点关闭按钮隐藏又被焦点补同步 `show()` 抢显导致点不掉。
+static LAST_HIDE_REQUESTED_MS: AtomicU64 = AtomicU64::new(0);
+const HIDE_FOCUS_GUARD_MS: u64 = 500;
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
@@ -83,6 +87,26 @@ pub(crate) const WINDOW_VISIBILITY_EVENT: &str = "codex-plus-window-visibility";
 
 pub(crate) fn app_is_exiting() -> bool {
     APP_EXITING.load(Ordering::SeqCst)
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn note_main_window_hide_requested() {
+    LAST_HIDE_REQUESTED_MS.store(now_epoch_ms(), Ordering::SeqCst);
+}
+
+fn clear_main_window_hide_requested() {
+    LAST_HIDE_REQUESTED_MS.store(0, Ordering::SeqCst);
+}
+
+fn is_within_hide_focus_guard() -> bool {
+    let last = LAST_HIDE_REQUESTED_MS.load(Ordering::SeqCst);
+    last > 0 && now_epoch_ms().saturating_sub(last) < HIDE_FOCUS_GUARD_MS
 }
 
 fn shutdown_entry_snapshot(code: Option<i32>) -> serde_json::Value {
@@ -1413,6 +1437,11 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
 
     event_window.on_window_event(move |event| match event {
         WindowEvent::Focused(true) => {
+            // 主动隐藏到托盘后短时间内到达的滞后焦点事件不能把窗口重新拉回可见，
+            // 也不能取消刚刚排期的轻量模式释放。
+            if is_within_hide_focus_guard() {
+                return;
+            }
             // 窗口被唤起（含外部实例直接 ShowWindow）：取消轻量模式尚未执行的销毁。
             lightweight::cancel_pending_release();
             // 外部实例通过 Win32 ShowWindow 唤起时，Tao 的 VISIBLE 标记可能仍为 false。
@@ -1438,28 +1467,17 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
                 return;
             }
 
+            api.prevent_close();
+            note_main_window_hide_requested();
+            lightweight::remember_geometry(&close_event_window);
+            sync_webview_visibility(&close_event_window, false);
+            let _ = close_event_window.hide();
             #[cfg(windows)]
-            {
-                let _ = api;
-                // Windows 主窗口右上角关闭按钮一次点击即完成关闭，避免被误处理成仅隐藏窗口。
-                lightweight::remember_geometry(&close_event_window);
-                record_shutdown_entry("app.main_window_close", shutdown_entry_snapshot(None));
-                APP_EXITING.store(true, Ordering::SeqCst);
-                close_event_app.exit(0);
-                return;
-            }
-
-            #[cfg(not(windows))]
-            {
-                api.prevent_close();
-                lightweight::remember_geometry(&close_event_window);
-                let _ = close_event_window.hide();
-                sync_webview_visibility(&close_event_window, false);
-                ACTIVATION_REQUESTS.note_hidden(read_window_activation_request);
-                set_manager_activation_policy(&close_event_app, false);
-                // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
-                lightweight::schedule_release(&close_event_app);
-            }
+            force_hide_windows_main_window(&close_event_window, "close_requested");
+            ACTIVATION_REQUESTS.note_hidden(read_window_activation_request);
+            set_manager_activation_policy(&close_event_app, false);
+            // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
+            lightweight::schedule_release(&close_event_app);
         }
         _ => {}
     });
@@ -1475,12 +1493,38 @@ fn manager_exit_app<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 #[tauri::command]
 fn manager_hide_to_tray<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) {
     let app_handle = window.app_handle();
+    note_main_window_hide_requested();
     lightweight::remember_geometry(&window);
-    let _ = window.hide();
     sync_webview_visibility(&window, false);
+    let _ = window.hide();
+    #[cfg(windows)]
+    force_hide_windows_main_window(&window, "manager_hide_to_tray");
     ACTIVATION_REQUESTS.note_hidden(read_window_activation_request);
     set_manager_activation_policy(&app_handle, false);
     lightweight::schedule_release(app_handle);
+}
+
+#[cfg(windows)]
+fn force_hide_windows_main_window<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    source: &str,
+) {
+    let hwnd_hidden = window
+        .hwnd()
+        .ok()
+        .map(|hwnd| codex_plus_core::windows_force_hide_window(hwnd.0 as isize))
+        .unwrap_or(false);
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+    }
+    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+        "app.main_window_hidden",
+        serde_json::json!({
+            "source": source,
+            "hwndHidden": hwnd_hidden,
+            "tauriVisible": window.is_visible().ok(),
+        }),
+    );
 }
 
 /// 同步底层 WebView 的可见状态并通知前端（#3623）：
@@ -1547,6 +1591,7 @@ fn reveal_main_window_now<R: tauri::Runtime>(
     if APP_EXITING.load(Ordering::SeqCst) {
         return;
     }
+    clear_main_window_hide_requested();
     set_manager_activation_policy(app_handle, true);
     if window.is_minimized().unwrap_or(false) {
         let _ = window.unminimize();

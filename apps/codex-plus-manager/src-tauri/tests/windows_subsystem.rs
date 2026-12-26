@@ -79,6 +79,9 @@ fn manager_close_minimizes_to_tray_without_confirmation() {
     assert!(!lib_rs.contains(".dialog()"));
     assert!(!lib_rs.contains("manager://close-requested"));
     assert!(lib_rs.contains("let _ = close_event_window.hide();"));
+    assert!(!lib_rs.contains("app.main_window_close"));
+    assert!(lib_rs.contains("force_hide_windows_main_window(&close_event_window, \"close_requested\")"));
+    assert!(lib_rs.contains("is_within_hide_focus_guard()"));
     assert!(!lib_rs.contains("startup_is_transient()"));
     // 登录启动可以按已有设置隐藏窗口，手动打开仍保持可见。
     // #3794 / #3909：窗口先按隐藏创建，等前端就绪（或兜底超时）后再在主线程显示，避免闪一帧空白。
