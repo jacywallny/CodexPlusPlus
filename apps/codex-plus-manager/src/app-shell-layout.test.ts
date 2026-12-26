@@ -346,11 +346,12 @@ function relay(enabled = true) {
     actions: { saveSettingsValue: (next: Props) => calls.push([next.activeRelayId, next.relayProfilesEnabled]) },
     onSwitchDirectFromGateway: evaluate(prop("RelayScreen", "onSwitchDirectFromGateway"), { switchDirectFromGateway: (id: string) => calls.push(id) }),
     onConnectGateway: evaluate(prop("RelayScreen", "onConnectGateway"), { connectCodexGateway: () => calls.push("connect") }),
+    onDisconnectGateway: () => calls.push("disconnect"),
   });
   return { view, calls, ui, list: () => find(view(), (props) => props.onSwitchProfile).props };
 }
 
-test("接管时只显示直连，网关列表独立，保留模型选择；切换视图不改绑定", () => {
+test("接管时只显示直连，网关列表独立，保留模型选择；点击「直连」触发断开预览，点「聚合」不重复接入", () => {
   const { view, list, ui, calls } = relay();
   const section = () => find(view(), (props) => props.title === "直连供应商").props;
   const controls = () => find(section().aside, (props) => props.onDirect);
@@ -360,21 +361,17 @@ test("接管时只显示直连，网关列表独立，保留模型选择；切�
   assert.deepEqual(list().profiles.map((item: Props) => item.id), ["mine"]);
   assert.equal(section().count, 1);
   assert.ok(find(ui.mount(controls())(), (props) => props.agentId === "codex"));
-  controls().props.onDirect();
-  assert.equal(list().mode, "direct");
-  assert.equal(section().count, 1);
-  assert.ok(!views(ui.mount(controls())()).some(({ props }) => props.agentId === "codex"));
   controls().props.onAggregate();
+  assert.deepEqual(calls, [], "已处于聚合接管态时点「聚合」不重复触发接入");
+  controls().props.onDirect();
+  assert.deepEqual(calls, ["disconnect"]);
   assert.equal(controls().props.mode, "aggregate");
   assert.equal(list().mode, "direct");
-  assert.deepEqual(list().entries, []);
-  controls().props.onDirect();
-  assert.deepEqual(calls, []);
   list().onSwitchProfile("mine");
-  assert.deepEqual(calls, ["mine"]);
+  assert.deepEqual(calls, ["disconnect", "mine"]);
 });
 
-test("直连态点顶部「聚合」只切换查看视图，不立即接入本地服务；点横幅「切换到聚合」才触发接入", () => {
+test("直连态点顶部「聚合」直接触发接入本地服务；未实际接入前不展示默认模型下拉", () => {
   const ui = gatewayUI();
   const payload = gatewayData(poolEntry("mine", { owner: "codex", linkedCodexRelay: "mine" }));
   payload.gateway.bindings.codex = { ...gateway.blankBinding(), enabled: false };
@@ -390,8 +387,9 @@ test("直连态点顶部「聚合」只切换查看视图，不立即接入本�
   const controls = () => find(section().aside, (props) => props.onAggregate);
   const listNode = () => find(view(), (props) => props.onSwitchProfile);
   assert.equal(listNode().props.mode, "direct");
+  assert.equal(controls().props.mode, "direct");
   controls().props.onAggregate();
-  assert.deepEqual(calls, [], "只切换到聚合视图浏览，不得触发接入");
+  assert.deepEqual(calls, ["connect"], "直连态点顶部「聚合」应直接触发接入本地服务");
   assert.ok(!views(ui.mount(controls())()).some(({ props }) => props.agentId === "codex"), "未实际接入聚合时不展示默认模型下拉");
 });
 
@@ -459,17 +457,19 @@ test("点直连供应商自动断开时，空令牌或缺少还原授权必须�
 });
 
 test("接入本地服务仅更新 Codex，沿用上次的排除项；空池或无效模型不保存", async () => {
-  for (const [model, destination] of [["m", ""], ["unknown", "gateway"], ["empty", "relay"]]) {
+  for (const [model, destination] of [["m", ""], ["unknown", "codex"], ["empty", "codex"]]) {
     const payload = model === "empty" ? gatewayData() : gatewayData(poolEntry("test"));
     payload.gateway.bindings.codex = { ...gateway.blankBinding(), poolExclude: ["skip"] };
     const calls: any[] = [];
     const connect = evaluate(initial("connectCodexGateway"), {
       ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
-      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      isSuccessStatus: (status: string) => status === "ok", stringifyError: String,
+      openProviderPool: (agent: string) => calls.push(["openProviderPool", agent]),
+      navigate: (page: string) => calls.push(page),
       invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
     });
     await connect(model);
-    if (destination) assert.deepEqual(calls, [destination]);
+    if (destination) assert.deepEqual(calls, [["openProviderPool", destination]]);
     else {
       assert.equal(calls.length, 1);
       const [[cmd, { agent, binding, reconnect }]] = calls;
@@ -496,7 +496,9 @@ test("直连切回聚合时旧默认模型失效会自动回退可用模型，�
     const calls: any[] = [];
     const connect = evaluate(initial("connectCodexGateway"), {
       ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
-      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      isSuccessStatus: (status: string) => status === "ok", stringifyError: String,
+      openProviderPool: (agent: string) => calls.push(["openProviderPool", agent]),
+      navigate: (page: string) => calls.push(page),
       invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
     });
     await connect();
@@ -520,7 +522,9 @@ test("直连切回聚合时旧默认模型失效会自动回退可用模型，�
     const calls: any[] = [];
     const connect = evaluate(initial("connectCodexGateway"), {
       ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
-      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      isSuccessStatus: (status: string) => status === "ok", stringifyError: String,
+      openProviderPool: (agent: string) => calls.push(["openProviderPool", agent]),
+      navigate: (page: string) => calls.push(page),
       invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
     });
     await connect();
@@ -530,18 +534,20 @@ test("直连切回聚合时旧默认模型失效会自动回退可用模型，�
     assert.deepEqual([cmd, agent, binding.model, binding.enabled, reconnect], ["save_gateway_binding", "codex", "group/daily", true, true]);
   }
 
-  // 3. 池内启用供应商都没有任何模型时无法回退：不保存并跳转 gateway。
+  // 3. 池内启用供应商都没有任何模型时无法回退：不保存并打开 Codex 供应商池。
   {
     const payload = gatewayData({ ...poolEntry("empty-models"), models: [] });
     payload.gateway.bindings.codex = { ...gateway.blankBinding(), model: "old-relay/deepseek-v4" };
     const calls: any[] = [];
     const connect = evaluate(initial("connectCodexGateway"), {
       ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
-      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      isSuccessStatus: (status: string) => status === "ok", stringifyError: String,
+      openProviderPool: (agent: string) => calls.push(["openProviderPool", agent]),
+      navigate: (page: string) => calls.push(page),
       invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
     });
     await connect();
-    assert.deepEqual(calls, ["gateway"]);
+    assert.deepEqual(calls, [["openProviderPool", "codex"]]);
   }
 });
 

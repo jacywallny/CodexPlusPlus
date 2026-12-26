@@ -236,12 +236,14 @@ export function AgyWorkbench({
   run,
   notify,
   native,
+  onOpenProviderPool,
 }: {
   payload: GatewayPayload;
   busy: string | null;
   run: Run;
   notify: Notify;
   native: AgyNativeController;
+  onOpenProviderPool?: () => void;
 }) {
   const client = payload.agents.find((agent) => agent.agent === "agy");
   const actualMode: CodexConnectionMode = client?.enabled ? "aggregate" : "direct";
@@ -468,6 +470,17 @@ export function AgyWorkbench({
       <CxSection
         aside={(
           <>
+            {client.enabled && onOpenProviderPool ? (
+              <button
+                className="cx-secondary"
+                onClick={onOpenProviderPool}
+                title={t("在本地服务中管理聚合模式使用的供应商池")}
+                type="button"
+              >
+                <Layers3 />
+                {t("打开供应商池")}
+              </button>
+            ) : null}
             <ConnectionModeSwitch
               actualMode={actualMode}
               aggregateTitle={t("聚合：Antigravity 经 Codex++ 本地网关，支持多账号/中转轮换、故障转移和本地标题。切换后请重启 AGY。")}

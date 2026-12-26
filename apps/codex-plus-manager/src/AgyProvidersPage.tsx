@@ -9,7 +9,13 @@ import { t } from "./i18n";
 
 
 /** Antigravity「连接与供应商」页：对标 Codex 布局，统一融合官方订阅账号与 API 供应商。 */
-export function AgyProvidersPage({ notify }: { notify: Notify }) {
+export function AgyProvidersPage({
+  notify,
+  onOpenProviderPool,
+}: {
+  notify: Notify;
+  onOpenProviderPool?: () => void;
+}) {
   const { payload, error } = useGatewayState(2500);
   const [busy, setBusy] = useState<string | null>(null);
   const run = useMemo(() => makeRun(setBusy, publishGatewayPayload, notify), [notify]);
@@ -26,6 +32,7 @@ export function AgyProvidersPage({ notify }: { notify: Notify }) {
           busy={busy}
           native={native}
           notify={notify}
+          onOpenProviderPool={onOpenProviderPool}
           payload={payload}
           run={run}
         />

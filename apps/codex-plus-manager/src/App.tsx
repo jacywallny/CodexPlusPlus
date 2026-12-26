@@ -270,6 +270,11 @@ export function App() {
   // 「会话」页默认看所有 Agent；切到 Codex 页签才是带删除 / 归档 / 修复的完整会话管理。
   // 会话页默认看 Codex 的完整会话管理（删除、归档、移动、撤销都在这里）。
   const [sessionTab, setSessionTab] = useState<SessionTab>("codex");
+  const [gatewayPoolAgent, setGatewayPoolAgent] = useState<"codex" | "agy">("codex");
+  const openProviderPool = (agent: "codex" | "agy") => {
+    setGatewayPoolAgent(agent);
+    void navigate("gatewayProviders");
+  };
   const [recoveryRefreshRequest, setRecoveryRefreshRequest] = useState(0);
   /** 请求日志打开时的 Agent 过滤（从别的页面带着 Agent 跳过去时设置，用一次就清掉）。 */
   const [requestLogAgentFilter, setRequestLogAgentFilter] = useState<"all" | "codex" | "claude" | "grok">("all");
@@ -1648,10 +1653,10 @@ export function App() {
         const emptyPool = issue.includes("共享供应商是空的");
         await showNotice(
           t("切换到本地服务"),
-          emptyPool ? t("还没有可用于聚合的供应商，先在这里点「添加供应商」添加一家。") : t(issue),
+          emptyPool ? t("还没有可用于聚合的供应商，请先在「本地服务 → 供应商池」添加或从直连导入一家。") : t(issue),
           emptyPool ? "warning" : "failed",
         );
-        void navigate(emptyPool ? "relay" : "gateway");
+        openProviderPool("codex");
         return;
       }
       const result = await invoke<GatewayResult>("save_gateway_binding", { agent: "codex", binding: { ...bindingFromDraft(draft, previous), enabled: true }, reconnect: true });
@@ -2267,6 +2272,7 @@ export function App() {
               actions={actions}
               onComputerUse={() => void navigate("computerUse")}
               onOpenGateway={() => void navigate("gateway")}
+              onOpenProviderPool={() => openProviderPool("codex")}
               onManageGroups={() => void navigate("gatewayRouting")}
               onConnectGateway={() => void connectCodexGateway()}
               sharedConnecting={codexConnecting}
@@ -2472,7 +2478,12 @@ export function App() {
           ) : null}
           {route === "agentCache" ? <AgentCachePanel /> : null}
           {route === "agentCollaboration" ? <AgentCollaborationPage /> : null}
-          {route === "agyProviders" || route === "agyNative" ? <AgyProvidersPage notify={actions.showMessage} /> : null}
+          {route === "agyProviders" || route === "agyNative" ? (
+            <AgyProvidersPage
+              notify={actions.showMessage}
+              onOpenProviderPool={() => openProviderPool("agy")}
+            />
+          ) : null}
           {route === "computerUse" ? <ComputerUsePage /> : null}
           {route === "remoteControl" ? <RemoteControlPage running={codexAppRunning} pending={launchPending} onConnect={() => codexAppRunning ? restart() : launch()} /> : null}
           {route === "hub" ? (
@@ -2486,6 +2497,7 @@ export function App() {
           {gatewayTabByRoute[route] ? (
             <GatewayPage
               codexPool={{ form: settingsForm, actions }}
+              initialPoolAgent={gatewayPoolAgent}
               onOpenImageSettings={() => { setImageSettingsRequested(true); void navigate("context"); }}
               extraSettings={
                 // 这块和设置页同一个按需加载的模块：网关页已经显示出来了，等它时不再把整页换成占位。
@@ -2514,7 +2526,7 @@ export function App() {
               onManageProviders={(agent) => {
                 if (agent === "claude-desktop") void switchTool("claude-desktop", "claudeDesktopProviders");
                 else if (agent === "claude") void switchTool("claude", "claudeProviders");
-                else void navigate("gatewayProviders");
+                else openProviderPool(agent === "agy" ? "agy" : "codex");
               }}
               onTabChange={(tab) => void navigate(gatewayRouteByTab[tab])}
               tab={gatewayTabByRoute[route]}

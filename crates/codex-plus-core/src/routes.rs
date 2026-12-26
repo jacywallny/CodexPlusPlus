@@ -1714,6 +1714,7 @@ fn model_catalog_fingerprint(settings: &BackendSettings) -> String {
             crate::relay_config::upstream_rejects_tool_search(profile),
         )
             .hash(&mut *hasher);
+        profile.official_account_ref.trim().hash(hasher);
         profile.strips_responses_image_detail().hash(hasher);
         crate::relay_rotation::member_relay_ready(profile).hash(hasher);
     };
@@ -3034,5 +3035,22 @@ mod llm_proxy_hardening_tests {
         assert!(err.to_string().contains("响应体过大"), "{err}");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn model_catalog_fingerprint_changes_when_official_account_ref_changes() {
+        let mut settings = BackendSettings::default();
+        let mut official = crate::settings::RelayProfile::default();
+        official.id = "official".into();
+        official.name = "官方登录".into();
+        official.relay_mode = crate::settings::RelayMode::Official;
+        official.official_account_ref = "acct-a".into();
+        settings.active_relay_id = "official".into();
+        settings.relay_profiles = vec![official];
+
+        let first = model_catalog_fingerprint(&settings);
+        settings.relay_profiles[0].official_account_ref = "acct-b".into();
+        let second = model_catalog_fingerprint(&settings);
+        assert_ne!(first, second);
     }
 }

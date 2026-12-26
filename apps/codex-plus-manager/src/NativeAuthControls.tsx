@@ -289,8 +289,11 @@ export function SavedAuthAccountField({ value, onChange, label = "供应商登�
         return;
       }
       await reload();
-      const latest = await invoke<{ accounts?: Array<{ id: string }> }>("list_native_auth_accounts").catch(() => null);
-      const nextAccount = latest?.accounts?.find((account) => !beforeIds.has(account.id)) ?? latest?.accounts?.at(-1);
+      const latest = await invoke<NativeAuthResult>("get_native_auth_state").catch(() => null);
+      const accounts = latest?.status === "ok" && Array.isArray(latest.accounts) ? latest.accounts : [];
+      const nextAccount = accounts.find((account) => !beforeIds.has(account.id))
+        ?? (latest?.actualAccountRef ? accounts.find((account) => account.id === latest.actualAccountRef) : undefined)
+        ?? accounts.at(-1);
       if (nextAccount?.id) {
         onChange(nextAccount.id);
       }

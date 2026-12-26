@@ -105,6 +105,7 @@ export function GatewayPage({
   onManageProviders,
   codexPool,
   codexRun,
+  initialPoolAgent,
 }: {
   notify: Notify;
   tab: Tab;
@@ -120,6 +121,8 @@ export function GatewayPage({
   codexPool?: Pick<React.ComponentProps<typeof CodexProviderList>, "form" | "actions">;
   /** Codex 行的启动 / 停止：主窗口传进来才显示，不传就只留模型选择与接入开关。 */
   codexRun?: CodexRunControls;
+  /** 从外部（Codex / AGY 连接页）跳进供应商池时定位到的目标池。 */
+  initialPoolAgent?: "codex" | "agy";
 }) {
   // 数据来自共享存储（整个窗口一个轮询）：订阅额度在后台预取，供应商、路由页要及时收到首次查询和授权后的结果，
   // 所以这两页要的间隔短；其它页签跟侧栏一样。别处改了网关数据（如模型下拉里收藏）也会同步过来。
@@ -129,7 +132,11 @@ export function GatewayPage({
   const [refreshing, setRefreshing] = useState(false);
   // 三种路由视图的切换和当前视图的操作排在同一行工具条里（见 RoutingBar）。
   const [routingView, setRoutingView] = useState<"settings" | "dynamic" | "requests">("settings");
-  const [poolAgent, setPoolAgent] = useState<"codex" | "agy">("codex");
+  const [poolAgent, setPoolAgent] = useState<"codex" | "agy">(initialPoolAgent ?? "codex");
+
+  useEffect(() => {
+    if (initialPoolAgent) setPoolAgent(initialPoolAgent);
+  }, [initialPoolAgent]);
 
   // 命令的结果当作保存推给所有在用的组件（侧栏状态卡、总览），不等下次轮询。
   const run: Run = makeRun(setBusy, publishGatewayPayload, notify);

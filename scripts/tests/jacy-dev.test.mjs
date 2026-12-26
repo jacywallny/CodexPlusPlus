@@ -77,6 +77,9 @@ test("detectChangedTestPackages scopes manager-only changes and falls back to wo
   assert.deepEqual(detectChangedTestPackages(["apps/codex-plus-manager/src-tauri/src/lib.rs"]), ["codex-plus-manager"]);
   assert.deepEqual(detectChangedTestPackages(["crates/codex-plus-data/src/lib.rs"]), ["codex-plus-data", "codex-plus-manager"]);
   assert.equal(detectChangedTestPackages(["crates/codex-plus-core/src/lib.rs"]), null);
+  assert.equal(detectChangedTestPackages(["assets/inject/renderer-inject.js"]), null);
+  assert.equal(detectChangedTestPackages(["Cargo.toml"]), null);
+  assert.equal(detectChangedTestPackages(["Cargo.lock"]), null);
   assert.deepEqual(detectChangedTestPackages(["CHANGELOG.md"]), ["codex-plus-manager"]);
 });
 

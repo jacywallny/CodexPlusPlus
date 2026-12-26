@@ -20,7 +20,7 @@ function codex(aggregate: boolean) {
   if (aggregate) {
     const controls = ui.mount(find(view(), p => p.onAggregate))();
     action(ui.mount(find(controls, p => p.onAggregate))(), "聚合").onClick();
-    assert.equal(connects, 0);
+    assert.equal(connects, 1);
   }
   action(view(), "添加直连供应商").onClick();
   const props = find(view(), p => p.onSubmitDraft).props;
@@ -156,4 +156,44 @@ test("保存当前纯官方供应商修改 officialAccountRef 时即便无自定
     editor,
     /const officialAccountNeedsApply = savedProfile\.relayMode === "official"[\s\S]*?relayProfileUsesLiveFiles\(savedProfile\) \|\| officialAccountNeedsApply[\s\S]*?await actions\.switchRelayProfile\(savedSettings, savedSettings\.activeRelayId\)/,
   );
+});
+
+test("网关聚合模式下展示打开供应商池入口，且点击直连触发断开预览；官方账号查询使用已注册的 get_native_auth_state", () => {
+  const ui = gatewayUI(async () => ({ status: "ok", message: "", accounts: [] }));
+  const payload = gatewayData();
+  payload.gateway.bindings.codex = { enabled: true, model: "m", modelGroups: [], poolExclude: [] };
+  ui.publishGatewayPayload(payload);
+  let openedPool = 0;
+  let disconnects = 0;
+  const view = ui.mount(ui.RelayScreen, {
+    form: {
+      activeRelayId: "codex-plus-gateway",
+      relayProfiles: [{
+        id: "codex-plus-gateway",
+        name: "Codex++ 本地服务",
+        relayMode: "pureApi",
+        protocol: "responses",
+        baseUrl: "",
+        apiKey: "",
+        configContents: "",
+        authContents: "",
+      }],
+      relayProfilesEnabled: true,
+    },
+    onOpenProviderPool: () => openedPool++,
+    onDisconnectGateway: () => disconnects++,
+    actions: { showMessage: async () => {}, saveSettingsValue: async () => ({}), switchRelayProfile: async () => {} },
+  });
+  const section = find(view(), p => p.title === "直连供应商").props;
+  action(section.aside, "打开供应商池").onClick();
+  assert.equal(openedPool, 1);
+  find(section.aside, p => p.onDirect).props.onDirect();
+  assert.equal(disconnects, 1);
+
+  const relaySource = readFileSync(new URL("./RelayScreen.tsx", import.meta.url), "utf8");
+  const nativeAuthSource = readFileSync(new URL("./NativeAuthControls.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(relaySource, /list_native_auth_accounts/);
+  assert.doesNotMatch(nativeAuthSource, /list_native_auth_accounts/);
+  assert.match(relaySource, /"get_native_auth_state"/);
+  assert.match(nativeAuthSource, /"get_native_auth_state"/);
 });

@@ -26,9 +26,12 @@ const JACY_NSIS = "D:\\DevTools\\NSIS\\makensis.exe";
 
 const FRONTEND_INPUT_PATHS = [
   "apps/codex-plus-manager/src",
+  "apps/codex-plus-manager/public",
   "apps/codex-plus-manager/index.html",
   "apps/codex-plus-manager/package.json",
   "apps/codex-plus-manager/package-lock.json",
+  "apps/codex-plus-manager/tsconfig.json",
+  "apps/codex-plus-manager/components.json",
   "apps/codex-plus-manager/vite.config.ts",
   "assets/inject",
 ];
@@ -143,9 +146,11 @@ function parseSyncProbe(output) {
   };
 }
 
-function computeFrontendFingerprint() {
+export function computeFrontendFingerprint({ includeDirty = true } = {}) {
   const tree = runLocal("git", ["ls-tree", "-r", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout;
-  const diff = runLocal("git", ["diff", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout;
+  const diff = includeDirty
+    ? runLocal("git", ["diff", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout
+    : "";
   return createHash("sha256").update(tree).update("\0").update(diff).digest("hex");
 }
 
@@ -283,7 +288,7 @@ function cmdBuild(flags) {
   const skipFrontend = flags.includes("--skip-frontend");
   const profile = selectBuildProfile(flags);
   syncToJacy({ includeDirty: true });
-  const frontendFp = skipFrontend ? "" : computeFrontendFingerprint();
+  const frontendFp = skipFrontend ? "" : computeFrontendFingerprint({ includeDirty: true });
   const cargoBuildArgs = ["build", ...profile.cargoFlags, "--locked", "-p", "codex-plus-manager", "--bin", "codex-plus-plus"]
     .map(psQuote)
     .join(", ");
@@ -344,7 +349,14 @@ export function detectChangedTestPackages(changedFiles) {
   for (const raw of changedFiles || []) {
     const file = String(raw || "").replaceAll("\\", "/").trim();
     if (!file) continue;
-    if (file.startsWith("crates/codex-plus-core/")) return null; // core 改动影响全工作区
+    if (
+      file.startsWith("crates/codex-plus-core/")
+      || file.startsWith("assets/")
+      || file === "Cargo.toml"
+      || file === "Cargo.lock"
+    ) {
+      return null; // core / 编译期嵌入资源 / 依赖锁改动影响全工作区
+    }
     if (file.startsWith("crates/codex-plus-data/")) {
       pkgs.add("codex-plus-data");
       pkgs.add("codex-plus-manager");
@@ -470,7 +482,7 @@ function cmdRelease(tag, flags) {
   }
 
   syncToJacy({ includeDirty: false });
-  const frontendFp = computeFrontendFingerprint();
+  const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
   const testSteps = buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargoTest, packages: testPackages });
   const viVersion = (() => {

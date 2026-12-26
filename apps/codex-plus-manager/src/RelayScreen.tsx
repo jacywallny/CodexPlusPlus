@@ -25,6 +25,7 @@ import {
   Download,
   GripVertical,
   KeyRound,
+  Layers3,
   Loader2,
   PowerOff,
   Plus,
@@ -46,7 +47,7 @@ import { useShowOtherAgents } from "./ProviderOwner";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
 import { aggregateMemberCandidates } from "./aggregate-members";
 import { NativeAuthControl } from "./NativeAuthControls";
-import { shouldShowCodexLoginIdentity } from "./native-auth-model";
+import { shouldShowCodexLoginIdentity, type NativeAuthResult } from "./native-auth-model";
 import { buildCodexUnifiedProviders, CodexModeControls, CodexModelGroupsSection, CodexProviderList, type CodexConnectionMode } from "./CodexConnectionMode";
 import { ThirdPartyImportDialog } from "./ThirdPartyImportDialog";
 import { relayBillingCacheKey, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
@@ -452,6 +453,7 @@ export function RelayScreen({
   advanced,
   advancedOpen = false,
   onOpenGateway,
+  onOpenProviderPool,
   onComputerUse,
   onManageGroups,
   onConnectGateway,
@@ -476,8 +478,10 @@ export function RelayScreen({
   advanced?: ReactNode;
   /** 从「旧版代理设置」的旧入口进来时直接展开「高级」。 */
   advancedOpen?: boolean;
-  /** 打开网关的共享供应商。 */
+  /** 打开本地服务主入口。 */
   onOpenGateway?: () => void;
+  /** 直接打开本地服务的 Codex 供应商池。 */
+  onOpenProviderPool?: () => void;
   onComputerUse?: () => void;
   /** 跳到本地服务「路由」页管理模型组。 */
   onManageGroups?: () => void;
@@ -498,11 +502,10 @@ export function RelayScreen({
   const normalized = useMemo(() => normalizeSettings(form), [form]);
   const takenOverByGateway = normalized.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   const actualMode: CodexConnectionMode = takenOverByGateway ? "aggregate" : "direct";
-  // 顶部「聚合 / 直连」只切展示视图，不立刻改实际连接方式：聚合态点直连先看列表再点「使用」，直连态点聚合先看列表再点「切换到聚合」。
-  const [viewMode, setViewMode] = useState<CodexConnectionMode>(actualMode);
-  useEffect(() => {
-    setViewMode(actualMode);
-  }, [actualMode]);
+  // 方案 B 下本页主列表固定展示直连供应商，顶栏「聚合 / 直连」直接反映并操作真实连接方式（不再切假预览态）。
+  const mode: CodexConnectionMode = actualMode;
+  // 打开添加/导入弹窗前快照已有官方账号 ID，便于认证完成后准确识别新增账号。
+  const chatgptAuthBeforeIdsRef = useRef<Set<string>>(new Set());
   // 直连供应商和网关共享供应商打通：能共享的默认就在池里（引用，不复制），每行标出来。
   const poolLink = useCodexPoolLink(actions, normalized.relayProfiles.map((profile) => profile.id));
   // 聚合列表里要不要列 Claude 等其他 Agent 的供应商（默认列，按页记住）。hook 必须在下面编辑页 / 目录页的提前返回之前。
@@ -654,9 +657,22 @@ export function RelayScreen({
       void actions.refreshRelayFiles();
     }
   }, [detailProfileId, newProfileDraft, normalized.activeRelayId]);
+  useEffect(() => {
+    if (!poolAdderStart) return;
+    let active = true;
+    void invoke<NativeAuthResult>("get_native_auth_state")
+      .then((res) => {
+        if (active && res?.status === "ok" && Array.isArray(res.accounts)) {
+          chatgptAuthBeforeIdsRef.current = new Set(res.accounts.map((account) => account.id));
+        }
+      })
+      .catch(() => {
+        if (active) chatgptAuthBeforeIdsRef.current = new Set();
+      });
+    return () => { active = false; };
+  }, [poolAdderStart]);
   const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("catalog"); };
   const openPasteAuthJson = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("paste-auth"); };
-  const mode: CodexConnectionMode = viewMode;
   const submitCodexFromAdder = async (draft: ProviderDraft): Promise<"done" | "fallback" | "cancel"> => {
     if (draft.protocol === "anthropicMessages" || draft.protocol === "geminiNative") {
       void actions.showMessage(t("请在本地服务的供应商池中添加此协议"), "", "warning");
@@ -792,9 +808,19 @@ export function RelayScreen({
             onChatgptAuthSucceeded={async () => {
               let latestAccountId = "";
               try {
-                const accountsRes = await invoke<{ status?: string; accounts?: Array<{ id: string }> }>("list_native_auth_accounts");
-                const accounts = accountsRes?.accounts ?? [];
-                latestAccountId = accounts[accounts.length - 1]?.id ?? "";
+                const accountsRes = await invoke<NativeAuthResult>("get_native_auth_state");
+                const accounts = accountsRes?.status === "ok" && Array.isArray(accountsRes.accounts)
+                  ? accountsRes.accounts
+                  : [];
+                const beforeIds = chatgptAuthBeforeIdsRef.current;
+                const added = accounts.find((account) => !beforeIds.has(account.id));
+                latestAccountId = added?.id
+                  ?? (accountsRes?.actualAccountRef && accounts.some((account) => account.id === accountsRes.actualAccountRef)
+                    ? accountsRes.actualAccountRef
+                    : "")
+                  ?? accounts[accounts.length - 1]?.id
+                  ?? "";
+                if (!latestAccountId) latestAccountId = accounts[accounts.length - 1]?.id ?? "";
               } catch {
                 // ignore lookup errors; profile can still be created with empty officialAccountRef
               }
@@ -814,7 +840,10 @@ export function RelayScreen({
                         : profile
                     )),
                   });
-                  await saveRelaySettings(nextForm);
+                  const saved = await saveRelaySettings(nextForm);
+                  if (saved && existingOfficial.id === normalized.activeRelayId && normalized.relayProfilesEnabled) {
+                    await actions.switchRelayProfile(nextForm, existingOfficial.id);
+                  }
                 }
                 return;
               }
@@ -894,6 +923,17 @@ export function RelayScreen({
         <CxSection
           aside={(
             <>
+              {takenOverByGateway && (onOpenProviderPool || onOpenGateway) ? (
+                <button
+                  className="cx-secondary"
+                  onClick={() => (onOpenProviderPool ?? onOpenGateway)?.()}
+                  title={t("在本地服务中管理聚合模式使用的供应商池")}
+                  type="button"
+                >
+                  <Layers3 />
+                  {t("打开供应商池")}
+                </button>
+              ) : null}
               {/* 孤立状态由顶部的 connection 卡给「切回直连」，这里不放切换。 */}
               {!orphan ? (
                 <CodexModeControls
@@ -904,8 +944,8 @@ export function RelayScreen({
                   hiddenProviders={hiddenProviders}
                   mode={mode}
                   notify={actions.showMessage}
-                  onAggregate={() => setViewMode("aggregate")}
-                  onDirect={() => setViewMode("direct")}
+                  onAggregate={() => { if (!takenOverByGateway) onConnectGateway?.(); }}
+                  onDirect={() => { if (takenOverByGateway) onDisconnectGateway?.(); }}
                   payload={gatewayPayload}
                   run={runGateway}
                 />
