@@ -796,7 +796,13 @@ export function RelayProfileDetail({
       }
       const savedProfile = savedSettings.relayProfiles.find((candidate) => candidate.id === normalizedDraft.id)
         ?? normalizedDraft;
-      if (isActive && savedSettings.relayProfilesEnabled && relayProfileUsesLiveFiles(savedProfile)) {
+      const officialAccountNeedsApply = savedProfile.relayMode === "official"
+        && !savedProfile.officialMixApiKey
+        && (
+          Boolean(savedProfile.officialAccountRef?.trim())
+          || (profile.officialAccountRef?.trim() || "") !== (savedProfile.officialAccountRef?.trim() || "")
+        );
+      if (isActive && savedSettings.relayProfilesEnabled && (relayProfileUsesLiveFiles(savedProfile) || officialAccountNeedsApply)) {
         await actions.switchRelayProfile(savedSettings, savedSettings.activeRelayId);
       }
       onSaved?.();

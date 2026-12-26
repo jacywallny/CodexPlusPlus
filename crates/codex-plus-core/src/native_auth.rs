@@ -564,7 +564,7 @@ pub fn resolve_profile_credentials(profile: &RelayProfile) -> anyhow::Result<Rel
 
 /// 切换到绑定了已保存 ChatGPT 账号的纯官方供应商时，校验证书并记录投影代次，
 /// 但不修改 `native_auth_selection`，保持直连官方登录与 API/聚合模式「Codex 登录身份」完全隔离。
-pub(crate) fn sync_selection_for_official_profile(
+pub fn sync_selection_for_official_profile(
     home: &Path,
     settings: &mut BackendSettings,
 ) -> anyhow::Result<()> {

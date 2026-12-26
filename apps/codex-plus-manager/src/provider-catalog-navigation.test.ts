@@ -88,3 +88,11 @@ test("官方直连缺少配置时补建，通过绑定 officialAccountRef 切换
   assert.match(flow, /officialAccountRef:\s*accountRef[\s\S]*?const switched = await switchRelayProfile\([\s\S]*?if \(!switched\) return;/);
   assert.doesNotMatch(flow, /"set_codex_login_identity"/);
 });
+
+test("保存当前纯官方供应商修改 officialAccountRef 时即便无自定义 config 也会触发应用切换", () => {
+  const editor = readFileSync(new URL("./RelayEditor.tsx", import.meta.url), "utf8");
+  assert.match(
+    editor,
+    /const officialAccountNeedsApply = savedProfile\.relayMode === "official"[\s\S]*?relayProfileUsesLiveFiles\(savedProfile\) \|\| officialAccountNeedsApply[\s\S]*?await actions\.switchRelayProfile\(savedSettings, savedSettings\.activeRelayId\)/,
+  );
+});

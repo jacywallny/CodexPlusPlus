@@ -4723,12 +4723,9 @@ fn sync_active_relay_to_home(
     if relay.relay_mode == codex_plus_core::settings::RelayMode::Official
         && !relay.official_mix_api_key
     {
-        let auth_contents =
-            (!relay.auth_contents.trim().is_empty()).then_some(relay.auth_contents.as_str());
-        return codex_plus_core::relay_config::clear_relay_config_to_home_with_auth(
-            home,
-            auth_contents,
-        );
+        let mut synced = settings.clone();
+        codex_plus_core::native_auth::sync_selection_for_official_profile(home, &mut synced)?;
+        return apply_relay_profile_honoring_preservation(home, &relay, &synced);
     }
     if relay_has_complete_files(&relay) {
         return apply_relay_profile_honoring_preservation(home, &relay, settings);
@@ -13356,10 +13353,37 @@ pub fn clear_relay_injection() -> CommandResult<RelayPayload> {
     let relay = settings.active_relay_profile();
     log_manager_event("manager.clear_relay_injection.start", json!({}));
     prepare_codex_app_state_before_provider_switch(&home, "manager.clear_relay_injection.before");
-    let auth_contents = (relay.relay_mode == codex_plus_core::settings::RelayMode::Official
+    let mut synced = settings.clone();
+    let resolved_relay = if relay.relay_mode == codex_plus_core::settings::RelayMode::Official
         && !relay.official_mix_api_key
-        && !relay.auth_contents.trim().is_empty())
-    .then_some(relay.auth_contents.as_str());
+    {
+        if let Err(error) =
+            codex_plus_core::native_auth::sync_selection_for_official_profile(&home, &mut synced)
+        {
+            let status = codex_plus_core::relay_config::relay_status_from_home(&home);
+            return failed(
+                &format!("清除中转配置失败：{error}"),
+                relay_payload(status, None),
+            );
+        }
+        match codex_plus_core::native_auth::resolve_profile_credentials(&relay) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let status = codex_plus_core::relay_config::relay_status_from_home(&home);
+                return failed(
+                    &format!("清除中转配置失败：{error}"),
+                    relay_payload(status, None),
+                );
+            }
+        }
+    } else {
+        relay
+    };
+    let auth_contents = (resolved_relay.relay_mode
+        == codex_plus_core::settings::RelayMode::Official
+        && !resolved_relay.official_mix_api_key
+        && !resolved_relay.auth_contents.trim().is_empty())
+    .then_some(resolved_relay.auth_contents.as_str());
     match codex_plus_core::relay_config::clear_relay_config_to_home_with_auth(&home, auth_contents)
     {
         Ok(result) => {
