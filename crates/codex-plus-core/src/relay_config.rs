@@ -3300,12 +3300,14 @@ fn write_codex_live_atomic_with(
         || crate::chatgpt_compat_apply::uses_custom_provider(home).unwrap_or(false),
         crate::chatgpt_compat_apply::config_supports_local_login,
     );
-    let apply_native_selection = default_settings
-        .as_ref()
-        .is_some_and(|settings| {
-            settings.native_auth_selection.is_some()
-                && !crate::native_auth::is_direct_official_mode(settings)
-        });
+    let direct_official_write = !allow_local_login
+        && default_settings
+            .as_ref()
+            .is_some_and(crate::native_auth::is_direct_official_mode);
+    let apply_native_selection = !direct_official_write
+        && default_settings
+            .as_ref()
+            .is_some_and(|settings| settings.native_auth_selection.is_some());
     let auth_bytes = auth_bytes.or_else(|| {
         apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
     });
