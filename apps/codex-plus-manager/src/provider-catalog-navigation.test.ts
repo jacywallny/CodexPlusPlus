@@ -15,7 +15,7 @@ function codex(aggregate: boolean) {
   let connects = 0;
   const view = ui.mount(ui.RelayScreen, {
     form: { relayProfiles: [], relayProfilesEnabled: true }, onConnectGateway: () => connects++,
-    actions: { showMessage: async () => {}, saveSettingsValue: async (settings: unknown) => saved.push(settings) },
+    actions: { showMessage: async () => {}, saveSettingsValue: async (settings: unknown) => saved.push(settings), switchRelayProfile: async () => {} },
   });
   if (aggregate) {
     const controls = ui.mount(find(view(), p => p.onAggregate))();

@@ -266,9 +266,11 @@ test("Rust 宿主建窗与主题切换同步 HWND / WebView2 底色并处理最�
   assert.match(libRs, /windows_ensure_window_clip_children/, "Windows 主窗口需补充 WS_CLIPCHILDREN 防止最大化时父窗口背景擦除覆盖 WebView2");
 });
 
-test("Windows 主窗口关闭路径一次点击即退出，不拦截为隐藏窗口（#关闭按钮）", () => {
+test("Windows 主窗口关闭路径拦截关闭并隐藏到托盘，附 HWND 强制隐藏与焦点冷却守卫（#关闭按钮）", () => {
   const libRs = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  assert.match(libRs, /WindowEvent::CloseRequested[\s\S]*#\[cfg\(windows\)\][\s\S]*APP_EXITING\.store\(true, Ordering::SeqCst\);[\s\S]*close_event_app\.exit\(0\);/, "Windows 关闭主窗口应直接触发退出而非拦截隐藏");
+  assert.match(libRs, /WindowEvent::CloseRequested[\s\S]*api\.prevent_close\(\);[\s\S]*force_hide_windows_main_window\(&close_event_window, "close_requested"\);/, "Windows 关闭主窗口应拦截关闭并强制隐藏到托盘");
+  assert.match(libRs, /WindowEvent::Focused\(true\)\s*=>\s*\{[\s\S]*is_within_hide_focus_guard\(\)/, "滞后的 Focused(true) 不得在隐藏冷却期内重新拉回主窗口");
+  assert.doesNotMatch(libRs, /app\.main_window_close/, "Windows 关闭主窗口不应直接触发应用退出");
 });
 
 test("Computer Use 悬浮预览固定深色，首帧主题脚本不改它", () => {
