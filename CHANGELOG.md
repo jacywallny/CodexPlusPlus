@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2.9.19.10 - 2026-12-26
+
+- 修复直连纯官方登录重启同步（`sync_active_relay_to_home`）与清除中转注入（`clear_relay_injection`）未解析 `official_account_ref`、误用旧快照 `auth_contents` 覆盖 `auth.json` 导致官方账号切换不生效的问题。
+- 修复编辑并保存当前激活的纯官方供应商时，若无自定义 `config.toml` 且修改了绑定账号（`officialAccountRef`）未自动触发应用切换的问题。
+
 ## 2.9.19.9 - 2026-12-26
 
 - 彻底隔离直连纯官方登录与 API / 聚合模式的「Codex 登录身份」：直连官方登录时不再套用或改写 `native_auth_selection`，修复切换官方登录时旧 `OPENAI_API_KEY` 被回拷或登录态被覆盖导致的会话失败；同时在直连官方登录模式下隐藏重复的「Codex 登录身份」卡片，API 与聚合模式保留显示。
