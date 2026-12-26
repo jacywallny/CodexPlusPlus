@@ -350,7 +350,11 @@ pub(crate) fn project_native_auth_with_local_login(
     let settings = SettingsStore::default().load()?;
     if is_direct_official_mode(&settings) {
         // 直连纯官方登录模式：auth.json 完全由当前官方供应商自身决定，不套用 API/聚合模式的
-        // `native_auth_selection`（避免纯 API 清除官方 token 或另一账号覆盖官方绑定账号）。
+        // `native_auth_selection`（避免纯 API 清除真实官方 token 或另一账号覆盖官方绑定账号）。
+        // 若 `proposed` 携带 API 模式「解锁更多入口」的虚拟假登录，仍须清除，避免带进官方模式。
+        if crate::chatgpt_compat_apply::auth_has_local_login(proposed) {
+            return merge_selected_auth(proposed, None);
+        }
         return Ok(proposed.to_string());
     }
     let preserve_local_login = allow_local_login
