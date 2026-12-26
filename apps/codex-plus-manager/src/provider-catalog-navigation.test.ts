@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { providerDraftFromEntry } from "./gateway-model.ts";
+import { blankBinding, providerDraftFromEntry } from "./gateway-model.ts";
 import { action, entry, find, gatewayData, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 
 function codex(aggregate: boolean) {
@@ -161,7 +161,7 @@ test("保存当前纯官方供应商修改 officialAccountRef 时即便无自定
 test("网关聚合模式下展示打开供应商池入口，且点击直连触发断开预览；官方账号查询使用已注册的 get_native_auth_state", () => {
   const ui = gatewayUI(async () => ({ status: "ok", message: "", accounts: [] }));
   const payload = gatewayData();
-  payload.gateway.bindings.codex = { enabled: true, model: "m", modelGroups: [], poolExclude: [] };
+  payload.gateway.bindings.codex = { ...blankBinding(), enabled: true, model: "m" };
   ui.publishGatewayPayload(payload);
   let openedPool = 0;
   let disconnects = 0;
