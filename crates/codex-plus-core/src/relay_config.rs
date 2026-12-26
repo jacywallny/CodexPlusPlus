@@ -3302,7 +3302,10 @@ fn write_codex_live_atomic_with(
     );
     let apply_native_selection = default_settings
         .as_ref()
-        .is_some_and(|settings| settings.native_auth_selection.is_some());
+        .is_some_and(|settings| {
+            settings.native_auth_selection.is_some()
+                && !crate::native_auth::is_direct_official_mode(settings)
+        });
     let auth_bytes = auth_bytes.or_else(|| {
         apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
     });

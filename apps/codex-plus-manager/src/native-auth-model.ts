@@ -54,7 +54,9 @@ export function loginIdentityArgs(value: string): { kind: "account" | "current" 
 /**
  * 是否展示独立的「Codex 登录身份」选择器。
  *
- * 「Codex 登录身份」区域始终保留用于管理已保存 auth；直连列表的官方登录条目负责实际绑定和启用。
+ * 直连纯官方账号时，登录身份由上方官方登录供应商自身管理，与 API / 聚合模式的
+ * 「Codex 登录身份」隔离，此时隐藏该区域避免两处身份配置冲突。
+ * API 模式、聚合模式、配置切换关闭或「解锁更多入口」仍开启时保留显示。
  */
 export function shouldShowCodexLoginIdentity(options: {
   relayProfilesEnabled: boolean;
@@ -62,8 +64,12 @@ export function shouldShowCodexLoginIdentity(options: {
   activeOfficialDirect: boolean;
   localLoginEnabled?: boolean;
 }): boolean {
-  void options;
-  return true;
+  return !(
+    options.relayProfilesEnabled
+    && options.mode === "direct"
+    && options.activeOfficialDirect
+    && !options.localLoginEnabled
+  );
 }
 
 /** 仅允许修复当前已选、仍匹配的真实账号。不能借此应用尚未确认的下拉选择。 */

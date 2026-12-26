@@ -80,10 +80,11 @@ test("Codex 与 Claude 只在 Key 冷却或供应商熔断时提供重置，命�
   }
 });
 
-test("官方直连缺少配置时补建，切换未成功不能继续写登录身份", () => {
-  // 该流程是 App 内部闭包，保留预演和身份写入之间的安全边界。
+test("官方直连缺少配置时补建，通过绑定 officialAccountRef 切换且不改写 API 模式登录身份", () => {
+  // 该流程是 App 内部闭包，保留预演和切换之间的安全边界，并与 API 模式「Codex 登录身份」隔离。
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const flow = app.slice(app.indexOf("const switchChatgptDirect"), app.indexOf("const codexToolEntry"));
   assert.match(flow, /needsDirectProvider[\s\S]*?"save_settings"[\s\S]*?"preview_gateway_disconnect"/);
-  assert.match(flow, /const switched = await switchRelayProfile\([\s\S]*?if \(!switched\) return;[\s\S]*?"set_codex_login_identity"/);
+  assert.match(flow, /officialAccountRef:\s*accountRef[\s\S]*?const switched = await switchRelayProfile\([\s\S]*?if \(!switched\) return;/);
+  assert.doesNotMatch(flow, /"set_codex_login_identity"/);
 });

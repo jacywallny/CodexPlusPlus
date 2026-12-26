@@ -39192,6 +39192,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function codexPlusModelPickerGroups(rows, defaultProviderName = "") {
     const groups = [];
     const identified = new Map();
+    const officialEmail = typeof codexModelCatalog !== "undefined" && typeof codexModelCatalog?.official_account_email === "string"
+      ? codexModelCatalog.official_account_email.trim() : "";
+    const catalogProvider = typeof codexModelCatalog !== "undefined" && typeof codexModelCatalog?.model_provider === "string"
+      ? codexModelCatalog.model_provider.trim() : "";
+    const catalogCodexProvider = typeof codexModelCatalog !== "undefined" && typeof codexModelCatalog?.codex_model_provider === "string"
+      ? codexModelCatalog.codex_model_provider.trim() : "";
+    const officialDirect = officialEmail
+      && catalogProvider !== "codex-plus-gateway"
+      && (!catalogCodexProvider || catalogCodexProvider === "openai")
+      ? { id: catalogProvider || "__official__", name: officialEmail, official: true }
+      : null;
     let unnamed = null;
     for (const entry of rows) {
       const key = entry.provider || "";
@@ -39206,7 +39217,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         }
       } else {
         if (!unnamed) {
-          unnamed = { key: "", id: "", name: "", entries: [] };
+          unnamed = officialDirect
+            ? { key: officialDirect.name, id: officialDirect.id, name: officialDirect.name, official: true, entries: [] }
+            : { key: "", id: "", name: "", entries: [] };
           groups.push(unnamed);
         }
         group = unnamed;
@@ -39355,6 +39368,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    * 「jojocodemax / a哥」这类中转错标成 OpenAI / Claude。认不出返回 null，用字母头像。
    */
   function codexPlusModelPickerProviderGlyph(group) {
+    if (group?.official) return codexPlusModelPickerGlyphHit("openai");
     return codexPlusModelPickerGlyphHit(group?.name || "");
   }
 

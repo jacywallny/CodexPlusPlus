@@ -992,7 +992,7 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   assert.deepEqual(find(render(), (p) => p.dialog).props.dialog, { kind: "test", id: "account" });
   assert.match(readSource("./CodexPoolEditHost.tsx"), /resetCredits=\{entry\.account === "chatgpt" \? <ResetCreditsRow/);
   assert.match(readSource("./ProviderFormDialog.tsx"), /subscriptionEditing \? resetCredits : null/);
-  assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef \}/);
+  assert.match(entry.getText(), /officialAccountRef:\s*accountRef/);
 });
 
 test("Windows 聚合用纯 API 时提示原生 Computer Use 的复测方法，保留登录异常提示优先级（#3742）", () => {

@@ -554,6 +554,25 @@ fn warm_price_catalog() {
     });
 }
 
+fn official_account_email(home: &Path, profile: &RelayProfile) -> Option<String> {
+    if profile.relay_mode != RelayMode::Official || profile.official_mix_api_key {
+        return None;
+    }
+    let bound_ref = profile.official_account_ref.trim();
+    if !bound_ref.is_empty()
+        && let Ok(Some(auth)) = crate::native_auth::gateway_auth_optional(bound_ref)
+        && let Some(email) = crate::native_auth::auth_email(&auth)
+    {
+        return Some(email);
+    }
+    if let Ok(live) = std::fs::read_to_string(home.join("auth.json"))
+        && let Some(email) = crate::native_auth::auth_email(&live)
+    {
+        return Some(email);
+    }
+    crate::native_auth::auth_email(&profile.auth_contents)
+}
+
 /// 纯官方直连已经交回原生目录，不能再把导入时的旧模型通过白名单补回，
 /// 也不能从环境里的第三方 API 或管理器旧快照回退（#3734）。
 fn native_official_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Value> {
@@ -579,6 +598,7 @@ fn native_official_model_catalog(home: &Path, profile: &RelayProfile) -> Option<
         "model": "", "effective_config_model": live.effective_model,
         "model_provider": profile.id, "codex_model_provider": "",
         "provider_name": profile.name, "default_model": "",
+        "official_account_email": official_account_email(home, profile).unwrap_or_default(),
         "models": [], "modelMetadata": {}, "sources": [],
         "responses_api": responses_api_status("unknown", "", "")
     }))
@@ -613,6 +633,7 @@ fn relay_profile_model_catalog_value(home: &Path, profile: &RelayProfile) -> Val
         "model_provider": profile.id.trim(),
         "codex_model_provider": codex_model_provider,
         "provider_name": provider_name,
+        "official_account_email": official_account_email(home, profile).unwrap_or_default(),
         "default_model": default_model,
         "models": models,
         "modelMetadata": model_metadata,

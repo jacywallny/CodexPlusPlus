@@ -620,6 +620,7 @@ async fn resolve_official_credential_mode(
     let credential_ref = profile.credential_ref();
     let settings = store.load()?;
     let native_explicit = crate::native_auth::is_default_home(codex_home)
+        && !crate::native_auth::is_direct_official_mode(&settings)
         && settings.native_auth_selection.is_some();
     let native_selected = native_explicit
         && crate::native_auth::selection_account_ref(&settings)
@@ -669,6 +670,7 @@ async fn resolve_official_credential_mode(
     let _guard = refresh_lock().lock().await;
     let settings = store.load()?;
     let native_explicit = crate::native_auth::is_default_home(codex_home)
+        && !crate::native_auth::is_direct_official_mode(&settings)
         && settings.native_auth_selection.is_some();
     let selected_now = native_explicit
         && crate::native_auth::selection_account_ref(&settings)

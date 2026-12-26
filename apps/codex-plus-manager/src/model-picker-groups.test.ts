@@ -938,3 +938,24 @@ it("模型列表按结构定位（模型行的共同父节点），类名只在�
   assert.equal(matchesNew("ModelList-I4a0SH"), true);
   assert.equal(matchesNew("ModelListMotion-iyH7rX"), false);
 });
+
+it("直连纯官方登录时未分组的原生模型归到当前官方账号邮箱下，而非退回「其他供应商」", async () => {
+  const source = await readShard();
+  const runGroups = (catalog: unknown) => new Function(
+    "codexModelCatalog",
+    `${functionSource(source, "codexPlusModelPickerGroups")}\nreturn codexPlusModelPickerGroups;`,
+  )(catalog) as (rows: unknown[]) => Array<{ id: string; name: string; official?: boolean; entries: Array<{ name: string }> }>;
+  const groups = runGroups({
+    model_provider: "relay-official",
+    codex_model_provider: "",
+    official_account_email: "lienscu@gmail.com",
+  })([
+    { name: "GPT-6.1 Sol", provider: "", groupId: "", authoritativeGroupId: false },
+    { name: "GPT-6.3 Astra", provider: "", groupId: "", authoritativeGroupId: false },
+  ]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].name, "lienscu@gmail.com");
+  assert.equal(groups[0].id, "relay-official");
+  assert.equal(groups[0].official, true);
+  assert.deepEqual(groups[0].entries.map((entry) => entry.name), ["GPT-6.1 Sol", "GPT-6.3 Astra"]);
+});

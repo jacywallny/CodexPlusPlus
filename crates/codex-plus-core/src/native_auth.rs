@@ -42,6 +42,30 @@ fn token_claim(auth: &Value, key: &str) -> Option<String> {
     None
 }
 
+/// 从 auth.json 的 JWT 声明中提取官方账号邮箱（`email`）。
+pub fn auth_email(auth_contents: &str) -> Option<String> {
+    let auth: Value = serde_json::from_str(auth_contents).ok()?;
+    token_claim(&auth, "email")
+}
+
+/// 当前是否处于「直连纯官方登录」模式（非网关托管、非官方混入 API）。
+/// 该模式下登录身份完全由当前官方供应商自身（`official_account_ref` 或当前桌面官方登录）管理，
+/// 与 API / 聚合模式的「Codex 登录身份」（`native_auth_selection`）完全隔离，互不覆盖。
+pub fn is_direct_official_mode(settings: &BackendSettings) -> bool {
+    if !settings.relay_profiles_enabled
+        || settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+    {
+        return false;
+    }
+    settings
+        .relay_profiles
+        .iter()
+        .find(|profile| profile.id == settings.active_relay_id)
+        .is_some_and(|profile| {
+            profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key
+        })
+}
+
 /// Stable, opaque account scope used for sharing official quota readings.
 /// An incomplete identity deliberately returns None and is never merged with another account.
 pub fn account_scope(auth_contents: &str) -> Option<String> {
@@ -324,6 +348,11 @@ pub(crate) fn project_native_auth_with_local_login(
         return Ok(proposed.to_string());
     }
     let settings = SettingsStore::default().load()?;
+    if is_direct_official_mode(&settings) {
+        // 直连纯官方登录模式：auth.json 完全由当前官方供应商自身决定，不套用 API/聚合模式的
+        // `native_auth_selection`（避免纯 API 清除官方 token 或另一账号覆盖官方绑定账号）。
+        return Ok(proposed.to_string());
+    }
     let preserve_local_login = allow_local_login
         && settings.chatgpt_compat_enabled
         && crate::chatgpt_compat_apply::written();
@@ -443,6 +472,9 @@ pub fn project_native_auth_config(home: &Path, config_contents: &str) -> anyhow:
         return Ok(config_contents.to_string());
     }
     let settings = SettingsStore::default().load()?;
+    if is_direct_official_mode(&settings) {
+        return Ok(config_contents.to_string());
+    }
     project_native_auth_config_with(
         config_contents,
         settings.native_auth_selection.as_ref(),
@@ -526,8 +558,8 @@ pub fn resolve_profile_credentials(profile: &RelayProfile) -> anyhow::Result<Rel
     Ok(resolved)
 }
 
-/// 切换到绑定了已保存 ChatGPT 账号的纯官方供应商时，同步持久化 `native_auth_selection`，
-/// 确保 `write_codex_live_atomic` 不会用旧的 `native_auth_selection` 覆盖新选中的 auth。
+/// 切换到绑定了已保存 ChatGPT 账号的纯官方供应商时，校验证书并记录投影代次，
+/// 但不修改 `native_auth_selection`，保持直连官方登录与 API/聚合模式「Codex 登录身份」完全隔离。
 pub(crate) fn sync_selection_for_official_profile(
     home: &Path,
     settings: &mut BackendSettings,
@@ -556,9 +588,6 @@ pub(crate) fn sync_selection_for_official_profile(
         preserve_auth(&gateway, settings, &live)?;
         remember_projection(&gateway, bound_ref, &selected_auth)?;
     }
-    settings.native_auth_selection = Some(NativeAuthSelection::Account {
-        account_ref: bound_ref.to_string(),
-    });
     Ok(())
 }
 
@@ -598,6 +627,18 @@ pub fn native_write_allowed(home: &Path, auth_contents: &str) -> bool {
     let Ok(settings) = SettingsStore::default().load() else {
         return false;
     };
+    if is_direct_official_mode(&settings) {
+        let bound_ref = settings
+            .relay_profiles
+            .iter()
+            .find(|profile| profile.id == settings.active_relay_id)
+            .map(|profile| profile.official_account_ref.trim().to_string())
+            .unwrap_or_default();
+        if bound_ref.is_empty() {
+            return true;
+        }
+        return gateway_auth(&bound_ref).is_ok_and(|stored| same_account(&stored, auth_contents));
+    }
     let selection = settings.native_auth_selection;
     match selection {
         Some(NativeAuthSelection::None) => false,

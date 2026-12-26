@@ -3853,13 +3853,13 @@ export function App() {
       const current = normalizeSettings(fresh.settings);
       let official = current.relayProfiles.find((profile) => profile.relayMode === "official" && !profile.officialMixApiKey) ?? null;
       let nextProfiles = current.relayProfiles;
-      let createdOfficial = false;
       if (!official) {
         official = {
           ...createRelayProfile(current),
           name: "OpenAI Official",
           relayMode: "official",
           officialMixApiKey: false,
+          officialAccountRef: accountRef,
           protocol: "responses",
           baseUrl: "",
           upstreamBaseUrl: "",
@@ -3868,20 +3868,18 @@ export function App() {
           authContents: "",
         };
         nextProfiles = [...current.relayProfiles, official];
-        createdOfficial = true;
+      } else {
+        nextProfiles = current.relayProfiles.map((profile) => (
+          profile.id === official!.id
+            ? { ...profile, officialAccountRef: accountRef }
+            : profile
+        ));
       }
-      if (createdOfficial || current.activeRelayId !== official.id) {
-        const switched = await switchRelayProfile(
-          syncLegacyRelayFields({ ...current, relayProfiles: nextProfiles, activeRelayId: official.id }),
-          current.activeRelayId,
-        );
-        if (!switched) return;
-      }
-      const identityRes = await invoke<NativeAuthResult>("set_codex_login_identity", { kind: "account", accountRef });
-      if (identityRes.status !== "ok") {
-        await showNotice(t("切换供应商"), identityRes.message, "failed");
-        return;
-      }
+      const switched = await switchRelayProfile(
+        syncLegacyRelayFields({ ...current, relayProfiles: nextProfiles, activeRelayId: official.id }),
+        current.activeRelayId,
+      );
+      if (!switched) return;
       await refreshSettings(true);
       await showNotice(t("切换供应商"), tf("已切换到「{0}」（官方直连），重启 Codex 后生效。", [maskAccountName(accountName)]), "ok");
     } catch (error) {
