@@ -12,6 +12,7 @@ import {
   isVersionOnlyCargoDiff,
   parseLanCandidateIps,
   selectBuildProfile,
+  shouldUseJacyDirectUpload,
   shouldUseNextest,
 } from "../jacy-dev.mjs";
 
@@ -190,5 +191,13 @@ test("buildReleaseUploadBlock creates draft, uploads large binaries concurrently
   });
   assert.match(single, /Start-Process -FilePath 'gh' -ArgumentList \$upArgs0/);
   assert.doesNotMatch(single, /\$upArgs1/);
-  assert.doesNotMatch(single, /windows-x64\.zip/);
+  assert.equal(single.includes("windows-x64.zip"), false);
+});
+
+test("shouldUseJacyDirectUpload prefers 18127 upload on LAN and JACY direct upload off-LAN", () => {
+  assert.equal(shouldUseJacyDirectUpload({ isLan: true, ghReady: true }), false);
+  assert.equal(shouldUseJacyDirectUpload({ isLan: true, ghReady: true, forceDirectUpload: true }), true);
+  assert.equal(shouldUseJacyDirectUpload({ isLan: false, ghReady: true }), true);
+  assert.equal(shouldUseJacyDirectUpload({ isLan: false, ghReady: true, forceLocalUpload: true }), false);
+  assert.equal(shouldUseJacyDirectUpload({ isLan: false, ghReady: false }), false);
 });

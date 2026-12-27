@@ -5,7 +5,7 @@
 //   node scripts/jacy-dev.mjs check [cargo check 参数...]
 //   node scripts/jacy-dev.mjs test [--cargo-test] [cargo test / nextest 参数...]
 //   node scripts/jacy-dev.mjs build [--pull] [--fast] [--skip-frontend]
-//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests] [--skip-frontend-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload]
+//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests] [--skip-frontend-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload] [--jacy-upload]
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -33,10 +33,12 @@ export function buildSshTransport({
   host = DEFAULT_JACY_HOST,
   user = DEFAULT_JACY_USER,
   hostKeyAlias = DEFAULT_JACY_HOSTKEY_ALIAS,
+  isLan = false,
 } = {}) {
   if (lanIp && keyPath) {
     return {
       mode: "lan-direct",
+      isLan: Boolean(isLan),
       target: `${user}@${lanIp}`,
       commonArgs: [
         "-o",
@@ -54,9 +56,23 @@ export function buildSshTransport({
   }
   return {
     mode: "ssh-config",
+    isLan: false,
     target: host,
     commonArgs: ["-o", "ConnectTimeout=15"],
   };
+}
+
+export function shouldUseJacyDirectUpload({
+  forceLocalUpload = false,
+  forceDirectUpload = false,
+  ghReady = false,
+  isLan = false,
+} = {}) {
+  if (forceLocalUpload) return false;
+  if (forceDirectUpload) return Boolean(ghReady);
+  // 同局域网时优先走千兆 scp 拉回 18127（上行 ~2 MB/s），避开 JACY 约 240 KB/s 的宽带上行瓶颈。
+  if (isLan) return false;
+  return Boolean(ghReady);
 }
 
 export function parseLanCandidateIps(text) {
@@ -99,23 +115,26 @@ async function initJacyTransport() {
   const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
   const lanFile = join(localAppData, "NatPierceWatchdog", "jacy-lan-addresses.txt");
   const keyPath = process.env.JACY_SSH_KEY || join(homedir(), ".ssh", "id_ed25519_jacywalln_tailscale");
-  const candidates = existsSync(lanFile)
+  const lanCandidates = existsSync(lanFile)
     ? parseLanCandidateIps(readFileSync(lanFile, "utf8"))
     : [];
+  const candidates = lanCandidates.map((ip) => ({ ip, isLan: ip !== DEFAULT_JACY_HOSTKEY_ALIAS }));
   if (
     /^\d{1,3}(?:\.\d{1,3}){3}$/.test(DEFAULT_JACY_HOSTKEY_ALIAS) &&
-    !candidates.includes(DEFAULT_JACY_HOSTKEY_ALIAS)
+    !lanCandidates.includes(DEFAULT_JACY_HOSTKEY_ALIAS)
   ) {
-    candidates.push(DEFAULT_JACY_HOSTKEY_ALIAS);
+    candidates.push({ ip: DEFAULT_JACY_HOSTKEY_ALIAS, isLan: false });
   }
   if (!existsSync(keyPath) || candidates.length === 0) {
     return activeTransport;
   }
-  for (const ip of candidates) {
+  for (const { ip, isLan } of candidates) {
     const probe = await probeTcpPort(ip, 22, 500);
     if (probe.ok) {
-      activeTransport = buildSshTransport({ lanIp: ip, keyPath });
-      console.error(`[jacy-dev] 启用直连通道: ${activeTransport.target}:22 (${probe.ms}ms)`);
+      activeTransport = buildSshTransport({ lanIp: ip, keyPath, isLan });
+      console.error(
+        `[jacy-dev] 启用${isLan ? "局域网" : "隧道"}直连通道: ${activeTransport.target}:22 (${probe.ms}ms)`
+      );
       return activeTransport;
     }
   }
@@ -668,6 +687,7 @@ function cmdRelease(tag, flags) {
   const fastCompress = !flags.includes("--lzma");
   const setupOnly = flags.includes("--setup-only");
   const forceLocalUpload = flags.includes("--local-upload");
+  const forceDirectUpload = flags.includes("--jacy-upload");
   checkAgentPaths();
   runLocal("node", ["scripts/release-meta.mjs", "check", tag], { stdio: "inherit" });
   const notes = runLocal("node", ["scripts/release-meta.mjs", "notes", tag]).stdout;
@@ -709,7 +729,8 @@ function cmdRelease(tag, flags) {
     }
   }
 
-  const { ghReady } = syncToJacy({ includeDirty: false, probeGh: !forceLocalUpload });
+  const probeGhOnJacy = !forceLocalUpload && (forceDirectUpload || !activeTransport.isLan);
+  const { ghReady } = syncToJacy({ includeDirty: false, probeGh: probeGhOnJacy });
   const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
   const overlapFrontendBuild = !skipTests && !skipFrontendTests;
@@ -745,9 +766,16 @@ function cmdRelease(tag, flags) {
   ].join("\n");
   const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
 
-  const canDirectRelease = !forceLocalUpload && ghReady;
-  if (!canDirectRelease && !forceLocalUpload) {
-    console.error("[jacy-dev] JACY 本机 gh 登录态不可用，打包后将回退到 18127 拉回上传（在 JACY 运行 gh auth login 可开启直传省 4–6 分钟）");
+  const canDirectRelease = shouldUseJacyDirectUpload({
+    forceLocalUpload,
+    forceDirectUpload,
+    ghReady,
+    isLan: activeTransport.isLan,
+  });
+  if (activeTransport.isLan && !forceDirectUpload && !forceLocalUpload) {
+    console.error("[jacy-dev] 检测到局域网直连：打包后将自动走千兆 scp 拉回 18127 上传 GitHub（如需强制 JACY 直传可加 --jacy-upload）");
+  } else if (!canDirectRelease && !forceLocalUpload) {
+    console.error("[jacy-dev] JACY 本机 gh 登录态不可用，打包后将回退到 18127 拉回上传（在 JACY 运行 gh auth login 可开启直传）");
   }
 
   console.error(`[jacy-dev] 在 JACY 执行路线 B 极速构建与打包 (${tag}, NSIS=${fastCompress ? "zlib" : "lzma"}, upload=${canDirectRelease ? "jacy-direct" : "local-scp"})...`);
@@ -876,30 +904,36 @@ function cmdRelease(tag, flags) {
   if (existsSync(localStage)) rmSync(localStage, { recursive: true, force: true });
   mkdirSync(localStage, { recursive: true });
 
+  const scpFiles = setupOnly
+    ? [
+        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${setupName}`,
+        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/build-info.json`,
+      ]
+    : [
+        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${setupName}`,
+        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${zipName}`,
+        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/build-info.json`,
+      ];
   const tScpStart = Date.now();
-  runScp(
-    [],
-    [
-      `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${setupName}`,
-      `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${zipName}`,
-      `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/build-info.json`,
-    ],
-    localStage
-  );
+  runScp([], scpFiles, localStage);
   const scpSec = ((Date.now() - tScpStart) / 1000).toFixed(1);
   console.error(`[jacy-dev] 从 JACY 拉回产物耗时: ${scpSec}s`);
 
-  const shaEntries = [setupName, zipName, "build-info.json"].map((name) => [name, sha256File(join(localStage, name))]);
+  const hashTargets = setupOnly ? [setupName, "build-info.json"] : [setupName, zipName, "build-info.json"];
+  const shaEntries = hashTargets.map((name) => [name, sha256File(join(localStage, name))]);
   const checksumsText = shaEntries.map(([name, sha]) => `${sha}  ${name}\n`).join("");
   writeFileSync(join(localStage, "SHA256SUMS.txt"), checksumsText, "utf8");
   writeFileSync(join(localStage, "release-notes.md"), body, "utf8");
 
   const shaMap = new Map(shaEntries);
+  const latestAssetNames = setupOnly
+    ? [setupName, "build-info.json", "SHA256SUMS.txt"]
+    : [setupName, zipName, "build-info.json", "SHA256SUMS.txt"];
   const latestPayload = {
     version: tag,
     url: `https://github.com/${REPO_SLUG}/releases/tag/${tag}`,
     body,
-    assets: [setupName, zipName, "build-info.json", "SHA256SUMS.txt"].map((name) => {
+    assets: latestAssetNames.map((name) => {
       const sha256 = shaMap.get(name);
       return sha256
         ? { name, url: `${baseUrl}/${encodeURIComponent(name)}`, sha256 }
@@ -909,6 +943,13 @@ function cmdRelease(tag, flags) {
   writeFileSync(join(localStage, "latest.json"), `${JSON.stringify(latestPayload, null, 2)}\n`, "utf8");
 
   console.error(`[jacy-dev] 发布 GitHub Release ${tag} (${REPO_SLUG})...`);
+  const uploadAssetPaths = [
+    join(localStage, setupName),
+    ...(setupOnly ? [] : [join(localStage, zipName)]),
+    join(localStage, "build-info.json"),
+    join(localStage, "SHA256SUMS.txt"),
+    join(localStage, "latest.json"),
+  ];
   runLocal(
     "gh",
     [
@@ -924,11 +965,7 @@ function cmdRelease(tag, flags) {
       "--notes-file",
       join(localStage, "release-notes.md"),
       "--latest",
-      join(localStage, setupName),
-      join(localStage, zipName),
-      join(localStage, "build-info.json"),
-      join(localStage, "SHA256SUMS.txt"),
-      join(localStage, "latest.json"),
+      ...uploadAssetPaths,
     ],
     { stdio: "inherit" }
   );
