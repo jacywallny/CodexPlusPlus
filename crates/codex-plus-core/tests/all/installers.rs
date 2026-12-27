@@ -380,7 +380,8 @@ fn windows_installer_guards_protected_dirs_and_locked_main_binary() {
         .unwrap()
         .0;
     let file_idx = install
-        .find(r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#)
+        .find(r#"File "${APP_EXE}""#)
+        .or_else(|| install.find(r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#))
         .unwrap();
     let delete_idx = install
         .find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#)

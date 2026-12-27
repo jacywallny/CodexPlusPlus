@@ -5,7 +5,7 @@
 //   node scripts/jacy-dev.mjs check [cargo check 参数...]
 //   node scripts/jacy-dev.mjs test [--cargo-test] [cargo test / nextest 参数...]
 //   node scripts/jacy-dev.mjs build [--pull] [--fast] [--skip-frontend]
-//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests] [--skip-frontend-tests] [--changed-tests] [--cargo-test] [--lzma] [--local-upload]
+//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests] [--skip-frontend-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload]
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -615,6 +615,48 @@ export function buildReleaseTestBlock({
   ].join("\n");
 }
 
+export function buildReleaseUploadBlock({
+  tag,
+  repoSlug = REPO_SLUG,
+  head,
+  remoteStage,
+  setupName,
+  zipName = "",
+  setupOnly = false,
+}) {
+  const binaries = setupOnly || !zipName ? [setupName] : [setupName, zipName];
+  const lines = [
+    `Write-Host '[jacy-dev] 在 JACY 直传 GitHub Release ${tag} (${binaries.length > 1 ? "并发双流" : "单包极速"})...'`,
+    `& gh release create ${psQuote(tag)} --draft --repo ${psQuote(repoSlug)} --target ${psQuote(head)} --title ${psQuote(`Codex++ ${tag} — Windows x64`)} --notes-file $notesPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') $sumsPath $latestPath`,
+    `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+    `$uploadJobs = @()`,
+  ];
+  for (let i = 0; i < binaries.length; i += 1) {
+    const file = binaries[i];
+    lines.push(
+      `$upErr${i} = Join-Path ${psQuote(remoteStage)} 'gh-upload-${i}.err.log'`,
+      `$upArgs${i} = @('release', 'upload', ${psQuote(tag)}, '--repo', ${psQuote(repoSlug)}, '--clobber', (Join-Path ${psQuote(remoteStage)} ${psQuote(file)}))`,
+      `$upProc${i} = Start-Process -FilePath 'gh' -ArgumentList $upArgs${i} -NoNewWindow -PassThru -RedirectStandardError $upErr${i}`,
+      `$uploadJobs += [pscustomobject]@{ Name = ${psQuote(file)}; Proc = $upProc${i}; ErrLog = $upErr${i} }`
+    );
+  }
+  lines.push(
+    `$uploadFailed = $false`,
+    `foreach ($job in $uploadJobs) {`,
+    `  if (-not $job.Proc.HasExited) { $job.Proc.WaitForExit() }`,
+    `  if ($job.Proc.ExitCode -ne 0) {`,
+    `    $uploadFailed = $true`,
+    `    Write-Host "[jacy-dev] 上传失败: $($job.Name) (exit=$($job.Proc.ExitCode))"`,
+    `    if (Test-Path -LiteralPath $job.ErrLog) { Get-Content -LiteralPath $job.ErrLog -Tail 40 }`,
+    `  }`,
+    `}`,
+    `if ($uploadFailed) { exit 1 }`,
+    `& gh release edit ${psQuote(tag)} --repo ${psQuote(repoSlug)} --draft=false --latest`,
+    `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`
+  );
+  return lines.join("\n");
+}
+
 function cmdRelease(tag, flags) {
   if (!tag || !/^v\d+\.\d+\.\d+(?:\.[1-9]\d*)?$/.test(tag)) {
     throw new Error("请提供正式版本标签，例如: node scripts/jacy-dev.mjs release v2.9.19.10");
@@ -624,6 +666,7 @@ function cmdRelease(tag, flags) {
   const changedTests = flags.includes("--changed-tests");
   const forceCargoTest = flags.includes("--cargo-test");
   const fastCompress = !flags.includes("--lzma");
+  const setupOnly = flags.includes("--setup-only");
   const forceLocalUpload = flags.includes("--local-upload");
   checkAgentPaths();
   runLocal("node", ["scripts/release-meta.mjs", "check", tag], { stdio: "inherit" });
@@ -753,15 +796,17 @@ function cmdRelease(tag, flags) {
     `$zipPath = Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}\n` +
     `$setupPath = Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}\n` +
     `$nsisArgs = @(${nsisArgArray})\n` +
-    `Write-Host '[jacy-dev] 零拷贝直出并行执行 NSIS 打包与 ZIP 压缩...'\n` +
+    `Write-Host ${psQuote(setupOnly ? "[jacy-dev] 零拷贝直出执行 NSIS 打包 (--setup-only)..." : "[jacy-dev] 零拷贝直出并行执行 NSIS 打包与 ZIP 压缩...")}\n` +
     `$nsisProc = Start-Process -FilePath ${psQuote(JACY_NSIS)} -ArgumentList $nsisArgs -WorkingDirectory $nsisDir -NoNewWindow -PassThru\n` +
-    `$hasTar = [bool](Get-Command tar.exe -ErrorAction SilentlyContinue)\n` +
-    `if ($hasTar) {\n` +
-    `  & tar.exe -a -cf $zipPath -C $releaseBinDir 'codex-plus-plus.exe'\n` +
-    `  if ($LASTEXITCODE -ne 0) { throw "tar.exe zip failed ($LASTEXITCODE)" }\n` +
-    `} else {\n` +
-    `  Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Fastest -Force\n` +
-    `}\n` +
+    (setupOnly
+      ? ""
+      : `$hasTar = [bool](Get-Command tar.exe -ErrorAction SilentlyContinue)\n` +
+        `if ($hasTar) {\n` +
+        `  & tar.exe -a -cf $zipPath -C $releaseBinDir 'codex-plus-plus.exe'\n` +
+        `  if ($LASTEXITCODE -ne 0) { throw "tar.exe zip failed ($LASTEXITCODE)" }\n` +
+        `} else {\n` +
+        `  Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Fastest -Force\n` +
+        `}\n`) +
     `if (-not $nsisProc.HasExited) { $nsisProc.WaitForExit() }\n` +
     `if ($nsisProc.ExitCode -ne 0) { throw "makensis failed ($($nsisProc.ExitCode))" }\n` +
     `if (!(Test-Path -LiteralPath $setupPath)) { throw "Missing NSIS installer: $setupPath" }\n` +
@@ -786,7 +831,7 @@ function cmdRelease(tag, flags) {
           `$notesText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${psQuote(Buffer.from(body, "utf8").toString("base64"))}))`,
           `$notesPath = Join-Path ${psQuote(remoteStage)} 'release-notes.md'`,
           `Set-Content -LiteralPath $notesPath -Value $notesText -Encoding utf8NoBOM`,
-          `$assetNames = @(${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json')`,
+          `$assetNames = @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json'`})`,
           `$shaLines = @()`,
           `$shaMap = @{}`,
           `foreach ($n in $assetNames) {`,
@@ -797,7 +842,7 @@ function cmdRelease(tag, flags) {
           `$sumsPath = Join-Path ${psQuote(remoteStage)} 'SHA256SUMS.txt'`,
           `Set-Content -LiteralPath $sumsPath -Value (($shaLines -join "\`n") + "\`n") -Encoding utf8NoBOM`,
           `$latestAssets = @()`,
-          `foreach ($n in @(${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json', 'SHA256SUMS.txt')) {`,
+          `foreach ($n in @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json', 'SHA256SUMS.txt'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json', 'SHA256SUMS.txt'`})) {`,
           `  $item = [ordered]@{ name = $n; url = "${baseUrl}/" + [System.Uri]::EscapeDataString($n) }`,
           `  if ($shaMap.ContainsKey($n)) { $item.sha256 = $shaMap[$n] }`,
           `  $latestAssets += $item`,
@@ -805,9 +850,15 @@ function cmdRelease(tag, flags) {
           `$latestObj = [ordered]@{ version = ${psQuote(tag)}; url = "https://github.com/${REPO_SLUG}/releases/tag/${tag}"; body = $notesText; assets = $latestAssets }`,
           `$latestPath = Join-Path ${psQuote(remoteStage)} 'latest.json'`,
           `$latestObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM`,
-          `Write-Host '[jacy-dev] 在 JACY 直传 GitHub Release ${tag}...'`,
-          `& gh release create ${psQuote(tag)} --repo ${psQuote(REPO_SLUG)} --target ${psQuote(head)} --title ${psQuote(`Codex++ ${tag} — Windows x64`)} --notes-file $notesPath --latest (Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}) (Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}) (Join-Path ${psQuote(remoteStage)} 'build-info.json') $sumsPath $latestPath`,
-          `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
+          buildReleaseUploadBlock({
+            tag,
+            repoSlug: REPO_SLUG,
+            head,
+            remoteStage,
+            setupName,
+            zipName,
+            setupOnly,
+          }),
         ].join("\n") + "\n"
       : "") +
     `$swUpload.Stop()\n` +

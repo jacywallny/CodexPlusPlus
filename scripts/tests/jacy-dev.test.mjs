@@ -5,6 +5,7 @@ import {
   buildBundleArgs,
   buildNsisArgs,
   buildReleaseTestBlock,
+  buildReleaseUploadBlock,
   buildSshTransport,
   computeSyncFingerprint,
   detectChangedTestPackages,
@@ -162,4 +163,32 @@ test("buildSshTransport and parseLanCandidateIps prefer direct LAN OpenSSH when 
   const fallback = buildSshTransport({ host: "jacy" });
   assert.equal(fallback.mode, "ssh-config");
   assert.equal(fallback.target, "jacy");
+});
+
+test("buildReleaseUploadBlock creates draft, uploads large binaries concurrently, and publishes atomically", () => {
+  const dual = buildReleaseUploadBlock({
+    tag: "v2.9.20.4",
+    head: "1111111111111111111111111111111111111111",
+    remoteStage: "E:\\codexpp-preflight\\release\\v2.9.20.4",
+    setupName: "CodexPlusPlus-2.9.20.4-windows-x64-setup.exe",
+    zipName: "CodexPlusPlus-2.9.20.4-windows-x64.zip",
+  });
+  assert.match(dual, /gh release create 'v2\.9\.20\.4' --draft/);
+  assert.match(dual, /Start-Process -FilePath 'gh' -ArgumentList \$upArgs0/);
+  assert.match(dual, /Start-Process -FilePath 'gh' -ArgumentList \$upArgs1/);
+  assert.match(dual, /CodexPlusPlus-2\.9\.20\.4-windows-x64-setup\.exe/);
+  assert.match(dual, /CodexPlusPlus-2\.9\.20\.4-windows-x64\.zip/);
+  assert.match(dual, /gh release edit 'v2\.9\.20\.4' --repo 'jacywallny\/CodexPlusPlus' --draft=false --latest/);
+
+  const single = buildReleaseUploadBlock({
+    tag: "v2.9.20.4",
+    head: "1111111111111111111111111111111111111111",
+    remoteStage: "E:\\codexpp-preflight\\release\\v2.9.20.4",
+    setupName: "CodexPlusPlus-2.9.20.4-windows-x64-setup.exe",
+    zipName: "CodexPlusPlus-2.9.20.4-windows-x64.zip",
+    setupOnly: true,
+  });
+  assert.match(single, /Start-Process -FilePath 'gh' -ArgumentList \$upArgs0/);
+  assert.doesNotMatch(single, /\$upArgs1/);
+  assert.doesNotMatch(single, /windows-x64\.zip/);
 });
