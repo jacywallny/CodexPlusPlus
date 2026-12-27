@@ -134,6 +134,7 @@ function parseSyncProbe(output) {
   const lines = String(output || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const hasHead = lines.includes("HAS_HEAD");
   const isAtHead = lines.includes("AT_HEAD");
+  const ghReady = lines.includes("GH_READY");
   const headLine = lines.find((line) => line.startsWith("REMOTE_HEAD="));
   const remoteHead = headLine ? headLine.slice("REMOTE_HEAD=".length).trim() : "";
   const fpLine = lines.find((line) => line.startsWith("SYNC_FP="));
@@ -141,6 +142,7 @@ function parseSyncProbe(output) {
   return {
     hasHead,
     isAtHead,
+    ghReady,
     remoteHead: /^[0-9a-f]{40}$/i.test(remoteHead) ? remoteHead : "",
     remoteSyncFp,
   };
@@ -154,7 +156,7 @@ export function computeFrontendFingerprint({ includeDirty = true } = {}) {
   return createHash("sha256").update(tree).update("\0").update(diff).digest("hex");
 }
 
-function syncToJacy({ includeDirty = true } = {}) {
+function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
   const head = runLocal("git", ["rev-parse", "HEAD"]).stdout.trim();
   const dirtyPatch = includeDirty ? runLocal("git", ["diff", "HEAD", "--binary"]).stdout : "";
   const syncFp = computeSyncFingerprint(head, dirtyPatch);
@@ -164,9 +166,11 @@ function syncToJacy({ includeDirty = true } = {}) {
   const patchPath = join(tmpDir, "dirty.patch");
 
   try {
-    // 检查 JACY 是否已有当前 HEAD、远端 HEAD 及上次同步指纹，指纹一致时跳过 reset/apply 以保住 Cargo mtime 缓存
+    // 单次探测同时检查 HEAD、同步指纹、确保目录存在，并按需探测 JACY gh 登录态，减少多次 SSH 往返
     const probeOut = runJacyPwsh(
       `$ErrorActionPreference = 'SilentlyContinue'\n` +
+      `New-Item -ItemType Directory -Force -Path '${JACY_ROOT}' | Out-Null\n` +
+      (probeGh ? `gh auth status 2>&1 | Out-Null; if ($LASTEXITCODE -eq 0) { Write-Output 'GH_READY' }\n` : "") +
       `$fpFile = '${JACY_ROOT}\\sync-state.sha256'\n` +
       `if (Test-Path -LiteralPath $fpFile) { Write-Output ('SYNC_FP=' + (Get-Content -LiteralPath $fpFile -Raw).Trim()) }\n` +
       `if (Test-Path -LiteralPath '${JACY_REPO}\\.git') {\n` +
@@ -182,12 +186,16 @@ function syncToJacy({ includeDirty = true } = {}) {
       { stream: false }
     ).stdout;
 
-    const { hasHead, isAtHead, remoteHead, remoteSyncFp } = parseSyncProbe(probeOut);
+    const { hasHead, isAtHead, ghReady, remoteHead, remoteSyncFp } = parseSyncProbe(probeOut);
 
     if (isAtHead && remoteSyncFp === syncFp) {
       console.error(`[jacy-dev] JACY 工作区与本地完全一致 (${head.slice(0, 9)})，跳过同步与 reset 以保留增量缓存`);
-      return head;
+      return { head, ghReady };
     }
+
+    const writeFpCmd = dirtyPatch.length === 0
+      ? `\nSet-Content -LiteralPath '${JACY_ROOT}\\sync-state.sha256' -Value ${psQuote(syncFp)} -Encoding utf8NoBOM`
+      : "";
 
     if (!hasHead) {
       const isRemoteAncestor = Boolean(
@@ -198,24 +206,27 @@ function syncToJacy({ includeDirty = true } = {}) {
       const modeLabel = isRemoteAncestor ? `增量 (${remoteHead.slice(0, 9)}..${head.slice(0, 9)})` : `全量 (${head.slice(0, 9)})`;
       console.error(`[jacy-dev] 同步提交到 JACY [${modeLabel}]...`);
       runLocal("git", bundleArgs);
-      runJacyPwsh(`New-Item -ItemType Directory -Force -Path '${JACY_ROOT}' | Out-Null`, { stream: false });
       runLocal("scp", ["-q", bundlePath, `${JACY_HOST}:E:/codexpp-preflight/head.bundle`]);
       runJacyPwsh(
         `$ErrorActionPreference = 'Stop'\n` +
         `if (!(Test-Path -LiteralPath '${JACY_REPO}\\.git')) {\n` +
         `  git clone '${JACY_ROOT}\\head.bundle' '${JACY_REPO}'\n` +
         `} else {\n` +
-        `  git -C '${JACY_REPO}' fetch '${JACY_ROOT}\\head.bundle' HEAD\n` +
+        `  git -C '${JACY_REPO}' config gc.auto 0\n` +
+        `  git -C '${JACY_REPO}' config maintenance.auto false\n` +
+        `  git -C '${JACY_REPO}' fetch --no-auto-maintenance '${JACY_ROOT}\\head.bundle' HEAD\n` +
         `}\n` +
         `git -C '${JACY_REPO}' checkout --force ${head}\n` +
-        `Remove-Item -LiteralPath '${JACY_ROOT}\\head.bundle' -Force -ErrorAction SilentlyContinue`,
+        `Remove-Item -LiteralPath '${JACY_ROOT}\\head.bundle' -Force -ErrorAction SilentlyContinue` +
+        writeFpCmd,
         { stream: true }
       );
     } else {
       runJacyPwsh(
         `$ErrorActionPreference = 'Stop'\n` +
         `git -C '${JACY_REPO}' reset --hard ${head} | Out-Null\n` +
-        `git -C '${JACY_REPO}' checkout --force ${head} | Out-Null`,
+        `git -C '${JACY_REPO}' checkout --force ${head} | Out-Null` +
+        writeFpCmd,
         { stream: false }
       );
     }
@@ -231,13 +242,8 @@ function syncToJacy({ includeDirty = true } = {}) {
         `Set-Content -LiteralPath '${JACY_ROOT}\\sync-state.sha256' -Value ${psQuote(syncFp)} -Encoding utf8NoBOM`,
         { stream: true }
       );
-    } else {
-      runJacyPwsh(
-        `Set-Content -LiteralPath '${JACY_ROOT}\\sync-state.sha256' -Value ${psQuote(syncFp)} -Encoding utf8NoBOM`,
-        { stream: false }
-      );
     }
-    return head;
+    return { head, ghReady };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -517,7 +523,7 @@ function cmdRelease(tag, flags) {
     }
   }
 
-  syncToJacy({ includeDirty: false });
+  const { ghReady } = syncToJacy({ includeDirty: false, probeGh: !forceLocalUpload });
   const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
   const testSteps = buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargoTest, packages: testPackages });
@@ -538,10 +544,7 @@ function cmdRelease(tag, flags) {
   const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
   const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
 
-  const canDirectRelease = !forceLocalUpload && runJacyPwsh("gh auth status 2>&1 | Out-Null; exit $LASTEXITCODE", {
-    stream: false,
-    allowFail: true,
-  }).status === 0;
+  const canDirectRelease = !forceLocalUpload && ghReady;
   if (!canDirectRelease && !forceLocalUpload) {
     console.error("[jacy-dev] JACY 本机 gh 登录态不可用，打包后将回退到 18127 拉回上传（在 JACY 运行 gh auth login 可开启直传省 4–6 分钟）");
   }
@@ -723,7 +726,7 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(imp
 if (isMain) {
   const [, , subcmd, ...rest] = process.argv;
   if (subcmd === "sync") {
-    const head = syncToJacy({ includeDirty: true });
+    const { head } = syncToJacy({ includeDirty: true });
     console.log(`Synced ${head} (+ local diff) to ${JACY_HOST}:${JACY_REPO}`);
   } else if (subcmd === "check") {
     cmdCheck(rest);

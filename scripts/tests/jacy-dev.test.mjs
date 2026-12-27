@@ -67,8 +67,11 @@ test("Cargo.toml defines release & fast-release profiles, NSIS supports FAST_COM
   assert.match(cargoToml, /\[profile\.release\.package\."\*"]/);
   assert.match(cargoToml, /opt-level = 2/);
   assert.match(cargoToml, /incremental = true/);
+  assert.match(cargoToml, /strip = "debuginfo"/);
   assert.match(cargoToml, /\[profile\.fast-release\]/);
   assert.match(cargoToml, /inherits = "release"/);
+  const managerCargoToml = readFileSync(new URL("../../apps/codex-plus-manager/src-tauri/Cargo.toml", import.meta.url), "utf8");
+  assert.match(managerCargoToml, /crate-type = \["rlib"\]/);
   const nsi = readFileSync(new URL("../installer/windows/CodexPlusPlus.nsi", import.meta.url), "utf8");
   assert.match(nsi, /!ifdef FAST_COMPRESS/);
   assert.match(nsi, /SetCompressor zlib/);

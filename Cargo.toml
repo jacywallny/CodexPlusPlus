@@ -56,6 +56,7 @@ debug = false
 opt-level = 1
 codegen-units = 32
 incremental = true
+strip = "debuginfo"
 
 [profile.release.package."*"]
 opt-level = 2
