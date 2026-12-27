@@ -81,7 +81,7 @@ impl Endpoints {
     }
 
     fn client(&self) -> anyhow::Result<reqwest::Client> {
-        let agent = format!("Codex++/{}", crate::version::VERSION);
+        let agent = format!("Codex++/{}", crate::version::current());
         if self.api.starts_with("https://") {
             crate::http_client::proxied_client_for_url_with_timeouts(
                 &agent,

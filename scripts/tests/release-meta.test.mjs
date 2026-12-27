@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { VERSION_FILES, compareVersions, isVersionRegression, packageVersionForRelease, windowsReleaseVersion } from "../release-meta.mjs";
+import {
+  VERSION_FILES,
+  cargoBaseVersion,
+  compareVersions,
+  isVersionRegression,
+  packageVersionForRelease,
+  versionMatchesEntry,
+  windowsReleaseVersion,
+} from "../release-meta.mjs";
 
 test("four-part Windows release tags map to numeric Cargo build metadata", () => {
   assert.equal(packageVersionForRelease("2.9.9.50"), "2.9.9+50");
@@ -85,3 +93,17 @@ for (const [name, lineEnding] of [
     assert.equal(bumped.split('"version": "2.9.9+50"').length - 1, 2);
   });
 }
+
+test("versionMatchesEntry keeps Cargo workspace cache base intact on 4-part hotfix releases", () => {
+  const cargoEntry = VERSION_FILES.find((entry) => entry.file === "Cargo.toml");
+  const tauriEntry = VERSION_FILES.find((entry) => entry.file === "apps/codex-plus-manager/src-tauri/tauri.conf.json");
+  assert.equal(cargoBaseVersion("2.9.20+2"), "2.9.20");
+  assert.equal(cargoBaseVersion("2.9.20"), "2.9.20");
+  assert.equal(versionMatchesEntry(cargoEntry, "2.9.20+2", "2.9.20+3"), true);
+  assert.equal(versionMatchesEntry(cargoEntry, "2.9.20", "2.9.20+3"), true);
+  assert.equal(versionMatchesEntry(cargoEntry, "2.9.19+9", "2.9.20+1"), false);
+  assert.equal(versionMatchesEntry(cargoEntry, "2.9.20+2", "2.9.21"), false);
+  assert.equal(versionMatchesEntry(cargoEntry, "2.9.20+2", "2.9.20"), false);
+  assert.equal(versionMatchesEntry(tauriEntry, "2.9.20+2", "2.9.20+3"), false);
+  assert.equal(versionMatchesEntry(tauriEntry, "2.9.20+3", "2.9.20+3"), true);
+});

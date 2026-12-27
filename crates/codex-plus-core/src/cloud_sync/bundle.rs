@@ -201,7 +201,7 @@ pub fn collect_bundle_at(
 
     Ok(CloudSyncBundle {
         schema: BUNDLE_SCHEMA_VERSION,
-        app_version: crate::version::VERSION.to_string(),
+        app_version: crate::version::current().to_string(),
         device_id: device_id.to_string(),
         device_name: device_name.to_string(),
         created_at_ms: now_ms(),

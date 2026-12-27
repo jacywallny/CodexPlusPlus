@@ -1,8 +1,20 @@
+use std::sync::OnceLock;
+
 pub const VERSION: &str = env!("CODEX_PLUS_PUBLIC_VERSION");
+
+static OVERRIDE_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+pub fn init_public_version(version: &'static str) {
+    let _ = OVERRIDE_VERSION.set(version);
+}
+
+pub fn current() -> &'static str {
+    OVERRIDE_VERSION.get().copied().unwrap_or(VERSION)
+}
 
 #[cfg(test)]
 mod tests {
-    use super::VERSION;
+    use super::{VERSION, current};
 
     #[test]
     fn exposes_workspace_version() {
@@ -15,5 +27,6 @@ mod tests {
         } else {
             assert_eq!(VERSION, package_version);
         }
+        assert_eq!(current(), VERSION);
     }
 }

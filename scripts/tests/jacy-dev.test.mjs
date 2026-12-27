@@ -5,9 +5,11 @@ import {
   buildBundleArgs,
   buildNsisArgs,
   buildReleaseTestBlock,
+  buildSshTransport,
   computeSyncFingerprint,
   detectChangedTestPackages,
   isVersionOnlyCargoDiff,
+  parseLanCandidateIps,
   selectBuildProfile,
   shouldUseNextest,
 } from "../jacy-dev.mjs";
@@ -113,19 +115,51 @@ test("detectChangedTestPackages scopes manager-only changes and ignores version-
   assert.deepEqual(detectChangedTestPackages(["CHANGELOG.md"]), ["codex-plus-manager"]);
 });
 
-test("buildNsisArgs enables FAST_COMPRESS by default and supports lzma override", () => {
-  assert.ok(buildNsisArgs({ version: "2.9.20.1", viVersion: "2.9.20.1", fastCompress: true }).includes("/DFAST_COMPRESS"));
+test("buildNsisArgs enables FAST_COMPRESS by default and supports lzma, OUT_FILE, and APP_EXE overrides", () => {
+  const fastArgs = buildNsisArgs({
+    version: "2.9.20.1",
+    viVersion: "2.9.20.1",
+    fastCompress: true,
+    outFile: "E:\\codexpp-preflight\\release\\v2.9.20.1\\setup.exe",
+    appExe: "E:\\codexpp-preflight\\target\\release\\codex-plus-plus.exe",
+  });
+  assert.ok(fastArgs.includes("/DFAST_COMPRESS"));
+  assert.ok(fastArgs.includes("/DOUT_FILE=E:\\codexpp-preflight\\release\\v2.9.20.1\\setup.exe"));
+  assert.ok(fastArgs.includes("/DAPP_EXE=E:\\codexpp-preflight\\target\\release\\codex-plus-plus.exe"));
   assert.ok(!buildNsisArgs({ version: "2.9.20.1", viVersion: "2.9.20.1", fastCompress: false }).includes("/DFAST_COMPRESS"));
 });
 
-test("buildReleaseTestBlock waits safely on exited frontend process and uses jacy-ci profile", () => {
+test("buildReleaseTestBlock waits safely on exited frontend process, overlaps vite:build when requested, and uses jacy-ci profile", () => {
   const block = buildReleaseTestBlock({
     skipTests: false,
     skipFrontendTests: false,
     forceCargoTest: false,
     packages: ["codex-plus-manager"],
+    buildFrontendInParallel: true,
   });
   assert.match(block, /\$feProc\.WaitForExit\(\)/);
   assert.doesNotMatch(block, /Wait-Process -Id \$feProc\.Id/);
+  assert.match(block, /npm run vite:build/);
   assert.match(block, /cargo nextest run --profile jacy-ci -p codex-plus-manager --locked/);
+});
+
+test("buildSshTransport and parseLanCandidateIps prefer direct LAN OpenSSH when reachable and fall back to ssh-config", () => {
+  assert.deepEqual(parseLanCandidateIps("192.168.31.103\r\n192.168.31.103\r\n\n10.6.22.1\nnot-an-ip"), [
+    "192.168.31.103",
+    "10.6.22.1",
+  ]);
+  const lan = buildSshTransport({
+    lanIp: "192.168.31.103",
+    keyPath: "C:/Users/18127/.ssh/id_ed25519_jacywalln_tailscale",
+    user: "jacywalln",
+    hostKeyAlias: "10.6.22.1",
+  });
+  assert.equal(lan.mode, "lan-direct");
+  assert.equal(lan.target, "jacywalln@192.168.31.103");
+  assert.ok(lan.commonArgs.includes("HostKeyAlias=10.6.22.1"));
+  assert.ok(lan.commonArgs.includes("C:/Users/18127/.ssh/id_ed25519_jacywalln_tailscale"));
+
+  const fallback = buildSshTransport({ host: "jacy" });
+  assert.equal(fallback.mode, "ssh-config");
+  assert.equal(fallback.target, "jacy");
 });

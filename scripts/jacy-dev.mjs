@@ -10,19 +10,108 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createConnection } from "node:net";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkAgentPaths } from "./check-agent-paths.mjs";
 import { windowsReleaseVersion } from "./release-meta.mjs";
 
 const REPO_SLUG = "jacywallny/CodexPlusPlus";
-const JACY_HOST = process.env.JACY_SSH_HOST || "jacy";
+const DEFAULT_JACY_HOST = process.env.JACY_SSH_HOST || "jacy";
+const DEFAULT_JACY_USER = process.env.JACY_SSH_USER || "jacywalln";
+const DEFAULT_JACY_HOSTKEY_ALIAS = process.env.JACY_SSH_HOSTKEY_ALIAS || "10.6.22.1";
 const JACY_ROOT = "E:\\codexpp-preflight";
 const JACY_REPO = `${JACY_ROOT}\\repo`;
 const JACY_TARGET = `${JACY_ROOT}\\target`;
 const JACY_RUNNER_ROOT = "E:\\codexpp-runner";
 const JACY_NSIS = "D:\\DevTools\\NSIS\\makensis.exe";
+
+export function buildSshTransport({
+  lanIp = "",
+  keyPath = "",
+  host = DEFAULT_JACY_HOST,
+  user = DEFAULT_JACY_USER,
+  hostKeyAlias = DEFAULT_JACY_HOSTKEY_ALIAS,
+} = {}) {
+  if (lanIp && keyPath) {
+    return {
+      mode: "lan-direct",
+      target: `${user}@${lanIp}`,
+      commonArgs: [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        `HostKeyAlias=${hostKeyAlias}`,
+        "-o",
+        "IdentitiesOnly=yes",
+        "-i",
+        keyPath,
+      ],
+    };
+  }
+  return {
+    mode: "ssh-config",
+    target: host,
+    commonArgs: ["-o", "ConnectTimeout=15"],
+  };
+}
+
+export function parseLanCandidateIps(text) {
+  const seen = new Set();
+  const ips = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const ip = raw.trim();
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && !seen.has(ip)) {
+      seen.add(ip);
+      ips.push(ip);
+    }
+  }
+  return ips;
+}
+
+let activeTransport = buildSshTransport();
+
+function probeTcpPort(host, port, timeoutMs = 350) {
+  return new Promise((resolveProbe) => {
+    const t0 = Date.now();
+    const socket = createConnection({ host, port });
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolveProbe({ ok, ms: Date.now() - t0 });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+
+async function initJacyTransport() {
+  if (process.env.JACY_SSH_HOST || process.env.JACY_DISABLE_LAN_DIRECT === "1") {
+    return activeTransport;
+  }
+  const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+  const lanFile = join(localAppData, "NatPierceWatchdog", "jacy-lan-addresses.txt");
+  const keyPath = process.env.JACY_SSH_KEY || join(homedir(), ".ssh", "id_ed25519_jacywalln_tailscale");
+  if (!existsSync(lanFile) || !existsSync(keyPath)) {
+    return activeTransport;
+  }
+  for (const ip of parseLanCandidateIps(readFileSync(lanFile, "utf8"))) {
+    const probe = await probeTcpPort(ip, 22, 350);
+    if (probe.ok) {
+      activeTransport = buildSshTransport({ lanIp: ip, keyPath });
+      console.error(`[jacy-dev] 启用局域网直连通道: ${activeTransport.target}:22 (${probe.ms}ms)`);
+      return activeTransport;
+    }
+  }
+  return activeTransport;
+}
 
 const FRONTEND_INPUT_PATHS = [
   "apps/codex-plus-manager/src",
@@ -50,11 +139,20 @@ function encodePwsh(script) {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
+function sshArgs(remoteCommand) {
+  return [...activeTransport.commonArgs, activeTransport.target, remoteCommand];
+}
+
+function runScp(extraArgs, sources, destination) {
+  const srcList = Array.isArray(sources) ? sources : [sources];
+  return runLocal("scp", [...activeTransport.commonArgs, ...extraArgs, ...srcList, destination]);
+}
+
 function runJacyPwsh(script, { stream = true, allowFail = false } = {}) {
   const b64 = encodePwsh(script);
   let res;
   if (b64.length <= 5000) {
-    res = spawnSync("ssh", ["-o", "ConnectTimeout=15", JACY_HOST, `pwsh -NoProfile -EncodedCommand ${b64}`], {
+    res = spawnSync("ssh", sshArgs(`pwsh -NoProfile -EncodedCommand ${b64}`), {
       encoding: "utf8",
       stdio: stream ? "inherit" : "pipe",
     });
@@ -66,11 +164,11 @@ function runJacyPwsh(script, { stream = true, allowFail = false } = {}) {
     const remoteScriptScp = `E:/codexpp-preflight/run-${process.pid}.ps1`;
     try {
       writeFileSync(localScript, `\uFEFF${script}\n`, "utf8");
-      runLocal("scp", [localScript, `${JACY_HOST}:${remoteScriptScp}`]);
+      runScp(["-q"], localScript, `${activeTransport.target}:${remoteScriptScp}`);
       const runner = encodePwsh(
         `try { & '${remoteScriptWin}'; exit $LASTEXITCODE } finally { Remove-Item -LiteralPath '${remoteScriptWin}' -Force -ErrorAction SilentlyContinue }`
       );
-      res = spawnSync("ssh", ["-o", "ConnectTimeout=15", JACY_HOST, `pwsh -NoProfile -EncodedCommand ${runner}`], {
+      res = spawnSync("ssh", sshArgs(`pwsh -NoProfile -EncodedCommand ${runner}`), {
         encoding: "utf8",
         stdio: stream ? "inherit" : "pipe",
       });
@@ -206,7 +304,7 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
       const modeLabel = isRemoteAncestor ? `增量 (${remoteHead.slice(0, 9)}..${head.slice(0, 9)})` : `全量 (${head.slice(0, 9)})`;
       console.error(`[jacy-dev] 同步提交到 JACY [${modeLabel}]...`);
       runLocal("git", bundleArgs);
-      runLocal("scp", ["-q", bundlePath, `${JACY_HOST}:E:/codexpp-preflight/head.bundle`]);
+      runScp(["-q"], bundlePath, `${activeTransport.target}:E:/codexpp-preflight/head.bundle`);
       runJacyPwsh(
         `$ErrorActionPreference = 'Stop'\n` +
         `if (!(Test-Path -LiteralPath '${JACY_REPO}\\.git')) {\n` +
@@ -221,7 +319,7 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
         writeFpCmd,
         { stream: true }
       );
-    } else {
+    } else if (dirtyPatch.length === 0) {
       runJacyPwsh(
         `$ErrorActionPreference = 'Stop'\n` +
         `git -C '${JACY_REPO}' reset --hard ${head} | Out-Null\n` +
@@ -234,10 +332,30 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
     if (dirtyPatch.length > 0) {
       console.error(`[jacy-dev] 应用本地未提交改动 (${dirtyPatch.length} bytes)...`);
       writeFileSync(patchPath, dirtyPatch, "utf8");
-      runLocal("scp", ["-q", patchPath, `${JACY_HOST}:E:/codexpp-preflight/dirty.patch`]);
+      runScp(["-q"], patchPath, `${activeTransport.target}:E:/codexpp-preflight/dirty.patch`);
       runJacyPwsh(
         `$ErrorActionPreference = 'Stop'\n` +
+        `$savedMeta = @{}\n` +
+        `foreach ($line in (git -C '${JACY_REPO}' status --porcelain --untracked-files=no)) {\n` +
+        `  if ($line.Length -gt 3) {\n` +
+        `    $rel = $line.Substring(3).Trim()\n` +
+        `    $full = Join-Path '${JACY_REPO}' $rel\n` +
+        `    if (Test-Path -LiteralPath $full -PathType Leaf) {\n` +
+        `      $item = Get-Item -LiteralPath $full\n` +
+        `      $savedMeta[$full] = @{ Hash = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash; Mtime = $item.LastWriteTimeUtc }\n` +
+        `    }\n` +
+        `  }\n` +
+        `}\n` +
+        (hasHead
+          ? `git -C '${JACY_REPO}' reset --hard ${head} | Out-Null\ngit -C '${JACY_REPO}' checkout --force ${head} | Out-Null\n`
+          : "") +
         `git -C '${JACY_REPO}' apply --whitespace=nowarn '${JACY_ROOT}\\dirty.patch'\n` +
+        `foreach ($kv in $savedMeta.GetEnumerator()) {\n` +
+        `  if (Test-Path -LiteralPath $kv.Key -PathType Leaf) {\n` +
+        `    $newHash = (Get-FileHash -LiteralPath $kv.Key -Algorithm SHA256).Hash\n` +
+        `    if ($newHash -eq $kv.Value.Hash) { (Get-Item -LiteralPath $kv.Key).LastWriteTimeUtc = $kv.Value.Mtime }\n` +
+        `  }\n` +
+        `}\n` +
         `Remove-Item -LiteralPath '${JACY_ROOT}\\dirty.patch' -Force -ErrorAction SilentlyContinue\n` +
         `Set-Content -LiteralPath '${JACY_ROOT}\\sync-state.sha256' -Value ${psQuote(syncFp)} -Encoding utf8NoBOM`,
         { stream: true }
@@ -334,7 +452,7 @@ function cmdBuild(flags) {
     mkdirSync(outDir, { recursive: true });
     const outExe = join(outDir, "codex-plus-plus.exe");
     console.error(`[jacy-dev] 拉回 ${profile.label} EXE 到 ${outExe}...`);
-    runLocal("scp", [`${JACY_HOST}:E:/codexpp-preflight/target/${profile.targetSubdir}/codex-plus-plus.exe`, outExe]);
+    runScp([], `${activeTransport.target}:E:/codexpp-preflight/target/${profile.targetSubdir}/codex-plus-plus.exe`, outExe);
     console.log(outExe);
   }
 }
@@ -343,9 +461,11 @@ function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex").toLowerCase();
 }
 
-export function buildNsisArgs({ version, viVersion, fastCompress = true }) {
+export function buildNsisArgs({ version, viVersion, fastCompress = true, outFile = "", appExe = "" }) {
   const args = ["/INPUTCHARSET", "UTF8", `/DVERSION=${version}`, `/DVI_VERSION=${viVersion}`, "/DARCH=x64"];
   if (fastCompress) args.push("/DFAST_COMPRESS");
+  if (outFile) args.push(`/DOUT_FILE=${outFile}`);
+  if (appExe) args.push(`/DAPP_EXE=${appExe}`);
   args.push("CodexPlusPlus.nsi");
   return args;
 }
@@ -407,7 +527,13 @@ export function detectChangedTestPackages(changedFiles, { versionOnlyCargoFiles 
   return pkgs.size > 0 ? [...pkgs] : ["codex-plus-manager"];
 }
 
-export function buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargoTest, packages = null }) {
+export function buildReleaseTestBlock({
+  skipTests,
+  skipFrontendTests,
+  forceCargoTest,
+  packages = null,
+  buildFrontendInParallel = false,
+}) {
   if (skipTests) {
     return "Write-Host '[jacy-dev] 已按 --skip-tests 跳过全量测试'";
   }
@@ -450,13 +576,21 @@ export function buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargo
     ].join("\n");
   }
 
+  const feBuildSnippet = buildFrontendInParallel
+    ? "; if (`$env:JACY_SKIP_FE -ne '1') { npm run vite:build; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (`$env:JACY_FE_FP -and `$env:JACY_FE_FP_FILE) { Set-Content -LiteralPath `$env:JACY_FE_FP_FILE -Value `$env:JACY_FE_FP -Encoding utf8NoBOM } }"
+    : "";
+  const fePreInstallSnippet = buildFrontendInParallel
+    ? "if (!(Test-Path -LiteralPath 'node_modules')) { node ../../scripts/windows-npm-ci.mjs; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE } }; "
+    : "";
+  const feLabel = buildFrontendInParallel ? "check+vite:build+test" : "check+test";
+
   return [
     "$feOutLog = Join-Path $preflightRoot 'release-fe-test.out.log'",
     "$feErrLog = Join-Path $preflightRoot 'release-fe-test.err.log'",
     "Remove-Item -LiteralPath $feOutLog, $feErrLog -Force -ErrorAction SilentlyContinue",
-    "$feScript = \"Set-Location -LiteralPath '$repoDir\\apps\\codex-plus-manager'; npm run check; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; npm test; exit `$LASTEXITCODE\"",
+    `$feScript = "Set-Location -LiteralPath '$repoDir\\apps\\codex-plus-manager'; ${fePreInstallSnippet}npm run check; if (\`$LASTEXITCODE -ne 0) { exit \`$LASTEXITCODE }${feBuildSnippet}; npm test; exit \`$LASTEXITCODE"`,
     "$feProc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $feScript) -RedirectStandardOutput $feOutLog -RedirectStandardError $feErrLog -PassThru",
-    "Write-Host '[jacy-dev] 前端 check+test 与 Rust 测试并行启动...'",
+    `Write-Host '[jacy-dev] 前端 ${feLabel} 与 Rust 测试并行启动...'`,
     rustTestBlock,
     "if (-not $feProc.HasExited) { $feProc.WaitForExit() }",
     "$feExit = $feProc.ExitCode",
@@ -526,12 +660,29 @@ function cmdRelease(tag, flags) {
   const { ghReady } = syncToJacy({ includeDirty: false, probeGh: !forceLocalUpload });
   const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
-  const testSteps = buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargoTest, packages: testPackages });
+  const overlapFrontendBuild = !skipTests && !skipFrontendTests;
+  const testSteps = buildReleaseTestBlock({
+    skipTests,
+    skipFrontendTests,
+    forceCargoTest,
+    packages: testPackages,
+    buildFrontendInParallel: overlapFrontendBuild,
+  });
   const viVersion = (() => {
     const m = winVersion.match(/^(\d+\.\d+\.\d+)(?:\.(\d+))?/);
     return m ? `${m[1]}.${m[2] ?? 0}` : "0.0.0.0";
   })();
-  const nsisArgArray = buildNsisArgs({ version: winVersion, viVersion, fastCompress }).map(psQuote).join(", ");
+  const setupName = `CodexPlusPlus-${winVersion}-windows-x64-setup.exe`;
+  const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
+  const nsisArgArray = buildNsisArgs({
+    version: winVersion,
+    viVersion,
+    fastCompress,
+    outFile: `${remoteStage}\\${setupName}`,
+    appExe: `${JACY_TARGET}\\release\\codex-plus-plus.exe`,
+  })
+    .map(psQuote)
+    .join(", ");
 
   const body = [
     "此版本为本 fork 的 Windows x64 发布（JACY 物理机直出），提供 Windows 安装包与便携包。",
@@ -540,8 +691,6 @@ function cmdRelease(tag, flags) {
     notes.trim(),
     "",
   ].join("\n");
-  const setupName = `CodexPlusPlus-${winVersion}-windows-x64-setup.exe`;
-  const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
   const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
 
   const canDirectRelease = !forceLocalUpload && ghReady;
@@ -566,7 +715,11 @@ function cmdRelease(tag, flags) {
     `    $skipFe = $true\n` +
     `  }\n` +
     `}\n` +
-    `if (-not $skipFe) {\n` +
+    `$overlapFe = ${overlapFrontendBuild ? "$true" : "$false"}\n` +
+    `$env:JACY_SKIP_FE = if ($skipFe) { '1' } else { '0' }\n` +
+    `$env:JACY_FE_FP = $feFp\n` +
+    `$env:JACY_FE_FP_FILE = $fpFile\n` +
+    `if (-not $skipFe -and -not $overlapFe) {\n` +
     `  Push-Location apps/codex-plus-manager\n` +
     `  try {\n` +
     `    if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
@@ -582,19 +735,20 @@ function cmdRelease(tag, flags) {
     `cargo build --release --locked -p codex-plus-manager --bin codex-plus-plus; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
     `$swCargo.Stop()\n` +
     `$swPack = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    `if (Test-Path -LiteralPath 'dist/windows') { Remove-Item -LiteralPath 'dist/windows' -Recurse -Force }\n` +
-    `New-Item -ItemType Directory -Force -Path 'dist/windows/app' | Out-Null\n` +
-    `Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\\codex-plus-plus.exe') -Destination 'dist/windows/app/codex-plus-plus.exe'\n` +
+    `if (Test-Path -LiteralPath ${psQuote(remoteStage)}) { Remove-Item -LiteralPath ${psQuote(remoteStage)} -Recurse -Force }\n` +
+    `New-Item -ItemType Directory -Force -Path ${psQuote(remoteStage)} | Out-Null\n` +
+    `$releaseBinDir = Join-Path $env:CARGO_TARGET_DIR 'release'\n` +
+    `$exePath = Join-Path $releaseBinDir 'codex-plus-plus.exe'\n` +
+    `if (!(Test-Path -LiteralPath $exePath)) { throw "Missing release binary: $exePath" }\n` +
     `$nsisDir = Join-Path $repoDir 'scripts\\installer\\windows'\n` +
-    `$zipPath = Join-Path $repoDir 'dist\\windows\\${zipName}'\n` +
-    `$setupPath = Join-Path $repoDir 'dist\\windows\\${setupName}'\n` +
-    `$exePath = Join-Path $repoDir 'dist\\windows\\app\\codex-plus-plus.exe'\n` +
+    `$zipPath = Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}\n` +
+    `$setupPath = Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}\n` +
     `$nsisArgs = @(${nsisArgArray})\n` +
-    `Write-Host '[jacy-dev] 并行执行 NSIS 打包与 ZIP 压缩...'\n` +
+    `Write-Host '[jacy-dev] 零拷贝直出并行执行 NSIS 打包与 ZIP 压缩...'\n` +
     `$nsisProc = Start-Process -FilePath ${psQuote(JACY_NSIS)} -ArgumentList $nsisArgs -WorkingDirectory $nsisDir -NoNewWindow -PassThru\n` +
     `$hasTar = [bool](Get-Command tar.exe -ErrorAction SilentlyContinue)\n` +
     `if ($hasTar) {\n` +
-    `  & tar.exe -a -cf $zipPath -C (Join-Path $repoDir 'dist\\windows\\app') 'codex-plus-plus.exe'\n` +
+    `  & tar.exe -a -cf $zipPath -C $releaseBinDir 'codex-plus-plus.exe'\n` +
     `  if ($LASTEXITCODE -ne 0) { throw "tar.exe zip failed ($LASTEXITCODE)" }\n` +
     `} else {\n` +
     `  Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Fastest -Force\n` +
@@ -615,11 +769,7 @@ function cmdRelease(tag, flags) {
     `  releaseTag = ${psQuote(tag)}\n` +
     `  exeSha256 = $exeHash\n` +
     `}\n` +
-    `if (Test-Path -LiteralPath ${psQuote(remoteStage)}) { Remove-Item -LiteralPath ${psQuote(remoteStage)} -Recurse -Force }\n` +
-    `New-Item -ItemType Directory -Force -Path ${psQuote(remoteStage)} | Out-Null\n` +
     `$info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
-    `Copy-Item -LiteralPath $setupPath -Destination ${psQuote(remoteStage)}\n` +
-    `Copy-Item -LiteralPath $zipPath -Destination ${psQuote(remoteStage)}\n` +
     `$swPack.Stop()\n` +
     `$swUpload = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     (canDirectRelease
@@ -667,12 +817,15 @@ function cmdRelease(tag, flags) {
   mkdirSync(localStage, { recursive: true });
 
   const tScpStart = Date.now();
-  runLocal("scp", [
-    `${JACY_HOST}:E:/codexpp-preflight/release/${tag}/${setupName}`,
-    `${JACY_HOST}:E:/codexpp-preflight/release/${tag}/${zipName}`,
-    `${JACY_HOST}:E:/codexpp-preflight/release/${tag}/build-info.json`,
-    localStage,
-  ]);
+  runScp(
+    [],
+    [
+      `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${setupName}`,
+      `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${zipName}`,
+      `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/build-info.json`,
+    ],
+    localStage
+  );
   const scpSec = ((Date.now() - tScpStart) / 1000).toFixed(1);
   console.error(`[jacy-dev] 从 JACY 拉回产物耗时: ${scpSec}s`);
 
@@ -724,10 +877,11 @@ function cmdRelease(tag, flags) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  await initJacyTransport();
   const [, , subcmd, ...rest] = process.argv;
   if (subcmd === "sync") {
     const { head } = syncToJacy({ includeDirty: true });
-    console.log(`Synced ${head} (+ local diff) to ${JACY_HOST}:${JACY_REPO}`);
+    console.log(`Synced ${head} (+ local diff) to ${activeTransport.target}:${JACY_REPO}`);
   } else if (subcmd === "check") {
     cmdCheck(rest);
   } else if (subcmd === "test") {

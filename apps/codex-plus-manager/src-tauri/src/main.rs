@@ -1,6 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    codex_plus_core::version::init_public_version(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/app_public_version.txt"
+    )));
     // 虚拟账号的登录代理：Codex 把本程序当成自己的内核拉起，必须在其它任何处理之前。
     if let Some(code) = codex_plus_core::codex_login_proxy::run_if_invoked() {
         std::process::exit(code);

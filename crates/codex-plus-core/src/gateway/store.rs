@@ -2266,7 +2266,7 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     }
     let mut settings = settings.clone();
     settings.version = STORE_VERSION;
-    settings.app_version = crate::version::VERSION.to_string();
+    settings.app_version = crate::version::current().to_string();
     let existed = path.is_file();
     let mut value = serde_json::to_value(&settings)?;
     // 磁盘上原有的、这一版不认识的取值（供应商配置里的新字段、枚举的新选项）照原样带回去。
@@ -2663,7 +2663,7 @@ mod tests {
         let text = std::fs::read_to_string(&store.path).unwrap();
         assert!(text.contains("\"version\": 4"), "{text}");
         assert!(
-            text.contains(&format!("\"appVersion\": \"{}\"", crate::version::VERSION)),
+            text.contains(&format!("\"appVersion\": \"{}\"", crate::version::current())),
             "记下写文件的版本：{text}"
         );
         let loaded = store.load().unwrap();

@@ -78,7 +78,7 @@ impl Sidecar {
             .call(
                 "initialize",
                 json!({
-                    "clientInfo": { "name": "codex-plus-remote", "version": crate::version::VERSION },
+                    "clientInfo": { "name": "codex-plus-remote", "version": crate::version::current() },
                     "capabilities": { "experimentalApi": true },
                 }),
             )

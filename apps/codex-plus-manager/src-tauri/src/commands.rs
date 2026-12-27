@@ -1437,7 +1437,7 @@ pub fn backend_version() -> CommandResult<VersionPayload> {
     ok(
         "后端版本已读取。",
         VersionPayload {
-            version: codex_plus_core::version::VERSION.to_string(),
+            version: codex_plus_core::version::current().to_string(),
         },
     )
 }
@@ -1506,7 +1506,7 @@ pub async fn load_overview() -> CommandResult<OverviewPayload> {
                 management_shortcut: path_state(None),
                 latest_launch: None,
                 runtime_health: crate::runtime_health::RuntimeHealth::unavailable(),
-                current_version: codex_plus_core::version::VERSION.to_string(),
+                current_version: codex_plus_core::version::current().to_string(),
                 update_status: "not_checked".to_string(),
                 settings_path: codex_plus_core::paths::default_settings_path()
                     .to_string_lossy()
@@ -1528,7 +1528,7 @@ pub async fn load_overview() -> CommandResult<OverviewPayload> {
             management_shortcut: shortcut_state(entrypoints.management_shortcut),
             latest_launch,
             runtime_health,
-            current_version: codex_plus_core::version::VERSION.to_string(),
+            current_version: codex_plus_core::version::current().to_string(),
             update_status: "not_checked".to_string(),
             settings_path: codex_plus_core::paths::default_settings_path()
                 .to_string_lossy()
@@ -10588,7 +10588,7 @@ fn configured_update_download_options() -> codex_plus_core::update::UpdateDownlo
 pub async fn check_update() -> CommandResult<Value> {
     let channel = configured_update_channel();
     match codex_plus_core::update::check_for_update_with_channel(
-        codex_plus_core::version::VERSION,
+        codex_plus_core::version::current(),
         channel,
     )
     .await
@@ -10630,7 +10630,7 @@ pub async fn check_update() -> CommandResult<Value> {
         Err(error) => failed(
             &format!("检查更新失败：{error}"),
             json!({
-                "currentVersion": codex_plus_core::version::VERSION,
+                "currentVersion": codex_plus_core::version::current(),
                 "latestVersion": Value::Null,
                 "releaseSummary": "",
                 "assetName": Value::Null,
@@ -10719,7 +10719,7 @@ pub async fn perform_update(
         return failed(
             "请从管理器主窗口操作。",
             json!({
-                "currentVersion": codex_plus_core::version::VERSION,
+                "currentVersion": codex_plus_core::version::current(),
                 "progress": 0
             }),
         );
@@ -10765,7 +10765,7 @@ pub async fn perform_update(
         return failed(
             "请从管理器主窗口操作。",
             json!({
-                "currentVersion": codex_plus_core::version::VERSION,
+                "currentVersion": codex_plus_core::version::current(),
                 "progress": 0
             }),
         );
@@ -10785,7 +10785,7 @@ where
         return failed(
             "请先检查更新并选择可下载的 Release asset。",
             json!({
-                "currentVersion": codex_plus_core::version::VERSION,
+                "currentVersion": codex_plus_core::version::current(),
                 "progress": 0
             }),
         );
@@ -10807,7 +10807,7 @@ where
                 "安装包已下载并启动，请按安装向导完成更新。"
             },
             json!({
-            "currentVersion": codex_plus_core::version::VERSION,
+            "currentVersion": codex_plus_core::version::current(),
             "latestVersion": result.release.version,
             "releaseSummary": result.release.body,
             "installedPath": result.installer_path.to_string_lossy(),
@@ -10818,7 +10818,7 @@ where
         Err(error) => failed(
             &format!("安装更新失败：{error}"),
             json!({
-                "currentVersion": codex_plus_core::version::VERSION,
+                "currentVersion": codex_plus_core::version::current(),
                 "latestVersion": release.version,
                 "releaseSummary": release.body,
                 "progress": 0
@@ -13956,7 +13956,7 @@ fn diagnostics_report(windows_crashes: Option<Value>, layout: Option<Value>) -> 
             management_shortcut: shortcut_state(entrypoints.management_shortcut),
             latest_launch,
             runtime_health,
-            current_version: codex_plus_core::version::VERSION.to_string(),
+            current_version: codex_plus_core::version::current().to_string(),
             update_status: "not_checked".to_string(),
             settings_path: codex_plus_core::paths::default_settings_path()
                 .to_string_lossy()
@@ -13973,7 +13973,7 @@ fn diagnostics_report(windows_crashes: Option<Value>, layout: Option<Value>) -> 
         .as_millis();
     let mut report = json!({
         "generatedAtMs": generated_at_ms,
-        "version": codex_plus_core::version::VERSION,
+        "version": codex_plus_core::version::current(),
         "overview": overview.payload,
         // 报告会被整段贴进 issue：设置里的 Key、登录 token 一律打码（#3129）。
         "settings": codex_plus_core::diagnostic_redaction::redact_report_value(

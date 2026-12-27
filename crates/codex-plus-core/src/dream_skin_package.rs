@@ -1032,7 +1032,7 @@ fn validate_manifest(manifest: &DreamSkinPackageManifest, platform: &str) -> any
             "主题包要求 Dream Skin 兼容版本 {}，当前支持 {}（Codex++ {}）。minClientVersion 应填写 Dream Skin 引擎版本，不是 Codex Desktop build；请使用兼容的主题包或联系发布者确认版本标注。",
             manifest.min_client_version,
             DREAM_SKIN_PACKAGE_CLIENT_VERSION,
-            crate::version::VERSION
+            crate::version::current()
         );
     }
     if manifest.platforms.is_empty()

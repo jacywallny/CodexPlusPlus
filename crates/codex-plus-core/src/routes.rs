@@ -1494,10 +1494,10 @@ impl BridgeRuntimeService for CoreRuntimeService {
             "bridge.backend_status_ok",
             json!({
                 "debug_port": self.debug_port,
-                "version": crate::version::VERSION
+                "version": crate::version::current()
             }),
         );
-        Ok(json!({"status": "ok", "message": "后端已连接", "version": crate::version::VERSION}))
+        Ok(json!({"status": "ok", "message": "后端已连接", "version": crate::version::current()}))
     }
 
     async fn codex_model_catalog(&self) -> anyhow::Result<Value> {
@@ -1780,7 +1780,7 @@ fn model_catalog_source_identity(settings: &BackendSettings) -> String {
 fn public_settings_value(settings: &BackendSettings, codex_app_version: String) -> Value {
     json!({
         "status": "ok",
-        "codexPlusVersion": crate::version::VERSION,
+        "codexPlusVersion": crate::version::current(),
         "codexAppVersion": codex_app_version,
         "enhancementsEnabled": settings.enhancements_enabled,
         "uiLanguage": settings.ui_language,

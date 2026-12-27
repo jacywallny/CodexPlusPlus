@@ -25,6 +25,21 @@ export function windowsReleaseVersion(version) {
   return hotfix && Number(hotfix[2]) <= 65535 ? `${hotfix[1]}.${hotfix[2]}` : version;
 }
 
+export function cargoBaseVersion(version) {
+  return String(version || "").split("+")[0];
+}
+
+// 4 段个人热修版（X.Y.Z+N）保持 Cargo.toml / Cargo.lock 在同主次补丁基线（如 2.9.20 或 2.9.20+2），
+// 避免 Cargo PackageId / -C metadata 哈希变化导致跨热修版 incremental 缓存 100% 失效。
+export function versionMatchesEntry(entry, found, expected) {
+  if (!found || !expected) return false;
+  if (found === expected) return true;
+  if (/^\d+\.\d+\.\d+\+[1-9]\d*$/.test(expected) && entry?.cargoWorkspace) {
+    return cargoBaseVersion(found) === cargoBaseVersion(expected);
+  }
+  return false;
+}
+
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // 每个版本号文件：读出当前版本，以及把旧版本换成新版本。
@@ -32,11 +47,13 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export const VERSION_FILES = [
   {
     file: "Cargo.toml",
+    cargoWorkspace: true,
     read: (text) => text.match(/\[workspace\.package\][^[]*?\nversion = "([^"]+)"/)?.[1],
     bump: (text, _from, to) => text.replace(/(\[workspace\.package\][^[]*?\nversion = ")[^"]+(")/, `$1${to}$2`),
   },
   {
     file: "Cargo.lock",
+    cargoWorkspace: true,
     read: (text) => {
       const lineEnding = lockLineEnding(text);
       const versions = new Set(
@@ -103,9 +120,13 @@ export function readText(file) {
   return readFileSync(path.join(root, file), "utf8");
 }
 
-// 返回 [{ file, version }]，version 为 undefined 表示读不出来（格式变了或内部不一致）。
+// 返回 [{ file, cargoWorkspace, version }]，version 为 undefined 表示读不出来（格式变了或内部不一致）。
 export function readVersions() {
-  return VERSION_FILES.map(({ file, read }) => ({ file, version: read(readText(file)) }));
+  return VERSION_FILES.map(({ file, cargoWorkspace, read }) => ({
+    file,
+    cargoWorkspace: Boolean(cargoWorkspace),
+    version: read(readText(file)),
+  }));
 }
 
 // 截取 CHANGELOG.md 里「## <版本号> ...」到下一个二级标题之间的内容，去掉标题行与首尾空行。
@@ -157,9 +178,13 @@ function main(argv) {
     return 2;
   }
   if (command === "check") {
-    const mismatched = readVersions().filter((entry) => entry.version !== expected);
-    for (const { file, version: found } of mismatched) {
-      console.error(`版本号不一致：${file} 是 ${found ?? "（读不出来）"}，期望 ${expected}`);
+    const mismatched = readVersions().filter((entry) => !versionMatchesEntry(entry, entry.version, expected));
+    for (const { file, cargoWorkspace, version: found } of mismatched) {
+      const expectedLabel =
+        cargoWorkspace && /^\d+\.\d+\.\d+\+[1-9]\d*$/.test(expected)
+          ? `${cargoBaseVersion(expected)}（同基线）或 ${expected}`
+          : expected;
+      console.error(`版本号不一致：${file} 是 ${found ?? "（读不出来）"}，期望 ${expectedLabel}`);
     }
     if (mismatched.length) return 1;
     console.error(`版本号一致：${version}`);

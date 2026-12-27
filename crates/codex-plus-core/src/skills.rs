@@ -5411,7 +5411,7 @@ fn github_system_proxy(url: Option<&str>) -> Option<String> {
 
 async fn github_client() -> anyhow::Result<reqwest::Client> {
     tokio::task::spawn_blocking(|| {
-        let agent = format!("Codex++/{}", crate::version::VERSION);
+        let agent = format!("Codex++/{}", crate::version::current());
         if !cfg!(target_os = "linux")
             && [
                 "HTTPS_PROXY",

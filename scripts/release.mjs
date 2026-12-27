@@ -15,6 +15,7 @@ import path from "node:path";
 import {
   VERSION_FILES,
   VERSION_PATTERN,
+  cargoBaseVersion,
   changelogSection,
   compareVersions,
   isVersionRegression,
@@ -22,6 +23,7 @@ import {
   readText,
   readVersions,
   root,
+  versionMatchesEntry,
   windowsReleaseVersion,
 } from "./release-meta.mjs";
 
@@ -132,31 +134,52 @@ const notes = changelogSection(version);
 if (!notes) fail(`CHANGELOG.md 里没有「## ${version}」这一节，先写好更新日志`);
 step(`CHANGELOG.md 有 ${version} 的说明（${notes.split("\n").length} 行）`);
 
-// 6. 版本号：各文件必须读得出来且彼此一致，新版本不能比当前旧。
+// 6. 版本号：应用侧各文件必须彼此一致，Cargo 工作区允许在 4 段热修版中保持同主次补丁基线以保留增量编译缓存。
 const current = readVersions();
 const unreadable = current.filter((entry) => !entry.version);
 if (unreadable.length) fail(`读不出版本号：${unreadable.map((entry) => entry.file).join("、")}`);
-const distinct = [...new Set(current.map((entry) => entry.version))];
-if (distinct.length > 1) {
+const nonCargo = current.filter((entry) => !entry.cargoWorkspace);
+const cargoEntries = current.filter((entry) => entry.cargoWorkspace);
+const nonCargoDistinct = [...new Set(nonCargo.map((entry) => entry.version))];
+if (nonCargoDistinct.length !== 1) {
   fail(`各文件版本号不一致，先手动对齐：\n  ${current.map((entry) => `${entry.file}: ${entry.version}`).join("\n  ")}`);
 }
-const from = distinct[0];
+const from = nonCargoDistinct[0];
+const cargoDistinct = [...new Set(cargoEntries.map((entry) => entry.version))];
+const cargoAligned =
+  cargoDistinct.length === 1 &&
+  (cargoDistinct[0] === from ||
+    (/^\d+\.\d+\.\d+\+[1-9]\d*$/.test(from) && cargoBaseVersion(cargoDistinct[0]) === cargoBaseVersion(from)));
+if (!cargoAligned) {
+  fail(`Cargo 与应用版本号基线不一致，先手动对齐：\n  ${current.map((entry) => `${entry.file}: ${entry.version}`).join("\n  ")}`);
+}
 if (isVersionRegression(version, from)) {
   fail(`新版本 ${version} 比当前 ${windowsReleaseVersion(from)} 还旧`);
 }
 
 const changedFiles = [];
-if (from === packageVersion) {
+if (current.every((entry) => versionMatchesEntry(entry, entry.version, packageVersion))) {
   step(`版本号已经是 ${version}，跳过改号`);
 } else {
-  for (const { file, bump, read } of VERSION_FILES) {
+  for (const entry of VERSION_FILES) {
+    const { file, cargoWorkspace, bump, read } = entry;
     const before = readText(file);
-    const after = bump(before, from, packageVersion);
-    if (read(after) !== packageVersion) fail(`改 ${file} 的版本号失败，检查文件格式`);
+    const entryFrom = read(before);
+    let targetTo = packageVersion;
+    if (cargoWorkspace && isFourPartRelease) {
+      if (cargoBaseVersion(entryFrom) === cargoBaseVersion(packageVersion)) {
+        continue;
+      }
+      targetTo = cargoBaseVersion(packageVersion);
+    } else if (entryFrom === targetTo) {
+      continue;
+    }
+    const after = bump(before, entryFrom, targetTo);
+    if (read(after) !== targetTo) fail(`改 ${file} 的版本号失败，检查文件格式`);
     if (!dryRun) writeFileSync(path.join(root, file), after);
     changedFiles.push(file);
   }
-  step(`版本号 ${from} → ${packageVersion}（发布标签 ${tag}）：${changedFiles.length} 个文件`);
+  step(`版本号 ${from} → ${packageVersion}（发布标签 ${tag}）：${changedFiles.length} 个文件（Cargo 增量基线保持不变）`);
 }
 
 const changelogDirty = run("git", ["status", "--porcelain", "--untracked-files=no", "--", "CHANGELOG.md"]) !== "";

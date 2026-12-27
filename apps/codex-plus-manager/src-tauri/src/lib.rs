@@ -298,7 +298,7 @@ pub fn run() {
     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
         "manager.start",
         serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION")
+            "version": codex_plus_core::version::current()
         }),
     );
     let Some(_guard) = acquire_single_instance_guard() else {
@@ -337,7 +337,7 @@ pub fn run() {
     std::thread::spawn(|| {
         let removed = codex_plus_core::update::prune_installed_installers(
             &codex_plus_core::paths::default_app_state_dir().join("updates"),
-            codex_plus_core::version::VERSION,
+            codex_plus_core::version::current(),
         );
         if !removed.is_empty() {
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(

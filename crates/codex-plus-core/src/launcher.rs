@@ -3010,7 +3010,7 @@ async fn dispatch_helper_connection(
             serde_json::to_vec(&serde_json::json!({
                 "status": "ok",
                 "message": "后端已连接",
-                "version": crate::version::VERSION,
+                "version": crate::version::current(),
                 "hideOfficialUsageAlert": crate::assets::hide_official_usage_alert_config(
                     &crate::settings::SettingsStore::default().load().unwrap_or_default()
                 ),

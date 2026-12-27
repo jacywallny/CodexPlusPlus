@@ -13,9 +13,15 @@ ${Using:StrFunc} UnStrStr
   !define ARCH "x64"
 !endif
 !define ROOT "..\..\.."
+!ifndef OUT_FILE
+  !define OUT_FILE "${ROOT}\dist\windows\CodexPlusPlus-${VERSION}-windows-${ARCH}-setup.exe"
+!endif
+!ifndef APP_EXE
+  !define APP_EXE "${ROOT}\dist\windows\app\codex-plus-plus.exe"
+!endif
 
 Name "Codex++"
-OutFile "${ROOT}\dist\windows\CodexPlusPlus-${VERSION}-windows-${ARCH}-setup.exe"
+OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Codex++"
 ; 沿用旧安装目录登记，覆盖升级继续安装到原目录。
 InstallDirRegKey HKCU "Software\Codex++" "InstallDir"
@@ -220,7 +226,7 @@ Section "Install"
   main_binary_abort:
     Abort
   main_binary_removed:
-  File "${ROOT}\dist\windows\app\codex-plus-plus.exe"
+  File "${APP_EXE}"
 
   ; 只迁移确实存在的桌面入口，用户删掉的入口在升级时仍不补建（issue #2376）。
   StrCpy $HadDesktopEntry 0
