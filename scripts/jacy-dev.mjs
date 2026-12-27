@@ -344,11 +344,42 @@ export function buildNsisArgs({ version, viVersion, fastCompress = true }) {
   return args;
 }
 
-export function detectChangedTestPackages(changedFiles) {
+export function isVersionOnlyCargoDiff(diffText) {
+  const lines = String(diffText || "").split(/\r?\n/);
+  let sawChange = false;
+  for (const line of lines) {
+    if (
+      !line
+      || line.startsWith("diff --git ")
+      || line.startsWith("index ")
+      || line.startsWith("--- ")
+      || line.startsWith("+++ ")
+      || line.startsWith("@@ ")
+      || line.startsWith(" ")
+      || line.startsWith("\\ No newline")
+    ) {
+      continue;
+    }
+    if (line.startsWith("+") || line.startsWith("-")) {
+      sawChange = true;
+      const body = line.slice(1).trim();
+      if (!/^version\s*=\s*"[^"]+"$/.test(body)) {
+        return false;
+      }
+    }
+  }
+  return sawChange;
+}
+
+export function detectChangedTestPackages(changedFiles, { versionOnlyCargoFiles = [] } = {}) {
+  const ignoredCargo = new Set((versionOnlyCargoFiles || []).map((f) => String(f || "").replaceAll("\\", "/").trim()));
   const pkgs = new Set();
   for (const raw of changedFiles || []) {
     const file = String(raw || "").replaceAll("\\", "/").trim();
     if (!file) continue;
+    if ((file === "Cargo.toml" || file === "Cargo.lock") && ignoredCargo.has(file)) {
+      continue;
+    }
     if (
       file.startsWith("crates/codex-plus-core/")
       || file.startsWith("assets/")
@@ -398,8 +429,8 @@ export function buildReleaseTestBlock({ skipTests, skipFrontendTests, forceCargo
     : [
         "$hasNextest = [bool](Get-Command cargo-nextest -ErrorAction SilentlyContinue)",
         "if ($hasNextest) {",
-        `  Write-Host '[jacy-dev] 使用 cargo-nextest 并行执行 ${scopeLabel}...'`,
-        `  cargo nextest run ${pkgFlags} --locked; $rustExit = $LASTEXITCODE`,
+        `  Write-Host '[jacy-dev] 使用 cargo-nextest (--profile jacy-ci) 并行执行 ${scopeLabel}...'`,
+        `  cargo nextest run --profile jacy-ci ${pkgFlags} --locked; $rustExit = $LASTEXITCODE`,
         "} else {",
         fallbackCargoBlock,
         "}",
@@ -474,7 +505,12 @@ function cmdRelease(tag, flags) {
       const diffFiles = runLocal("git", ["diff", "--name-only", `${prevTag}..HEAD`], { allowFail: true })
         .stdout.split(/\r?\n/)
         .filter(Boolean);
-      testPackages = detectChangedTestPackages(diffFiles);
+      const versionOnlyCargoFiles = ["Cargo.toml", "Cargo.lock"].filter((cargoFile) => {
+        if (!diffFiles.includes(cargoFile)) return false;
+        const diffText = runLocal("git", ["diff", "-U0", `${prevTag}..HEAD`, "--", cargoFile], { allowFail: true }).stdout;
+        return isVersionOnlyCargoDiff(diffText);
+      });
+      testPackages = detectChangedTestPackages(diffFiles, { versionOnlyCargoFiles });
       console.error(
         `[jacy-dev] --changed-tests (对比 ${prevTag}): ${testPackages ? testPackages.join(", ") : "涉及 core，执行全量"}`
       );
@@ -514,7 +550,9 @@ function cmdRelease(tag, flags) {
   runJacyPwsh(
     `${jacyEnvPrelude()}\n` +
     `Set-Location -LiteralPath $repoDir\n` +
+    `$swTotal = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     `node scripts/prepare-sherpa-cache.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
+    `$swFe = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     `$feFp = ${psQuote(frontendFp)}\n` +
     `$fpFile = Join-Path $preflightRoot 'frontend-dist.sha256'\n` +
     `$distIndex = Join-Path $repoDir 'apps\\codex-plus-manager\\dist\\index.html'\n` +
@@ -533,8 +571,14 @@ function cmdRelease(tag, flags) {
     `  } finally { Pop-Location }\n` +
     `  if ($feFp) { Set-Content -LiteralPath $fpFile -Value $feFp -Encoding utf8NoBOM }\n` +
     `}\n` +
+    `$swFe.Stop()\n` +
+    `$swTests = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     `${testSteps}\n` +
+    `$swTests.Stop()\n` +
+    `$swCargo = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     `cargo build --release --locked -p codex-plus-manager --bin codex-plus-plus; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
+    `$swCargo.Stop()\n` +
+    `$swPack = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     `if (Test-Path -LiteralPath 'dist/windows') { Remove-Item -LiteralPath 'dist/windows' -Recurse -Force }\n` +
     `New-Item -ItemType Directory -Force -Path 'dist/windows/app' | Out-Null\n` +
     `Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\\codex-plus-plus.exe') -Destination 'dist/windows/app/codex-plus-plus.exe'\n` +
@@ -573,6 +617,8 @@ function cmdRelease(tag, flags) {
     `$info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
     `Copy-Item -LiteralPath $setupPath -Destination ${psQuote(remoteStage)}\n` +
     `Copy-Item -LiteralPath $zipPath -Destination ${psQuote(remoteStage)}\n` +
+    `$swPack.Stop()\n` +
+    `$swUpload = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     (canDirectRelease
       ? [
           `$notesText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${psQuote(Buffer.from(body, "utf8").toString("base64"))}))`,
@@ -602,6 +648,9 @@ function cmdRelease(tag, flags) {
           `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
         ].join("\n") + "\n"
       : "") +
+    `$swUpload.Stop()\n` +
+    `$swTotal.Stop()\n` +
+    `Write-Host ("[jacy-dev] JACY 阶段耗时: frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, tests=" + [Math]::Round($swTests.Elapsed.TotalSeconds,1) + "s, cargo-release=" + [Math]::Round($swCargo.Elapsed.TotalSeconds,1) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, upload=" + [Math]::Round($swUpload.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
     `Write-Output "JACY_RELEASE_PACKAGED=$exeHash"`
   );
 
@@ -614,9 +663,15 @@ function cmdRelease(tag, flags) {
   if (existsSync(localStage)) rmSync(localStage, { recursive: true, force: true });
   mkdirSync(localStage, { recursive: true });
 
-  for (const fileName of [setupName, zipName, "build-info.json"]) {
-    runLocal("scp", [`${JACY_HOST}:E:/codexpp-preflight/release/${tag}/${fileName}`, join(localStage, fileName)]);
-  }
+  const tScpStart = Date.now();
+  runLocal("scp", [
+    `${JACY_HOST}:E:/codexpp-preflight/release/${tag}/${setupName}`,
+    `${JACY_HOST}:E:/codexpp-preflight/release/${tag}/${zipName}`,
+    `${JACY_HOST}:E:/codexpp-preflight/release/${tag}/build-info.json`,
+    localStage,
+  ]);
+  const scpSec = ((Date.now() - tScpStart) / 1000).toFixed(1);
+  console.error(`[jacy-dev] 从 JACY 拉回产物耗时: ${scpSec}s`);
 
   const shaEntries = [setupName, zipName, "build-info.json"].map((name) => [name, sha256File(join(localStage, name))]);
   const checksumsText = shaEntries.map(([name, sha]) => `${sha}  ${name}\n`).join("");

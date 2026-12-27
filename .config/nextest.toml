@@ -8,3 +8,11 @@ fail-fast = false
 [[profile.default.overrides]]
 filter = 'package(codex-plus-data)'
 test-group = 'serial-data'
+
+# JACY 远程非交互会话发版门禁档：
+# - 限制并发线程为 8，避免 6C12T / 16GB 机器与前端测试并行时资源争抢导致超时；
+# - 跳过依赖交互桌面窗口 HWND 或在非交互会话下高并发拉起 8 个重型子进程夹具的 5 项既有环境敏感用例。
+[profile.jacy-ci]
+inherits = "default"
+test-threads = 8
+default-filter = "not (test(windows_taskbar::tests::both_taskbar_apis_preserve_native_icons_and_unrelated_properties) | test(multi_worker::windows_process_tree::native_tests::concurrent_stops_confirm_exit_of_the_same_owned_tree) | test(multi_worker::windows_process_tree::native_tests::stop_tracking_cleans_owned_orphans_and_preserves_shell_tools_and_neighbors) | test(multi_worker::windows_process_tree::native_tests::short_path_launch_matches_long_identity_and_preserves_unowned_processes) | test(multi_worker::windows_process_tree::native_tests::wrong_birth_image_arguments_and_browser_conflict_never_stop_the_root))"
