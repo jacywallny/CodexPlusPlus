@@ -1618,6 +1618,16 @@ fn effective_model_detailed(
     default_model: &str,
     requested: &str,
 ) -> (String, bool) {
+    effective_model_detailed_with(gateway, binding, default_model, requested, false)
+}
+
+fn effective_model_detailed_with(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    default_model: &str,
+    requested: &str,
+    strict_qualified_provider: bool,
+) -> (String, bool) {
     let requested = requested.trim();
     if requested.is_empty() {
         return (default_model.to_string(), false);
@@ -1657,6 +1667,8 @@ fn effective_model_detailed(
     // 还在的供应商、池里又没人提供同名模型的，原样留着，由 resolve_plan 明确报错。
     if unpooled_qualified_bare(gateway, binding, &requested_slug).is_some()
         || unpooled_provider_prefix(gateway, binding, &requested_slug).is_some()
+        || (strict_qualified_provider
+            && unpooled_qualified(gateway, binding, &requested_slug).is_some())
     {
         return (requested_slug, false);
     }
@@ -2062,6 +2074,18 @@ fn expand_model(
     visiting: &mut Vec<String>,
     advance: bool,
 ) -> Vec<(RelayProfile, String)> {
+    expand_model_with(gateway, binding, model, depth, visiting, advance, true)
+}
+
+fn expand_model_with(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+    depth: usize,
+    visiting: &mut Vec<String>,
+    advance: bool,
+    allow_unpooled_prefix_fallback: bool,
+) -> Vec<(RelayProfile, String)> {
     if is_disabled_group_model(gateway, model) {
         return Vec::new();
     }
@@ -2085,9 +2109,10 @@ fn expand_model(
     }
     // `<供应商 id>/<模型>` 指向的供应商已经不在池里（删了 / 关了 / 被挑选排除），又没人把整串当
     // 模型名声明：前缀只是 Codex++ 的供应商 id，原样发给别家上游必然报「无权访问模型」（#2897）。
-    // 池里有别家提供去掉前缀的同名模型时，改由它们回答。只对 Agent 直接请求的模型（depth 0）这样做：
-    // 路由组成员钉在某家上，那家关了就该跳过，不能换成别家。
-    if depth == 0
+    // 池里有别家提供去掉前缀的同名模型时，改由它们回答。只对 Agent 直接请求的普通模型（depth 0）这样做：
+    // 路由组成员与显式指定供应商的压缩请求/压缩模型钉在某家上，那家不可用时不能换成别家。
+    if allow_unpooled_prefix_fallback
+        && depth == 0
         && let Some((_, rest)) = model.split_once('/')
         && !model.starts_with(GROUP_MODEL_PREFIX)
         && !rest.trim().is_empty()
@@ -3182,7 +3207,40 @@ pub fn resolve_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, false, false, None, None)
+    resolve_plan_with(
+        gateway,
+        agent,
+        requested_model,
+        conversation,
+        true,
+        false,
+        false,
+        None,
+        None,
+        false,
+    )
+}
+
+/// 专供压缩模型解析：带 `<供应商 id>/` 前缀的模型在对应供应商不可用时绝不剥离前缀降级为
+/// 公共模型池请求，由调用方按 `Fallback::Unavailable` 回退到主模型。
+pub(super) fn resolve_compaction_plan(
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    requested_model: &str,
+    conversation: Option<&str>,
+) -> anyhow::Result<RoutePlan> {
+    resolve_plan_with(
+        gateway,
+        agent,
+        requested_model,
+        conversation,
+        true,
+        false,
+        false,
+        None,
+        None,
+        true,
+    )
 }
 
 /// 同 [`resolve_plan`]，再看请求体里有没有图片：模型组设了图像输入模型、请求上下文又带图片时，
@@ -3194,8 +3252,31 @@ pub fn resolve_plan_for_request(
     conversation: Option<&str>,
     request: &serde_json::Value,
 ) -> anyhow::Result<RoutePlan> {
+    resolve_plan_for_request_path(
+        gateway,
+        agent,
+        requested_model,
+        conversation,
+        request,
+        "/responses",
+    )
+}
+
+/// 同 [`resolve_plan_for_request`]，额外接收请求路径以识别 `/responses/compact` 等原生压缩端点。
+pub(super) fn resolve_plan_for_request_path(
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    requested_model: &str,
+    conversation: Option<&str>,
+    request: &serde_json::Value,
+    request_path: &str,
+) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
     let continuation = request_is_continuation(request);
+    let strict_qualified_provider =
+        crate::protocol_proxy::is_responses_compact_proxy_path(request_path)
+            || crate::protocol_proxy::request_has_compaction_trigger(request)
+            || crate::protocol_proxy::input_has_upstream_compaction(request);
     resolve_plan_with(
         gateway,
         agent,
@@ -3206,6 +3287,7 @@ pub fn resolve_plan_for_request(
         continuation,
         request.get("model").and_then(serde_json::Value::as_str),
         super::effort::requested(request),
+        strict_qualified_provider,
     )
 }
 
@@ -3217,7 +3299,18 @@ pub fn preview_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, false, false, None, None)
+    resolve_plan_with(
+        gateway,
+        agent,
+        requested_model,
+        conversation,
+        false,
+        false,
+        false,
+        None,
+        None,
+        false,
+    )
 }
 
 /// 同 [`preview_plan`]，带图片的请求按图像输入模型预览（与 [`resolve_plan_for_request`] 一致）。
@@ -3230,6 +3323,9 @@ pub fn preview_plan_for_request(
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
     let continuation = request_is_continuation(request);
+    let strict_qualified_provider =
+        crate::protocol_proxy::request_has_compaction_trigger(request)
+            || crate::protocol_proxy::input_has_upstream_compaction(request);
     resolve_plan_with(
         gateway,
         agent,
@@ -3240,6 +3336,7 @@ pub fn preview_plan_for_request(
         continuation,
         request.get("model").and_then(serde_json::Value::as_str),
         super::effort::requested(request),
+        strict_qualified_provider,
     )
 }
 
@@ -3259,6 +3356,7 @@ fn resolve_plan_with(
     continuation: bool,
     source_model: Option<&str>,
     effort: Option<&str>,
+    strict_qualified_provider: bool,
 ) -> anyhow::Result<RoutePlan> {
     // 路由组按 Agent 各自一份（#2972）：只按这个 Agent 的路由组展开。
     let scoped = gateway.for_agent(agent);
@@ -3308,8 +3406,13 @@ fn resolve_plan_with(
             (target, false, group, group_id, None, sticky_ttl, relays)
         } else {
             let default_model = binding_default_model(gateway, binding);
-            let (model, mapped_to_default) =
-                effective_model_detailed(gateway, binding, &default_model, requested_model);
+            let (model, mapped_to_default) = effective_model_detailed_with(
+                gateway,
+                binding,
+                &default_model,
+                requested_model,
+                strict_qualified_provider,
+            );
             let selected = selected_provider(gateway, binding, &model)?;
             if selected.is_none() && is_disabled_group_model(gateway, &model) {
                 bail!("模型组 {model} 已停用");
@@ -3344,7 +3447,15 @@ fn resolve_plan_with(
                     }
                     relays
                 }
-                (None, None) => expand_model(gateway, binding, &model, 0, &mut Vec::new(), advance),
+                (None, None) => expand_model_with(
+                    gateway,
+                    binding,
+                    &model,
+                    0,
+                    &mut Vec::new(),
+                    advance,
+                    !strict_qualified_provider,
+                ),
             };
             if relays.is_empty()
                 && group_id.is_none()
@@ -3364,6 +3475,15 @@ fn resolve_plan_with(
                 bail!(
                     "模型 {model} 指定的供应商「{}」{reason}，池里也没有其它供应商提供 {rest}；为避免换成别的模型，这次请求没有发出。请在本地服务里打开该供应商或把它加回共享供应商，或改选其它模型",
                     provider.relay.name
+                );
+            }
+            if relays.is_empty()
+                && group_id.is_none()
+                && strict_qualified_provider
+                && let Some((prefix, _)) = unpooled_qualified(gateway, binding, &model)
+            {
+                bail!(
+                    "压缩请求指定的供应商前缀「{prefix}」当前不可用（模型 {model}），未降级为公共模型池请求"
                 );
             }
             if relays.is_empty() && group_id.is_none() {

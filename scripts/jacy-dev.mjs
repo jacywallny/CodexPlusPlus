@@ -99,14 +99,23 @@ async function initJacyTransport() {
   const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
   const lanFile = join(localAppData, "NatPierceWatchdog", "jacy-lan-addresses.txt");
   const keyPath = process.env.JACY_SSH_KEY || join(homedir(), ".ssh", "id_ed25519_jacywalln_tailscale");
-  if (!existsSync(lanFile) || !existsSync(keyPath)) {
+  const candidates = existsSync(lanFile)
+    ? parseLanCandidateIps(readFileSync(lanFile, "utf8"))
+    : [];
+  if (
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(DEFAULT_JACY_HOSTKEY_ALIAS) &&
+    !candidates.includes(DEFAULT_JACY_HOSTKEY_ALIAS)
+  ) {
+    candidates.push(DEFAULT_JACY_HOSTKEY_ALIAS);
+  }
+  if (!existsSync(keyPath) || candidates.length === 0) {
     return activeTransport;
   }
-  for (const ip of parseLanCandidateIps(readFileSync(lanFile, "utf8"))) {
-    const probe = await probeTcpPort(ip, 22, 350);
+  for (const ip of candidates) {
+    const probe = await probeTcpPort(ip, 22, 500);
     if (probe.ok) {
       activeTransport = buildSshTransport({ lanIp: ip, keyPath });
-      console.error(`[jacy-dev] 启用局域网直连通道: ${activeTransport.target}:22 (${probe.ms}ms)`);
+      console.error(`[jacy-dev] 启用直连通道: ${activeTransport.target}:22 (${probe.ms}ms)`);
       return activeTransport;
     }
   }

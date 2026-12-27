@@ -844,12 +844,13 @@ pub(crate) async fn open_responses_for_agent(
             }
         }
     }
-    let mut plan = route::resolve_plan_for_request(
+    let mut plan = route::resolve_plan_for_request_path(
         &gateway,
         agent,
         effective_target_model.as_deref().unwrap_or(model),
         conversation.as_deref(),
         &request,
+        request_path,
     ).inspect_err(|_| {
         // 托管记忆请求不走意图分类，此处失败时还没有向上游发过请求。
         if is_memory_request && let Some(id) = live_request_id {

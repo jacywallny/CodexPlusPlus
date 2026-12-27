@@ -184,17 +184,18 @@ pub fn decide(
     if continuation {
         return fallback(Fallback::Continuation);
     }
-    let declared = binding
-        .declared_models()
-        .iter()
-        .any(|declared| declared.eq_ignore_ascii_case(&model));
-    if !declared && !route::model_is_routable(gateway, binding, &model) {
+    if !route::model_is_routable(gateway, binding, &model) {
         return fallback(Fallback::Unavailable);
     }
-    let Ok(mut plan) = route::resolve_plan(gateway, agent, &model, conversation) else {
+    let Ok(mut plan) = route::resolve_compaction_plan(gateway, agent, &model, conversation) else {
         return fallback(Fallback::Unavailable);
     };
-    if plan.candidates.is_empty() && plan.waiting.is_empty() {
+    if plan.candidates.is_empty()
+        && (plan.waiting.is_empty()
+            || plan
+                .cooling
+                .is_none_or(|wait| wait > pipeline::COOLING_WAIT_LIMIT))
+    {
         return fallback(Fallback::Unavailable);
     }
     // 主模型路由里的供应商：同一家签发的原生压缩项它自己读得懂。
@@ -357,7 +358,38 @@ pub async fn open(
     if reason != Fallback::Failed {
         log(agent, &model, Some(reason), None);
     }
-    let outcome = Box::pin(pipeline::open(settings, main_plan, request)).await?;
+    let fallback_plan = if reason == Fallback::Failed && main_plan.candidates.len() > 1 {
+        let now = std::time::Instant::now();
+        let healthy: Vec<_> = main_plan
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                !crate::gateway::key_pool::has_active_quota_cooldown(
+                    &candidate.relay.id,
+                    &candidate.key.key_id,
+                    &candidate.upstream_model,
+                    candidate.key.purpose,
+                    now,
+                )
+            })
+            .cloned()
+            .collect();
+        if !healthy.is_empty() && healthy.len() < main_plan.candidates.len() {
+            let mut filtered = main_plan.clone();
+            filtered.candidates = healthy;
+            Some(filtered)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let outcome = Box::pin(pipeline::open(
+        settings,
+        fallback_plan.as_ref().unwrap_or(main_plan),
+        request,
+    ))
+    .await?;
     Ok((outcome, vec![fallback_reason(reason, &model)]))
 }
 
@@ -479,5 +511,129 @@ mod tests {
             Decision::Use(route) => assert_eq!(route.model, "group-b/cheap-chat"),
             other => panic!("expected Use(group-b/cheap-chat), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn qualified_compaction_model_never_falls_back_to_public_pool_when_provider_unavailable() {
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::RelayProfile;
+
+        let mut chatgpt = RelayProfile::default();
+        chatgpt.id = "chatgpt".into();
+        chatgpt.name = "ChatGPT Team".into();
+        chatgpt.protocol = RelayProtocol::Responses;
+        chatgpt.base_url = "https://chatgpt.example/v1".into();
+        chatgpt.api_key = "sk-chatgpt".into();
+        chatgpt.model = "gpt-6.2-sol".into();
+
+        let mut mofang = RelayProfile::default();
+        mofang.id = "mofang".into();
+        mofang.name = "mofang".into();
+        mofang.protocol = RelayProtocol::Responses;
+        mofang.base_url = "https://mofang.example/v1".into();
+        mofang.api_key = "sk-mofang".into();
+        mofang.model = "gpt-6.2-sol".into();
+
+        let mut gateway = GatewaySettings::default();
+        let mut chatgpt_provider = GatewayProvider::new(chatgpt, "");
+        chatgpt_provider.enabled = false;
+        gateway.providers.push(chatgpt_provider);
+        gateway.providers.push(GatewayProvider::new(mofang, ""));
+
+        let mut binding = AgentBinding::default();
+        binding.enabled = true;
+        binding.token = "cpx-gw-test".into();
+        binding.model = "mofang/gpt-6.2-sol".into();
+        // 即使绑定里仍残留声明，关闭/排除的供应商前缀也绝不能被剥离后转到公共池的 mofang。
+        binding.extra_models = vec!["chatgpt/gpt-6.2-sol".into()];
+        binding.compaction_model = "chatgpt/gpt-6.2-sol".into();
+        gateway.bindings.insert("codex".into(), binding);
+
+        let req = json!({
+            "model": "mofang/gpt-6.2-sol",
+            "input": [{"type": "compaction_trigger"}]
+        });
+        let main_plan =
+            route::resolve_plan(&gateway, &ToolId::Codex, "mofang/gpt-6.2-sol", None).unwrap();
+
+        // 1. 供应商被关闭时，必须回退主模型（Unavailable），不降级成公共池 gpt-6.2-sol。
+        match decide(&gateway, &ToolId::Codex, &req, "/responses", &main_plan, None) {
+            Decision::Fallback { model, reason } => {
+                assert_eq!(model, "chatgpt/gpt-6.2-sol");
+                assert_eq!(reason, Fallback::Unavailable);
+            }
+            other => panic!("expected Fallback(Unavailable), got {other:?}"),
+        }
+
+        // 2. 供应商被加入 pool_exclude 时同样如此。
+        gateway.providers[0].enabled = true;
+        gateway
+            .bindings
+            .get_mut("codex")
+            .unwrap()
+            .pool_exclude
+            .push("chatgpt".into());
+        match decide(&gateway, &ToolId::Codex, &req, "/responses", &main_plan, None) {
+            Decision::Fallback { model, reason } => {
+                assert_eq!(model, "chatgpt/gpt-6.2-sol");
+                assert_eq!(reason, Fallback::Unavailable);
+            }
+            other => panic!("expected Fallback(Unavailable) for pool_exclude, got {other:?}"),
+        }
+
+        // 3. /responses/compact 与带 compaction_trigger 的直接压缩请求也不得剥离 chatgpt/ 转到 mofang。
+        assert!(
+            route::resolve_plan_for_request_path(
+                &gateway,
+                &ToolId::Codex,
+                "chatgpt/gpt-6.2-sol",
+                None,
+                &json!({"model": "chatgpt/gpt-6.2-sol", "input": []}),
+                "/responses/compact",
+            )
+            .is_err(),
+            "/responses/compact 指定不可用供应商时不得降级到 mofang"
+        );
+        assert!(
+            route::resolve_plan_for_request_path(
+                &gateway,
+                &ToolId::Codex,
+                "chatgpt/gpt-6.2-sol",
+                None,
+                &json!({"model": "chatgpt/gpt-6.2-sol", "input": [{"type": "compaction_trigger"}]}),
+                "/responses",
+            )
+            .is_err(),
+            "RemoteV2 压缩请求指定不可用供应商时不得降级到 mofang"
+        );
+
+        // 4. 供应商仍在池内但处于长额度冷却（key_cooling）时，压缩模型直接判为 Unavailable。
+        gateway
+            .bindings
+            .get_mut("codex")
+            .unwrap()
+            .pool_exclude
+            .clear();
+        let chatgpt_plan =
+            route::resolve_plan(&gateway, &ToolId::Codex, "chatgpt/gpt-6.2-sol", None).unwrap();
+        let key = chatgpt_plan.candidates[0].key.clone();
+        crate::gateway::key_pool::record_failure_with_policy(
+            &key,
+            "gpt-6.2-sol",
+            &crate::gateway::key_pool::FailureClass::QuotaExhausted {
+                reset_after: Some(std::time::Duration::from_secs(3600)),
+            },
+            true,
+            std::time::Instant::now(),
+        );
+        match decide(&gateway, &ToolId::Codex, &req, "/responses", &main_plan, None) {
+            Decision::Fallback { model, reason } => {
+                assert_eq!(model, "chatgpt/gpt-6.2-sol");
+                assert_eq!(reason, Fallback::Unavailable);
+            }
+            other => panic!("expected Fallback(Unavailable) during long quota cooldown, got {other:?}"),
+        }
+        // 清理测试污染的进程级冷却状态。
+        crate::gateway::key_pool::record_success(&key, "gpt-6.2-sol", None);
     }
 }
