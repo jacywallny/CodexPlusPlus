@@ -274,6 +274,9 @@ impl AttemptSlot {
     }
 
     fn check(&self) -> anyhow::Result<()> {
+        if !super::lan_share::check_provider(&self.key.relay_id) {
+            return Err(DispatchBlocked.into());
+        }
         // 准备登录凭据或兼容重试期间可能发生了策略变化。读配置也会同步最新的凭据代次。
         let queued = self.queued.as_ref().map(|scope| scope.settings(self.key.purpose)).transpose()?;
         if let Some(relay) = &self.subscription {

@@ -3425,6 +3425,10 @@ fn resolve_plan_with(
     let binding = gateway
         .active_binding(agent)
         .with_context(|| format!("Codex++ 本地服务模式没有为 {} 开启", agent.as_str()))?;
+    if super::lan_share::is_lan_agent(agent) {
+        anyhow::ensure!(super::lan_share::permits_model(gateway, requested_model),
+            "局域网共享未授权此模型或供应商");
+    }
     if binding_pool_relays(gateway, binding).is_empty() {
         bail!("共享供应商是空的或都已关闭：请在本地服务的「供应商」里添加或打开供应商");
     }

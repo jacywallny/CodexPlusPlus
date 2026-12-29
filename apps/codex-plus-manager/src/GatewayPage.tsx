@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DynamicRoutingPanel } from "./DynamicRoutingPanel";
 import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
+import { LanSharePanel } from "./LanSharePanel";
 import { t, tf } from "./i18n";
 import {
   UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS,
@@ -1779,6 +1780,7 @@ function GatewayView({
             );
           })}
         </details>
+        <LanSharePanel notify={notify} />
         <GatewayExtrasPanel
           busy={busy !== null}
           notify={notify}

@@ -271,6 +271,10 @@ impl VlmConfig {
 
     /// 每次实际发送（含重试）独立计费，持有并发名额到响应体读完。
     fn acquire_gateway_slot(&self) -> Result<Option<key_pool::KeySlot>, String> {
+        if crate::gateway::lan_share::checking_device() && !self.gateway_key.as_ref()
+            .is_some_and(|key| crate::gateway::lan_share::check_provider(&key.relay_id)) {
+            return Err("局域网设备未获识图供应商授权".into());
+        }
         let Some(key) = &self.gateway_key else {
             return Ok(None);
         };
