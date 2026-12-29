@@ -106,6 +106,11 @@ impl RoomState {
         slot.as_ref().is_some_and(|sender| !sender.is_closed())
     }
 
+    fn is_current_peer(&self, peer: &RegisteredPeer) -> bool {
+        self.sender_for(peer.role)
+            .is_some_and(|sender| sender.same_channel(&peer.sender) && !sender.is_closed())
+    }
+
     fn set_sender(&mut self, role: Role, sender: PeerSender) {
         let slot = match role {
             Role::Host => &mut self.host,
@@ -462,6 +467,12 @@ async fn handle_websocket_connection(
                 if last_activity.elapsed() >= WS_IDLE_TIMEOUT {
                     break Ok(());
                 }
+                // A displaced socket can still reply to pings after its queue was dropped.
+                let current = state.lock().unwrap_or_else(|e| e.into_inner())
+                    .rooms.get(&peer.room).is_some_and(|room| room.is_current_peer(&peer));
+                if !current {
+                    break Ok(());
+                }
                 if let Err(error) = peer.sender.try_send(Message::Ping(Default::default())) {
                     break Err(anyhow::anyhow!("failed to queue websocket ping: {error}"));
                 }
@@ -717,51 +728,29 @@ fn forward_message(
     message: Message,
 ) -> anyhow::Result<()> {
     let message_bytes = message_len(&message);
-    let (target_role, target) = {
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(room) = state.rooms.get(&peer.room) else {
-            bail!("room disappeared while forwarding a message");
-        };
-        let target_role = match peer.role {
-            Role::Host => Role::Client,
-            Role::Client => Role::Host,
-        };
-        (target_role, room.sender_for(target_role))
+    // Check both endpoints and enqueue under one lock. try_send never waits for the socket.
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(room) = state.rooms.get_mut(&peer.room) else {
+        bail!("room disappeared while forwarding a message");
     };
-    let target = target.context("target peer is offline")?;
+    if !room.is_current_peer(peer) {
+        bail!("source peer is no longer registered");
+    }
+    let target_role = match peer.role {
+        Role::Host => Role::Client,
+        Role::Client => Role::Host,
+    };
+    let target = room
+        .sender_for(target_role)
+        .context("target peer is offline")?;
     if let Err(error) = target.try_send(message) {
-        clear_sender_if_same(state, &peer.room, target_role, &target);
+        // The verified source still occupies the other slot until its disconnect handler runs.
+        room.clear_sender(target_role);
         bail!("failed to queue message for target peer: {error}");
     }
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     state.forwarded_messages = state.forwarded_messages.saturating_add(1);
     state.forwarded_bytes = state.forwarded_bytes.saturating_add(message_bytes as u64);
     Ok(())
-}
-
-fn clear_sender_if_same(
-    state: &Arc<StdMutex<RelayState>>,
-    room_name: &str,
-    role: Role,
-    sender: &PeerSender,
-) {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    let should_remove_room = if let Some(room) = state.rooms.get_mut(room_name) {
-        let still_same_sender = room
-            .sender_for(role)
-            .as_ref()
-            .map(|current| current.same_channel(sender))
-            .unwrap_or(false);
-        if still_same_sender {
-            room.clear_sender(role);
-        }
-        room.is_empty()
-    } else {
-        false
-    };
-    if should_remove_room {
-        state.rooms.remove(room_name);
-    }
 }
 
 fn unregister_peer(state: &Arc<StdMutex<RelayState>>, peer: &RegisteredPeer) {
@@ -1626,6 +1615,61 @@ mod tests {
             client_receiver.try_recv().unwrap().into_message(),
             Message::Text("ok".into())
         );
+    }
+
+    #[test]
+    fn evicted_peer_cannot_forward_into_a_recreated_room_or_clear_its_replacement() {
+        let state = Arc::new(StdMutex::new(RelayState::default()));
+        let (host_tx, mut host_rx) = sender(2);
+        let (old_tx, _old_rx) = sender(1);
+        let host = peer_sender(&state, "room", Role::Host, host_tx);
+        let old = peer_sender(&state, "room", Role::Client, old_tx);
+        forward_message(&state, &host, Message::Text("ok".into())).unwrap();
+        assert!(forward_message(&state, &host, Message::Text("full".into())).is_err());
+        assert!(forward_message(&state, &old, Message::Text("stale".into())).is_err());
+        assert!(host_rx.try_recv().is_err());
+        unregister_peer(&state, &host);
+        assert_eq!(relay_status(&state).rooms, 0);
+
+        // The evicted socket is still open while a new pair takes the same room name.
+        let (new_host_tx, mut new_host_rx) = sender(2);
+        let (new_client_tx, mut new_client_rx) = sender(2);
+        let new_host = peer_sender(&state, "room", Role::Host, new_host_tx);
+        let new_client = peer_sender(&state, "room", Role::Client, new_client_tx);
+        assert!(forward_message(&state, &old, Message::Text("late".into())).is_err());
+        assert!(new_host_rx.try_recv().is_err());
+        unregister_peer(&state, &old);
+        forward_message(&state, &new_host, Message::Text("a".into())).unwrap();
+        forward_message(&state, &new_client, Message::Text("b".into())).unwrap();
+        assert_eq!(
+            new_client_rx.try_recv().unwrap().into_message(),
+            Message::Text("a".into())
+        );
+        assert_eq!(
+            new_host_rx.try_recv().unwrap().into_message(),
+            Message::Text("b".into())
+        );
+        let status = relay_status(&state);
+        assert_eq!(status.forwarded_messages, 3);
+        assert_eq!(status.forwarded_bytes, 4);
+        assert_eq!(status.active_connections, 2);
+        unregister_peer(&state, &new_host);
+        unregister_peer(&state, &new_client);
+        assert_eq!(relay_status(&state).rooms, 0);
+        assert_eq!(relay_status(&state).active_connections, 0);
+    }
+
+    #[test]
+    fn a_closed_host_writer_disables_forwarding_even_before_socket_cleanup() {
+        let state = Arc::new(StdMutex::new(RelayState::default()));
+        let (host_tx, host_rx) = sender(1);
+        let (client_tx, mut client_rx) = sender(1);
+        let host = peer_sender(&state, "room", Role::Host, host_tx);
+        let _client = peer_sender(&state, "room", Role::Client, client_tx);
+        drop(host_rx);
+        assert!(forward_message(&state, &host, Message::Text("stale".into())).is_err());
+        assert_eq!(relay_status(&state).forwarded_messages, 0);
+        assert!(client_rx.try_recv().is_err());
     }
 
     #[test]
