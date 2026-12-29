@@ -129,12 +129,13 @@ export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: 
   );
 }
 
-export function AgyLaunchButton({ busy, notify, taskRunning = false }: {
-  busy: boolean; notify: Notify; taskRunning?: boolean;
+export function AgyLaunchButton({ busy, notify, taskRunning = false, onActing }: {
+  busy: boolean; notify: Notify; taskRunning?: boolean; onActing?: (acting: boolean) => void;
 }) {
   const [identity, setIdentity] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
+  const [acting, setActing] = useState(false);
   const running = useRef(false);
   const generation = useRef(0);
   useEffect(() => {
@@ -176,8 +177,15 @@ export function AgyLaunchButton({ busy, notify, taskRunning = false }: {
         { title: t("重启 AGY"), confirmText: t("重启 AGY") })) return;
       if (seq !== generation.current) return;
       changed = true;
-      const next = await invoke<string>("agy_desktop", { expected: current });
-      if (seq === generation.current) setIdentity(next);
+      setActing(true);
+      onActing?.(true);
+      try {
+        const next = await invoke<string>("agy_desktop", { expected: current });
+        if (seq === generation.current) setIdentity(next);
+      } finally {
+        onActing?.(false);
+        setActing(false);
+      }
     } catch (err) {
       if (seq !== generation.current) return;
       setIdentity(null);
@@ -201,7 +209,8 @@ export function AgyLaunchButton({ busy, notify, taskRunning = false }: {
       <Button type="button" size="sm" className="codex-launch-button"
         disabled={(identity === null && !error) || working || busy || restartBlocked} onClick={() => void launch()}>
         {working ? <Loader2 className="animate-spin" /> : identity !== "" ? <RotateCw /> : <Play />}
-        {working ? t("处理中…") : identity === null ? (error ? t("重新检测") : t("检测中…"))
+        {acting ? (identity ? t("正在重启 AGY…") : t("正在启动 AGY…"))
+          : working ? t("处理中…") : identity === null ? (error ? t("重新检测") : t("检测中…"))
           : identity ? t("重启 AGY") : t("启动 AGY")}
       </Button>
     </span>

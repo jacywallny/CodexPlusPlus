@@ -57,6 +57,9 @@ export function agyCanSwitch(snapshot: AgyNativeSnapshot | null) {
 const transientStates = new Set<AgyNativeSnapshot["state"]>([
   "unknown", "activityUnknown", "activityUnavailable", "offline", "noWindow",
   "multipleWindows", "invalidAuth", "missingEmail", "unconfirmedTier",
+  // 恢复官方配置后，旧中转进程和刚启动的登录服务可能暂时返回这些状态。
+  // 仅限次重读，不据此放宽账号校验或重放切换操作。
+  "unsupported", "identityConflict",
 ]);
 const maxFailedChecks = 12;
 

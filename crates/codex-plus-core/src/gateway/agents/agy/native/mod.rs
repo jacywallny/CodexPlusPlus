@@ -39,14 +39,58 @@ fn valid(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-// 同一个管理器中，登录、移除、切号和读取列表不能交错。取消登录不排队。
+// 同一个管理器中，登录、移除、切号和重启不能交错。只读查询与取消登录不排队。
 pub(super) static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 仅在用户明确请求重启现有桌面时调用。首次启动没有需要保护的任务。
+/// 查询不持行动锁。重启只检查当前桌面的任务，切号或普通重启都等旧语言服务退出再启动。
 #[cfg(windows)]
-pub async fn ensure_idle_for_restart(ctx: &ApplyContext) -> anyhow::Result<()> {
-    engine::live_allowed()?;
-    host::DaemonLiveHostProbe::for_home(&ctx.agent_env.home)?.ensure_idle_for_restart().await
+pub async fn desktop_action(ctx: &ApplyContext, expected: Option<String>) -> anyhow::Result<String> {
+    use super::desktop;
+    use std::time::Duration;
+    use tokio::task::spawn_blocking;
+    use tokio::time::{Instant, sleep, timeout_at};
+
+    let Some(expected) = expected else {
+        let current = spawn_blocking(desktop::inspect_running).await??;
+        return Ok(current.map(|app| app.identity()).unwrap_or_default());
+    };
+    let _action = ACTION.try_lock()
+        .map_err(|_| anyhow::anyhow!("AGY 账号操作正在进行中，请稍后再重启"))?;
+    let current = spawn_blocking(desktop::inspect_running).await??;
+    ensure!(current.as_ref().map(|app| app.identity()).unwrap_or_default() == expected,
+        "AGY 状态已改变，请刷新后重试");
+    let probe = host::DaemonLiveHostProbe::for_home(&ctx.agent_env.home)?;
+    if let Some(app) = current {
+        engine::live_allowed()?;
+        let (pid, port) = probe.idle_hub(&app).await?;
+        spawn_blocking(move || {
+            ensure!(desktop::owns_language_server(&app, pid, port),
+                "AGY 本地服务已重启，请重新检测");
+            desktop::close_gracefully(&app, Some(pid))
+        }).await??;
+    }
+    let identity = spawn_blocking(desktop::launch_desktop).await??;
+    if engine::live_allowed().is_err() {
+        return Ok(identity);
+    }
+    // 进程出现通常早于语言服务和登录资料。超时后只返回进程身份，账号页继续只读复核。
+    let native = engine::check_mode(ctx).is_ok();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Ok(Some(app)) = spawn_blocking(desktop::inspect_running).await? {
+            ensure!(app.identity() == identity, "AGY 已重启，请重新检测");
+            if app.window_count > 0
+                && matches!(timeout_at(deadline, probe.ready(&app, native)).await, Ok(Ok(true)))
+            {
+                return Ok(identity);
+            }
+        }
+        sleep(Duration::from_millis(400)).await;
+    }
+    let current = spawn_blocking(desktop::inspect_running).await??;
+    ensure!(current.is_some_and(|app| app.identity() == identity),
+        "AGY 新窗口已退出或被替换，请重新检测");
+    Ok(identity)
 }
 
 pub async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: Option<&str>)

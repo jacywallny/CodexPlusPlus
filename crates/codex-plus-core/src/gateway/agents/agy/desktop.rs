@@ -69,14 +69,17 @@ fn registered_installation() -> anyhow::Result<(PathBuf, Option<String>)> {
         .context("未找到 Antigravity 桌面版，请检查安装位置")
 }
 
-/// 只信任实际安装目录内、同一用户会话的本地服务。
-pub(super) fn owns_language_server(pid: u32, port: u16) -> bool {
+/// 只信任实际安装目录内、同一用户会话、当前桌面启动的本地服务。
+pub(super) fn owns_language_server(desktop: &RunningDesktop, pid: u32, port: u16) -> bool {
     let Ok(exe) = installation() else { return false };
     let server = exe.with_file_name(r"resources\bin\language_server.exe");
     let Ok(Some(listener)) = win::capture_debug_listener(port, &server) else { return false };
-    if listener.process_id != pid { return false; }
-    let owner = |id| VerifiedStopProcess::capture(id, false).ok().flatten()?.stop_owner().ok();
-    owner(std::process::id()).is_some_and(|me| owner(pid) == Some(me))
+    if listener.process_id != pid || listener.birth_id < desktop.birth_id { return false; }
+    let Ok(Some(child)) = VerifiedStopProcess::capture(pid, false) else { return false };
+    child.birth_id == listener.birth_id
+        && child.parent_id().ok() == Some(desktop.process_id)
+        && desktop.handle.stop_owner().ok().is_some_and(|me| child.stop_owner().ok() == Some(me))
+        && desktop.handle.is_alive().unwrap_or(false)
 }
 
 fn paths_equal_win(a: &Path, b: &Path) -> bool {
@@ -278,42 +281,6 @@ fn spawn_and_wait(exe: &Path, scope: Option<&Path>) -> anyhow::Result<String> {
         }
     }
     anyhow::bail!("尚未确认 AGY 主进程启动，请检查桌面窗口")
-}
-
-/// 无 expected 只查询。启动和重启都校验页面最近一次观察到的进程身份。
-pub fn desktop(expected: Option<&str>) -> anyhow::Result<String> {
-    // 切号从关闭到核验之间也必须排斥普通重启，否则可能提前加载原登录。
-    let _action = expected.map(|_| super::native::ACTION.try_lock()
-        .map_err(|_| anyhow::anyhow!("AGY 账号操作正在进行中，请稍后再重启"))).transpose()?;
-    let _guard = desktop_lock()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("AGY 操作异常"))?;
-    let (exe, profile) = resolve_target()?;
-    let scope = profile.as_deref();
-    let old = running(&exe, scope)?;
-    let state = old.as_ref().map(identity).unwrap_or_default();
-    let Some(expected) = expected else {
-        return Ok(state);
-    };
-    ensure!(state == expected, "AGY 状态已改变，请刷新后重试");
-    if let Some(handle) = old {
-        ensure!(
-            handle.request_main_close()?,
-            "请先显示 AGY 主窗口，或从托盘完全退出"
-        );
-        for _ in 0..100 {
-            if !handle.is_alive()? {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        ensure!(
-            !handle.is_alive()?,
-            "AGY 仍在运行，请确认保存提示或从托盘完全退出。未强制结束进程"
-        );
-    }
-    ensure!(running(&exe, scope)?.is_none(), "AGY 已自行启动");
-    spawn_and_wait(&exe, scope)
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use super::cred::{
     atomic_write_text, encode_desktop_payload, payload_email, replace_checked,
     replace_scoped_checked,
 };
-use super::host::{Activity, DaemonLiveHostProbe, LiveHostProbe, LiveHostSnapshot};
+use super::host::{Activity, DaemonLiveHostProbe, LiveHostSnapshot};
 use super::oauth::{self, HttpNativeOAuthClient, NativeOAuthClient, RefreshError};
 use super::store::{NativeAccountVault, account_id, mask_email};
 use super::{NativeAccount, NativeStatus};
@@ -67,7 +67,7 @@ impl Session {
     }
 }
 
-// 不在 await 期间保存进程句柄。关闭前用进程创建时间和 PID 再次核对。
+// 关闭前用进程创建时间和 PID 再次核对。
 #[async_trait::async_trait]
 trait Desktop: Send + Sync {
     async fn observe(&self) -> anyhow::Result<Option<Session>>;
@@ -86,7 +86,7 @@ impl Desktop for WindowsDesktop<'_> {
     async fn observe(&self) -> anyhow::Result<Option<Session>> {
         check_mode(self.ctx)?;
         let Some(before) = desktop::inspect_running()? else { return Ok(None) };
-        let Some(live) = self.probe.probe().await? else { return Ok(None) };
+        let Some(live) = self.probe.probe(&before).await? else { return Ok(None) };
         let current = desktop::inspect_running()?.context("AGY 已退出，请重新检测")?;
         ensure!(before.identity() == current.identity(), "AGY 已重启，请重新检测");
         Ok(Some(Session { desktop: current.identity(), windows: current.window_count, live }))
@@ -96,9 +96,11 @@ impl Desktop for WindowsDesktop<'_> {
         live_allowed()?;
         let expected = current.desktop.clone();
         let hub = current.live.hub_pid;
+        let port = current.live.http_port;
         tokio::task::spawn_blocking(move || {
             let now = desktop::inspect_running()?.context("AGY 已退出")?;
             ensure!(now.identity() == expected, "AGY 进程已改变，请重新检测");
+            ensure!(desktop::owns_language_server(&now, hub, port), "AGY 本地服务已重启，请重新检测");
             desktop::close_gracefully(&now, Some(hub))
         }).await?
     }
@@ -254,8 +256,25 @@ async fn prepare_target(
     Ok((verified, cred))
 }
 
+// 登录刚恢复时，账号与套餐可能分两轮 RPC 才返回。只在同一空闲窗口上短暂重读；
+// 任务、窗口或服务发生变化时，交给调用者重新检查，不能用旧结果授权关闭。
+async fn read_session(desktop: &dyn Desktop) -> anyhow::Result<Option<Session>> {
+    let Some(mut first) = desktop.observe().await? else { return Ok(None) };
+    for _ in 0..2 {
+        if first.close_blocker().is_some() || first.live.personal_email.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let Some(next) = desktop.observe().await? else { return Ok(None) };
+        ensure!(first.desktop == next.desktop && first.live.hub_pid == next.live.hub_pid
+                && first.live.http_port == next.live.http_port, "AGY 本地服务已重启，请重新检测");
+        first = next;
+    }
+    Ok(Some(first))
+}
+
 async fn checked_session(desktop: &dyn Desktop, expected: &str, target: &str) -> anyhow::Result<Session> {
-    let s = desktop.observe().await?.context("请先启动 AGY 并登录个人账号")?;
+    let s = read_session(desktop).await?.context("请先启动 AGY 并登录个人账号")?;
     ensure!(s.fingerprint() == expected, "AGY 会话已变化，请重新检测");
     ensure!(
         matches!(s.state(), "ready" | "unconfirmedTier" | "identityConflict"),
@@ -529,14 +548,15 @@ async fn switch(
             reason = "AGY 新窗口尚未就绪";
             continue;
         }
-        // 新服务能响应 RPC 时登录资料可能还没加载完。只重读，绝不重放切换。
-        if matches!(next.live.personal_email, Err(super::host::LoginIssue::InvalidAuth
-            | super::host::LoginIssue::MissingEmail | super::host::LoginIssue::UnconfirmedTier))
-        {
-            reason = "新窗口未报告个人登录";
+        // 启动时不同 RPC 可能短暂返回前一轮的身份/登录方式。只读等待两次完整的成功核验。
+        let Some(verified) = next.live.email() else {
+            reason = if next.live.has_identity_conflict() {
+                "新窗口的登录方式或身份仍不一致"
+            } else {
+                "新窗口未报告个人登录"
+            };
             continue;
-        }
-        let verified = next.live.email().context("新窗口未报告个人登录，切换未核实。请在 AGY 检查账号")?;
+        };
         if verified != email {
             reason = if current_email.as_deref() == Some(verified) {
                 "重启后 AGY 仍报告原账号"
@@ -553,8 +573,9 @@ async fn switch(
             && (slot != Slot::Unified || (live["unified"] == true
                 && live["writer_id"].as_str() == Some(cred.metadata.writer_id.as_str()))),
             "重启后登录来源已变化，请重新检测");
-        if previous_hub != Some(next.live.hub_pid) {
-            confirmed_hub = Some(next.live.hub_pid);
+        let hub = (next.live.hub_pid, next.live.http_port);
+        if previous_hub != Some(hub) {
+            confirmed_hub = Some(hub);
             reason = "AGY 目标账号尚未稳定";
             continue;
         }
@@ -564,11 +585,13 @@ async fn switch(
     // 核验超时后只读复查，避免依据旧快照关闭刚开始任务或已被替换的实例。
     if let Some(last) = last_new_session.as_ref()
         && last.close_blocker().is_none()
+        && !last.live.has_identity_conflict()
         && let Ok(Some(fresh)) = desktop.observe().await
         && fresh.desktop == last.desktop
         && fresh.live.hub_pid == last.live.hub_pid
         && fresh.live.http_port == last.live.http_port
         && fresh.close_blocker().is_none()
+        && !fresh.live.has_identity_conflict()
         && desktop.close(&fresh).await.is_ok()
         && rollback_all().is_ok()
     {
@@ -605,7 +628,7 @@ pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: 
                 .await;
                 BACKFILL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
             }
-            match desktop.observe().await {
+            match read_session(&desktop).await {
                 Ok(s) => snapshot(&vault, s.as_ref()),
                 Err(_) => {
                     let mut view = snapshot(&vault, None)?;
@@ -616,7 +639,7 @@ pub(super) async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: 
         },
         (Some(expected), Some(id)) if super::valid(expected) && super::valid(id) => {
             switch(&desktop, &DefaultSystemCredentialStore(&ctx.agent_env.home),
-                &HttpNativeOAuthClient::new(client()?), &vault, expected, id, 36).await
+                &HttpNativeOAuthClient::new(client()?), &vault, expected, id, 51).await
         }
         _ => bail!("切换请求无效，请刷新账号列表"),
     }
@@ -875,6 +898,52 @@ mod tests {
         assert_eq!(b.active, account_id(B));
         assert_eq!(f.launches_observed.load(SeqCst), 4);
         assert_eq!(f.stops.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn agy_native_rechecks_startup_without_another_restart_or_stale_session() {
+        let f = Fixture::default();
+        f.pid.store(101, SeqCst);
+        f.loading.store(true, SeqCst);
+        let current = read_session(&f).await.unwrap().unwrap();
+        assert_eq!(current.live.email(), Some(A));
+        assert_eq!(f.launches_observed.load(SeqCst), 2);
+        assert_eq!(f.stops.load(SeqCst), 0);
+
+        let changed = Fixture { alter_observation: Some((2, |s| s.live.hub_pid += 1)), ..Fixture::default() };
+        changed.pid.store(101, SeqCst);
+        changed.loading.store(true, SeqCst);
+        assert!(read_session(&changed).await.is_err());
+        assert_eq!(changed.stops.load(SeqCst), 0);
+
+        f.loading.store(true, SeqCst);
+        f.busy.store(true, SeqCst);
+        assert_eq!(read_session(&f).await.unwrap().unwrap().state(), "busy");
+        assert_eq!(f.launches_observed.load(SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn agy_native_transient_auth_conflict_requires_two_clean_reads_without_replaying_switch() {
+        use super::super::host::LoginIssue;
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        let f = Fixture {
+            alter_observation: Some((2, |s| s.live.personal_email = Err(LoginIssue::Conflict))),
+            ..Fixture::default()
+        };
+        let expected = session(&f).await;
+        let result = switch(&f, &f, &f, &vault, &expected, &account_id(B), 4).await.unwrap();
+        assert_eq!(result.active, account_id(B));
+        assert_eq!(f.launches_observed.load(SeqCst), 4);
+        assert_eq!(f.stops.load(SeqCst), 1);
+
+        let blocked = Fixture {
+            alter_observation: Some((1, |s| s.live.personal_email = Err(LoginIssue::Unsupported))),
+            ..Fixture::default()
+        };
+        let expected = session(&blocked).await;
+        assert!(switch(&blocked, &blocked, &blocked, &vault, &expected, &account_id(B), 1).await.is_err());
+        assert_eq!(blocked.stops.load(SeqCst), 1);
     }
 
     #[tokio::test]

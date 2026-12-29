@@ -14,6 +14,7 @@ use anyhow::{Context, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::super::desktop::{RunningDesktop, owns_language_server};
 use super::store::{is_valid_email, normalize_email};
 
 const MAX_HUB_JSON_BYTES: u64 = 64 * 1024;
@@ -58,12 +59,6 @@ pub(super) enum Activity {
     Unavailable,
 }
 
-/// 抽象本地 AGY 宿主探测接口，便于状态机集成测试注入 `wiremock` 或虚拟宿主。
-#[async_trait::async_trait]
-pub trait LiveHostProbe: Send + Sync {
-    async fn probe(&self) -> anyhow::Result<Option<LiveHostSnapshot>>;
-}
-
 pub struct DaemonLiveHostProbe {
     daemon_dir: PathBuf,
     http: reqwest::Client,
@@ -85,38 +80,63 @@ impl DaemonLiveHostProbe {
         })
     }
 
-    fn verified_hub(&self) -> anyhow::Result<Option<DiscoveredHub>> {
+    fn verified_hub(&self, desktop: &RunningDesktop) -> anyhow::Result<Option<DiscoveredHub>> {
         let hubs = discover_live_hubs(&self.daemon_dir, is_pid_alive);
-        let mut verified = hubs.into_iter().filter(|hub| {
-            super::super::desktop::owns_language_server(hub.pid, hub.http_port)
-        });
-        let Some(hub) = verified.next() else { return Ok(None) };
-        ensure!(verified.next().is_none(), "有多个 AGY 本地服务，无法确定当前账号");
-        Ok(Some(hub))
+        select_hub(hubs, |hub| owns_language_server(desktop, hub.pid, hub.http_port))
     }
 
     // 直连模式也能检查任务，无须读取官方账号、模型或对话内容。
-    pub(super) async fn ensure_idle_for_restart(&self) -> anyhow::Result<()> {
-        let hub = self.verified_hub()?.context("AGY 服务尚未就绪，请稍后重试或从托盘正常退出")?;
+    pub(super) async fn idle_hub(&self, desktop: &RunningDesktop) -> anyhow::Result<(u32, u16)> {
+        // 仅重查未出现的 hub。服务歧义、RPC 失败及非空闲状态均立即停止。
+        let mut found = self.verified_hub(desktop)?;
+        for _ in 0..6 {
+            if found.is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            found = self.verified_hub(desktop)?;
+        }
+        let hub = found.context("AGY 服务尚未就绪，请稍后重试或从托盘正常退出")?;
         let base = format!("http://127.0.0.1:{}", hub.http_port);
         let response = rpc_post(&self.http, &base, "GetAllCascadeTrajectories", &hub.csrf_token)
             .await.map_err(|_| anyhow::anyhow!("暂时无法读取 AGY 任务状态，请稍后重试或从托盘正常退出"))?;
-        ensure!(super::super::desktop::owns_language_server(hub.pid, hub.http_port),
+        ensure!(owns_language_server(desktop, hub.pid, hub.http_port),
                 "AGY 本地服务已重启，请重新检测");
-        check_restart_activity(&response)
+        check_restart_activity(&response)?;
+        Ok((hub.pid, hub.http_port))
     }
 
-}
-
-#[async_trait::async_trait]
-impl LiveHostProbe for DaemonLiveHostProbe {
-    async fn probe(&self) -> anyhow::Result<Option<LiveHostSnapshot>> {
-        let Some(hub) = self.verified_hub()? else { return Ok(None) };
+    pub(super) async fn probe(&self, desktop: &RunningDesktop) -> anyhow::Result<Option<LiveHostSnapshot>> {
+        let Some(hub) = self.verified_hub(desktop)? else { return Ok(None) };
         let snapshot = probe_hub(&self.http, &hub).await?;
-        ensure!(super::super::desktop::owns_language_server(hub.pid, hub.http_port),
+        ensure!(owns_language_server(desktop, hub.pid, hub.http_port),
                 "AGY 本地服务已重启，请重新检测");
         Ok(Some(snapshot))
     }
+
+    // 只等待这一轮启动对应的宿主。中转不要求个人邮箱，官方模式需等待完整的个人身份。
+    pub(super) async fn ready(&self, desktop: &RunningDesktop, native: bool) -> anyhow::Result<bool> {
+        let Some(hub) = self.verified_hub(desktop)? else { return Ok(false) };
+        let base = format!("http://127.0.0.1:{}", hub.http_port);
+        let ready = login_ready(&self.http, &base, &hub.csrf_token, native).await?;
+        Ok(ready && owns_language_server(desktop, hub.pid, hub.http_port))
+    }
+}
+
+async fn login_ready(http: &reqwest::Client, base: &str, csrf: &str, native: bool) -> anyhow::Result<bool> {
+    let auth = rpc_post(http, base, "GetAuthStatus", csrf).await?;
+    if !native {
+        return Ok(auth.get("authResult").unwrap_or(&auth).get("hasValidAuth") == Some(&Value::Bool(true)));
+    }
+    let user = rpc_post(http, base, "GetUserStatus", csrf).await?;
+    Ok(personal_email(&auth, &user).is_ok())
+}
+
+fn select_hub(
+    hubs: Vec<DiscoveredHub>, mut belongs_to_desktop: impl FnMut(&DiscoveredHub) -> bool,
+) -> anyhow::Result<Option<DiscoveredHub>> {
+    let mut verified = hubs.into_iter().filter(|hub| belongs_to_desktop(hub));
+    let Some(hub) = verified.next() else { return Ok(None) };
+    ensure!(verified.next().is_none(), "有多个 AGY 本地服务，无法确定当前账号");
+    Ok(Some(hub))
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -276,6 +296,10 @@ impl LoginIssue {
 impl LiveHostSnapshot {
     pub(super) fn email(&self) -> Option<&str> {
         self.personal_email.as_deref().ok()
+    }
+
+    pub(super) fn has_identity_conflict(&self) -> bool {
+        matches!(self.personal_email, Err(LoginIssue::Conflict | LoginIssue::Unsupported))
     }
 }
 
@@ -652,6 +676,43 @@ mod tests {
         assert_eq!(snap.email(), Some("alice@example.invalid"));
         assert_eq!(snap.activity, Activity::Idle);
         assert_eq!(snap.models, ["Gemini 4 Neon"]);
+    }
+
+    #[test]
+    fn agy_native_selects_only_the_current_desktops_hub_even_if_an_older_service_lives() {
+        let hubs = || [10, 11].into_iter().map(|pid| DiscoveredHub {
+            pid, http_port: 41800 + pid as u16, csrf_token: "fixture".into(), ls_version: "2.43.1".into(),
+        }).collect();
+        assert_eq!(select_hub(hubs(), |h| h.pid == 11).unwrap().unwrap().pid, 11);
+        assert!(select_hub(hubs(), |_| false).unwrap().is_none());
+        assert!(select_hub(hubs(), |_| true).is_err());
+    }
+
+    #[tokio::test]
+    async fn agy_native_startup_requires_personal_identity_only_after_restoring_official_mode() {
+        let server = MockServer::start().await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (auth, user) = unified_pro();
+        for (rpc, response, count) in [
+            ("GetAuthStatus", json!({"authResult":{"hasValidAuth":true,"authMode":"AUTH_MODE_ENTERPRISE_GATEWAY"}}), 2),
+            ("GetUserStatus", json!({"userStatus":{}}), 1),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/exa.language_server_pb.LanguageServerService/{rpc}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(count as u64).mount(&server).await;
+        }
+        assert!(login_ready(&http, &server.uri(), "fixture", false).await.unwrap());
+        assert!(!login_ready(&http, &server.uri(), "fixture", true).await.unwrap());
+        server.verify().await;
+        server.reset().await;
+        for (rpc, response) in [("GetAuthStatus", auth), ("GetUserStatus", user)] {
+            Mock::given(method("POST"))
+                .and(path(format!("/exa.language_server_pb.LanguageServerService/{rpc}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1).mount(&server).await;
+        }
+        assert!(login_ready(&http, &server.uri(), "fixture", true).await.unwrap());
     }
 
     #[test]

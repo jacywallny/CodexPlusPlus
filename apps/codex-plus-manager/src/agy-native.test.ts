@@ -221,6 +221,33 @@ test("首次检测失败可手动复核，启动竞态只读回状态，不会�
   assert.equal(app.prompts.length, 0);
 });
 
+test("连续点重启与回焦只执行一次，等待新宿主期间显示进度，完成后可再次重启", async () => {
+  let finish!: (value: string) => void;
+  let host = "first";
+  const mutations: string[] = [];
+  const app = mount(async (_cmd, args) => {
+    if (args.expected === null) return host;
+    mutations.push(args.expected);
+    return new Promise<string>(resolve => { finish = resolve; });
+  }, true, true);
+  await flush();
+  for (const next of ["second", "third"]) {
+    const button = app.render().buttons.get("重启 AGY");
+    button.onClick();
+    await flush();
+    assert.ok(app.render().buttons.get("正在重启 AGY…").disabled);
+    button.onClick();
+    await app.focus();
+    host = next;
+    finish(next);
+    await flush();
+  }
+  assert.deepEqual(mutations, ["first", "second"]);
+  assert.equal(app.events.length, 2);
+  assert.equal(app.render().buttons.get("重启 AGY").disabled, false);
+  app.unmount();
+});
+
 test("已核实的运行任务阻止重启，空闲解除，不挡未启动桌面的首次启动", async () => {
   for (const id of ["host:2", ""]) {
     const calls: (string | null)[] = [];
@@ -283,6 +310,31 @@ test("任务或窗口阻塞时只读复查，恢复空闲后可切换并停止�
     assert.deepEqual(ui.busy, []);
     ui.unmount();
   }
+});
+
+test("恢复官方后遇到旧中转和登录过渡状态，只读跟踪到新会话，不重放重启或切号", async () => {
+  const states = ["ready", "unsupported", "identityConflict", "missingEmail", "invalidAuth", "ready"];
+  let calls = 0;
+  const ui = mount(async (cmd, args) => {
+    assert.equal(cmd, "agy_native_accounts");
+    assert.equal(args.target, null);
+    assert.equal(args.session, null);
+    const state = states[calls++];
+    return state === "ready" ? status(calls === 1 ? "a" : "b", "s" + calls) : status("", "", state);
+  });
+  await flush();
+  ui.render();
+  await ui.restart();
+  for (let i = 2; i < states.length; ++i) {
+    assert.ok(ui.render().buttons.get("切换并重启").disabled);
+    await ui.tick();
+  }
+  const current = ui.render();
+  assert.match(current.text, /model-b/);
+  assert.equal(current.buttons.get("切换并重启").disabled, false);
+  await ui.tick();
+  assert.equal(calls, states.length);
+  ui.unmount();
 });
 
 test("普通重启或外部重开后切号使用重新核实的会话", async () => {

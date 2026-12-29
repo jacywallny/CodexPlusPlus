@@ -133,6 +133,11 @@ fn write_config(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet, direct: bool
         let choice = split_choice(&entry.id);
         let details = choice.as_ref().and_then(|(model, effort)| tier(&format!("{model}-{effort}")))
             .or_else(|| tier(&entry.id));
+        // AGY 按 provider 识别编排/执行候选。只补已知 Gemini 系列的元数据，
+        // 不改直连的 %2D、网关的 @effort- 或供应商自己的模型别名。
+        if details.is_some() || crate::gemini_native::family(entry.id.rsplit('/').next().unwrap_or_default()).is_some() {
+            item["provider"] = json!("google");
+        }
         if let Some((family, level, window, limit)) = details {
             let label = match level {
                 "LOW" => "Low", "MEDIUM" => "Medium", "HIGH" => "High", _ => "XHigh",
@@ -178,6 +183,48 @@ mod tests {
     }
 
     #[test]
+    fn agy_nanlab_roles_keep_the_existing_wire_ids_and_unrelated_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv::at(tmp.path());
+        let mut ids = Vec::new();
+        for family in ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"] {
+            for level in crate::gemini_native::family(family).unwrap().1 {
+                ids.push(format!("{family}-{level}"));
+            }
+        }
+        assert_eq!(ids.len(), 11);
+        ids.extend(["gemini-helium-high", "gemini-helium-medium", "gemini-helium-low",
+            "gemini-helium-xhigh", "other-high", "gemini-4-carbon-xhigh"].map(String::from));
+        let wiring = Wiring {
+            agent: "agy".into(), root: "https://sub.nanlabapi.top/antigravity".into(),
+            token: "fixture".into(), default_model: "gemini-4-carbon-high".into(), small_model: ids[0].clone(),
+            models: ids.iter().map(|id| ModelEntry {
+                id: id.clone(), display_name: id.clone(), context_window: None,
+                reasoning_levels: vec![], input_modalities: vec![], supports_reasoning: false,
+                default_reasoning_level: None, max_output_tokens: None, provider: None,
+            }).collect(),
+        };
+        let mut files = FileSet::new();
+        files.json(&path(&env)).unwrap().insert("userSettings".into(), json!({"orchestratorModel":"keep"}));
+        write_config(&env, &wiring, &mut files, true).unwrap();
+        let cfg = files.json(&path(&env)).unwrap();
+        assert_eq!(cfg["gateway"], json!({"enabled":true,"url":wiring.root,"apiKey":"fixture","wireProtocol":"genai"}));
+        assert_eq!(cfg["models"]["defaultModelId"], "gemini-4-carbon%2Dhigh");
+        assert_eq!(cfg["userSettings"]["orchestratorModel"], "keep");
+        let list = cfg["models"]["list"].as_array().unwrap();
+        assert_eq!(list.len(), ids.len());
+        for (idx, (item, id)) in list.iter().zip(&ids).enumerate() {
+            if idx < 11 {
+                let (family, effort) = id.rsplit_once('-').unwrap();
+                assert_eq!(item["provider"], "google");
+                assert_eq!(item["modelId"], format!("{family}%2D{effort}"));
+            } else {
+                assert_eq!(item, &json!({"modelId":id, "displayName":id}));
+            }
+        }
+    }
+
+    #[test]
     fn agy_menu_effort_wins_without_rewriting_other_models_or_generation_options() {
         for key in ["generationConfig", "generation_config"] {
             let mut model = String::from("lab/gemini-4-neon%40effort-xhigh");
@@ -218,6 +265,8 @@ mod tests {
         assert_eq!(config["gateway"]["wireProtocol"], "genai");
         let item = &config["models"]["list"][0];
         assert_eq!(item["modelId"], config["models"]["defaultModelId"]);
+        assert_eq!(item["provider"], "google");
+        assert_eq!(item["modelId"], "lab/gemini-4-neon-xhigh@effort-xhigh");
         assert_eq!(item["maxTokens"], 524288);
         assert_eq!(item["maxOutputTokens"], 65536);
         assert_eq!(item["supportsImages"], true);

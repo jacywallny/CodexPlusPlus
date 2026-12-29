@@ -18,6 +18,8 @@ export function AgyProvidersPage({
 }) {
   const { payload, error } = useGatewayState(2500);
   const [busy, setBusy] = useState<string | null>(null);
+  // 启动过程中锁住配置编辑，仍接收桌面就绪后的首次账号刷新。
+  const [launching, setLaunching] = useState(false);
   const run = useMemo(() => makeRun(setBusy, publishGatewayPayload, notify), [notify]);
   const native = useAgyNativeAccounts({ busy: busy !== null, setBusy });
   const showLaunch = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
@@ -26,12 +28,12 @@ export function AgyProvidersPage({
     <div className="cx-page gw-page cx-codex-connection-page" data-page="agy-providers">
       <TopbarActions>
         {showLaunch ? <AgyLaunchButton busy={busy !== null} notify={notify}
-          taskRunning={native.snapshot?.state === "busy"} /> : null}
+          onActing={setLaunching} taskRunning={native.snapshot?.state === "busy"} /> : null}
       </TopbarActions>
       {payload ? (
         <AgyWorkbench
-          busy={busy}
-          native={native}
+          busy={launching ? "agy-desktop" : busy}
+          native={launching ? { ...native, disabled: true } : native}
           notify={notify}
           onOpenProviderPool={onOpenProviderPool}
           payload={payload}
