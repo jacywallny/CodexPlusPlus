@@ -584,6 +584,7 @@ export type WeixinConnectStatusResult = CommandResult<{
 }>;
 
 export type WeixinQrResult = CommandResult<{
+  qrGeneration?: number;
   qrStatus: string;
   qrContent: string;
   qrSvg: string;

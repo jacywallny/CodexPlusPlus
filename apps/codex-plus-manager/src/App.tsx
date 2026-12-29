@@ -694,7 +694,7 @@ export function App() {
         break;
       case "weixin":
         // 微信页从最近的会话里挑，读第一页。
-        loads.push(refreshWeixinStatus(true), refreshLocalSessions(true));
+        loads.push(refreshWeixinStatus(true), refreshRecentWeixinSessions());
         break;
       case "userScripts":
       case "claudeExtensions":
@@ -1097,6 +1097,8 @@ export function App() {
   } = useMultiLaunch({ run, call, showNotice, route });
   const {
     localSessionsRef,
+    recentWeixinSessions,
+    refreshRecentWeixinSessions,
     refreshLocalSessions,
     selectSessionIndexCleanupCandidates,
     listProjectSessions,
@@ -1257,6 +1259,7 @@ export function App() {
     refreshWeixinStatus,
     weixinStatus,
     weixinQr,
+    weixinQrLoading,
     beginWeixinQrLogin,
     startWeixinConnect,
     stopWeixinConnect,
@@ -2425,10 +2428,11 @@ export function App() {
               form={settingsForm}
               status={weixinStatus}
               qr={weixinQr}
-              sessions={localSessions?.sessions ?? []}
+              qrLoading={weixinQrLoading}
+              sessions={recentWeixinSessions}
               onFormChange={setSettingsForm}
               autoSave={<SettingsAutoSave dirty={settingsDirty} form={settingsForm} actions={actions} />}
-              onQrLogin={() => void beginWeixinQrLogin()}
+              onQrLogin={beginWeixinQrLogin}
               onStart={() => void startWeixinConnect()}
               onStop={() => void stopWeixinConnect()}
               onChooseWorkDir={() => void chooseWeixinPath("workDir")}

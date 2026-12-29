@@ -35,6 +35,8 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
     candidates: SessionIndexCleanupCandidate[];
     resolve: (selectedIds: string[] | null) => void;
   } | null>(null);
+  const [recentWeixinSessions, setRecentWeixinSessions] = useState<LocalSession[]>([]);
+  const weixinSessionRequest = useRef(0);
   const [localSessions, setLocalSessions] = useState<LocalSessionsResult | null>(null);
   const localSessionsRef = useRef(localSessions);
   localSessionsRef.current = localSessions;
@@ -72,6 +74,20 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
   // 组内与管理抽屉的读取不会更新主列表或记住的筛选。
   const listSessionSourcePage = (offset: number, limit: number, filter: LocalSessionFilter) =>
     call<LocalSessionsResult>("list_local_sessions", { request: { offset, limit, ...filter } });
+
+  // 微信的目录选择器只取最近活跃会话，独立于管理页的分页、来源组和待发送的搜索。
+  const refreshRecentWeixinSessions = async () => {
+    const request = ++weixinSessionRequest.current;
+    setRecentWeixinSessions([]);
+    try {
+      const page = await listSessionSourcePage(0, 50, { query: "", archived: false, sourceGroupKey: null });
+      if (request !== weixinSessionRequest.current) return;
+      setRecentWeixinSessions(page.sessions ?? []);
+      if (!isSuccessStatus(page.status)) showNotice(t("读取会话失败"), page.message, "failed");
+    } catch (error) {
+      if (request === weixinSessionRequest.current) showNotice(t("读取会话失败"), String(error), "failed");
+    }
+  };
 
   const saveSessionSourceRules = async (rules: SessionSourceRule[], expectedRevision: string) => {
     const result = await run(() => call<SaveSessionSourceRulesResult>("save_session_source_rules", { request: { rules, expectedRevision } }));
@@ -215,6 +231,8 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
   return {
     localSessionsRef,
     refreshLocalSessions,
+    recentWeixinSessions,
+    refreshRecentWeixinSessions,
     selectSessionIndexCleanupCandidates,
     listProjectSessions,
     deleteLocalSession,

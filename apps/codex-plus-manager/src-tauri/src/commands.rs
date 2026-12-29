@@ -596,6 +596,7 @@ pub struct SettingsPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeixinQrPayload {
+    pub qr_generation: u64,
     pub qr_status: String,
     pub qr_content: String,
     pub qr_svg: String,
@@ -604,6 +605,13 @@ pub struct WeixinQrPayload {
     pub has_token: bool,
 }
 
+#[derive(Default)]
+struct WeixinQrState {
+    generation: u64,
+    session: Option<WeixinQrSession>,
+}
+
+#[derive(Clone)]
 struct WeixinQrSession {
     base_url: String,
     route_tag: String,
@@ -5043,6 +5051,14 @@ pub async fn weixin_connect_qr_start(
     base_url: String,
     route_tag: String,
 ) -> CommandResult<WeixinQrPayload> {
+    let generation = {
+        // 与确认写入串行；网络请求期间释放锁，让下一次刷新立即作废旧请求。
+        let _control = weixin_control().lock().await;
+        let mut current = weixin_qr_state();
+        current.generation = current.generation.wrapping_add(1);
+        current.session = None;
+        current.generation
+    };
     match codex_plus_core::connect::weixin::WeixinClient::fetch_qr_code(&base_url, &route_tag).await
     {
         Ok(qr) => {
@@ -5059,12 +5075,15 @@ pub async fn weixin_connect_qr_start(
                 qr_content: qr.qr_content.clone(),
                 qr_svg: qr_svg.clone(),
             };
-            if let Ok(mut current) = weixin_qr_session().lock() {
-                *current = Some(session);
+            let mut current = weixin_qr_state();
+            if current.generation != generation {
+                return superseded_weixin_qr();
             }
+            current.session = Some(session);
             ok(
                 "微信登录二维码已生成。",
                 WeixinQrPayload {
+                    qr_generation: generation,
                     qr_status: "wait".to_string(),
                     qr_content: qr.qr_content,
                     qr_svg,
@@ -5081,17 +5100,43 @@ pub async fn weixin_connect_qr_start(
     }
 }
 
+fn save_weixin_qr_settings(
+    store: &SettingsStore,
+    settings: &mut BackendSettings,
+    session: &WeixinQrSession,
+    status: &codex_plus_core::connect::weixin::WeixinQrStatus,
+) -> anyhow::Result<()> {
+    // 通用设置补丁不接收绑定人 ID。用版本校验将扫码身份与凭据一次写入。
+    let account = status.ilink_bot_id.trim();
+    let owner = status.ilink_user_id.trim();
+    if !owner.is_empty() || settings.weixin_connect_account_id != account {
+        settings.weixin_connect_linked_user_id = owner.to_owned();
+    }
+    if settings.weixin_connect_allow_from.trim().is_empty() && !owner.is_empty() {
+        settings.weixin_connect_allow_from = owner.to_owned();
+    }
+    settings.weixin_connect_enabled = true;
+    settings.weixin_connect_token = status.bot_token.trim().to_owned();
+    settings.weixin_connect_account_id = account.to_owned();
+    settings.weixin_connect_base_url = if status.baseurl.trim().is_empty() {
+        session.base_url.clone()
+    } else {
+        status.baseurl.trim().trim_end_matches('/').to_owned()
+    };
+    settings.weixin_connect_route_tag.clone_from(&session.route_tag);
+    settings.settings_revision = store.save_versioned(settings)?;
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
-    let session = weixin_qr_session().lock().ok().and_then(|current| {
-        current.as_ref().map(|session| WeixinQrSession {
-            base_url: session.base_url.clone(),
-            route_tag: session.route_tag.clone(),
-            qr_code: session.qr_code.clone(),
-            qr_content: session.qr_content.clone(),
-            qr_svg: session.qr_svg.clone(),
-        })
-    });
+pub async fn weixin_connect_qr_status(qr_generation: Option<u64>) -> CommandResult<WeixinQrPayload> {
+    let (generation, session) = {
+        let current = weixin_qr_state();
+        if qr_generation.is_some_and(|expected| expected != current.generation) {
+            return superseded_weixin_qr();
+        }
+        (current.generation, current.session.clone())
+    };
     let Some(session) = session else {
         return failed(
             "当前没有待确认的微信二维码。",
@@ -5105,12 +5150,23 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
         &session.qr_code,
     )
     .await;
+    let _control = weixin_control().lock().await;
+    {
+        let mut current = weixin_qr_state();
+        if current.generation != generation || current.session.is_none() {
+            return superseded_weixin_qr();
+        }
+        if !result.as_ref().is_ok_and(|status| matches!(status.status.as_str(), "" | "wait" | "scaned")) {
+            current.session = None;
+        }
+    }
     let qr_status = match result {
         Ok(status) => status,
         Err(error) => {
             return failed(
                 &format!("查询微信扫码状态失败：{error}"),
                 WeixinQrPayload {
+                    qr_generation: generation,
                     qr_status: "failed".to_string(),
                     qr_content: session.qr_content,
                     qr_svg: session.qr_svg,
@@ -5123,25 +5179,11 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
     };
 
     if qr_status.status == "confirmed" {
-        let _control = weixin_control().lock().await;
-        let still_current = weixin_qr_session()
-            .lock()
-            .map(|current| {
-                current
-                    .as_ref()
-                    .is_some_and(|current| current.qr_code == session.qr_code)
-            })
-            .unwrap_or(false);
-        if !still_current {
-            return failed(
-                "微信登录二维码已更新，请使用当前二维码。",
-                empty_weixin_qr_payload("missing"),
-            );
-        }
         if qr_status.bot_token.trim().is_empty() || qr_status.ilink_bot_id.trim().is_empty() {
             return failed(
                 "微信已确认登录，但网关未返回完整凭据。",
                 WeixinQrPayload {
+                    qr_generation: generation,
                     qr_status: "failed".to_string(),
                     qr_content: session.qr_content,
                     qr_svg: session.qr_svg,
@@ -5152,7 +5194,7 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
             );
         }
         let store = SettingsStore::default();
-        let settings = match store.load() {
+        let mut settings = match store.load() {
             Ok(settings) => settings,
             Err(error) => {
                 return failed(
@@ -5161,53 +5203,22 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
                 );
             }
         };
-        let base_url = if !qr_status.baseurl.trim().is_empty() {
-            qr_status.baseurl.trim().trim_end_matches('/').to_string()
-        } else {
-            session.base_url.clone()
-        };
-        let mut patch = json!({
-            "revision": settings.settings_revision,
-            "weixinConnectEnabled": true,
-            "weixinConnectToken": qr_status.bot_token,
-            "weixinConnectAccountId": qr_status.ilink_bot_id,
-            "weixinConnectBaseUrl": base_url,
-            "weixinConnectRouteTag": session.route_tag,
-        });
-        if settings.weixin_connect_allow_from.trim().is_empty()
-            && !qr_status.ilink_user_id.trim().is_empty()
-        {
-            patch["weixinConnectAllowFrom"] = json!(qr_status.ilink_user_id);
-        }
-        // 记下扫码的本人：只有本人能在微信里用加加、审批（白名单里可能还有别人）。
-        if !qr_status.ilink_user_id.trim().is_empty() {
-            patch["weixinConnectLinkedUserId"] = json!(qr_status.ilink_user_id);
-        }
-        let settings = match store.update(patch) {
-            Ok(settings) => settings,
-            Err(error) => {
-                return failed(
-                    &format!("微信登录成功，但保存连接凭据失败：{error}"),
-                    WeixinQrPayload {
-                        qr_status: "failed".to_string(),
-                        qr_content: session.qr_content,
-                        qr_svg: session.qr_svg,
-                        account_id: qr_status.ilink_bot_id,
-                        linked_user_id: qr_status.ilink_user_id,
-                        has_token: false,
-                    },
-                );
-            }
-        };
-        if let Ok(mut current) = weixin_qr_session().lock() {
-            if current
-                .as_ref()
-                .is_some_and(|current| current.qr_code == session.qr_code)
-            {
-                *current = None;
-            }
+        if let Err(error) = save_weixin_qr_settings(&store, &mut settings, &session, &qr_status) {
+            return failed(
+                &format!("微信登录成功，但保存连接凭据失败：{error}"),
+                WeixinQrPayload {
+                    qr_generation: generation,
+                    qr_status: "failed".to_string(),
+                    qr_content: session.qr_content,
+                    qr_svg: session.qr_svg,
+                    account_id: qr_status.ilink_bot_id,
+                    linked_user_id: qr_status.ilink_user_id,
+                    has_token: false,
+                },
+            );
         }
         let payload = WeixinQrPayload {
+            qr_generation: generation,
             qr_status: "confirmed".to_string(),
             qr_content: String::new(),
             qr_svg: String::new(),
@@ -5244,9 +5255,16 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
         };
     }
 
+    if !matches!(qr_status.status.as_str(), "" | "wait" | "scaned" | "expired") {
+        return failed(
+            "获取或检查登录状态失败，请刷新二维码重试。",
+            empty_weixin_qr_payload("failed"),
+        );
+    }
     ok(
         "微信扫码状态已更新。",
         WeixinQrPayload {
+            qr_generation: generation,
             qr_status: qr_status.status,
             qr_content: session.qr_content,
             qr_svg: session.qr_svg,
@@ -5596,9 +5614,16 @@ fn spawn_weixin_connect(
     Ok(current_weixin_status())
 }
 
-fn weixin_qr_session() -> &'static Mutex<Option<WeixinQrSession>> {
-    static SESSION: OnceLock<Mutex<Option<WeixinQrSession>>> = OnceLock::new();
-    SESSION.get_or_init(|| Mutex::new(None))
+fn weixin_qr_state() -> std::sync::MutexGuard<'static, WeixinQrState> {
+    static STATE: OnceLock<Mutex<WeixinQrState>> = OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn superseded_weixin_qr() -> CommandResult<WeixinQrPayload> {
+    failed(
+        "微信登录二维码已更新，请使用当前二维码。",
+        empty_weixin_qr_payload("missing"),
+    )
 }
 
 fn weixin_runtime() -> &'static Mutex<Option<WeixinRuntime>> {
@@ -5625,6 +5650,7 @@ fn current_weixin_status() -> codex_plus_core::connect::WeixinConnectStatus {
 
 fn empty_weixin_qr_payload(status: &str) -> WeixinQrPayload {
     WeixinQrPayload {
+        qr_generation: 0,
         qr_status: status.to_string(),
         qr_content: String::new(),
         qr_svg: String::new(),
@@ -14345,6 +14371,87 @@ fn default_log_lines() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weixin_qr_persists_the_bound_user_separately_from_allowed_contacts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = super::SettingsStore::new(root.path().join("settings.json"));
+        let mut settings = store.load().unwrap();
+        settings.weixin_connect_allow_from = "owner,guest".into();
+        let session = super::WeixinQrSession {
+            base_url: "https://example.invalid".into(),
+            route_tag: String::new(),
+            qr_code: "fixture".into(),
+            qr_content: String::new(),
+            qr_svg: String::new(),
+        };
+        let status = codex_plus_core::connect::weixin::WeixinQrStatus {
+            bot_token: "fixture".into(),
+            ilink_bot_id: "account".into(),
+            ilink_user_id: "owner".into(),
+            ..Default::default()
+        };
+        super::save_weixin_qr_settings(&store, &mut settings, &session, &status).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.weixin_connect_linked_user_id, "owner");
+        assert_eq!(saved.weixin_connect_allow_from, "owner,guest");
+        assert_eq!(saved.settings_revision, settings.settings_revision);
+        store.update(serde_json::json!({"weixinConnectAllowFrom": "guest"})).unwrap();
+        assert!(super::save_weixin_qr_settings(&store, &mut settings, &session, &status).is_err());
+        assert_eq!(store.load().unwrap().weixin_connect_allow_from, "guest");
+    }
+
+    #[tokio::test]
+    async fn weixin_qr_late_start_and_poll_cannot_replace_a_fresher_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::{Duration, timeout};
+
+        async fn accept(listener: &TcpListener) -> TcpStream {
+            let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+            let mut input = [0; 1024];
+            let size = socket.read(&mut input).await.unwrap();
+            assert!(input[..size].starts_with(b"GET "));
+            socket
+        }
+
+        async fn respond(mut socket: TcpStream, body: &str) {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let start = || tokio::spawn(super::weixin_connect_qr_start(base.clone(), String::new()));
+        let first = start();
+        let slow = accept(&listener).await;
+        let second = start();
+        respond(accept(&listener).await, r#"{"qrcode":"two","qrcode_img_content":"second"}"#).await;
+        let newer = second.await.unwrap();
+        assert_eq!(newer.payload.qr_content, "second");
+        respond(slow, r#"{"qrcode":"one","qrcode_img_content":"first"}"#).await;
+        assert_eq!(first.await.unwrap().payload.qr_status, "missing");
+        let poll = tokio::spawn(super::weixin_connect_qr_status(Some(newer.payload.qr_generation)));
+        let delayed_status = accept(&listener).await;
+        let third = start();
+        respond(accept(&listener).await, r#"{"qrcode":"three","qrcode_img_content":"third"}"#).await;
+        let newest = third.await.unwrap();
+        respond(delayed_status, r#"{"status":"scaned"}"#).await;
+        assert_eq!(poll.await.unwrap().payload.qr_status, "missing");
+        let stale = super::weixin_connect_qr_status(Some(newer.payload.qr_generation)).await;
+        assert_eq!(stale.payload.qr_status, "missing");
+        let poll = tokio::spawn(super::weixin_connect_qr_status(Some(newest.payload.qr_generation)));
+        respond(accept(&listener).await, "invalid JSON").await;
+        let failed = poll.await.unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.payload.qr_status, "failed");
+        assert_eq!(failed.payload.qr_content, "third");
+        assert!(super::weixin_qr_state().session.is_none());
+    }
+
+
     #[test]
     fn weixin_import_directory_checks_local_path_and_outbound_policy() {
         let root = tempfile::tempdir().unwrap();

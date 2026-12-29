@@ -462,6 +462,10 @@ pub fn run() {
             cu_pip::start(app.handle().clone());
             commands::start_weixin_connect_from_saved_settings();
             // 远程控制（默认关闭）：打开过就随管理器启动。
+            let remote_app = app.handle().clone();
+            codex_plus_core::remote_control::on_bridge_change(move || {
+                let _ = remote_app.emit_to(MAIN_WINDOW_LABEL, "codex-plus-remote-control-changed", ());
+            });
             remote_control_commands::start_from_saved_state_in_background();
             commands::resume_existing_codex_background(
                 app.handle().clone(),
