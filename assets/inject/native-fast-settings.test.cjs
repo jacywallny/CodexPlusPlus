@@ -46,7 +46,8 @@ async function runNativeFastSettingsTests() {
   assert.equal(await context.loadBackendSettingsState(), true);
   assert.equal(predictions.relax("local"), true);
   assert.deepEqual(Object.keys(context.window.__codexPlusNativePredictionsState.settings).sort(), [
-    "codexAppNativePredictions", "enhancementsEnabled", "nativePredictionsIndependentRelayId", "nativePredictionsLocalApiConfigured",
+    "codexAppNativePredictions", "codexAppPredictionCache", "enhancementsEnabled", "nativePredictionCacheScope",
+    "nativePredictionsIndependentRelayId", "nativePredictionsLocalApiConfigured", "nativePredictionsProvider",
   ]);
   response.nativePredictionsLocalApiConfigured = false;
   assert.equal(await context.loadBackendSettingsState(), true);

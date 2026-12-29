@@ -2043,7 +2043,6 @@ pub fn try_acquire(key: &KeyRef, limits: KeyLimits, now: Instant) -> Option<KeyS
 #[must_use = "名额在 drop 时释放，要持有到请求真正结束"]
 pub struct KeySlot {
     rpm: Option<u32>,
-    held: Option<((String, String), Instant)>,
     held: Option<(Arc<Mutex<KeyUsage>>, Instant)>,
 }
 

@@ -67,13 +67,7 @@ fn collect_sse(
             frames.extend(converter.finish());
             (Some(frames), converter.request_usage())
         }
-        UpstreamWireApi::Gemini => {
-            let mut converter =
-                crate::gemini_bridge::GeminiSseToResponsesConverter::with_request(request);
-            let mut frames = converter.push_bytes(body);
-            frames.extend(converter.finish());
-            (Some(frames), converter.request_usage())
-        }
+        // GeminiNative 在个人版传输边界已规范化为 Chat 流。
         _ => anyhow::bail!("该上游协议无法聚合为 Responses 响应"),
     };
     let mut response =
@@ -238,7 +232,7 @@ mod tests {
             "message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]});
         let anthropic = json!({"type":"message","id":"msg_1","model":"fixture","role":"assistant",
             "content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn"});
-        let gemini = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"Hello"}]},
+        let _gemini = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"Hello"}]},
             "finishReason":"STOP"}]});
         for (wire, original, stream) in [
             (
@@ -255,11 +249,6 @@ mod tests {
                 UpstreamWireApi::AnthropicMessages,
                 anthropic.clone(),
                 crate::gateway::anthropic_outbound::anthropic_message_to_sse(&anthropic),
-            ),
-            (
-                UpstreamWireApi::Gemini,
-                gemini.clone(),
-                crate::gateway::gemini_outbound::gemini_response_to_sse(&gemini),
             ),
         ] {
             let request = json!({"model":"fixture","stream":false});
@@ -375,7 +364,6 @@ mod tests {
         for (wire, complete, limited) in [
             (UpstreamWireApi::ChatCompletions, "stop", "length"),
             (UpstreamWireApi::AnthropicMessages, "end_turn", "max_tokens"),
-            (UpstreamWireApi::Gemini, "STOP", "MAX_TOKENS"),
         ] {
             for (text, reason, error, success) in [
                 ("summary", complete, false, true),
@@ -390,8 +378,6 @@ mod tests {
                         json!({"type":"message","stop_reason":reason,
                         "content":[{"type":"text","text":text}]})
                     }
-                    UpstreamWireApi::Gemini => json!({"candidates":[{
-                        "finishReason":reason,"content":{"parts":[{"text":text}]}}]}),
                     _ => unreachable!(),
                 };
                 if error {

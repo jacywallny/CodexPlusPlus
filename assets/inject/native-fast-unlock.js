@@ -832,7 +832,8 @@
     const rspack = root.__codexPlusNativeFastRspack;
     // 持久化只由已加载的原生编辑器插件管理，避免两个入口各自采样。
     const cacheRenderer = root.__codexPlusNativePredictionsRspack
-      && root.__codexPlusNativePredictions?.state?.settings?.codexAppPredictionCache === true
+      && (root.__codexPlusNativePredictions?.state?.settings?.codexAppPredictionCache === true
+        || (root.__codexPlusNativePredictions?.state?.settings?.nativePredictionsProvider && !options.predictionAssets?.length))
       && active.some(item => item.id === "predictions")
       && entries.length > 0 && entries.every(url => /\/\d+\.[a-f\d]+\.js$/.test(url));
     if (cacheRenderer && active.length === 1 && !features.fast && !features.picker) {

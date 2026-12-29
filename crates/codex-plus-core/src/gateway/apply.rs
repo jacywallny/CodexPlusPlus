@@ -5230,9 +5230,8 @@ pub fn manage_agy_direct(ctx: &ApplyContext, action: &str, id: &str, input: Opti
             }
             "edit" => {
                 let direct = gateway.agy_direct_providers.iter_mut().find(|p| find(p)).context("直连供应商不存在")?;
-                let mut view = GatewaySettings { providers: vec![direct.clone()], ..Default::default() };
-                update_provider_in(&mut view, id, input.context("缺少供应商配置")?)?;
-                let mut edited = view.providers.remove(0);
+                let mut edited = direct.clone();
+                update_provider_in(&mut edited, id, input.context("缺少供应商配置")?.clone())?;
                 edited.enabled = true;
                 anyhow::ensure!(agents::agy::direct_supported(&edited), "无法用于 AGY 直连，原配置已保留");
                 edited.enabled = direct.enabled;

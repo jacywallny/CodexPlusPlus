@@ -875,19 +875,8 @@ mod tests {
         assert_eq!(chat["tool_choice"], "required");
         assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
         assert_eq!(chat["tools"][0]["function"]["name"], "one");
-        let gemini = crate::gemini_bridge::responses_to_gemini_request(response).unwrap();
-        let config = &gemini["toolConfig"]["functionCallingConfig"];
-        assert_eq!(
-            config,
-            &json!({"mode":"ANY","allowedFunctionNames":["one"]})
-        );
-        assert_eq!(
-            gemini["tools"][0]["functionDeclarations"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let native = crate::gemini_native::request(&chat, "fixture");
+        assert_eq!(native["tools"][0]["functionDeclarations"].as_array().unwrap().len(), 1);
         request["tool_choice"]["allowed_tools"]["tools"] = json!([]);
         assert!(chat_to_responses(&request).is_err());
         request["tool_choice"]["allowed_tools"]["tools"] =
@@ -898,7 +887,6 @@ mod tests {
             "tool_choice":{"type":"allowed_tools","tools":[{"type":"function","name":"missing"}]}
         });
         assert!(crate::protocol_proxy::responses_to_chat_completions(unmatched.clone()).is_err());
-        assert!(crate::gemini_bridge::responses_to_gemini_request(unmatched).is_err());
     }
 
     #[test]

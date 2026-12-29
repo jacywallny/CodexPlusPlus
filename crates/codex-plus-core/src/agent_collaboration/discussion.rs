@@ -77,7 +77,7 @@ pub async fn speak(turn: DiscussionTurn) -> anyhow::Result<String> {
     ensure!(available_models()?.contains(&turn.model), "请选择本地服务中已接入 Codex 的模型");
     tokio::time::timeout(Duration::from_secs(300), async {
         let (mut response, _slot) = server::open_responses_for_agent(
-            &agent, "/responses", &body.to_string(), None, Default::default(), None, None,
+            &agent, "/responses", &body.to_string(), None, Default::default(), None, None, &mut None,
         ).await.map_err(|_| anyhow::anyhow!("无法连接模型，请检查本地服务和供应商设置"))?;
         ensure!((200..300).contains(&response.status_code), "本轮请求失败，HTTP {}", response.status_code);
         let bytes = response.read_body().await.context("读取讨论回答失败")?;

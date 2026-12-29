@@ -13401,13 +13401,13 @@ mod injection_budget_tests {
         let text = "cli_auth_credentials_store = 'file'\n";
         std::fs::write(&auth, original).unwrap();
         std::fs::write(&config, text).unwrap();
-        let env = super::codex_launch_env(&settings, app.path(), &instance);
+        let env = super::codex_launch_env(&settings, app.path(), &instance, home.path());
         assert!(env.iter().any(|(k, v)| *k == "CODEX_HOME" && v == home.path().to_string_lossy().as_ref()));
         assert_eq!(env.iter().filter(|(k, _)| *k == "CODEX_APP_SERVER_FORCE_CLI").count(), 1);
         assert_eq!(std::fs::read_to_string(&auth).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
         std::fs::write(&auth, r#"{"OPENAI_API_KEY":"fixture","tokens":{}}"#).unwrap();
-        let mixed = super::codex_launch_env(&settings, app.path(), &instance);
+        let mixed = super::codex_launch_env(&settings, app.path(), &instance, home.path());
         assert!(!mixed.iter().any(|(k, _)| matches!(*k, "CODEX_HOME" | "CODEX_APP_SERVER_FORCE_CLI")));
     }
 

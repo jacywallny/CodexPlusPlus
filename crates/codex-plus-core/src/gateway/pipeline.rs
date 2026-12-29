@@ -869,7 +869,7 @@ async fn open_candidates(
                 let mut running = Box::pin(CURRENT_ATTEMPT.scope(std::cell::RefCell::new(slot), async {
                     match native {
                         Some(passthrough) => {
-                            attempt_native(settings, candidate, passthrough, &request).await
+                            attempt_native(candidate, passthrough, &request).await
                         }
                         None => {
                             let opening = Box::pin(attempt_pipeline(
@@ -882,7 +882,7 @@ async fn open_candidates(
                             {
                                 let scope = HttpAttempt::new(
                                     settings, header_deadline, &candidate.relay, &candidate.upstream_model,
-                                    live_request_id, trace.attempts, queued, stream_controls,
+                                    request.live_request_id, trace.attempts, queued, stream_controls,
                                 );
                                 HTTP_ATTEMPT.scope(scope, opening).await
                             } else {
@@ -2520,7 +2520,7 @@ mod stream_watch_tests {
                 model_list: "m".into(),
                 ..Default::default()
             }, "manual"));
-            group.members.push(GroupMember { model: format!("{id}/m"), weight: 1 });
+            group.members.push(GroupMember { model: format!("{id}/m"), weight: 1, disabled: false });
         }
         let model = format!("group/{}", group.id);
         gateway.groups.push(group);

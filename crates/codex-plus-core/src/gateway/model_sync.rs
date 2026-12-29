@@ -1275,7 +1275,7 @@ mod tests {
         store.save(&gateway).unwrap();
         store_previewed_protocols(&store, store.load().unwrap().provider(id).unwrap(), BTreeMap::from([
             ("upstream".into(), RelayProtocol::ChatCompletions),
-            ("skipped".into(), RelayProtocol::Gemini),
+            ("skipped".into(), RelayProtocol::GeminiNative),
         ]));
         let mut edit = ModelEditContext {
             original_models: vec!["base".into()],

@@ -3454,7 +3454,7 @@ fn resolve_plan_with(
         advance,
     };
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
-    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, relays) =
+    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
         if is_claude_review(agent, requested_model) {
             let (name, _) = crate::model_suffix::parse_model_suffix(binding.claude_auto_mode_model.trim());
             let (target, group, relays) = expand_strict_target(

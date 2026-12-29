@@ -881,6 +881,7 @@ pub(crate) async fn preprocess_images(
             strip_images_for_protocol(messages, responses)?;
         }
     }
+    Ok(())
 }
 
 // ── URL hashing ───────────────────────────────────────────────────────
@@ -1160,7 +1161,7 @@ fn is_http_url(url: &str) -> bool {
     head.starts_with("http://") || head.starts_with("https://")
 }
 
-fn parse_image_data_url_parts(url: &str) -> Option<(String, String)> {
+pub(crate) fn parse_image_data_url_parts(url: &str) -> Option<(String, String)> {
     let trimmed = url.trim();
     if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
         return None;
@@ -1959,16 +1960,17 @@ pub async fn test_vlm_once(
         .acquire()
         .await
         .expect("vlm semaphore closed");
-    if let Some(reason) = config.resolution_error.as_ref() {
-        return VlCallOutcome {
-            status: "client_error".to_string(),
-            http_code: None,
-            duration_ms: 0,
-            error: Some(reason.clone()),
-            text: None,
-            raw_request: None,
-            raw_response: None,
-        };
+    let client_error = |reason| VlCallOutcome {
+        status: "client_error".to_string(),
+        http_code: None,
+        duration_ms: 0,
+        error: Some(reason),
+        text: None,
+        raw_request: None,
+        raw_response: None,
+    };
+    if let Some(reason) = config.credential_error() {
+        return client_error(reason);
     }
     let protocol = config.effective_protocol();
     let endpoint = vlm_endpoint_for_protocol(&config.base_url, protocol);

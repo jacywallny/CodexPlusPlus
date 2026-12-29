@@ -331,6 +331,9 @@ pub struct RelayProfile {
     /// 网关与直连模式的供应商 id 各自独立，按 id 查会误用同名直连供应商的代理。
     #[serde(skip)]
     pub gateway_proxy: Option<String>,
+    /// 仅用于内存中区别同名网关和直连凭据。
+    #[serde(skip)]
+    pub gateway_key_scope: Option<String>,
     /// 同一家供应商登录的其余账号（网关轮着用它们的额度）。第一个账号仍是 `auth_contents` 本身，
     /// 只有一个账号时这里为空，和以前完全一样。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -584,6 +587,7 @@ impl Default for RelayProfile {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            gateway_key_scope: None,
             accounts: Vec::new(),
             model_protocols: BTreeMap::new(),
             direct_only: false,
@@ -2441,6 +2445,7 @@ impl BackendSettings {
                 anthropic_impersonate_claude_code: false,
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
+                gateway_key_scope: None,
                 accounts: Vec::new(),
                 model_protocols: BTreeMap::new(),
                 direct_only: false,
@@ -2531,6 +2536,7 @@ impl BackendSettings {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            gateway_key_scope: None,
             accounts: Vec::new(),
             model_protocols: BTreeMap::new(),
             direct_only: false,

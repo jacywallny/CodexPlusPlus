@@ -597,6 +597,7 @@ async fn final_relay_and_attempts_survive_success_and_disconnect_for_both_protoc
                 .map(|id| GroupMember {
                     model: format!("{id}/m"),
                     weight: 1,
+                    disabled: false,
                 })
                 .into(),
             ..Default::default()

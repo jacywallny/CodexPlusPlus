@@ -424,7 +424,7 @@ async fn open_bound(
         return Ok((opened, None));
     }
     if opened.is_stream && let Some(id) = live_request_id {
-        pipeline::watch_stream(id, &plan, candidate, None, false, started);
+        pipeline::watch_stream(id, &plan, candidate, None, false, false, started);
     } else {
         key_pool::record_success_since(&candidate.key, &candidate.upstream_model, None, started);
     }
