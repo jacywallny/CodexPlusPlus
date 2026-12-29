@@ -29,7 +29,7 @@ export type AgyNativeSnapshot = {
   session: string;
   state: "ready" | "busy" | "offline" | "unsupported" | "unknown" | "isolated"
     | "noWindow" | "multipleWindows" | "activityUnknown" | "activityUnavailable"
-    | "invalidAuth" | "missingEmail" | "unconfirmedTier" | "identityConflict";
+    | "invalidAuth" | "missingEmail" | "unconfirmedTier" | "identityConflict" | "requiresNative";
   active: string;
   login_slot?: "Unified" | "Classic";
   accounts: AgyNativeAccount[];
@@ -50,6 +50,16 @@ export type AgyNativeController = {
   cancelLogin: () => void;
 };
 
+export function agyCanSwitch(snapshot: AgyNativeSnapshot | null) {
+  return !!snapshot?.session && ["ready", "unconfirmedTier", "identityConflict"].includes(snapshot.state);
+}
+
+const transientStates = new Set<AgyNativeSnapshot["state"]>([
+  "unknown", "activityUnknown", "activityUnavailable", "offline", "noWindow",
+  "multipleWindows", "invalidAuth", "missingEmail", "unconfirmedTier",
+]);
+const maxFailedChecks = 12;
+
 function statusText(state?: AgyNativeSnapshot["state"]) {
   switch (state) {
     case "busy": return t("AGY 仍有任务运行中，结束后会自动重新检测。");
@@ -64,6 +74,7 @@ function statusText(state?: AgyNativeSnapshot["state"]) {
     case "identityConflict": return t("检测到组织账号或身份信息冲突，已暂停切换。");
     case "unsupported": return t("未确认 AGY 个人登录。请核对账号和连接方式。");
     case "unknown": return t("无法确认 AGY 桌面状态，已暂停切换。");
+    case "requiresNative": return t("请先恢复 AGY 原生登录并重启");
     case "isolated": return t("隔离模式已禁用真实账号操作。");
     default: return t("仅切换已单独授权的 Google 官方订阅账号。供应商池中的网关订阅不参与切换。");
   }
@@ -90,14 +101,31 @@ export function useAgyNativeAccounts({
   const [note, setNote] = useState("");
   const [pending, setPending] = useState("");
   const generation = useRef(0);
-  const working = useRef(false);
+  const working = useRef<AgyNativeAction | null>(null);
+  const failedChecks = useRef(0);
+  const [paused, setPaused] = useState(false);
+  const resetChecks = () => { failedChecks.current = 0; setPaused(false); };
+  const recordCheck = (state: AgyNativeSnapshot["state"]) => {
+    // 正常执行中的任务持续只读观察。探测失败时限次，等待用户回到窗口或手动刷新。
+    if (transientStates.has(state)) {
+      if (++failedChecks.current >= maxFailedChecks) setPaused(true);
+    } else resetChecks();
+  };
   const waiting = useRef(false);
   const confirming = useRef(false);
 
   async function run(action: AgyNativeAction, id?: string) {
-    if (working.current || (busy && action !== "refresh")) return;
+    // 重启、切换连接后强制刷新可淘汰旧探测，但不能打断登录或切号。
+    const reading = working.current === "refresh" || working.current === "recheck";
+    if (working.current && !(action === "refresh" && reading)) return;
+    if (busy && action !== "refresh") return;
+    const currentSnapshot = snapshotRef.current;
+    if (action === "switch" && (!agyCanSwitch(currentSnapshot) || !id
+      || currentSnapshot?.session !== snapshot?.session || currentSnapshot?.active === id
+      || !currentSnapshot?.accounts.some(account => account.id === id && account.available))) return;
     const seq = ++generation.current;
-    working.current = true;
+    working.current = action;
+    if (action !== "recheck") resetChecks();
     setPending(action);
     const readOnly = action === "refresh" || action === "recheck";
     if (!readOnly) setBusy("agy-native");
@@ -113,25 +141,27 @@ export function useAgyNativeAccounts({
         setNote(t("已移除本机保存的授权。"));
       }
       if (seq !== generation.current) return;
-      const currentSnapshot = snapshotRef.current;
       const next = action === "switch" && id && currentSnapshot ? await query(currentSnapshot.session, id) : await query();
       if (seq !== generation.current) return;
       if (action === "switch") {
-        if (!id || next.active !== id || !next.session || next.session === snapshot?.session) {
+        if (!id || next.active !== id || !next.session || next.session === currentSnapshot?.session) {
           throw t("未核实目标账号，请在 AGY 检查登录状态。");
         }
         setNote(t("已核验 AGY 当前登录账号"));
-      } else if (action === "recheck" && currentSnapshot?.session !== next.session) {
+      } else if (action === "recheck" && (currentSnapshot?.session !== next.session || currentSnapshot?.state !== next.state)) {
         setNote("");
       }
+      recordCheck(next.state);
       updateSnapshot(next);
     } catch (error) {
       if (seq !== generation.current) return;
-      if (action === "recheck") {
-        // 读取失败后旧身份不再有效。保留已保存的账号供显示，但必须等下一次复核才能切换。
-        updateSnapshot({ state: "unknown", active: "", session: "", models: [],
-          accounts: snapshotRef.current?.accounts.filter(account => account.saved) ?? [] });
-        setNote("");
+      if (readOnly) {
+        // 连接模式不允许探测时停止轮询，避免缓存账号被误判成可操作的桌面会话。
+        const state = String(error).includes("请先恢复 AGY 原生登录并重启") ? "requiresNative" : "unknown";
+        recordCheck(state);
+        updateSnapshot({ state, active: "", session: "", models: [],
+          accounts: state === "requiresNative" ? [] : currentSnapshot?.accounts.filter(account => account.saved) ?? [] });
+        setNote(action === "refresh" && state === "unknown" ? String(error) : "");
         return;
       }
       const cancelled = action === "login" && !waiting.current;
@@ -139,13 +169,12 @@ export function useAgyNativeAccounts({
       if (action === "switch") {
         // 失败可能发生在关闭前或重启后。保留报错，只读回实际会话，避免复用旧的切换请求。
         const current = await query().catch(() => null);
-        if (seq === generation.current) updateSnapshot(current);
-      } else if (action === "refresh") {
-        updateSnapshot(null);
+        if (seq === generation.current) updateSnapshot(current ?? { state: "unknown", active: "", session: "", models: [],
+          accounts: currentSnapshot?.accounts.filter(account => account.saved) ?? [] });
       }
     } finally {
       if (seq === generation.current) {
-        working.current = false;
+        working.current = null;
         waiting.current = false;
         setPending("");
       }
@@ -159,7 +188,7 @@ export function useAgyNativeAccounts({
     return () => {
       generation.current++;
       if (waiting.current) void manage("cancel").catch(() => {});
-      working.current = false;
+      working.current = null;
       waiting.current = false;
     };
   }, []);
@@ -170,21 +199,26 @@ export function useAgyNativeAccounts({
     const recheck = () => {
       if (!working.current && !confirming.current) return run("recheck");
     };
-    const waitingForHost = snapshot && ["busy", "offline", "noWindow", "multipleWindows",
-      "activityUnknown", "activityUnavailable", "unknown", "invalidAuth", "missingEmail",
-      "unconfirmedTier"].includes(snapshot.state);
+    const onFocus = () => {
+      resetChecks();
+      return recheck();
+    };
+    const onDesktopChanged = () => run("refresh");
+    const waitingForHost = !paused && snapshot && (snapshot.state === "busy" || transientStates.has(snapshot.state));
     const stop = waitingForHost ? startVisiblePolling(recheck, 5000, false) : undefined;
-    window.addEventListener("focus", recheck);
-    window.addEventListener("agy-desktop-changed", recheck);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("agy-desktop-changed", onDesktopChanged);
     return () => {
       stop?.();
-      window.removeEventListener("focus", recheck);
-      window.removeEventListener("agy-desktop-changed", recheck);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("agy-desktop-changed", onDesktopChanged);
     };
-  }, [snapshot?.state, snapshot?.session, busy]);
+  }, [snapshot?.state, snapshot?.session, busy, paused]);
 
   async function confirm(action: "login" | "remove" | "switch", account?: AgyNativeAccount) {
     if (working.current || confirming.current || busy) return;
+    if (!snapshotRef.current || ["isolated", "requiresNative"].includes(snapshotRef.current.state)) return;
+    if (action === "switch" && !agyCanSwitch(snapshotRef.current)) return;
     const seq = generation.current;
     const text = action === "login"
       ? (snapshot?.login_slot ? `${snapshot.login_slot} · ` : "") + t("浏览器将打开 Google 授权页。Codex++ 是第三方客户端，授权存在账号风险。授权信息由当前 Windows 用户加密保存，仅用于官方订阅切换。")
@@ -209,10 +243,11 @@ export function useAgyNativeAccounts({
   };
 
   const disabled = busy || !!pending;
-  const isolated = snapshot?.state === "isolated";
+  const isolated = snapshot?.state === "isolated" || snapshot?.state === "requiresNative";
   const progress = pending === "login" ? t("等待浏览器授权…") : pending === "switch"
     ? t("正在核验账号并重启 AGY，请勿手动启动。") : pending === "refresh" || pending === "remove" ? t("读取中…") : "";
-  const detail = progress || [note, !note || snapshot?.state !== "ready" ? statusText(snapshot?.state) : ""].filter(Boolean).join(" ");
+  const detail = progress || [note, !note || snapshot?.state !== "ready" ? statusText(snapshot?.state) : "",
+    paused ? t("自动检测已暂停，请点击「重新检测」。") : ""].filter(Boolean).join(" ");
 
   return { snapshot, note, pending, disabled, isolated, detail, run, confirm, cancelLogin };
 }
@@ -241,7 +276,8 @@ export function AgyNativeRows({
     {showAccounts && pending !== "switch" && snapshot?.accounts.map((a) => <CxRow key={a.id} title={a.label} selected={a.id === snapshot.active}
       detail={agyAccountUnavailableText(a) || a.slot || undefined}>
       {a.id === snapshot.active ? <span>{t("使用中")}</span> : a.available ?
-        <button type="button" className="cx-secondary" disabled={disabled || !["ready", "unconfirmedTier", "identityConflict"].includes(snapshot.state)}
+        <button type="button" className="cx-secondary" disabled={disabled || !agyCanSwitch(snapshot)}
+          title={!agyCanSwitch(snapshot) ? detail : undefined}
           onClick={() => void confirm("switch", a)}>{t("切换并重启")}</button> : null}
       {(!a.saved || !a.available) && <button type="button" className="cx-secondary" disabled={disabled || isolated}
         onClick={() => void confirm("login", a)}>{a.saved ? t("重新授权") : t("授权账号")}</button>}

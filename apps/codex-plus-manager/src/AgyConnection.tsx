@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Plus, Layers3, Loader2, Play, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -30,7 +30,7 @@ import { AgentGlyph } from "./hub-shared";
 import { Menu, MenuItem } from "./ManagementPages";
 import { providerRowSubtitle } from "./ProviderRowReadings";
 import { agyMixMembers, agyMixOptions } from "./agy-mix";
-import { AgyNativeRows, agyAccountUnavailableText, type AgyNativeAccount, type AgyNativeController } from "./AgyNative";
+import { AgyNativeRows, agyAccountUnavailableText, agyCanSwitch, type AgyNativeAccount, type AgyNativeController } from "./AgyNative";
 
 const DirectForm = lazy(() => import("./ProviderFormDialog").then((module) => ({ default: module.ProviderFormDialog })));
 const AgentModelPicker = lazy(() => import("./GatewayAgents").then((module) => ({ default: module.AgentModelPicker })));
@@ -129,39 +129,80 @@ export function AgyMix({ payload, busy, run }: { payload: GatewayPayload; busy: 
   );
 }
 
-export function AgyLaunchButton({ busy, notify }: { busy: boolean; notify: Notify }) {
+export function AgyLaunchButton({ busy, notify, taskRunning = false }: {
+  busy: boolean; notify: Notify; taskRunning?: boolean;
+}) {
   const [identity, setIdentity] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
+  const running = useRef(false);
+  const generation = useRef(0);
   useEffect(() => {
-    if (working || busy) return;
-    let current = true;
-    const read = () => invoke<string>("agy_desktop", { expected: null }).then((id) => {
-      if (current) { setIdentity(id); setError(""); }
-    }).catch((err) => { if (current) { setIdentity(null); setError(String(err)); } });
+    if (busy) return;
+    const read = async () => {
+      if (running.current) return;
+      const seq = ++generation.current;
+      try {
+        const id = await invoke<string>("agy_desktop", { expected: null });
+        if (seq === generation.current) { setIdentity(id); setError(""); }
+      } catch (err) {
+        if (seq === generation.current) { setIdentity(null); setError(String(err)); }
+      }
+    };
     void read();
     window.addEventListener("focus", read);
-    return () => { current = false; window.removeEventListener("focus", read); };
-  }, [working, busy]);
+    return () => { generation.current++; window.removeEventListener("focus", read); };
+  }, [busy]);
+
+  const restartBlocked = !!identity && taskRunning;
   const launch = async () => {
-    if (identity === null || working || busy) return;
-    if (identity && !await appConfirm(t("请先保存工作并等待任务结束。将正常关闭 AGY 桌面窗口，再用当前配置启动。CLI 不受影响。"),
-      { title: t("重启 AGY"), confirmText: t("重启 AGY") })) return;
+    if (running.current || busy || restartBlocked) return;
+    const seq = ++generation.current;
+    running.current = true;
     setWorking(true);
+    let changed = false;
     try {
-      setIdentity(await invoke<string>("agy_desktop", { expected: identity }));
+      // null 只读，空串启动，非空为用户看到的进程标识。不能把“启动”悄悄升级成“重启”。
+      const current = await invoke<string>("agy_desktop", { expected: null });
+      if (seq !== generation.current) return;
+      setIdentity(current);
+      setError("");
+      if (current !== identity) {
+        changed = true;
+        if (identity !== null) await notify(t("重新检测"), t("AGY 桌面状态已更新，请核对后再次点击。"), "info");
+        return;
+      }
+      if (current && !await appConfirm(t("请先保存工作并等待任务结束。将正常关闭 AGY 桌面窗口，再用当前配置启动。CLI 不受影响。"),
+        { title: t("重启 AGY"), confirmText: t("重启 AGY") })) return;
+      if (seq !== generation.current) return;
+      changed = true;
+      const next = await invoke<string>("agy_desktop", { expected: current });
+      if (seq === generation.current) setIdentity(next);
     } catch (err) {
+      if (seq !== generation.current) return;
+      setIdentity(null);
+      setError(String(err));
+      // 最后一次核对后进程仍可能变化。只刷新结果，不重放启动或关闭。
+      if (changed) {
+        const latest = await invoke<string>("agy_desktop", { expected: null }).catch(() => null);
+        if (seq !== generation.current) return;
+        if (latest !== null) { setIdentity(latest); setError(""); }
+      }
       await notify(t("启动或重启 AGY 失败"), String(err), "failed");
     } finally {
+      running.current = false;
       setWorking(false);
-      window.dispatchEvent(new Event("agy-desktop-changed"));
+      if (changed) window.dispatchEvent(new Event("agy-desktop-changed"));
     }
   };
   return (
-    <span className="codex-launch topbar-codex-launch" title={error || t("应用当前配置，CLI 请新开进程")}>
-      <Button type="button" size="sm" className="codex-launch-button" disabled={identity === null || working || busy} onClick={() => void launch()}>
-        {working ? <Loader2 className="animate-spin" /> : identity ? <RotateCw /> : <Play />}
-        {working ? t("处理中…") : identity ? t("重启 AGY") : t("启动 AGY")}
+    <span className="codex-launch topbar-codex-launch" title={restartBlocked
+      ? t("AGY 仍有任务运行中，结束后会自动重新检测。") : error || t("应用当前配置，CLI 请新开进程")}>
+      <Button type="button" size="sm" className="codex-launch-button"
+        disabled={(identity === null && !error) || working || busy || restartBlocked} onClick={() => void launch()}>
+        {working ? <Loader2 className="animate-spin" /> : identity !== "" ? <RotateCw /> : <Play />}
+        {working ? t("处理中…") : identity === null ? (error ? t("重新检测") : t("检测中…"))
+          : identity ? t("重启 AGY") : t("启动 AGY")}
       </Button>
     </span>
   );
@@ -256,6 +297,13 @@ export function AgyWorkbench({
 
   const [directForm, setDirectForm] = useState<import("./ProviderFormDialog").ProviderFormState | null>(null);
   const directApiEntries = payload.agyDirectProviders ?? [];
+  const nativeMode = !!client && !client.enabled && !client.requiresDisconnectPreview && client.agyDirectState === "native";
+  const previousNativeMode = useRef(nativeMode);
+  useEffect(() => {
+    if (busy !== null || previousNativeMode.current === nativeMode) return;
+    previousNativeMode.current = nativeMode;
+    void native.run("refresh");
+  }, [busy, nativeMode, native.run]);
 
   if (!client) return null;
 
@@ -264,11 +312,13 @@ export function AgyWorkbench({
   const scopedPayload = payloadForAgent(payload, "agy");
   const groups = groupsForAgent(payload, "agy").filter((group) => group.members.length > 0);
   const blocked = client.enabled || client.requiresDisconnectPreview;
-  const isOfficialActive = !blocked && client.agyDirectState === "native";
+  const isOfficialActive = nativeMode;
   const isProviderDirect = !blocked && client.agyDirectState === "provider";
   const external = !client.enabled && client.agyDirectState !== "native" && client.agyDirectState !== "provider";
 
-  const nativeAccounts = native.pending !== "switch" ? (native.snapshot?.accounts ?? []) : [];
+  // API 直连需要先单独还原配置。旧列表里的账号和进程身份不能用来发起切号。
+  const nativeAccounts = isOfficialActive && native.pending !== "switch" ? (native.snapshot?.accounts ?? []) : [];
+  const canSwitch = isOfficialActive && agyCanSwitch(native.snapshot);
   const officialRowCount = Math.max(nativeAccounts.length, 1);
   const unifiedCount = directApiEntries.length + officialRowCount;
 
@@ -367,6 +417,7 @@ export function AgyWorkbench({
       t("官方订阅"),
       account.slot || "",
       agyAccountUnavailableText(account),
+      !isCurrentDirect && account.available && !canSwitch ? native.detail : "",
     ].filter(Boolean);
 
     return (
@@ -379,34 +430,12 @@ export function AgyWorkbench({
       >
         {isCurrentDirect ? (
           <CxBadge tone={account.saved && account.available ? "ok" : "warn"}>{t("使用中")}</CxBadge>
-        ) : isProviderDirect && isDesktopActive ? (
-          <button
-            className="cx-secondary"
-            disabled={busy !== null || native.disabled}
-            onClick={() => void selectAgyDirect(run, null)}
-            type="button"
-          >
-            {t("使用")}
-          </button>
         ) : account.available ? (
           <button
             className="cx-secondary"
-            disabled={
-              busy !== null
-              || native.disabled
-              || !["ready", "unconfirmedTier", "identityConflict"].includes(native.snapshot?.state ?? "")
-            }
-            onClick={() => {
-              if (isProviderDirect) {
-                void selectAgyDirect(run, null).then((switched) => {
-                  if (switched && !isDesktopActive) {
-                    void native.confirm("switch", account);
-                  }
-                });
-                return;
-              }
-              void native.confirm("switch", account);
-            }}
+            disabled={native.disabled || !canSwitch}
+            title={!canSwitch ? native.detail : undefined}
+            onClick={() => void native.confirm("switch", account)}
             type="button"
           >
             {t("使用")}
@@ -426,7 +455,7 @@ export function AgyWorkbench({
           <Menu label={t("官方订阅操作")}>
             {!isDesktopActive && account.available ? (
               <MenuItem
-                disabled={native.disabled || !["ready", "unconfirmedTier", "identityConflict"].includes(native.snapshot?.state ?? "")}
+                disabled={native.disabled || !canSwitch}
                 onClick={() => void native.confirm("switch", account)}
               >
                 {t("切换并重启")}
@@ -506,7 +535,7 @@ export function AgyWorkbench({
               <MenuItem disabled={native.disabled} onClick={() => void native.run("refresh")}>
                 {t("重新检测官方订阅")}
               </MenuItem>
-              <MenuItem disabled={native.disabled || !native.snapshot || native.isolated} onClick={() => void native.confirm("login")}>
+              <MenuItem disabled={!isOfficialActive || native.disabled || !native.snapshot || native.isolated} onClick={() => void native.confirm("login")}>
                 {t("添加 Google 账号")}
               </MenuItem>
             </Menu>
@@ -537,7 +566,7 @@ export function AgyWorkbench({
             ) : (
               <CxRow
                 detail={isProviderDirect
-                  ? t("切换回官方订阅登录，重启 AGY 后生效。")
+                  ? t("当前使用 API 直连。请先恢复官方订阅，再启动或重启 AGY，重新检测后选择账号。")
                   : <span role="status">{native.detail}</span>}
                 icon={<AgentGlyph agent="antigravity" className="h-4 w-4" />}
                 selected={isOfficialActive}
@@ -552,7 +581,7 @@ export function AgyWorkbench({
                     onClick={() => void selectAgyDirect(run, null)}
                     type="button"
                   >
-                    {t("使用")}
+                    {t("恢复官方订阅")}
                   </button>
                 ) : null}
                 <button
@@ -602,14 +631,14 @@ export function AgyWorkbench({
         </>
       ) : null}
 
-      <CxCard>
+      {!isProviderDirect && <CxCard>
         <AgyNativeRows
           controller={native}
           icon={<AgentGlyph agent="antigravity" className="h-4 w-4" />}
           showAccounts={mode === "aggregate"}
           title={t("Antigravity 官方订阅")}
         />
-      </CxCard>
+      </CxCard>}
 
       <CxSection>
         <CxCard>

@@ -42,6 +42,13 @@ fn valid(s: &str) -> bool {
 // 同一个管理器中，登录、移除、切号和读取列表不能交错。取消登录不排队。
 pub(super) static ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// 仅在用户明确请求重启现有桌面时调用。首次启动没有需要保护的任务。
+#[cfg(windows)]
+pub async fn ensure_idle_for_restart(ctx: &ApplyContext) -> anyhow::Result<()> {
+    engine::live_allowed()?;
+    host::DaemonLiveHostProbe::for_home(&ctx.agent_env.home)?.ensure_idle_for_restart().await
+}
+
 pub async fn accounts(ctx: &ApplyContext, session: Option<&str>, target: Option<&str>)
     -> anyhow::Result<NativeStatus>
 {

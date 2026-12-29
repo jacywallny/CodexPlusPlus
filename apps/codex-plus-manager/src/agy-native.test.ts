@@ -20,9 +20,9 @@ test("AGY 原生账号直接使用内置命令，不要求 Prism 或网关订阅
 test("AGY 切号确认草稿并核对目标身份和新会话", () => {
   assert.match(ui, /await appConfirm/);
   assert.match(ui, /已保存草稿/);
-  assert.match(ui, /!\["ready", "unconfirmedTier", "identityConflict"\]\.includes\(snapshot\.state\)/);
+  assert.match(ui, /\["ready", "unconfirmedTier", "identityConflict"\]\.includes\(snapshot\.state\)/);
   assert.match(ui, /next.active !== id/);
-  assert.match(ui, /next.session === snapshot\?\.session/);
+  assert.match(ui, /next.session === currentSnapshot\?\.session/);
   assert.match(ui, /隔离模式已禁用真实账号操作/);
 });
 
@@ -39,26 +39,32 @@ test("AGY 原生模型目录可折叠且默认收起", () => {
   assert.match(ui, /modelFamilies\(snapshot\.models\)/);
 });
 
-const compiled = ts.transpileModule(ui, {
+const compile = (source: string) => ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+const compiled = compile(ui);
+const connection = compile(read("./AgyConnection.tsx"));
 const flush = () => new Promise<void>((done) => setImmediate(done));
 const account = (id: string) => ({ id, label: "demo-" + id, available: true, saved: true });
 const status = (active: string, session: string, state = "ready") => ({
   state, active, session, accounts: [account("a"), account("b")], models: ["model-" + active],
 });
 
-function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
+function mount(invoke: (cmd: string, args: any) => unknown, confirm = true, launch = false) {
   const hooks: any[] = [];
   let cursor = 0;
   const effects = new Map<number, { deps: unknown[]; cleanup?: () => void }>();
   let poll: (() => unknown) | undefined;
   const listeners = new Map<string, () => unknown>();
   const busy: Array<string | null> = [];
+  const notices: string[] = [];
+  const events: string[] = [];
+  const prompts: string[] = [];
   const jsx = (type: string, props: any) => ({ type, props });
   const modules: Record<string, unknown> = {
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     react: {
+      lazy: () => null,
       useState(initial: unknown) {
         const i = cursor++;
         if (!(i in hooks)) hooks[i] = initial;
@@ -77,7 +83,9 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
     "./model-efforts": modelEfforts,
     "./i18n": { t: (value: string) => value },
     "./cx-layout": { CxRow: "row" },
-    "./app-dialog": { appConfirm: async () => confirm },
+    "./app-dialog": { appConfirm: async (message: string) => { prompts.push(message); return confirm; } },
+    "@/components/ui/button": { Button: "button" },
+    "lucide-react": { Play: "play", RotateCw: "restart", Loader2: "loading" },
     "./window-visibility": { startVisiblePolling: (read: () => unknown, _ms: number, immediate: boolean) => {
       assert.equal(immediate, false);
       poll = read;
@@ -86,18 +94,21 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
   };
   const exports: Record<string, any> = {};
   const window = {
+    dispatchEvent: (event: Event) => events.push(event.type),
     addEventListener: (key: string, read: () => unknown) => listeners.set(key, read),
     removeEventListener: (key: string) => listeners.delete(key),
   };
-  vm.runInNewContext(compiled, { exports, require: (name: string) => modules[name], window });
-  function render() {
+  vm.runInNewContext(launch ? connection : compiled, { exports, require: (name: string) => modules[name], window, Event });
+  function render(taskRunning = false) {
     cursor = 0;
-    const tree = exports.AgyNative({ busy: !!busy.at(-1), setBusy: (value: string | null) => busy.push(value) });
+    const tree = launch
+      ? exports.AgyLaunchButton({ busy: !!busy.at(-1), taskRunning, notify: async (_: string, message: string) => { notices.push(message); } })
+      : exports.AgyNative({ busy: !!busy.at(-1), setBusy: (value: string | null) => busy.push(value) });
     const buttons = new Map<string, any>();
     function visit(child: any): void {
       if (Array.isArray(child)) return child.forEach(visit);
       if (!child?.props) return;
-      if (child.type === "button") buttons.set(child.props.children, child.props);
+      if (child.type === "button") buttons.set(launch ? child.props.children.at(-1) : child.props.children, child.props);
       visit(child.props.children);
     }
     visit(tree);
@@ -105,11 +116,147 @@ function mount(invoke: (cmd: string, args: any) => unknown, confirm = true) {
   }
   render();
   return {
-    render, busy, tick: () => poll?.(), focus: () => listeners.get("focus")?.(),
+    render, busy, notices, prompts, events, tick: () => poll?.(), focus: () => listeners.get("focus")?.(),
     restart: () => listeners.get("agy-desktop-changed")?.(),
     unmount: () => effects.forEach(({ cleanup }) => cleanup?.()),
   };
 }
+
+test("直连时丢弃旧账号，保留恢复入口，重启后重新读取原生会话", async () => {
+  let calls = 0;
+  const app = mount(async (_cmd, args) => {
+    assert.equal(args.target, null);
+    if (++calls === 2) throw Error("请先恢复 AGY 原生登录并重启");
+    return status("a", "session");
+  });
+  await flush();
+  assert.ok(app.render().buttons.has("切换并重启"));
+  await app.focus();
+  assert.match(app.render().text, /请先恢复 AGY 原生登录并重启/);
+  assert.ok(!app.render().buttons.has("切换并重启"));
+  await app.tick();
+  assert.equal(calls, 2);
+  await app.restart();
+  assert.equal(app.render().buttons.get("切换并重启").disabled, false);
+  const source = read("./AgyConnection.tsx");
+  assert.match(source, /nativeAccounts = isOfficialActive &&/);
+  assert.match(source, /当前使用 API 直连。请先恢复官方订阅/);
+  assert.doesNotMatch(source, /selectAgyDirect\(run, null\)\.then/);
+});
+
+test("首次探测失败会重查，连续不可读限次暂停，回到前台可恢复", async () => {
+  let calls = 0;
+  let ready = false;
+  const app = mount(async (_cmd, args) => {
+    assert.equal(args.target, null);
+    if (++calls === 1) throw Error("unavailable");
+    return ready ? status("a", "new") : status("", "", "unknown");
+  });
+  await flush();
+  assert.match(app.render().text, /无法确认 AGY 桌面状态/);
+  for (let i = 0; i < 25; i++) { await app.tick(); app.render(); }
+  assert.equal(calls, 12);
+  assert.match(app.render().text, /自动检测已暂停/);
+  ready = true;
+  await app.focus();
+  assert.equal(app.render().buttons.get("切换并重启").disabled, false);
+  assert.doesNotMatch(app.render().text, /自动检测已暂停/);
+});
+
+test("重启事件优先于仍未完成的旧探测，旧响应不能把账号重新锁为忙碌", async () => {
+  let release!: (value: unknown) => void;
+  let calls = 0;
+  const app = mount(async () => {
+    if (++calls === 2) return new Promise(resolve => { release = resolve; });
+    return calls === 1 ? status("a", "old", "busy") : status("b", "new");
+  });
+  await flush();
+  app.render();
+  const old = app.tick();
+  await app.restart();
+  release(status("a", "old", "busy"));
+  await old;
+  assert.match(app.render().text, /model-b/);
+  assert.equal(app.render().buttons.get("切换并重启").disabled, false);
+});
+
+test("启动前发现外部已打开 AGY，只更新状态；重新点击并确认后才按新进程标识重启", async () => {
+  const expected: (string | null)[] = [];
+  const app = mount(async (cmd, args) => {
+    assert.equal(cmd, "agy_desktop");
+    expected.push(args.expected);
+    return expected.length === 1 ? "" : "host:2";
+  }, true, true);
+  await flush();
+  const first = app.render().buttons.get("启动 AGY");
+  first.onClick();
+  first.onClick();
+  await flush();
+  assert.deepEqual(expected, [null, null]);
+  assert.equal(app.prompts.length, 0);
+  assert.match(app.notices[0], /桌面状态已更新/);
+  assert.deepEqual(app.events, ["agy-desktop-changed"]);
+  app.render().buttons.get("重启 AGY").onClick();
+  await flush();
+  assert.deepEqual(expected, [null, null, null, "host:2"]);
+  assert.equal(app.prompts.length, 1);
+});
+
+test("首次检测失败可手动复核，启动竞态只读回状态，不会重放启动或重启", async () => {
+  const expected: (string | null)[] = [];
+  const app = mount(async (_cmd, args) => {
+    expected.push(args.expected);
+    if (expected.length === 1) throw Error("unavailable");
+    if (args.expected !== null) throw Error("AGY 状态已改变，请刷新后重试");
+    return expected.length >= 5 ? "host:3" : "";
+  }, true, true);
+  await flush();
+  app.render().buttons.get("重新检测").onClick();
+  await flush();
+  assert.deepEqual(expected, [null, null]);
+  app.render().buttons.get("启动 AGY").onClick();
+  await flush();
+  assert.deepEqual(expected, [null, null, null, "", null]);
+  assert.ok(app.render().buttons.has("重启 AGY"));
+  assert.equal(app.prompts.length, 0);
+});
+
+test("已核实的运行任务阻止重启，空闲解除，不挡未启动桌面的首次启动", async () => {
+  for (const id of ["host:2", ""]) {
+    const calls: (string | null)[] = [];
+    const app = mount(async (_cmd, args) => { calls.push(args.expected); return id; }, true, true);
+    await flush();
+    const busy = app.render(true);
+    if (id) {
+      assert.match(busy.text, /任务运行中/);
+      const button = busy.buttons.get("重启 AGY");
+      assert.equal(button.disabled, true);
+      button.onClick();
+      await flush();
+      assert.deepEqual(calls, [null]);
+      assert.equal(app.render(false).buttons.get("重启 AGY").disabled, false);
+    } else assert.equal(busy.buttons.get("启动 AGY").disabled, false);
+    app.unmount();
+  }
+});
+
+test("窗口回焦时迟到的旧状态不覆盖新进程，取消重启不会写命令", async () => {
+  let release!: (value: string) => void;
+  const expected: (string | null)[] = [];
+  const app = mount(async (_cmd, args) => {
+    expected.push(args.expected);
+    if (expected.length === 1) return new Promise<string>(resolve => { release = resolve; });
+    return "host:2";
+  }, false, true);
+  await app.focus();
+  release("");
+  await flush();
+  app.render().buttons.get("重启 AGY").onClick();
+  await flush();
+  assert.deepEqual(expected, [null, null, null]);
+  assert.equal(app.prompts.length, 1);
+  assert.deepEqual(app.events, []);
+});
 
 test("任务或窗口阻塞时只读复查，恢复空闲后可切换并停止复查", async () => {
   for (const [state, reason] of [

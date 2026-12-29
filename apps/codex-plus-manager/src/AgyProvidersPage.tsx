@@ -25,7 +25,8 @@ export function AgyProvidersPage({
   return (
     <div className="cx-page gw-page cx-codex-connection-page" data-page="agy-providers">
       <TopbarActions>
-        {showLaunch ? <AgyLaunchButton busy={busy !== null} notify={notify} /> : null}
+        {showLaunch ? <AgyLaunchButton busy={busy !== null} notify={notify}
+          taskRunning={native.snapshot?.state === "busy"} /> : null}
       </TopbarActions>
       {payload ? (
         <AgyWorkbench

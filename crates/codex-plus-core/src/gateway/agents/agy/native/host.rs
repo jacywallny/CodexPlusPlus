@@ -84,17 +84,34 @@ impl DaemonLiveHostProbe {
             http,
         })
     }
-}
 
-#[async_trait::async_trait]
-impl LiveHostProbe for DaemonLiveHostProbe {
-    async fn probe(&self) -> anyhow::Result<Option<LiveHostSnapshot>> {
+    fn verified_hub(&self) -> anyhow::Result<Option<DiscoveredHub>> {
         let hubs = discover_live_hubs(&self.daemon_dir, is_pid_alive);
         let mut verified = hubs.into_iter().filter(|hub| {
             super::super::desktop::owns_language_server(hub.pid, hub.http_port)
         });
         let Some(hub) = verified.next() else { return Ok(None) };
         ensure!(verified.next().is_none(), "有多个 AGY 本地服务，无法确定当前账号");
+        Ok(Some(hub))
+    }
+
+    // 直连模式也能检查任务，无须读取官方账号、模型或对话内容。
+    pub(super) async fn ensure_idle_for_restart(&self) -> anyhow::Result<()> {
+        let hub = self.verified_hub()?.context("AGY 服务尚未就绪，请稍后重试或从托盘正常退出")?;
+        let base = format!("http://127.0.0.1:{}", hub.http_port);
+        let response = rpc_post(&self.http, &base, "GetAllCascadeTrajectories", &hub.csrf_token)
+            .await.map_err(|_| anyhow::anyhow!("暂时无法读取 AGY 任务状态，请稍后重试或从托盘正常退出"))?;
+        ensure!(super::super::desktop::owns_language_server(hub.pid, hub.http_port),
+                "AGY 本地服务已重启，请重新检测");
+        check_restart_activity(&response)
+    }
+
+}
+
+#[async_trait::async_trait]
+impl LiveHostProbe for DaemonLiveHostProbe {
+    async fn probe(&self) -> anyhow::Result<Option<LiveHostSnapshot>> {
+        let Some(hub) = self.verified_hub()? else { return Ok(None) };
         let snapshot = probe_hub(&self.http, &hub).await?;
         ensure!(super::super::desktop::owns_language_server(hub.pid, hub.http_port),
                 "AGY 本地服务已重启，请重新检测");
@@ -377,6 +394,14 @@ pub fn extract_user_email(user_status_resp: &Value) -> Option<String> {
     is_valid_email(&normalized).then_some(normalized)
 }
 
+fn check_restart_activity(response: &Value) -> anyhow::Result<()> {
+    match trajectory_activity(response) {
+        Activity::Idle => Ok(()),
+        Activity::Running => anyhow::bail!("AGY 仍有任务在运行，请等待完成或先在 AGY 中停止任务，再重启"),
+        Activity::Unknown | Activity::Unavailable => anyhow::bail!("无法确认 AGY 任务状态，请重新检测或从托盘正常退出"),
+    }
+}
+
 fn trajectory_activity(trajectories_resp: &Value) -> Activity {
     // AGY 2.40.1 在没有任务时按 ProtoJSON 规则省略空 map，实测返回 HTTP 200 + {}。
     // 仅接受这个完整空对象。错误对象、字段类型变化和无法识别的任务状态继续阻止重启。
@@ -627,6 +652,23 @@ mod tests {
         assert_eq!(snap.email(), Some("alice@example.invalid"));
         assert_eq!(snap.activity, Activity::Idle);
         assert_eq!(snap.models, ["Gemini 4 Neon"]);
+    }
+
+    #[test]
+    fn restart_is_independent_of_login_and_preserves_live_runs() {
+        assert!(check_restart_activity(&json!({})).is_ok());
+        assert!(check_restart_activity(&json!({"trajectorySummaries": {
+            "idle": {"status": "CASCADE_RUN_STATUS_IDLE"}
+        }})).is_ok());
+        for status in ["RUNNING", "GENERATING", "QUEUED", "PENDING", "UNRECOGNIZED"] {
+            let status = format!("CASCADE_RUN_STATUS_{status}");
+            assert!(check_restart_activity(&json!({"trajectorySummaries": {
+                "idle": {"status": "CASCADE_RUN_STATUS_IDLE"},
+                "other": {"status": status, "hasActivity":true, "notFullyIdle":true,
+                    "latestExecutorTerminationReason":"EXECUTOR_TERMINATION_REASON_ERROR"}
+            }})).is_err());
+        }
+        assert!(check_restart_activity(&json!({"error":"offline"})).is_err());
     }
 
     #[test]

@@ -1768,6 +1768,11 @@ pub fn select_agy_direct(id: Option<String>) -> CommandResult<Option<GatewayPayl
 pub async fn agy_desktop(expected: Option<String>) -> Result<String, String> {
     #[cfg(windows)]
     {
+        if expected.as_deref().is_some_and(|identity| !identity.is_empty()) {
+            // 先只读核对任务。后面的 desktop 仍会在锁内重新核对 PID 和创建时间。
+            codex_plus_core::gateway::agents::agy::native::ensure_idle_for_restart(&context())
+                .await.map_err(|error| error.to_string())?;
+        }
         tauri::async_runtime::spawn_blocking(move || {
             codex_plus_core::gateway::agents::agy::desktop::desktop(expected.as_deref())
                 .map_err(|error| error.to_string())
