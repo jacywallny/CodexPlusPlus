@@ -368,7 +368,7 @@ export function AppSidebar({
           </div>
           {/* 每个 Agent 一行；点一下切到它，回到上次看的页面（没有就是落脚页）。它的页面在内容区顶部的胶囊里。 */}
           {tools.map((tool) => {
-            const current = tool.id === activeTool && !onGlobalPage;
+            const current = tool.id === activeTool && !onGlobalPage && routeTool(route) !== "agy";
             const expanded = current && collapsedAgent !== tool.id;
             // Claude Code（命令行）与 Claude Desktop 各自独立为一行 Agent。
             const displayName = tool.id === "claude" ? "Claude Code" : tool.id === "claude-desktop" ? "Claude Desktop" : tool.name;

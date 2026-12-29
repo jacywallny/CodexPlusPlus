@@ -194,6 +194,21 @@ test("接入状态点表示接入方式，不随运行进程改变", () => {
   assert.deepEqual(tones(false), []);
 });
 
+test("AGY 页面只选中 Antigravity，点击 Codex 直接返回原来的工具页", () => {
+  const { render, calls } = sidebar();
+  for (const route of ["agyProviders", "agyNative"]) {
+    const rows = views(render(route));
+    const selected = rows.filter(({ props }) => props["aria-current"]);
+    assert.deepEqual(selected.filter(({ props }) => props["aria-expanded"] != null)
+      .map(({ props }) => props["aria-label"]), ["Antigravity"]);
+    const codex = rows.find(({ props }) => props["aria-label"]?.startsWith("codex ·"));
+    assert.ok(codex);
+    codex.props.onClick();
+    assert.deepEqual(calls.at(-1), ["codex"]);
+  }
+  assert.match(entry.getText(), /if \(routeTool\(route\) === "agy"\) return;\s*if \(!globalNavigationRoutes/);
+});
+
 test("旧深链解析、Agent 首页与上次访问页、跨 Agent 拓展跳转", async () => {
   for (const [id, route] of Object.entries({ codex: "relay", claude: "claudeProviders", "claude-desktop": "claudeDesktopProviders", grok: "gateway" })) {
     assert.equal(routes.agentEntryRoute(id), route);

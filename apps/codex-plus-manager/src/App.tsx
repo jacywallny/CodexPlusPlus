@@ -308,6 +308,8 @@ export function App() {
   const [toolsHiddenSidebarAgents, setToolsHiddenSidebarAgents] = useState<string[] | null>(null);
   const [activeTool, setActiveTool] = useState<ToolId>("codex");
   useEffect(() => {
+    // AGY 有独立入口，打开它时 activeTool 仍指向上一个工具。
+    if (routeTool(route) === "agy") return;
     if (!globalNavigationRoutes.includes(route)) lastAgentRoute.set(activeTool, route);
   }, [route, activeTool]);
   const savedSettingsSerialized = useMemo(
