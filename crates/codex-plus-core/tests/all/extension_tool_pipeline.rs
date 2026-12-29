@@ -114,7 +114,7 @@ export default (output, {{ name, input, callId }}) => {{
   fs.appendFileSync({counter:?}, callId + "\n");
   return typeof output === "string" && output.includes("sk-") ? output.replace(/sk-\w+/g, "sk-***") + ` [${{name}}]` : undefined;
 }};"#))]);
-    let request = || json!({"input": [
+    let request = || json!({"prompt_cache_key":"same-session", "input": [
         {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": "{\"cmd\":\"env\"}"},
         {"type": "function_call_output", "call_id": "c1", "output": "KEY=sk-abc123"},
         {"type": "function_call", "name": "apply_patch", "call_id": "c2", "arguments": "{}"},

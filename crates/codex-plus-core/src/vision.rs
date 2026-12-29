@@ -305,7 +305,7 @@ impl VlmConfig {
 
     /// 配置是否足以发起 VLM 请求。
     pub fn is_complete(&self) -> bool {
-        if self.resolution_error.is_some() {
+        if self.credential_error().is_some() {
             return false;
         }
         if self.model.trim().is_empty() || self.base_url.trim().is_empty() {
@@ -2175,6 +2175,9 @@ async fn read_bounded_response_bytes(
 
 /// 单 batch VLM 调用（支持多协议、多图片编码、独立代理、流式响应体上限与错误脱敏截断）。
 async fn call_vlm_batch(urls: &[String], config: &VlmConfig) -> Result<String, VlmCallError> {
+    if let Some(reason) = config.credential_error() {
+        return Err(VlmCallError::Other(reason));
+    }
     let protocol = config.effective_protocol();
     let user_agent = if protocol == VlmProtocol::AnthropicMessages
         && config.anthropic_impersonate_claude_code
@@ -3214,7 +3217,7 @@ mod tests {
         strip_images_only(&mut messages).unwrap();
         let parts = messages[0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["type"], "input_text");
         assert_eq!(parts[0]["text"], "[图片已省略]");
     }
 

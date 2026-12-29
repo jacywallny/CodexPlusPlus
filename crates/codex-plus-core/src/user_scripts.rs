@@ -686,33 +686,6 @@ impl UserScriptManager {
             if bundled_id.contains(['/', '\\']) || bundled_id == "." || bundled_id == ".." {
                 anyhow::bail!("invalid bundled extension key");
             }
-            if let Some(bundled_dir) = &self.bundled_dir {
-                let path = bundled_dir.join(bundled_id);
-                if path.exists() {
-                    let canonical_bundled_dir = bundled_dir.canonicalize().with_context(|| {
-                        format!(
-                            "failed to resolve bundled extension directory {}",
-                            bundled_dir.display()
-                        )
-                    })?;
-                    let canonical_path = path.canonicalize().with_context(|| {
-                        format!("failed to resolve bundled extension {}", path.display())
-                    })?;
-                    if !canonical_path.starts_with(&canonical_bundled_dir) {
-                        anyhow::bail!("refusing to delete extension outside bundled directory");
-                    }
-                    if canonical_path.is_dir() {
-                        crate::gateway::sessions::move_to_trash(&canonical_path, trash_dir)
-                            .with_context(|| {
-                                format!("官方拓展移进废纸篓失败：{}", canonical_path.display())
-                            })?;
-                    } else {
-                        fs::remove_file(&canonical_path).with_context(|| {
-                            format!("failed to delete bundled extension {}", canonical_path.display())
-                        })?;
-                    }
-                }
-            }
             let _guard = self.lock_for_update()?;
             let mut config = self.load_config_for_update()?;
             config.scripts.remove(key);
@@ -720,7 +693,30 @@ impl UserScriptManager {
             config.market.remove(key);
             config.configs.remove(key);
             config.uninstalled_bundled.insert(bundled_id.to_string());
-            self.save_config_unlocked(&config)?;
+            // 先核对配置，再一起提交卸载标记与包目录。写入失败还原原目录，不能误删链接目标。
+            PackageTransaction::run(|transaction| {
+                if let Some(bundled_dir) = &self.bundled_dir {
+                    let path = bundled_dir.join(bundled_id);
+                    if package::entry_exists(&path)? {
+                        if !fs::symlink_metadata(&path)?.is_symlink() {
+                            let root = bundled_dir.canonicalize()?;
+                            if path.canonicalize()?.parent() != Some(root.as_path()) {
+                                anyhow::bail!("refusing to delete extension outside bundled directory");
+                            }
+                        }
+                        let mut destination = trash_dir.join(bundled_id);
+                        if package::entry_exists(&destination)? {
+                            destination = trash_dir.join(format!("{bundled_id} {}", uuid::Uuid::new_v4()));
+                        }
+                        transaction.rename(&path, &destination).with_context(|| {
+                            format!("官方拓展移进废纸篓失败：{}", path.display())
+                        })?;
+                    }
+                }
+                transaction.write_json(&self.config_path, &config)
+            })?;
+            crate::extension_backend::invalidate_scan_cache();
+            crate::extension_backend::stop_disabled(self, &config);
             return Ok(config);
         }
 

@@ -5,7 +5,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateWindowExW, DestroyIcon, DestroyWindow, HICON, ICON_BIG, ICON_SMALL,
-    IDI_APPLICATION, LoadIconW, SW_SHOWMINNOACTIVE, SendMessageW, ShowWindow, WM_GETICON,
+    IDI_APPLICATION, IsWindowVisible, LoadIconW, SW_SHOWMINNOACTIVE, SendMessageW, ShowWindow, WM_GETICON,
     WM_SETICON, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{GUID, w};
@@ -62,6 +62,12 @@ fn both_taskbar_apis_preserve_native_icons_and_unrelated_properties() {
     // 工具窗口不创建正式任务栏按钮，仍可走真实进程窗口查找入口。
     unsafe {
         let _ = ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+        // 远程测试进程可能继承 STARTUPINFO 的 SW_HIDE，首次 ShowWindow 会服从启动参数。
+        // 只对本测试创建的左上屏外工具窗口重试，两个公开 API 仍须自己按进程找到该窗口。
+        if !IsWindowVisible(window.0).as_bool() {
+            let _ = ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+        }
+        assert!(IsWindowVisible(window.0).as_bool(), "任务栏测试窗口未显示");
     }
     let original = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap() };
     for kind in [ICON_BIG, ICON_SMALL] {

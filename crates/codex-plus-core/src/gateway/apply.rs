@@ -5573,7 +5573,7 @@ pub fn add_provider_key(
     key: &str,
 ) -> anyhow::Result<GatewaySettings> {
     let key = clean_new_key(key)?;
-    let (_, key_id) = store.update(|gateway| {
+    store.update(|gateway| {
         let relay = keyed_relay_mut(gateway, id)?;
         if relay
             .api_keys
@@ -5590,15 +5590,12 @@ pub fn add_provider_key(
             .unwrap_or_default();
         let key_id = format!("key-{number}");
         relay.api_keys.push(RelayApiKey {
-            id: key_id.clone(),
+            id: key_id,
             name: format!("Key {number}"),
             api_key: key,
         });
-        finish_key_edit(relay)?;
-        Ok(key_id)
+        finish_key_edit(relay)
     })?;
-    // 新标识按理没有旧状态；万一和早先删掉的 Key 同名，也不继承它的冷却。
-    key_pool::forget_key(id, &key_id);
     store.load()
 }
 
@@ -5625,7 +5622,6 @@ pub fn replace_provider_key(
         entry.api_key = key;
         finish_key_edit(relay)
     })?;
-    forget_key_state(id, key_id);
     store.load()
 }
 
@@ -5658,15 +5654,7 @@ pub fn delete_provider_key(
         provider.relay.api_keys.remove(position);
         finish_key_edit(&mut provider.relay)
     })?;
-    forget_key_state(id, key_id);
     store.load()
-}
-
-/// 清掉 Key 池里与这个 Key 相关的状态。只剩一个 Key 时 Key 池按 `primary` 记，一并清掉，
-/// 免得剩下的 Key 继承早先单 Key 时的冷却。
-fn forget_key_state(relay_id: &str, key_id: &str) {
-    key_pool::forget_key(relay_id, key_id);
-    key_pool::forget_key(relay_id, key_pool::PRIMARY_KEY_ID);
 }
 
 /// 只改供应商的价格与独立代理（订阅账号也能改；地址、Key、模型不动）。

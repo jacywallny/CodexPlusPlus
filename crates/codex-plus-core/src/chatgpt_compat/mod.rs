@@ -604,7 +604,13 @@ fn b64(value: &Value) -> String {
 
 /// `auth.json` 的 `tokens` 是否是本地账号的假登录（[`fake_auth_json`] 写的那份）。
 pub fn is_local_login_tokens(tokens: &Value) -> bool {
-    tokens.get("account_id").and_then(Value::as_str) == Some(ACCOUNT_ID)
+    // Codex 刷新后可能省略 account_id，仍可从本地签发的任一 JWT 识别虚拟身份。
+    tokens.get("account_id").and_then(Value::as_str).map(str::trim) == Some(ACCOUNT_ID)
+        || ["access_token", "id_token"].iter().any(|name| {
+            tokens.get(*name).and_then(Value::as_str)
+                .and_then(crate::official_login::jwt_account_id)
+                .as_deref() == Some(ACCOUNT_ID)
+        })
 }
 
 /// 写入 `~/.codex/auth.json` 的假登录。保留文件里已有的字段（API Key 等），

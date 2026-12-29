@@ -193,6 +193,8 @@ async fn gateway_requests_send_custom_headers() {
             ..AgentBinding::default()
         },
     );
+    // 首发与兼容重试都复核实际绑定，和管理器一样先提交设置。
+    store.save(&gateway).unwrap();
     let plan = route::resolve_plan(&gateway, &ToolId::Claude, &model, None).unwrap();
     pipeline::open(
         &BackendSettings::default(),

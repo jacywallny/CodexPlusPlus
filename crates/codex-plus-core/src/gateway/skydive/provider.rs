@@ -39,7 +39,12 @@ pub(super) fn list(path: &Path) -> Result<Vec<Provider>> {
             direct
                 .iter()
                 .filter(|r| r.direct_only)
-                .map(|r| GatewayProvider::new(r.clone(), "direct-only")),
+                .map(|r| {
+                    // 独立直连副本可能与已注销的共享引用同名，不继承它的凭据代次和限额。
+                    let mut relay = r.clone();
+                    relay.gateway_key_scope = Some(format!("direct:{}", r.id));
+                    GatewayProvider::new(relay, "direct-only")
+                }),
         );
     }
     Ok(providers

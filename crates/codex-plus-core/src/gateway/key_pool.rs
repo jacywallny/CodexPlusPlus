@@ -815,7 +815,8 @@ pub fn breaker_open(relay_id: &str, now: Instant) -> bool {
 }
 
 pub(super) fn breaker_open_for(key: &KeyRef, model: &str, now: Instant) -> bool {
-    lock().keys.get(&(key.relay_id.clone(), key.key_id.clone()))
+    lock()
+        .health_for(key)
         .is_some_and(|health| health.breaker_for(key.purpose, model, now).is_some())
 }
 
@@ -1072,8 +1073,7 @@ fn rotation_counter(state: &mut PoolState, relay_id: &str, advance: bool) -> usi
 /// （供应商熔断不算，见 [`WaitReason::Breaker`]）。`upstream_model` 为空时只看整个 Key 的冷却。
 pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<Duration> {
     lock()
-        .keys
-        .get(&(key.relay_id.clone(), key.key_id.clone()))
+        .health_for(key)
         .and_then(|health| health.cooling_for(key.purpose, upstream_model, now))
 }
 
@@ -1351,10 +1351,9 @@ pub(crate) fn record_success_since(
         if state.sticky.len() >= STICKY_LIMIT {
             state.sticky.clear();
         }
-        state.sticky.insert(
-            (key.relay_id.clone(), conversation.to_string()),
-            key.key_id.clone(),
-        );
+        state
+            .sticky
+            .insert((slot.0, conversation.to_string()), slot.1);
     }
     true
 }
@@ -1504,6 +1503,7 @@ pub fn set_key_manually_disabled(relay_id: &str, key_id: &str, disabled: bool) {
         state
             .sticky
             .retain(|(relay, _), pinned| !(relay == relay_id && pinned == key_id));
+        limit_notify().notify_waiters();
     } else if let Some(entry) = state.keys.get_mut(&slot) {
         entry.manually_disabled = false;
         let clean = entry.auth_cooldown_until.is_none()
@@ -2017,7 +2017,7 @@ pub(crate) fn try_acquire_for(
     }
     let limits = policy.limits_in(&state, key, limits);
     if limits.is_unlimited() {
-        return Ok(KeySlot { held: None, rpm: None });
+        return Ok(KeySlot { held: None, continuation: None });
     }
     let counter = state.usage.entry(id).or_default();
     let mut usage = counter.lock().unwrap_or_else(|err| err.into_inner());
@@ -2028,7 +2028,7 @@ pub(crate) fn try_acquire_for(
     usage.sent.push_back(now);
     usage.in_flight = usage.in_flight.saturating_add(1);
     Ok(KeySlot {
-        rpm: limits.rpm,
+        continuation: None,
         held: Some((counter.clone(), now)),
     })
 }
@@ -2042,19 +2042,60 @@ pub fn try_acquire(key: &KeyRef, limits: KeyLimits, now: Instant) -> Option<KeyS
 #[derive(Debug)]
 #[must_use = "名额在 drop 时释放，要持有到请求真正结束"]
 pub struct KeySlot {
-    rpm: Option<u32>,
+    continuation: Option<Box<ContinuationCheck>>,
     held: Option<(Arc<Mutex<KeyUsage>>, Instant)>,
 }
 
+#[derive(Debug)]
+struct ContinuationCheck {
+    key: KeyRef,
+    model: String,
+    policy: DispatchPolicy,
+    limits: KeyLimits,
+    scope: Option<super::pipeline::QueuedDispatch>,
+}
+
 impl KeySlot {
+    pub(super) fn prepare_continuation(
+        &mut self,
+        key: &KeyRef,
+        model: &str,
+        policy: DispatchPolicy,
+        limits: KeyLimits,
+        scope: Option<super::pipeline::QueuedDispatch>,
+    ) {
+        self.continuation = Some(Box::new(ContinuationCheck {
+            key: key.clone(), model: model.to_string(), policy, limits, scope,
+        }));
+    }
+
     pub(crate) fn try_record_additional_send(&self) -> bool {
-        let Some((id, _)) = &self.held else {
-            return true;
-        };
-        let mut usage = id.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(check) = &self.continuation else { return false };
+        // 配置读取会刷新 Key 代次，必须先于加锁。没有原始上下文时不能发起额外生成。
+        if let Some(scope) = &check.scope
+            && scope.settings(check.key.purpose).is_err()
+        {
+            return false;
+        }
+        let state = lock();
+        let Some(id) = state.runtime_slot(&check.key) else { return false };
         let now = Instant::now();
+        if check.policy.blocked_in(&state, &id, &check.key, &check.model, now).is_some() {
+            return false;
+        }
+        let limits = check.policy.limits_in(&state, &check.key, check.limits);
+        let Some((counter, _)) = &self.held else {
+            // 原请求没有预占，流式接收期间新设的限额不能被绕过。
+            return limits.is_unlimited();
+        };
+        if !state.usage.get(&id).is_some_and(|current| Arc::ptr_eq(current, counter)) {
+            return false;
+        }
+        let mut usage = counter.lock().unwrap_or_else(|err| err.into_inner());
         usage.prune(now);
-        if self.rpm.is_some_and(|rpm| usage.sent.len() >= rpm as usize) {
+        if limits.rpm.is_some_and(|rpm| usage.sent.len() >= rpm as usize)
+            || limits.concurrency.is_some_and(|limit| usage.in_flight > limit)
+        {
             return false;
         }
         usage.sent.push_back(now);
@@ -2827,10 +2868,33 @@ mod tests {
     }
 
     #[test]
+    fn continuation_rechecks_disabled_and_replaced_keys_even_without_limits() {
+        for (id, cap) in [
+            ("kp-continue-free", KeyLimits::default()),
+            ("kp-continue-bound", limits(Some(2), Some(1))),
+        ] {
+            let profile = relay(id, &[("a", "fixture")]);
+            register_provider(&GatewayProvider::new(profile.clone(), "manual"));
+            let key = expand_keys(&profile)[0].key.clone();
+            let mut slot = try_acquire(&key, cap, Instant::now()).unwrap();
+            assert!(!slot.try_record_additional_send());
+            slot.prepare_continuation(&key, "m", DispatchPolicy::default(), cap, None);
+            set_key_manually_disabled(id, &key.key_id, true);
+            assert!(!slot.try_record_additional_send());
+            set_key_manually_disabled(id, &key.key_id, false);
+            register_provider(&GatewayProvider::new(relay(id, &[("a", "replacement")]), "manual"));
+            assert!(!slot.try_record_additional_send());
+            reset(id);
+        }
+    }
+
+    #[test]
     fn continuation_uses_another_rpm_slot_without_releasing_the_connection() {
         let profile = relay("kp-continuation", &[("a", "sk-fixture")]);
         let key = expand_keys(&profile)[0].key.clone();
-        let slot = try_acquire(&key, limits(Some(2), Some(1)), Instant::now()).unwrap();
+        let cap = limits(Some(2), Some(1));
+        let mut slot = try_acquire(&key, cap, Instant::now()).unwrap();
+        slot.prepare_continuation(&key, "m", DispatchPolicy::default(), cap, None);
         assert!(slot.try_record_additional_send());
         assert!(!slot.try_record_additional_send());
         assert!(try_acquire(&key, limits(None, Some(1)), Instant::now()).is_none());
@@ -3161,6 +3225,7 @@ mod tests {
         // 临时停用 k1：立即跳过 k1 且不进入 waiting，请求直接交由 k2；避震重试也拦截 k1。
         set_key_manually_disabled(&relay.id, "k1", true);
         assert!(is_key_manually_disabled(&relay.id, "k1"));
+        assert!(try_acquire(&candidates[0].key, KeyLimits::default(), now).is_none());
         assert_eq!(retry_blocked(&candidates[0].key, "m", now), Some("key_disabled"));
 
         let after_disable = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, Some("conv-manual"), now, true);
@@ -3183,7 +3248,8 @@ mod tests {
             let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
             clear_auth_disabled();
         }
-        record_success(&candidates[0].key, "m", None);
+        record_success(&candidates[0].key, "m", Some("conv-manual"));
+        assert!(!lock().sticky.contains_key(&(relay.id.clone(), "conv-manual".into())));
         assert!(is_key_manually_disabled(&relay.id, "k1"));
 
         // 重新启用 k1：立刻恢复参与选择并清理健康快照里的临时停用记录。

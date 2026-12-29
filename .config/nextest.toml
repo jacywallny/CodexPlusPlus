@@ -2,12 +2,20 @@
 [test-groups.serial-data]
 max-threads = 1
 
+# nextest 把用例分在不同进程中，夹具里的进程内互斥锁无法协调并发派生的多棵测试进程树。
+[test-groups.serial-process-tree]
+max-threads = 1
+
 [profile.default]
 fail-fast = false
 
 [[profile.default.overrides]]
 filter = 'package(codex-plus-data)'
 test-group = 'serial-data'
+
+[[profile.default.overrides]]
+filter = 'package(codex-plus-core) & test(multi_worker::windows_process_tree::native_tests)'
+test-group = 'serial-process-tree'
 
 # JACY 远程非交互会话发版门禁档：
 # - 限制并发线程为 8，避免 6C12T / 16GB 机器与前端测试并行时资源争抢导致超时；

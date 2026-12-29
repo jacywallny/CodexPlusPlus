@@ -95,6 +95,8 @@ impl PriorityMember {
 #[derive(Debug, Clone)]
 pub struct RoutePlan {
     pub agent: ToolId,
+    /// 仅本机提示词增强在未接管 Codex 时可用共享 API 池，不能从外部请求的 Agent 名称推断。
+    pub(crate) local_enhancement: bool,
     /// 客户端请求的模型名。
     pub source_model: String,
     /// 按绑定改写后的模型名。
@@ -3893,6 +3895,7 @@ fn resolve_plan_with(
         });
     Ok(RoutePlan {
         agent: agent.clone(),
+        local_enhancement: false,
         source_model: source_model.filter(|_| purpose == RequestPurpose::AutoReview).unwrap_or(requested_model).trim().to_string(),
         model,
         group_id,

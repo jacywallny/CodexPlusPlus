@@ -1035,7 +1035,18 @@ fn launcher_no_longer_contains_mobile_control_runtime() {
     let settings_source = include_str!("../../src/settings.rs");
     let workspace_toml = include_str!("../../../../Cargo.toml");
 
-    assert!(!workspace_toml.contains("apps/codex-plus-mobile-relay"));
+    // 中继作为独立程序接入工作区以便构建验证，桌面启动器与核心都不链接它。
+    assert!(workspace_toml.contains("apps/codex-plus-mobile-relay"));
+    let relay = include_str!("../../../../apps/codex-plus-mobile-relay/Cargo.toml");
+    assert!(relay.contains("[[bin]]"));
+    assert!(!relay.contains("[lib]"));
+    for manifest in [
+        include_str!("../../Cargo.toml"),
+        include_str!("../../../../apps/codex-plus-launcher/Cargo.toml"),
+        include_str!("../../../../apps/codex-plus-manager/src-tauri/Cargo.toml"),
+    ] {
+        assert!(!manifest.contains("codex-plus-mobile-relay"));
+    }
     assert!(!launcher_source.contains("MobileRelay"));
     assert!(!launcher_source.contains("mobile_relay"));
     assert!(!launcher_source.contains("\"/mobile\""));

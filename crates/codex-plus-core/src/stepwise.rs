@@ -623,10 +623,11 @@ fn enhancement_plan(gateway: &mut GatewaySettings) -> anyhow::Result<route::Rout
             continue;
         }
         let qualified = format!("{}/{}", relay.id, model);
-        if let Ok(plan) = route::resolve_plan(gateway, &agent, &qualified, None)
+        if let Ok(mut plan) = route::resolve_plan(gateway, &agent, &qualified, None)
             && !plan.candidates.is_empty()
             && plan.candidates.iter().all(|candidate| candidate.relay.id == relay.id)
         {
+            plan.local_enhancement = true;
             return Ok(plan);
         }
     }

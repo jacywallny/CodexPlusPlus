@@ -53,6 +53,22 @@ fn assert_managed_catalog_pointer(home: &std::path::Path, config: &str, filename
     assert!(path.is_file(), "catalog 文件必须已写入：{pointer}");
 }
 
+/// 同一供应商再次发布后，当前配置可能引用按内容生成的版本文件。
+fn active_managed_catalog(home: &std::path::Path, stem: &str) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    let pointer = model_catalog_pointer(&config).expect("缺少受管模型目录指针");
+    let bytes = std::fs::read(&pointer).unwrap();
+    let original = format!("{stem}.json");
+    if std::path::Path::new(&pointer).ends_with(&original) {
+        assert_managed_catalog_pointer(home, &config, &original);
+    } else {
+        let version = format!("{stem}-context-{:x}.json", Sha256::digest(&bytes));
+        assert_managed_catalog_pointer(home, &config, &version);
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 /// 回归（issue #2147）：通用配置里混进「只有 `enabled_tools`、没有 `command`/`url`」
 /// 的残缺 MCP 条目时，合并后必须把它丢掉——codex 对缺传输方式的条目不是跳过，
 /// 而是拒载**整份** config.toml（`invalid transport`），用户表现是「编辑通用配置后
@@ -5528,6 +5544,50 @@ fn chatgpt_login(subject: &str, account: &str, generation: &str, last_refresh: &
     .to_string()
 }
 
+#[test]
+fn official_login_refresh_compares_instants_and_keeps_live_on_ambiguous_dates() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("auth.json");
+    for (live, saved, expected) in [
+        ("2026-10-02T04:00:00Z", "2026-10-02T10:00:00+08:00", "live"),
+        ("2026-10-02T04:00:00.9Z", "2026-10-02T04:00:00Z", "live"),
+        ("2026-10-02T04:00:00Z", "2026-10-02T12:00:00.0+08:00", "live"),
+        ("2026-10-02T04:00:00Z", "invalid", "live"),
+        ("", "2026-10-02T04:00:00Z", "live"),
+        ("2026-10-02T04:00:00Z", "2026-10-02T03:00:00-02:00", "saved"),
+        ("2026-10-02T04:00:00Z", "2026-10-02T04:00:00.01Z", "saved"),
+    ] {
+        std::fs::write(&path, chatgpt_login("user", "workspace", "live", live)).unwrap();
+        let snapshot = chatgpt_login("user", "workspace", "saved", saved);
+        clear_relay_config_to_home_with_auth(temp.path(), Some(&snapshot)).unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual["tokens"]["refresh_token"], format!("refresh-{expected}"));
+    }
+}
+
+#[test]
+fn clearing_injection_and_legacy_official_profiles_keep_the_newer_login() {
+    let temp = tempfile::tempdir().unwrap();
+    let auth_path = temp.path().join("auth.json");
+    let live = chatgpt_login("user", "workspace", "new", "2026-10-02T00:00:00Z");
+    let saved = chatgpt_login("user", "workspace", "old", "2026-10-01T00:00:00Z");
+    std::fs::write(&auth_path, live).unwrap();
+    clear_relay_config_to_home_with_auth(temp.path(), Some(&saved)).unwrap();
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&auth_path).unwrap()).unwrap();
+    assert_eq!(read()["tokens"]["refresh_token"], "refresh-new");
+    let profile = RelayProfile {
+        relay_mode: RelayMode::Official,
+        official_mix_api_key: false,
+        auth_contents: saved,
+        ..RelayProfile::default()
+    };
+    apply_relay_profile_to_home_with_switch_rules(temp.path(), &profile, "").unwrap();
+    assert_eq!(read()["tokens"]["refresh_token"], "refresh-new");
+    let other = chatgpt_login("user", "other", "other", "2026-10-01T00:00:00Z");
+    clear_relay_config_to_home_with_auth(temp.path(), Some(&other)).unwrap();
+    assert_eq!(read()["tokens"]["account_id"], "other");
+}
+
 /// 回归（#3129）：几个供应商各存着同一账号的旧登录快照。切过去时不能把快照里已经轮换掉的
 /// refresh token 写回 live，否则 Codex 重开就要求重新登录。
 #[test]
@@ -6052,10 +6112,9 @@ experimental_bearer_token = "sk-new"
     profile.context_window = String::new();
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
-    let after = std::fs::read_to_string(&catalog_path).unwrap();
-    assert!(after.contains(r#""slug": "kimi-k3""#), "catalog 未随模型列表刷新：{after}");
-    let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains("model_catalog_json"));
+    let after = active_managed_catalog(temp.path(), "relay-a");
+    assert!(after["models"].as_array().unwrap().iter().any(|model| model["slug"] == "kimi-k3"));
+    assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before);
 }
 
 #[test]
@@ -6741,12 +6800,7 @@ base_url = "https://relay.example/v1"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let read_model = || {
-        let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-        assert_managed_catalog_pointer(temp.path(), &config, "relay-gpt61.json");
-        let catalog: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(temp.path().join("model-catalogs/relay-gpt61.json")).unwrap(),
-        )
-        .unwrap();
+        let catalog = active_managed_catalog(temp.path(), "relay-gpt61");
         assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
         catalog["models"][0].clone()
     };
@@ -6810,8 +6864,7 @@ requires_openai_auth = true
     ] {
         profile.model_metadata = metadata.into();
         apply_relay_profile_files_to_home_with_context(home.path(), &profile, "").unwrap();
-        let bytes = std::fs::read(home.path().join("model-catalogs/relay-fast.json")).unwrap();
-        let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let catalog = active_managed_catalog(home.path(), "relay-fast");
         let model = &catalog["models"][0];
         assert_eq!(model["service_tiers"][0]["id"] == "priority", expected, "{metadata}");
         assert_eq!(model["additional_speed_tiers"][0] == "fast", expected, "{metadata}");
@@ -8407,8 +8460,7 @@ base_url = "https://api.agent.space/v1"
         ..profile
     };
     apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
-    let catalog: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let catalog = active_managed_catalog(temp.path(), "agent-space");
     for model in catalog["models"].as_array().unwrap() {
         assert_eq!(model["supports_search_tool"], true, "{}", model["slug"]);
     }
@@ -8466,8 +8518,7 @@ base_url = "https://apis.opengateway.ai/v1"
         ..profile
     };
     apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
-    let catalog: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let catalog = active_managed_catalog(temp.path(), "opengateway-direct");
     for model in catalog["models"].as_array().unwrap() {
         assert_eq!(model["supports_image_detail_original"], true, "{model}");
     }

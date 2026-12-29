@@ -121,11 +121,27 @@ fn agent_pet_is_off_for_users_who_never_turned_the_pet_on() {
 }
 
 #[test]
+fn unreadable_configuration_preserves_bundled_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    materialize(&root.join("bundled")).unwrap();
+    let manager = manager(root);
+    let trash = root.join("trash");
+    std::fs::create_dir(root.join("user_scripts.json")).unwrap();
+    let error = manager.delete_user_script_with_trash(AGENT_PET_KEY, &trash).unwrap_err();
+    assert!(error.to_string().contains("读取拓展配置"), "{error}");
+    assert!(root.join("bundled/agent-pet/codexpp.json").is_file());
+    assert!(!trash.exists());
+}
+
+#[test]
 fn bundled_packages_can_be_uninstalled_and_restored() {
     let temp = tempfile::tempdir().unwrap();
     materialize(&temp.path().join("bundled")).unwrap();
     let manager = manager(temp.path());
-    let config = manager.delete_user_script(AGENT_PET_KEY).unwrap();
+    let trash = temp.path().join("trash");
+    let config = manager.delete_user_script_with_trash(AGENT_PET_KEY, &trash).unwrap();
+    assert!(trash.join("agent-pet/codexpp.json").is_file());
     assert!(config.uninstalled_bundled.contains("agent-pet"));
     assert!(!temp.path().join("bundled/agent-pet/codexpp.json").exists());
     materialize_excluding(&temp.path().join("bundled"), &config.uninstalled_bundled).unwrap();

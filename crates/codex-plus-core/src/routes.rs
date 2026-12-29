@@ -1378,8 +1378,7 @@ impl BridgeRuntimeService for CoreRuntimeService {
         let user_scripts = self.user_script_manager()?;
         let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
         if let Some(evaluator) = &self.user_script_evaluator {
-            evaluator(websocket_url, &user_scripts.build_initial_bundle()?)?;
-            return user_scripts.inventory();
+            return user_scripts.load_initial_with(|bundle| evaluator(websocket_url, bundle));
         }
         crate::user_scripts::load_scripts_at(websocket_url, user_scripts).await
     }
@@ -2712,7 +2711,7 @@ pub fn devtools_url(debug_port: u16, target_id: &str) -> String {
 }
 
 #[test]
-fn failed_config_save_after_removal_still_clears_owned_hooks() {
+fn unreadable_config_preserves_package_until_removal_can_clear_owned_hooks() {
     use std::fs;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -2732,9 +2731,17 @@ fn failed_config_save_after_removal_still_clears_owned_hooks() {
     assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
     fs::create_dir(&config).unwrap(); // 目录不能作为配置文件读写。
     let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
-    assert!(!package.exists());
+    assert!(package.join("codexpp.json").is_file());
+    assert!(!root.join("trash/demo").exists());
+    fs::remove_dir(&config).unwrap();
     let err = finish_script_change(&manager, result, sync).unwrap_err();
     assert!(err.to_string().contains("读取拓展配置"), "{err}");
+    assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
+
+    let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
+    finish_script_change(&manager, result, sync).unwrap();
+    assert!(!package.exists());
+    assert!(root.join("trash/demo/codexpp.json").is_file());
     assert!(!text().contains(crate::extension_hooks::HOOK_FLAG));
 }
 

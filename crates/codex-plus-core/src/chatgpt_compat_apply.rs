@@ -949,8 +949,22 @@ fn login_is_local(auth: &Value) -> bool {
     auth.get("tokens")
         .filter(|tokens| tokens.is_object())
         .is_none_or(|tokens| {
-            tokens.as_object().is_some_and(|values| values.is_empty())
-                || chatgpt_compat::is_local_login_tokens(tokens)
+            if tokens.as_object().is_some_and(|values| values.is_empty()) {
+                return true;
+            }
+            // 本地 JWT 可能是上一次登录的残留。其他字段已指向新账号时，不能用旧存档覆盖。
+            // 出站调用仍由 is_local_login_tokens 排除含本地凭据的混合快照。
+            let other_account = |id: &str| !id.trim().is_empty() && id.trim() != ACCOUNT_ID;
+            if tokens.get("account_id").and_then(Value::as_str).is_some_and(other_account)
+                || ["access_token", "id_token"].iter().any(|field| {
+                    tokens.get(*field).and_then(Value::as_str)
+                        .and_then(crate::official_login::jwt_account_id)
+                        .as_deref().is_some_and(other_account)
+                })
+            {
+                return false;
+            }
+            chatgpt_compat::is_local_login_tokens(tokens)
         })
 }
 
@@ -1642,6 +1656,23 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
         assert_eq!(auth["tokens"]["account_id"], "acc-real");
         assert_eq!(auth["auth_mode"], "chatgpt");
+    }
+
+    #[test]
+    fn stale_local_id_token_cannot_discard_a_new_account_on_disable() {
+        let _state = StateGuard::new();
+        let dir = home();
+        let path = dir.path().join("auth.json");
+        enable_files(dir.path());
+        let mut live: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        live["tokens"]["account_id"] = json!("new-account");
+        live["tokens"]["access_token"] = json!("new-access");
+        std::fs::write(&path, live.to_string()).unwrap();
+        assert!(crate::official_login::official_login_from_auth_contents(&live.to_string()).is_none());
+        disable(dir.path()).unwrap();
+        let after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["tokens"], live["tokens"]);
+        assert_eq!(after["last_refresh"], live["last_refresh"]);
     }
 
     #[test]

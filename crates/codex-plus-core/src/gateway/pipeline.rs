@@ -107,8 +107,10 @@ tokio::task_local! {
 
 /// 排队时只保留本次选择之前的成员标识。出队和实际发送前都用最新配置核对它们，
 /// 避免固定在 API 的会话绕过排队期间收紧的订阅策略。
-struct QueuedDispatch {
+#[derive(Debug)]
+pub(super) struct QueuedDispatch {
     store: GatewayStore,
+    local_enhancement: bool,
     agent: crate::tools::ToolId,
     provider_id: String,
     model: String,
@@ -125,6 +127,7 @@ impl QueuedDispatch {
             .collect();
         Some(Self {
             store,
+            local_enhancement: plan.local_enhancement,
             agent: plan.agent.clone(),
             provider_id: candidate.relay.id.clone(),
             model: candidate.upstream_model.clone(),
@@ -133,17 +136,34 @@ impl QueuedDispatch {
         })
     }
 
-    fn settings(&self, purpose: key_pool::RequestPurpose) -> anyhow::Result<crate::gateway::store::GatewaySettings> {
+    pub(super) fn settings(&self, purpose: key_pool::RequestPurpose) -> anyhow::Result<crate::gateway::store::GatewaySettings> {
         let gateway = self.store.load().map_err(|_| SubscriptionBlocked {
             action: SubscriptionLimitAction::Stop,
             status: 503,
             message: "读取本地服务排队策略失败，已停止发送".into(),
         })?;
         let gateway = gateway.into_agent_scope(&self.agent);
-        let binding = gateway.active_binding(&self.agent).ok_or(DispatchBlocked)?;
+        // 本机增强的临时绑定从不落盘。重新核对当前共享池、用途和凭据；
+        // 如果已改为接管 Codex，下次请求再按新策略选路。
+        let local_binding = super::store::AgentBinding::default();
+        let binding = if self.local_enhancement {
+            if self.agent.as_str() != "prompt-enhancement"
+                || gateway.active_binding(&crate::tools::ToolId::Codex).is_some()
+            {
+                return Err(DispatchBlocked.into());
+            }
+            &local_binding
+        } else {
+            gateway.active_binding(&self.agent).ok_or(DispatchBlocked)?
+        };
         let available = |id: &str| gateway.provider(id)
             .filter(|p| p.enabled && !binding.pool_exclude.contains(&p.relay.id));
         let target = available(&self.provider_id).ok_or(DispatchBlocked)?;
+        if self.local_enhancement && (super::accounts::relay_account_kind(&target.relay).is_some()
+            || crate::official_login::member_uses_official_login_transport(&target.relay))
+        {
+            return Err(DispatchBlocked.into());
+        }
         // 允许显式请求未列出的模型，但不能在排队时悄悄改投另一份模型清单。
         let listed = |models: &[String]| models.iter().any(|name| name.eq_ignore_ascii_case(&self.model));
         if listed(&self.relay_models) && !listed(&super::route::relay_models(&target.relay)) {
@@ -707,7 +727,6 @@ async fn open_candidates(
         let released = key_pool::limit_released();
         tokio::pin!(released);
         released.as_mut().enable();
-        let total = pending.len();
         // 这一轮因限速满了跳过的候选（按原顺序）：不算失败、不冷却，都试完了再排队等它们。
         let mut deferred: Vec<&GatewayCandidate> = Vec::new();
         for (index, &candidate) in pending.iter().enumerate() {
@@ -945,6 +964,14 @@ async fn open_candidates(
                             .map(|headers| tokio::time::Instant::from_std(headers.received))
                             .unwrap_or_else(tokio::time::Instant::now);
                         body.extensions_mut().insert(http_wait::StreamLimits::new(settings, at));
+                        // 响应头后 CURRENT_ATTEMPT 已退出，续写必须在原 Agent 和原 Key 上再次核验。
+                        if settings.gateway_text_continuation_enabled
+                            && let Some(held) = slot.slot.as_mut()
+                        {
+                            held.prepare_continuation(
+                                &slot.key, &slot.model, slot.policy, slot.limits, slot.queued.take(),
+                            );
+                        }
                     }
                     recorder.step(candidate, "answered", None, upstream.status_code());
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
@@ -1096,6 +1123,10 @@ async fn open_candidates(
                         &candidate.upstream_model,
                     );
                     log_attempt_failure(candidate, None, Some(&error), has_more);
+                    // 最后一家已经接管了请求。断线要报告这次传输失败，不能回送上一家的响应。
+                    if !has_more {
+                        return Err(error);
+                    }
                     Some(error)
                 }
             };
