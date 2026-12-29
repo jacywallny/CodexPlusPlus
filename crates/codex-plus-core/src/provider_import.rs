@@ -633,6 +633,7 @@ fn relay_profile_from_request(
             name: "默认".to_string(),
             api_key: request.api_key.clone(),
         }],
+        gateway_key_scope: None,
         active_api_key_id: "default".to_string(),
         protocol: relay_protocol(&request.wire_api),
         relay_mode: relay_mode(&request.relay_mode),

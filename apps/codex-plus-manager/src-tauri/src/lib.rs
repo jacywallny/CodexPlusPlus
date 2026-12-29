@@ -953,9 +953,6 @@ pub fn run() {
                     false
                 };
                 if start_shutdown {
-                    if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
-                        lightweight::remember_geometry(&window);
-                    }
                     APP_EXITING.store(true, Ordering::SeqCst);
                     shutdown_watchdog::arm(
                         std::time::Duration::from_secs(SHUTDOWN_WATCHDOG),
@@ -974,6 +971,9 @@ pub fn run() {
                 // 入口状态已采样；首次退出必须先启用兜底，再交给后台写盘。
                 record_shutdown_entry("app.exit_requested", detail);
                 if start_shutdown {
+                    if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                        lightweight::remember_geometry(&window);
+                    }
                     auto_takeover::stop_supervisor();
                     claude_auto_takeover::stop_supervisor();
                     cu_pip::stop();

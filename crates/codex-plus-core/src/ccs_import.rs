@@ -373,6 +373,7 @@ pub fn relay_profile_from_ccs(
             name: "默认".to_string(),
             api_key: provider.api_key.clone(),
         }],
+        gateway_key_scope: None,
         active_api_key_id: "default".to_string(),
         protocol: provider.protocol,
         relay_mode: RelayMode::PureApi,

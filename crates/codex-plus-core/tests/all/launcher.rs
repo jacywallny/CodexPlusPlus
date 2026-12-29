@@ -10,7 +10,7 @@ use codex_plus_core::app_paths::{
 use codex_plus_core::launcher::{
     CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchOptions, MacosCleanupPolicy,
     MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
-    build_codex_arguments_for_settings, build_codex_command, build_macos_cleanup_command,
+    build_codex_arguments_for_settings, build_codex_command,
     build_macos_open_command, build_packaged_activation, launch_and_inject_with_hooks,
     select_macos_debug_launch_action,
 };

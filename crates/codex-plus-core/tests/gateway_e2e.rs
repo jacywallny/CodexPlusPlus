@@ -836,6 +836,7 @@ async fn subscription_dispatch_guards(port: u16, official_seen: &Captured) {
             members: gateway.providers.iter().map(|provider| GroupMember {
                 model: format!("{}/{model}", provider.relay.id),
                 weight: 1,
+                disabled: false,
             }).collect(),
             ..Default::default()
         });

@@ -608,8 +608,8 @@ async fn sticky_waiter_rechecks_preceding_subscription_policy_and_readings_befor
                 name: id.clone(),
                 mode: GroupMode::InOrder,
                 members: vec![
-                    GroupMember { model: format!("{sub_id}/gpt-6.1-sol"), weight: 1 },
-                    GroupMember { model: format!("{api_id}/limited-model"), weight: 1 },
+                    GroupMember { model: format!("{sub_id}/gpt-6.1-sol"), weight: 1, disabled: false },
+                    GroupMember { model: format!("{api_id}/limited-model"), weight: 1, disabled: false },
                 ],
                 ..Default::default()
             });
