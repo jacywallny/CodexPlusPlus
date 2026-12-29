@@ -113,9 +113,9 @@ test("auto-takeover switch is on the home screen, integrated into the Codex card
 test("home takeover help uses a separate accessible info button for both cards", () => {
   const read = (file: string) => readFileSync(path.join(root, "src", file), "utf8");
   for (const file of ["HomeScreen.tsx", "ClaudeAutoTakeover.tsx"]) {
-    assert.match(read(file), /<TakeoverHelp description=\{[^}]+\} warning=\{[^}]+\}/);
+    assert.match(read(file), /<TakeoverTitle description=\{[^}]+\} warning=\{[^}]+\}/);
   }
-  const help = read("TakeoverHelp.tsx");
+  const help = read("TakeoverTitle.tsx");
   assert.match(help, /<Info aria-hidden="true"/);
   assert.match(help, /aria-label=\{t\("自动接管说明"\)\}/);
   assert.match(help, /aria-expanded=\{open\}/);

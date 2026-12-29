@@ -570,20 +570,15 @@
   font-size: var(--fs-body);
 }
 
-:root .shell .home-takeover-help {
-  display: flex;
-  flex: none;
+:root .shell .home-takeover-title .cx-icon-button {
   margin-inline: -3px;
-}
-
-:root .shell .home-takeover-help .cx-icon-button {
   width: 24px;
   height: 24px;
   padding: 0;
   border-radius: var(--radius-full);
 }
 
-:root .shell .home-takeover-help .cx-icon-button[aria-expanded="true"] {
+:root .shell .home-takeover-title .cx-icon-button[aria-expanded="true"] {
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
 }

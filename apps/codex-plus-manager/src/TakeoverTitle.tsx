@@ -1,17 +1,22 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Info } from "lucide-react";
 import { t } from "./i18n";
 import { usePopoverLayer } from "./use-popover-layer";
 
-/** 首页卡片会裁剪溢出内容，展开的说明挂到页面浮层。 */
-export function TakeoverHelp({ description, warning }: { description: string; warning: string }) {
+/** 说明从标题左侧展开，避免三列布局下盖住相邻卡片的操作。 */
+export function TakeoverTitle({ children, description, warning }: {
+  children: ReactNode;
+  description: string;
+  warning: string;
+}) {
   const id = useId();
   const [open, setOpen] = useState(false);
-  const { rootRef, menuRef, menuStyle } = usePopoverLayer({ open, onOpenChange: setOpen, menuWidth: 320 });
+  const { rootRef, menuRef, menuStyle } = usePopoverLayer({ open, onOpenChange: setOpen, menuWidth: 288 });
 
   return (
-    <div className="home-takeover-help" ref={rootRef}>
+    <div className="home-takeover-title" ref={rootRef}>
+      {children}
       <button
         aria-label={t("自动接管说明")}
         aria-expanded={open}

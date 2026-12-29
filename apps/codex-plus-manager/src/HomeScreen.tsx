@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
-import { TakeoverHelp } from "./TakeoverHelp";
+import { TakeoverTitle } from "./TakeoverTitle";
 import { providerEnabled } from "./gateway-model";
 import { TodayStats } from "./TodayStats";
 import { t, tf } from "@/i18n";
@@ -169,11 +169,10 @@ export function HomeScreen({
 
           <div className="home-takeover-foot">
             <div className="home-takeover-main">
-              <div className="home-takeover-title">
+              <TakeoverTitle description={codexOffTip} warning={codexWarnTip}>
                 <span>{t("自动接管 Codex")}</span>
                 {autoTakeoverOn ? <StatusBadge status={takeover.status} label={takeover.label} /> : null}
-                <TakeoverHelp description={codexOffTip} warning={codexWarnTip} />
-              </div>
+              </TakeoverTitle>
               <div className="home-takeover-controls">
                 <label className="switch-row compact relay-master-switch relay-master-switch-compact home-takeover-switch">
                   <input
