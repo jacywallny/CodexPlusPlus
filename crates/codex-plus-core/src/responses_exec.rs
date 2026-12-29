@@ -406,7 +406,7 @@ fn flatten_namespace_request(request: &mut Value, namespaced: &BTreeMap<String, 
 }
 
 /// `{name, namespace}` → `{name: 扁平名}`；没有 namespace 的原样不动。
-fn flatten_namespaced_call(value: &mut Value) {
+pub(crate) fn flatten_namespaced_call(value: &mut Value) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -493,7 +493,7 @@ pub(crate) fn restore_adapted_event(event: &mut Value, adaptation: &ToolAdaptati
 }
 
 /// 把 `names` 里的 custom 工具声明、tool_choice 和历史调用都改写成 function 形式。
-fn adapt_custom_request(mut request: Value, names: &BTreeSet<String>) -> Result<Value> {
+pub(crate) fn adapt_custom_request(mut request: Value, names: &BTreeSet<String>) -> Result<Value> {
     if names.is_empty() {
         return Ok(request);
     }
@@ -697,6 +697,7 @@ fn adapt_request_history(request: &mut Value, names: &BTreeSet<String>) -> Resul
     remap_item_references(items, &original_ids)
 }
 
+#[cfg(test)]
 pub(crate) fn adapt_response(response: Value) -> Result<Value> {
     adapt_response_for(response, &ToolAdaptation::exec())
 }
@@ -797,6 +798,11 @@ fn restore_custom_response(mut response: Value, names: &BTreeSet<String>) -> Res
     for item in items.iter_mut() {
         match item.get("type").and_then(Value::as_str) {
             Some("function_call") if adapted_name(item, "function_call") => {
+                ensure!(
+                    item.get("status")
+                        .is_none_or(|status| status == "completed"),
+                    "adapted function_call did not complete successfully"
+                );
                 let arguments = item
                     .get("arguments")
                     .and_then(Value::as_str)

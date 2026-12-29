@@ -879,9 +879,10 @@ fn parse_declared_window(value: &Value) -> Option<u64> {
 
 /// Chat Completions 请求体 → Anthropic Messages 请求体。
 pub fn chat_completions_to_anthropic_messages(
-    chat: Value,
+    mut chat: Value,
     options: &AnthropicRequestOptions,
 ) -> anyhow::Result<Value> {
+    crate::protocol_proxy::restrict_chat_tools(&mut chat)?;
     let mut out = json!({});
 
     if let Some(model) = chat.get("model") {
@@ -996,17 +997,36 @@ pub fn chat_completions_to_anthropic_messages(
         }
     }
     // Anthropic 在 tools 为空时拒绝 tool_choice。
-    if has_tools {
-        if let Some(choice) = chat
-            .get("tool_choice")
-            .and_then(chat_tool_choice_to_anthropic)
-        {
+    if !has_tools && (chat["tool_choice"] == "required" || chat["tool_choice"].is_object()) {
+        return Err(crate::protocol_proxy::UnsupportedToolChoice(
+            "Anthropic 工具约束在转换后缺少可用的函数声明",
+        )
+        .into());
+    }
+    if has_tools && chat["tool_choice"] == "none" {
+        out.as_object_mut().unwrap().remove("tools");
+    } else if has_tools {
+        if let Some(value) = chat.get("tool_choice").filter(|value| !value.is_null()) {
+            let choice = chat_tool_choice_to_anthropic(value).ok_or(
+                crate::protocol_proxy::UnsupportedToolChoice("Anthropic 无法表达指定的工具约束"),
+            )?;
+            if choice["type"] == "tool"
+                && !out["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == choice["name"]))
+            {
+                return Err(crate::protocol_proxy::UnsupportedToolChoice(
+                    "指定的 Anthropic 工具缺少声明",
+                )
+                .into());
+            }
             out["tool_choice"] = choice;
         }
         if chat.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
-            if let Some(choice) = out.get_mut("tool_choice").and_then(Value::as_object_mut) {
-                choice.insert("disable_parallel_tool_use".to_string(), json!(true));
+            if out["tool_choice"].is_null() {
+                out["tool_choice"] = json!({"type":"auto"});
             }
+            out["tool_choice"]["disable_parallel_tool_use"] = json!(true);
         }
     }
 
@@ -1150,7 +1170,7 @@ pub fn anthropic_message_to_chat_completion(message: Value) -> anyhow::Result<Va
     }
 
     let stop_reason = message.get("stop_reason").and_then(Value::as_str);
-    Ok(json!({
+    let mut chat = json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
@@ -1161,7 +1181,11 @@ pub fn anthropic_message_to_chat_completion(message: Value) -> anyhow::Result<Va
             "finish_reason": anthropic_stop_reason_to_finish_reason(stop_reason),
         }],
         "usage": anthropic_usage_to_chat_usage(message.get("usage")),
-    }))
+    });
+    if let Some(tier) = crate::request_log::response_service_tier(&message) {
+        chat["service_tier"] = json!(tier);
+    }
+    Ok(chat)
 }
 
 fn now_unix_seconds() -> u64 {
@@ -1173,7 +1197,7 @@ fn now_unix_seconds() -> u64 {
 
 fn anthropic_stop_reason_to_finish_reason(stop_reason: Option<&str>) -> &'static str {
     match stop_reason.unwrap_or("") {
-        "max_tokens" => "length",
+        "max_tokens" | "model_context_window_exceeded" => "length",
         "tool_use" => "tool_calls",
         "refusal" => "content_filter",
         _ => "stop",
@@ -1200,26 +1224,11 @@ fn anthropic_usage_to_chat_usage(usage: Option<&Value>) -> Value {
     }
     if out.get("total_tokens").is_none() {
         let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        // Anthropic 的 `cache_creation_input_tokens` 是缓存写入总量，
-        // `cache_creation` 里的 5m/1h 只是它的拆分；缺总量时用拆分求和兜底，
-        // 两者都存在时不能相加，否则缓存 token 会被算两遍。
-        let cache_creation = usage
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                let ephemeral = |key: &str| {
-                    usage
-                        .pointer(&format!("/cache_creation/{key}"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                };
-                ephemeral("ephemeral_5m_input_tokens") + ephemeral("ephemeral_1h_input_tokens")
-            });
         out["total_tokens"] = json!(
             number("input_tokens")
-                + number("output_tokens")
-                + number("cache_read_input_tokens")
-                + cache_creation
+                .saturating_add(number("output_tokens"))
+                .saturating_add(number("cache_read_input_tokens"))
+                .saturating_add(crate::request_log::cache_creation_tokens(usage).unwrap_or(0))
         );
     }
     out
@@ -1492,7 +1501,7 @@ pub struct AnthropicSseToChatSse {
     /// Anthropic 的 content block 下标 → chat 侧的 tool_calls 下标。
     tool_index_by_block: BTreeMap<u64, u64>,
     next_tool_index: u64,
-    stopped: bool,
+    truncated: bool,
     failed: bool,
     compaction_stop_reason: bool,
     message_stopped: bool,
@@ -1534,7 +1543,7 @@ impl Default for AnthropicSseToChatSse {
             created: now_unix_seconds(),
             tool_index_by_block: BTreeMap::new(),
             next_tool_index: 0,
-            stopped: false,
+            truncated: false,
             failed: false,
             compaction_stop_reason: false,
             message_stopped: false,
@@ -1547,6 +1556,34 @@ impl Default for AnthropicSseToChatSse {
 
 /// 单次 SSE 事件缓冲上限（4 MiB），防止上游恶意不发分隔符导致内存无限增长。
 const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// 转换、原生流观察和整段聚合共用事件解析，支持多行 data 和只带 JSON 类型的上游。
+pub(crate) fn parse_anthropic_event(block: &str) -> anyhow::Result<Option<(String, Value)>> {
+    let mut event_name = None;
+    let mut data_parts = Vec::new();
+    for line in block.lines() {
+        if let Some(event) = strip_sse_field(line, "event") {
+            event_name = Some(event.trim());
+        }
+        if let Some(data) = strip_sse_field(line, "data") {
+            data_parts.push(data);
+        }
+    }
+    let text = data_parts.join("\n");
+    if matches!(text.trim(), "" | "[DONE]") {
+        return Ok(None);
+    }
+    let data = serde_json::from_str::<Value>(&text)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| anyhow::anyhow!("Anthropic 上游返回无法解析的 SSE 数据事件"))?;
+    let kind = event_name
+        .filter(|name| !matches!(*name, "" | "message"))
+        .or_else(|| data["type"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok(Some((kind, data)))
+}
 
 impl AnthropicSseToChatSse {
     /// 摘要必须满足原始 Anthropic 完成契约，不能只信转换后的 finish_reason。
@@ -1567,7 +1604,15 @@ impl AnthropicSseToChatSse {
 
     /// 只有收到 `message_stop`（或错误事件）才算正常终止，用于识别被掐断的流。
     pub fn has_terminal_event(&self) -> bool {
-        self.stopped || self.failed
+        self.message_stopped || self.failed
+    }
+
+    fn invalid_event(&mut self, output: &mut String) {
+        self.compaction_stream_valid = false;
+        self.failed = true;
+        emit_chat_chunk(output, &json!({
+            "error": {"type":"stream_error", "message":"Anthropic 上游返回无法解析的 SSE 数据事件"}
+        }));
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -1577,7 +1622,9 @@ impl AnthropicSseToChatSse {
         let mut utf8 = self.utf8_remainder.clone();
         utf8.extend_from_slice(bytes);
         if std::str::from_utf8(&utf8).is_err_and(|error| error.error_len().is_some()) {
-            self.compaction_stream_valid = false;
+            let mut output = String::new();
+            self.invalid_event(&mut output);
+            return output.into_bytes();
         }
         append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
@@ -1611,13 +1658,10 @@ impl AnthropicSseToChatSse {
     /// 上游流结束时调用。刷新末尾尚未带 `\n\n` 的残余 SSE 块；
     /// 未见到 `message_stop` 时仍不补 `[DONE]`，让上层按「流被掐断」处理。
     pub fn finish(&mut self) -> Vec<u8> {
-        if !self.utf8_remainder.is_empty() {
-            self.compaction_stream_valid = false;
-            self.buffer
-                .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
-            self.utf8_remainder.clear();
-        }
         let mut output = String::new();
+        if !self.failed && !self.utf8_remainder.is_empty() {
+            self.invalid_event(&mut output);
+        }
         if !self.failed && !self.buffer.trim().is_empty() {
             let remaining = std::mem::take(&mut self.buffer);
             let has_non_sse_junk = remaining.lines().any(|line| {
@@ -1637,36 +1681,15 @@ impl AnthropicSseToChatSse {
     }
 
     fn handle_block(&mut self, block: &str, output: &mut String) {
-        let mut event_name: Option<String> = None;
-        let mut data_parts: Vec<String> = Vec::new();
-        for line in block.lines() {
-            if let Some(event) = strip_sse_field(line, "event") {
-                event_name = Some(event.trim().to_string());
+        match parse_anthropic_event(block) {
+            Ok(Some((kind, data))) => self.handle_event(&kind, &data, output),
+            Ok(None) => {
+                if block.lines().any(|line| line.starts_with("event:")) {
+                    self.compaction_stream_valid = false;
+                }
             }
-            if let Some(data) = strip_sse_field(line, "data") {
-                data_parts.push(data.to_string());
-            }
+            Err(_) => self.invalid_event(output),
         }
-        if data_parts.is_empty() {
-            if event_name.is_some() {
-                self.compaction_stream_valid = false;
-            }
-            return;
-        }
-        let data_text = data_parts.join("\n");
-        if data_text.trim() == "[DONE]" {
-            self.emit_done(output);
-            return;
-        }
-        let Ok(data) = serde_json::from_str::<Value>(&data_text) else {
-            self.compaction_stream_valid = false;
-            return;
-        };
-        // 部分网关不写 `event:` 行，只把类型放在 JSON 的 `type` 字段里。
-        let event = event_name
-            .or_else(|| data.get("type").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_default();
-        self.handle_event(event.trim(), &data, output);
     }
 
     fn handle_event(&mut self, event: &str, data: &Value, output: &mut String) {
@@ -1684,7 +1707,10 @@ impl AnthropicSseToChatSse {
                         }
                     }
                     let usage = message.get("usage").map(|usage| anthropic_usage_to_chat_usage(Some(usage)));
-                    let chunk = self.base_chunk(json!({ "role": "assistant" }), None, usage);
+                    let mut chunk = self.base_chunk(json!({ "role": "assistant" }), None, usage);
+                    if let Some(tier) = crate::request_log::response_service_tier(message) {
+                        chunk["service_tier"] = json!(tier);
+                    }
                     emit_chat_chunk(output, &chunk);
                 }
             }
@@ -1804,19 +1830,24 @@ impl AnthropicSseToChatSse {
                 let stop_reason = data.pointer("/delta/stop_reason").and_then(Value::as_str);
                 self.compaction_stop_reason = matches!(stop_reason, Some("end_turn" | "stop_sequence"));
                 let finish_reason = anthropic_stop_reason_to_finish_reason(stop_reason);
+                self.truncated |= finish_reason == "length";
                 let usage = data
                     .get("usage")
                     .map(|usage| anthropic_usage_to_chat_usage(Some(usage)));
-                let chunk = self.base_chunk(json!({}), Some(finish_reason), usage);
+                let mut chunk = self.base_chunk(json!({}), Some(finish_reason), usage);
+                if let Some(tier) = crate::request_log::response_service_tier(data) {
+                    chunk["service_tier"] = json!(tier);
+                }
                 emit_chat_chunk(output, &chunk);
             }
-            "message_stop" => {
+            "message_stop" if !self.message_stopped => {
                 self.message_stopped = true;
-                self.emit_done(output);
+                output.push_str("data: [DONE]\n\n");
             }
             "error" => {
                 let error = data
                     .get("error")
+                    .filter(|error| !error.is_null())
                     .cloned()
                     .unwrap_or_else(|| json!({ "message": "上游返回错误事件" }));
                 emit_chat_chunk(output, &json!({ "error": error }));
@@ -1825,14 +1856,6 @@ impl AnthropicSseToChatSse {
             // ping / content_block_stop / signature_delta 等无对应 chat 语义。
             _ => {}
         }
-    }
-
-    fn emit_done(&mut self, output: &mut String) {
-        if self.stopped {
-            return;
-        }
-        self.stopped = true;
-        output.push_str("data: [DONE]\n\n");
     }
 
     /// 收口当前思考块：带签名的进回放列表，没签名的直接丢（回放非法块会 400）。
@@ -1890,11 +1913,15 @@ impl AnthropicSseToResponsesConverter {
     }
 
     pub fn has_failed(&self) -> bool {
-        self.chat.has_failed()
+        self.bridge.has_failed() || self.chat.has_failed()
     }
 
     pub fn has_terminal_event(&self) -> bool {
-        self.chat.has_terminal_event()
+        self.bridge.has_terminal_event()
+    }
+
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.bridge.truncated
     }
 
     /// 本次请求的用量（请求日志 / 网关用量统计用）。
@@ -1918,7 +1945,14 @@ impl AnthropicSseToResponsesConverter {
         } else {
             self.chat.push_bytes(&tail)
         };
-        output.extend(self.chat.finish());
+        if !self.bridge.has_terminal_event() && !self.chat.has_failed() {
+            output.extend(self.chat.fail(
+                crate::launcher::STREAM_CUT_MESSAGE.to_string(),
+                Some("stream_incomplete".to_string()),
+            ));
+        } else {
+            output.extend(self.chat.finish());
+        }
         let mut patched = self.patch(&output);
         patched.extend(self.patcher.flush());
         patched
@@ -2229,6 +2263,59 @@ mod tests {
     }
 
     #[test]
+    fn tool_constraints_survive_chat_to_anthropic() {
+        for (choice, expected) in [
+            (Value::Null, "auto"),
+            (json!("auto"), "auto"),
+            (json!("required"), "any"),
+            (
+                json!({"type":"function","function":{"name":"lookup"}}),
+                "tool",
+            ),
+            (
+                json!({"type":"allowed_tools","allowed_tools":{"mode":"required",
+                "tools":[{"type":"function","function":{"name":"lookup"}}]}}),
+                "any",
+            ),
+            (json!("none"), "none"),
+        ] {
+            let mut request = chat_request();
+            request["parallel_tool_calls"] = json!(false);
+            if choice.is_null() {
+                request.as_object_mut().unwrap().remove("tool_choice");
+            } else {
+                request["tool_choice"] = choice.clone();
+            }
+            request["tools"].as_array_mut().unwrap().push(json!({
+                "type":"function","function":{"name":"other"}
+            }));
+            let converted =
+                chat_completions_to_anthropic_messages(request, &options_with_max_tokens(4096))
+                    .unwrap();
+            if expected == "none" {
+                assert!(converted.get("tools").is_none());
+                assert!(converted.get("tool_choice").is_none());
+                continue;
+            }
+            assert_eq!(converted["tool_choice"]["type"], expected);
+            assert_eq!(converted["tool_choice"]["disable_parallel_tool_use"], true);
+            if expected == "tool" {
+                assert_eq!(converted["tool_choice"]["name"], "lookup");
+            }
+            if choice["type"] == "allowed_tools" {
+                assert_eq!(converted["tools"].as_array().unwrap().len(), 1);
+                assert_eq!(converted["tools"][0]["name"], "lookup");
+            }
+        }
+        let mut request = chat_request();
+        request["tool_choice"] = json!({"type":"function","function":{"name":"missing"}});
+        assert!(
+            chat_completions_to_anthropic_messages(request, &options_with_max_tokens(4096))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn empty_tools_drop_tool_choice() {
         let request = json!({
             "model": "m",
@@ -2313,6 +2400,31 @@ mod tests {
         assert!(responses.contains("response.output_text.delta"), "{responses}");
         assert!(responses.contains("你好"), "{responses}");
         assert!(responses.contains("response.completed"), "{responses}");
+    }
+
+    #[test]
+    fn context_window_exhaustion_preserves_a_partial_answer() {
+        let response = anthropic_message_to_chat_completion(json!({
+            "id":"msg_test", "model":"mock", "role":"assistant",
+            "content":[{"type":"text","text":"partial"}],
+            "stop_reason":"model_context_window_exceeded"
+        }))
+        .unwrap();
+        assert_eq!(response["choices"][0]["finish_reason"], "length");
+        let stream = concat!(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}"
+        );
+        let mut converter = AnthropicSseToResponsesConverter::default();
+        let mut output = converter.push_bytes(stream.as_bytes());
+        assert!(!converter.has_terminal_event());
+        output.extend(converter.finish());
+        assert!(converter.has_terminal_event());
+        assert!(converter.is_truncated());
+        let response = crate::gateway::chatgpt_backend::responses_json_from_sse(&output).unwrap();
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(response["output"][0]["content"][0]["text"], "partial");
     }
 
     #[test]

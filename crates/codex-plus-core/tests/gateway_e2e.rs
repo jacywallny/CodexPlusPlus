@@ -16,6 +16,13 @@ type Captured = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// 起一个模拟上游：按顺序回放 `responses`（用完后重复最后一个），记录每个请求的 (请求头, 请求体)。
 async fn mock_upstream(responses: Vec<(u16, &'static str, String)>) -> (String, Captured) {
+    mock_upstream_with_hook(responses, |_| {}).await
+}
+
+async fn mock_upstream_with_hook(
+    responses: Vec<(u16, &'static str, String)>,
+    on_request: impl Fn(usize) + Send + 'static,
+) -> (String, Captured) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -30,6 +37,7 @@ async fn mock_upstream(responses: Vec<(u16, &'static str, String)>) -> (String, 
             };
             let (head, body) = read_request(&mut stream).await;
             sink.lock().unwrap().push((head, body));
+            on_request(index);
             let (status, content_type, body) = responses[index.min(responses.len() - 1)].clone();
             index += 1;
             let retry_after = if matches!(status, 402 | 429) {
@@ -361,6 +369,103 @@ async fn vscode_native_claude_roundtrips(port: u16) {
     }
 }
 
+async fn claude_count_tokens_image_policy(port: u16) {
+    let token = "cpx-gw-count-images";
+    let path = "/gw/claude/v1/messages/count_tokens";
+    let (base, seen) = mock_upstream(vec![(
+        200,
+        "application/json",
+        json!({"input_tokens": 98765}).to_string(),
+    )])
+    .await;
+    let (vision, vision_seen) = mock_upstream(vec![(
+        200,
+        "application/json",
+        json!({"choices": [{"message": {"content": "caption"}}]}).to_string(),
+    )])
+    .await;
+    let mut provider = relay(
+        "count-images",
+        &base,
+        "fixture",
+        RelayProtocol::AnthropicMessages,
+        "text-only\ncaption\nnative",
+    );
+    provider.model_vlm = json!({"text-only": "strip", "caption": "vlm"}).to_string();
+    provider.vlm_base_url = vision;
+    provider.vlm_api_key = "fixture".into();
+    provider.vlm_model = "vision".into();
+    let mut gateway = GatewaySettings {
+        providers: providers(vec![provider]),
+        ..GatewaySettings::default()
+    };
+    gateway
+        .bindings
+        .insert("claude".into(), binding("text-only", token));
+    save(&gateway);
+
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "QUJD".repeat(4096)
+    }});
+    let messages = json!([{"role": "user", "content": [
+        {"type": "text", "text": "describe"},
+        image,
+        {"type": "tool_result", "tool_use_id": "t1", "content": [image]},
+        {"type": "document", "source": {"type": "content", "content": [image]}}
+    ]}]);
+    let mut request = json!({"model": "caption", "messages": messages});
+    let (status, text) = post(port, path, token, &request).await;
+    assert_eq!(status, 200, "{text}");
+    let count = serde_json::from_str::<Value>(&text).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        (1..1024).contains(&count),
+        "估算不应计入图片的 base64 正文：{count}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let file = json!({"model":"caption", "max_tokens":128, "messages":[{"role":"user","content":[
+        {"type":"image","source":{"type":"file","file_id":"file-local"}}
+    ]}]});
+    let (status, text) = post(port, "/gw/claude/v1/messages", token, &file).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("file_id"));
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(vision_seen.lock().unwrap().is_empty());
+
+    // 客户端模型映射到默认模型后，计数与正式请求使用同一图片策略。
+    for (model, contents) in [
+        ("unknown-count-model", messages.clone()),
+        ("native", messages.clone()),
+        ("caption", json!([{"role": "user", "content": "just text"}])),
+    ] {
+        request["model"] = json!(model);
+        request["messages"] = contents;
+        let (status, text) = post(port, path, token, &request).await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["input_tokens"],
+            98765
+        );
+    }
+    assert!(vision_seen.lock().unwrap().is_empty());
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|(head, _)| head.starts_with("POST /v1/messages/count_tokens "))
+    );
+    let stripped = &calls[0].1;
+    assert_eq!(stripped["model"], "text-only");
+    assert_eq!(stripped["messages"][0]["content"][0]["text"], "describe");
+    assert_eq!(stripped.to_string().matches("[图片已省略]").count(), 3);
+    assert!(!stripped.to_string().contains("QUJD"));
+    assert_eq!(calls[1].1["messages"], messages);
+    assert_eq!(calls[2].1["messages"], request["messages"]);
+}
+
 async fn native_auth_compatibility(home: &std::path::Path) {
     use base64::Engine;
     use codex_plus_core::native_auth;
@@ -672,6 +777,166 @@ async fn concurrent_large_codex_requests(port: u16, gateway: &GatewaySettings) {
     .expect("两份大请求未能同时到达上游并完成响应");
 }
 
+/// 使用下面 8b 的同一个本机官方模拟端，逐次检查真实调用数（包括尚未写入额度缓存的首次 429）。
+async fn subscription_dispatch_guards(port: u16, official_seen: &Captured) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use codex_plus_core::gateway::{quota, store::{SubscriptionLimitAction, SubscriptionPolicy}};
+
+    let token = "cpx-gw-guard-fixture";
+    let model = "gpt-6.1-sol";
+    let subscription = |id: &str, on_limit| {
+        let claims = URL_SAFE_NO_PAD.encode(json!({ "sub": id }).to_string());
+        let relay = RelayProfile {
+            id: id.into(),
+            name: id.into(),
+            relay_mode: codex_plus_core::settings::RelayMode::Official,
+            protocol: RelayProtocol::Responses,
+            model: model.into(),
+            model_list: model.into(),
+            auth_contents: json!({
+                "auth_mode": "chatgpt", "codex_plus_gateway": true,
+                "tokens": {
+                    "access_token": "fixture", "refresh_token": "fixture",
+                    "account_id": id, "id_token": format!("header.{claims}.signature")
+                }
+            }).to_string(),
+            ..Default::default()
+        };
+        quota::record_for_relay(&relay, quota::ProviderQuota {
+            windows_complete: true,
+            official_allowed: Some(true),
+            updated_at_ms: std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,
+            ..Default::default()
+        });
+        let mut provider = GatewayProvider::new(relay, "login:chatgpt");
+        provider.subscription_policy = Some(SubscriptionPolicy { on_limit, ..Default::default() });
+        provider
+    };
+    for (name, action, next, expected_status, api_calls) in [
+        ("stop", SubscriptionLimitAction::Stop, false, 429, 0),
+        ("next", SubscriptionLimitAction::NextPermitted, false, 429, 0),
+        ("api", SubscriptionLimitAction::ApiFallback, false, 200, 1),
+        ("tightened", SubscriptionLimitAction::ApiFallback, false, 429, 0),
+        ("next-sub", SubscriptionLimitAction::NextPermitted, true, 200, 0),
+    ] {
+        let (base, seen) = mock_upstream(vec![(200, "text/event-stream", chat_sse("backup"))]).await;
+        let mut gateway = GatewaySettings::default();
+        let group_id = format!("quota-{name}");
+        gateway.providers.push(subscription(&group_id, action));
+        gateway.providers.push(GatewayProvider::new(
+            relay(&format!("backup-{name}"), &base, "fixture", RelayProtocol::ChatCompletions, model),
+            "custom",
+        ));
+        if next {
+            gateway.providers.push(subscription("remaining-subscription", SubscriptionLimitAction::Stop));
+        }
+        gateway.groups.push(GatewayGroup {
+            id: group_id.clone(),
+            name: group_id.clone(),
+            members: gateway.providers.iter().map(|provider| GroupMember {
+                model: format!("{}/{model}", provider.relay.id),
+                weight: 1,
+            }).collect(),
+            ..Default::default()
+        });
+        let requested = format!("group/{group_id}");
+        gateway.bindings.insert("grok".into(), binding(&requested, token));
+        save(&gateway);
+        let before = official_seen.lock().unwrap().len();
+        let (status, _) = post(port, "/gw/grok/v1/responses", token, &json!({
+            "model": requested, "input": "hello", "stream": false
+        })).await;
+        assert_eq!(seen.lock().unwrap().len(), api_calls, "{name}");
+        assert_eq!(official_seen.lock().unwrap().len() - before, if next { 2 } else { 1 }, "{name}");
+        assert_eq!(status, expected_status, "{name}");
+        assert_eq!(quota::dispatch_decision(&gateway, &gateway.providers[0].relay).unwrap_err().status, 429);
+        if !next && api_calls == 0 {
+            // 再次请求在本地预判时拦截，HTTP 状态和选路判定一致。
+            let (blocked, body) = post(port, "/gw/grok/v1/responses", token, &json!({
+                "model": requested, "input": "hello again", "stream": false
+            })).await;
+            assert_eq!(blocked, 429, "{name}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["type"], "usage_limit_reached");
+            assert_eq!(body["error"]["code"], "usage_limit_reached");
+            assert_eq!(official_seen.lock().unwrap().len(), before + 1);
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    // 官方生图同样受订阅策略约束，手动上限和上游首次报耗尽都不能跳到计费 API。
+    let (base, seen) = mock_upstream(vec![(200, "application/json", "{}".into())]).await;
+    let mut gateway = GatewaySettings::default();
+    gateway.bindings.insert("grok".into(), binding(model, token));
+    gateway.providers.push(subscription("image-subscription", SubscriptionLimitAction::Stop));
+    gateway.providers.push(GatewayProvider::new(
+        relay("image-backup", &base, "fixture", RelayProtocol::Responses, "gpt-image-1"),
+        "custom",
+    ));
+    let before = official_seen.lock().unwrap().len();
+    for (limit, count) in [(Some(0), 0), (None, 1), (None, 1)] {
+        gateway.providers[0].subscription_policy.as_mut().unwrap().default_used_percent_limit = limit;
+        save(&gateway);
+        let (status, _) = post(port, "/gw/grok/v1/images/generations", token, &json!({
+            "prompt": "test", "model": "gpt-image-1"
+        })).await;
+        assert_eq!(status, 429);
+        assert_eq!(official_seen.lock().unwrap().len() - before, count);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+async fn image_credential_guards(port: u16) {
+    use codex_plus_core::gateway::{credentials, store::CredentialSettings};
+
+    let id = "restricted-painter";
+    let token = "cpx-gw-painter-fixture";
+    let path = "/gw/grok/v1/images/generations";
+    let (base, seen) = mock_upstream_with_hook(vec![
+        (400, "application/json", json!({"error":"unsupported parameter style"}).to_string()),
+        (200, "application/json", json!({"data":[{"b64_json":"AAAA"}]}).to_string()),
+    ], move |index| {
+        if index == 0 {
+            // 首次请求抵达后、返回参数兼容错误前收紧这把 Key 的模型限制。
+            credentials::set_credential_settings(&GatewayStore::default(), id, "image", CredentialSettings {
+                models: vec!["text-only".into()],
+                ..Default::default()
+            }).unwrap();
+        }
+    }).await;
+    let mut profile = relay(id, &base, "fixture-text", RelayProtocol::Responses, "gpt-image-1");
+    profile.api_keys = ["text", "image"].into_iter().map(|name| RelayApiKey {
+        id: name.into(), name: name.into(), api_key: format!("fixture-{name}"),
+    }).collect();
+    profile.active_api_key_id = "text".into();
+    let mut provider = GatewayProvider::new(profile, "custom");
+    for (key, model) in [("text", "text-only"), ("image", "gpt-image-1")] {
+        provider.credentials.settings.insert(key.into(), CredentialSettings {
+            models: vec![model.into()],
+            ..Default::default()
+        });
+    }
+    let mut gateway = GatewaySettings::default();
+    gateway.providers.push(provider);
+    gateway.bindings.insert("grok".into(), binding("gpt-image-1", token));
+    save(&gateway);
+    let body = json!({ "model": "gpt-image-2", "prompt": "hello", "style": "fixture" });
+    let (status, _) = post(port, path, token, &body).await;
+    assert_eq!(status, 403);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "收紧限制后禁止参数兼容重发");
+        assert!(seen[0].0.to_ascii_lowercase().contains("authorization: bearer fixture-image"));
+        assert_eq!(seen[0].1["model"], "gpt-image-1");
+        assert_eq!(seen[0].1["style"], "fixture");
+    }
+    // 恢复原设置后实际能用这把 Key 正常生图。
+    save(&gateway);
+    let (status, _) = post(port, path, token, &body).await;
+    assert_eq!(status, 200);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn gateway_end_to_end() {
     let state_dir = tempfile::tempdir().unwrap();
@@ -707,6 +972,7 @@ fn gateway_end_to_end() {
     };
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
     vscode_native_claude_roundtrips(port).await;
+    claude_count_tokens_image_policy(port).await;
     let token = "cpx-gw-claude-e2e";
 
     // —— 1. Claude → Chat 上游，流式文本；未知模型名改写成主模型 ——
@@ -1246,6 +1512,15 @@ fn gateway_end_to_end() {
     assert_eq!(error["type"], "error");
     assert_eq!(error["error"]["type"], "invalid_request_error");
     assert!(good_seen.lock().unwrap().is_empty(), "400 不应切到其它成员");
+    // 响应读完时上一条失败记录可能仍在写入，先等它完成再发下一条。
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !codex_plus_core::gateway::activity::snapshot().agents.iter().any(|a| {
+            a.agent == "claude" && a.in_flight.is_empty()
+                && a.last.as_ref().is_some_and(|r| r.steps.last().is_some_and(|s| s.status == Some(400)))
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("400 路由记录应在下一次请求前完成");
     let (status, text) = post(port, "/gw/claude/v1/messages", token, &claude_request(true)).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("备用成员"), "{text}");
@@ -1266,7 +1541,7 @@ fn gateway_end_to_end() {
                 .iter()
                 .find(|agent| agent.agent == "claude")
                 .expect("claude 有路由动态");
-            if claude.in_flight.is_empty() {
+            if claude.in_flight.is_empty() && claude.last.as_ref().is_some_and(|r| r.result == "answered") {
                 break activity;
             }
             assert!(
@@ -1508,7 +1783,8 @@ fn gateway_end_to_end() {
         "usage": { "input_tokens": 12, "output_tokens": 3, "total_tokens": 15 }
     }});
     let delta = json!({ "type": "response.output_text.delta", "delta": "订阅回答" });
-    let (official_base, official_seen) = mock_upstream(vec![
+    let exhausted = (429, "application/json", json!({"error":{"code":"usage_limit_reached"}}).to_string());
+    let (official_base, official_seen) = mock_upstream_with_hook(vec![
         (
             200,
             "text/event-stream",
@@ -1525,7 +1801,24 @@ fn gateway_end_to_end() {
                  event: response.completed\ndata: {completed}\n\n"
             ),
         ),
-    ])
+        // subscription_dispatch_guards：停止、只允许订阅、允许 API、在途收紧、另有可用订阅、官方生图。
+        exhausted.clone(),
+        exhausted.clone(),
+        exhausted.clone(),
+        exhausted.clone(),
+        exhausted.clone(),
+        (200, "text/event-stream", format!("event: response.completed\ndata: {completed}\n\n")),
+        exhausted,
+    ], |_| {
+        let store = GatewayStore::default();
+        if store.load().unwrap().provider("quota-tightened").is_some() {
+            store.update(|gateway| {
+                gateway.providers[0].subscription_policy.as_mut().unwrap().on_limit =
+                    codex_plus_core::gateway::store::SubscriptionLimitAction::Stop;
+                Ok(())
+            }).unwrap();
+        }
+    })
     .await;
     unsafe {
         std::env::set_var(
@@ -1571,6 +1864,34 @@ fn gateway_end_to_end() {
     assert_eq!(body["error"]["code"], "usage_limit_reached");
     assert!(official_seen.lock().unwrap().is_empty());
 
+    // Codex 的流式 HTTP 入口在选路阶段就拒绝请求。只有明确达限才返回 usage_limit_reached。
+    let mut limited = GatewaySettings {
+        providers: providers(vec![chatgpt.clone()]),
+        ..Default::default()
+    };
+    limited.providers[0].relay.name = "ChatGPT · test-account@example.org".into();
+    let quota_token = "cpx-gw-codex-quota";
+    limited.bindings.insert("codex".into(), binding(&chatgpt.model, quota_token));
+    for (limit, status, code) in [
+        (0, 429, "usage_limit_reached"),
+        (90, 503, "subscription_usage_unavailable"),
+    ] {
+        limited.providers[0].subscription_policy = Some(codex_plus_core::gateway::store::SubscriptionPolicy {
+            default_used_percent_limit: Some(limit),
+            unknown_usage: codex_plus_core::gateway::store::SubscriptionUnknownUsage::Block,
+            ..Default::default()
+        });
+        save(&limited);
+        let (actual, body) = post(port, "/gw/codex/v1/responses", quota_token, &json!({
+            "model": chatgpt.model, "input": "test", "stream": true
+        })).await;
+        assert_eq!(actual, status);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], code);
+        assert_eq!(body["error"]["code"], code);
+        assert!(!body["error"]["message"].as_str().unwrap().contains("test-account"));
+        assert!(official_seen.lock().unwrap().is_empty());
+    }
     gateway.providers = providers(vec![chatgpt]);
     gateway
         .bindings
@@ -1637,6 +1958,7 @@ fn gateway_end_to_end() {
     assert!(text.contains("response.completed"), "{text}");
     assert!(!text.contains("response.metadata"), "{text}");
     assert!(!text.contains("codex.rate_limits"), "{text}");
+    Box::pin(subscription_dispatch_guards(port, &official_seen)).await;
     unsafe {
         std::env::remove_var("CODEX_PLUS_OFFICIAL_BASE_URL");
     }
@@ -1774,14 +2096,12 @@ fn gateway_end_to_end() {
         assert_eq!(body["model"], "glm-5.3");
     }
     // 本地代理这一跳不另记日志：只有网关那一条（带 agent）。
-    let mut codex_entries = Vec::new();
     for _ in 0..50 {
-        codex_entries = codex_plus_core::request_log::read_request_logs(100)
+        if codex_plus_core::request_log::read_request_logs(100)
             .unwrap_or_default()
             .into_iter()
-            .filter(|entry| entry.thread_id.as_deref() == Some("codex-session-1"))
-            .collect::<Vec<_>>();
-        if !codex_entries.is_empty() {
+            .any(|entry| entry.thread_id.as_deref() == Some("codex-session-1"))
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2100,7 +2420,8 @@ fn gateway_end_to_end() {
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .find(|entry| {
-                entry["wire_api"] == "imageGenerations" || entry["wireApi"] == "imageGenerations"
+                entry["model"] == "gpt-image-2"
+                    && (entry["wire_api"] == "imageGenerations" || entry["wireApi"] == "imageGenerations")
             });
         if image_entry.is_some() {
             break;
@@ -2228,6 +2549,7 @@ fn gateway_end_to_end() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["data"][0]["b64_json"], "DDDD");
     assert_eq!(body["created"], 1700000123);
+    Box::pin(image_credential_guards(port)).await;
     gateway.image_keep_urls.clear();
     save(&gateway);
 
