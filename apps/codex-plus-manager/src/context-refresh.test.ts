@@ -789,6 +789,22 @@ describe("runtime context refresh", () => {
     assert.equal(env.context.window.__codexPlusThreadContexts.get("side-pred"), '["native",131072,117964]');
   });
 
+  it("retries only same-thread closing on cold preload and respects cancellation", async () => {
+    for (const cancel of [false, true]) {
+      const env = runtime();
+      env.state.unloaded = true;
+      env.state.closing = 1;
+      const controller = new AbortController();
+      const send = async (method: string, params: any, options: any) => {
+        if (cancel && method === "thread/resume") controller.abort();
+        return env.send(method, params, options);
+      };
+      assert.equal(await env.api.preload({ conversationId: "thread" }, "local", send, controller.signal), !cancel);
+      assert.equal(env.calls.filter(c => c.method === "thread/resume").length, cancel ? 1 : 2);
+      assert.ok(env.calls.every(c => c.method === "thread/read" || c.method === "thread/resume"));
+    }
+  });
+
   it("preloads a cold conversation with context config and zero unload delay without clobbering saved model (#3837)", async () => {
     const env = runtime();
     env.state.unloaded = true;

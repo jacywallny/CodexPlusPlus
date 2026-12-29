@@ -15,7 +15,7 @@ const patchVersion = readFileSync(new URL("00-prelude.js", renderer), "utf8")
   .match(/const codexAppServerModelRequestPatchVersion = "([^"]+)";/)![1];
 const rpc = readFileSync(new URL("91-extension-rpc.js", renderer), "utf8");
 
-function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" | "notLoaded" | "active",
+function runtime(mode: "aggregate" | "pureApi" | "official", source: string, status: "idle" | "notLoaded" | "active",
   providerSyncEnabled = true) {
   const calls: { method: string; params: any; provider?: string | null }[] = [];
   const preparations: any[] = [];
@@ -36,7 +36,7 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
       threadRuntimeStatus: { type: status } },
   };
   let threadReads = 0;
-  const profile = { id: "relay", relayMode: mode, configContents: 'model_provider = "custom"' };
+  const profile = { id: "relay", relayMode: mode, configContents: mode === "official" ? "" : 'model_provider = "custom"' };
   const settings = {
     relayProfilesEnabled: true, activeRelayId: "relay", providerSyncEnabled,
     relayProfiles: [profile],
@@ -55,7 +55,7 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
           model: "saved-model", reasoningEffort: "high",
           status: { type: state.status }, modelProvider: state.indexedProvider, ephemeral: state.ephemeral } };
       }
-      if (method === "config/read") return { config: { model_provider: "custom" } };
+      if (method === "config/read") return { config: { model_provider: mode === "official" ? null : "custom" } };
       if (method === "thread/turns/list") {
         if (state.ephemeral) throw new Error("ephemeral threads do not support thread/turns/list");
         return { data: state.hasTurns ? [{}] : [] };
@@ -89,7 +89,8 @@ function runtime(mode: "aggregate" | "pureApi", source: string, status: "idle" |
   const context = vm.createContext({
     client, window: { __codexSessionDeleteBridge: () => {} },
     codexAppServerModelRequestPatchVersion: patchVersion,
-    codexPlusBackendSettings: settings, codexModelCatalog: {}, codexAppServerPreparationTimeoutMs: 100,
+    codexPlusBackendSettings: settings, codexModelCatalog: mode === "official"
+      ? { model_provider: profile.id, codex_model_provider: "" } : {}, codexAppServerPreparationTimeoutMs: 100,
     codexBridgePreparationReadTimeoutMs: 100,
     registerNativeHostClient() {}, sendCodexPlusDiagnostic: (name: string) => diagnostics.push(name),
     showToast: (message: string) => notices.push(message),
@@ -306,6 +307,28 @@ describe("aggregate transitions through the installed request wrapper", () => {
           }
         });
       }
+    }
+  }
+
+  for (const enabled of [false, true]) {
+    for (const source of ["openai", "custom"]) {
+      it(`checks the real provider on repeated official steers, source=${source}, sync=${enabled}`, async () => {
+        const env = runtime("official", source, "active", enabled);
+        for (let i = 0; i < 2; i++) {
+          const candidate = { executionHostId: "local", conversationId: "thread",
+            resume: { conversationId: "thread" }, steer: { input: [[]] } };
+          const plan = env.plan(["resolve", i + 1, candidate]);
+          await plan.before("thread", true, candidate, new AbortController().signal);
+          const result = await env.client.sendRequest("turn/steer", { threadId: "thread", input: [] });
+          assert.equal(result.provider, source);
+        }
+        const expected = source === "openai" ? 0 : 2;
+        assert.equal(env.notices.length, expected);
+        for (const notice of env.notices) assert.match(notice, /旧供应商连接/);
+        assert.equal(env.diagnostics.filter(name => name === "thread_active_old_provider").length, expected);
+        assert.deepEqual(env.preparations, []);
+        assert.ok(env.calls.every(({ method }) => method === "thread/read" || method === "turn/steer"));
+      });
     }
   }
 

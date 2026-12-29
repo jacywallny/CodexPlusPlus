@@ -1560,6 +1560,29 @@ impl BridgeDataService for UnavailableDataService {
     }
 }
 
+// 目录里的 model_provider 是中继 ID。这里单独发布官方直连的根级配置，
+// 读取失败用 null 表示待确认，不能把它误报为已连接到 openai。
+fn direct_official_provider(home: &Path, profile: &crate::settings::RelayProfile) -> Option<String> {
+    fn root(text: &str) -> Option<Option<String>> {
+        let doc = text.trim_start_matches('\u{feff}').parse::<toml_edit::DocumentMut>().ok()?;
+        match doc.get("model_provider") {
+            None => Some(None),
+            Some(value) => {
+                let id = value.as_str()?.trim();
+                (!id.is_empty()).then(|| Some(id.to_owned()))
+            }
+        }
+    }
+    if let Some(provider) = root(&profile.config_contents)? {
+        return Some(provider);
+    }
+    match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(text) => Some(root(&text)?.unwrap_or_else(|| "openai".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("openai".into()),
+        Err(_) => None,
+    }
+}
+
 fn settings_payload_value(
     mut settings: BackendSettings,
     codex_app_version: String,
@@ -1572,6 +1595,12 @@ fn settings_payload_value(
         home,
         &settings.active_relay_profile(),
     );
+    let active = settings.active_relay_profile();
+    let direct_target = if crate::official_login::is_official_login_profile(&active) {
+        json!({ "id": active.id, "provider": direct_official_provider(home, &active) })
+    } else {
+        Value::Null
+    };
     let external_pure_api =
         crate::relay_config::active_pure_api_uses_external_proxy(home, &settings);
     settings.dictation = crate::dictation::effective_settings(&settings);
@@ -1645,6 +1674,7 @@ fn settings_payload_value(
             "activeRelaySessionProvider".to_string(),
             Value::String(active_relay_session_provider.as_str().to_string()),
         );
+        object.insert("directOfficialTarget".to_string(), direct_target);
         object.insert(
             "activeRelayCodexProvider".to_string(),
             Value::String(active_relay_codex_provider),
@@ -3052,5 +3082,23 @@ mod llm_proxy_hardening_tests {
         settings.relay_profiles[0].official_account_ref = "acct-b".into();
         let second = model_catalog_fingerprint(&settings);
         assert_ne!(first, second);
+    }
+}
+
+#[cfg(test)]
+mod direct_official_provider_tests {
+    #[test]
+    fn root_only_and_unreadable_are_distinct() {
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = crate::settings::RelayProfile::default();
+        profile.config_contents = "[profiles.dev]\nmodel_provider = 'nested'".into();
+        let lookup = |p: &crate::settings::RelayProfile| super::direct_official_provider(home.path(), p);
+        assert_eq!(lookup(&profile).as_deref(), Some("openai"));
+        std::fs::write(home.path().join("config.toml"), "model_provider = 'official_http'").unwrap();
+        assert_eq!(lookup(&profile).as_deref(), Some("official_http"));
+        profile.config_contents = "model_provider = 'explicit'".into();
+        assert_eq!(lookup(&profile).as_deref(), Some("explicit"));
+        profile.config_contents = "model_provider =".into();
+        assert_eq!(lookup(&profile), None);
     }
 }

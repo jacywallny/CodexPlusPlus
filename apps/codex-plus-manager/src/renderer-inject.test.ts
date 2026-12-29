@@ -2909,6 +2909,17 @@ describe("relay pureApi provider resolution", () => {
     ${rendererSource("codexRelayConfigModelProvider", "codexRemoteSessionTargetProvider")}
     return codexRemoteSessionTargetProvider();
   `);
+  it("resolves official root providers without treating catalog IDs or child tables as providers", () => {
+    const profile = { id: "default", relayMode: "official", officialMixApiKey: false };
+    const catalog = { model_provider: "default", codex_model_provider: "previous_api" };
+    assert.equal(resolve({}, catalog, () => profile), "openai");
+    assert.equal(resolve({ activeRelayCodexProvider: "official_http" }, catalog, () => profile), "official_http");
+    assert.equal(resolve({}, catalog, () => ({ ...profile, configContents: 'model_provider = "explicit"' })), "explicit");
+    assert.equal(resolve({}, catalog, () => ({ ...profile, configContents: '[profiles.dev]\nmodel_provider = "nested"' })), "openai");
+    assert.equal(resolve({ directOfficialTarget: { id: "default", provider: "openai" },
+      activeRelayCodexProvider: "stale" }, catalog, () => profile), "openai");
+    assert.equal(resolve({}, catalog, () => ({ ...profile, officialMixApiKey: true })), "previous_api");
+  });
   // 切换供应商后全局缓存可能仍指向上一家，pureApi 只能信当前 profile。
   for (const [title, relayMode, configContents, cached, catalog, expected] of [
     ["reads the configured model_provider", "pureApi", 'model = "deepseek-v4-flash-vision-exp"\nmodel_provider = "deepseek"', "", "other", "deepseek"],

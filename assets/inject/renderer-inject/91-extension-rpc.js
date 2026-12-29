@@ -728,7 +728,7 @@
             if (typeof preloadCodexThreadColdContext === "function") {
               codexPlusRpcColdContextResuming.add(threadId);
               try {
-                await preloadCodexThreadColdContext(params, hostId, sendRequest);
+                await preloadCodexThreadColdContext(params, hostId, sendRequest, signal);
               } finally {
                 codexPlusRpcColdContextResuming.delete(threadId);
               }
@@ -907,7 +907,9 @@
               const connected = prepared?.client === client && prepared.preparedProvider
                 ? prepared.preparedProvider : cached.modelProvider;
               const target = codexRemoteSessionTargetProvider();
-              if (connected && target && connected !== target) warnCodexActiveOldProvider();
+              if (connected && (target || codexPlusBackendSettings.directOfficialTarget) && connected !== target) {
+                warnCodexActiveOldProvider(target ? "cache" : "unconfirmed");
+              }
             }
           } catch (error) {
             signal?.throwIfAborted();

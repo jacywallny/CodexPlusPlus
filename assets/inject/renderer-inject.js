@@ -12777,7 +12777,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   }
 
   function codexRelayConfigModelProvider(configContents) {
-    const text = String(configContents || "");
+    const text = String(configContents || "").split(/^\s*\[/m, 1)[0];
     const match = /(?:^|\n)\s*model_provider\s*=\s*["']([^"'\n]+)["']/m.exec(text);
     return match ? String(match[1]).trim() : "";
   }
@@ -12793,6 +12793,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     // 顺序上先看 profile.configContents 再看 activeRelayCodexProvider：后者是
     // 全局缓存，切换供应商后可能还是上一个的值；profile 是当前这次调用现取的，
     // 更可信。反过来会让 pureApi 恢复会话拿到陈旧 provider。
+    // 官方直连由后端按 TOML 根表解析，绝不能回退到目录的配置 ID。
+    if (relayMode === "official" && !profile.officialMixApiKey) {
+      const target = codexPlusBackendSettings.directOfficialTarget;
+      if (target) return target.id === profile.id ? String(target.provider || "").trim() : "";
+      // 兼容没有该字段的旧宿主。
+      return codexRelayConfigModelProvider(profile.configContents)
+        || String(codexPlusBackendSettings.activeRelayCodexProvider || "").trim() || "openai";
+    }
     const fromConfig = codexRelayConfigModelProvider(profile?.configContents || "");
     if (fromConfig) return fromConfig;
     // pureApi 且 profile 自己没声明供应方时回到 "custom"，不去读可能陈旧的全局缓存。
@@ -12803,7 +12811,6 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       || codexModelCatalog?.codexModelProvider
       || codexModelCatalog?.model_provider
       || codexModelCatalog?.modelProvider
-      || (String(profile?.relayMode || "") === "pureApi" ? "custom" : "")
       || ""
     ).trim();
   }
@@ -12854,8 +12861,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return nextParams;
   }
 
-  function warnCodexActiveOldProvider() {
-    sendCodexPlusDiagnostic("thread_active_old_provider", {});
+  function warnCodexActiveOldProvider(source = "resume") {
+    sendCodexPlusDiagnostic("thread_active_old_provider", {
+      source, mode: codexRemoteSessionActiveProfile()?.relayMode || "unknown",
+    });
     if (typeof showToast === "function") {
       showToast("当前会话可能仍使用旧供应商连接，切换尚未确认；继续操作可能沿用旧连接。", { type: "warn" });
     }
@@ -13138,7 +13147,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       signal?.throwIfAborted();
       if (read.thread.ephemeral === true) {
         const target = managed?.provider ?? codexRemoteSessionTargetProvider();
-        if (target && read.thread.modelProvider && read.thread.modelProvider !== target) warnCodexActiveOldProvider();
+        if (read.thread.modelProvider && (target || codexPlusBackendSettings.directOfficialTarget)
+            && read.thread.modelProvider !== target) warnCodexActiveOldProvider("ephemeral");
         return null;
       }
       const cached = client ? await client.getConversation(threadId) : null;
@@ -13147,7 +13157,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         const target = managed?.provider ?? codexRemoteSessionTargetProvider();
         const connected = state.client === client && state.preparedProvider
           ? state.preparedProvider : cached?.modelProvider ?? read.thread.modelProvider;
-        if (target && connected && connected !== target) warnCodexActiveOldProvider();
+        if (connected && (target || codexPlusBackendSettings.directOfficialTarget) && connected !== target) {
+          warnCodexActiveOldProvider(target ? "active" : "unconfirmed");
+        }
         return null;
       }
       let config;
@@ -13275,9 +13287,11 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
               // 卸载超时仍中止发送（绝不沿用旧供应商），但先恢复原订阅，防止界面卡在「正在发送」。
               state.resuming = ++codexThreadProviderResumeSequence;
               try {
-                await sendRequest("thread/resume", { threadId, excludeTurns: true },
-                  { ...options, __codexPlusProviderResume: state.resuming });
-              } catch {} finally {
+                await resumeCodexThreadAfterClose(sendRequest, { threadId, excludeTurns: true },
+                  { ...options, __codexPlusProviderResume: state.resuming }, "provider_restore");
+              } catch {
+                sendCodexPlusDiagnostic("thread_restore_failed", { source: "provider" });
+              } finally {
                 state.resuming = null;
               }
             }
@@ -13606,9 +13620,11 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
             // 卸载超时仍中止发送（绝不沿用旧连接），但先恢复订阅，防止界面卡在「正在发送」。
             state.resuming = --codexGatewayResumeSequence;
             try {
-              await sendRequest("thread/resume", { threadId, excludeTurns: true },
-                { ...options, __codexPlusProviderResume: state.resuming });
-            } catch {} finally {
+              await resumeCodexThreadAfterClose(sendRequest, { threadId, excludeTurns: true },
+                { ...options, __codexPlusProviderResume: state.resuming }, "gateway_restore");
+            } catch {
+              sendCodexPlusDiagnostic("thread_restore_failed", { source: "gateway" });
+            } finally {
               state.resuming = null;
             }
             throw new Error("会话仍被占用，无法重新连接本地服务，请稍后重新发送");
@@ -13956,7 +13972,40 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const protectedParams = applyCodexManagedSessionConnection("thread/resume",
       codexThreadReloadParams(threadId, current, turnParams), "local");
     // 已加载 resume 忽略连接覆盖，必须先卸载空闲会话再恢复。
-    await sendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+    if (current) {
+      await sendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+      // 同一个 managed 标识可对应不同端口。热恢复会忽略连接覆盖，必须等旧实例卸载。
+      try {
+        const deadline = Date.now() + (window.__codexPlusUnloadWaitTimeoutMs ?? 5000);
+        for (;;) {
+          assertCodexManagedSessionConnection(signature);
+          options?.signal?.throwIfAborted();
+          let cursor, occupied = false;
+          do {
+            const page = await sendRequest("thread/loaded/list", cursor ? { cursor } : {}, recoveryOptions);
+            if (!Array.isArray(page?.data)) throw new Error("旧供应商会话尚未卸载，请稍后重试");
+            occupied = page.data.includes(threadId);
+            if (occupied || !page.nextCursor) break;
+            options?.signal?.throwIfAborted();
+            if (page.nextCursor === cursor || Date.now() >= deadline) throw new Error("旧供应商会话尚未卸载，请稍后重试");
+            cursor = page.nextCursor;
+          } while (cursor);
+          if (!occupied) break;
+          if (Date.now() >= deadline) throw new Error("旧供应商会话尚未卸载，请稍后重试");
+          await new Promise(resolve => setTimeout(resolve, window.__codexPlusUnloadWaitPollMs ?? 200));
+        }
+      } catch (error) {
+        // 仅补回订阅；原始消息仍然失败，不借旧连接发送。
+        try {
+          assertCodexManagedSessionConnection(signature);
+          await resumeCodexThreadAfterClose(sendRequest, { threadId, excludeTurns: true },
+            recoveryOptions, "managed_restore", null, () => assertCodexManagedSessionConnection(signature));
+        } catch {
+          sendCodexPlusDiagnostic("thread_restore_failed", { source: "managed" });
+        }
+        throw error;
+      }
+    }
     assertCodexManagedSessionConnection(signature);
     const result = await resume(protectedParams);
     assertCodexManagedSessionConnection(signature);
@@ -13981,7 +14030,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const signature = `${connection?.profileId}|${connection?.baseUrl}`;
     const known = starts.get(params.threadId);
     const pending = window.__codexPlusConnectionRecoveryPending;
-    if (pending?.has(params.threadId)) throw new Error("此会话正在检查连接，请稍后重新发送");
+    if (pending?.has(params.threadId) || window.__codexPlusContextRefreshPending?.has(params.threadId)) {
+      throw new Error("此会话正在检查连接，请稍后重新发送");
+    }
     const rememberSuccessfulTurn = () => {
       const current = starts.get(params.threadId) || {};
       starts.set(params.threadId, {
@@ -37761,13 +37812,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   // #3837：Codex 26.1201+ 打开已有会话经 capnweb RPC 走 resumeConversation（外层参数不透传 config），
   // 若不提前以带 context.config + thread_unload_delay_secs: 0 的冷 thread/resume 加载，首轮发送时
   // refreshCodexThreadModelBeforeTurn 会被迫 thread/unsubscribe 并等待 60 秒空闲卸载。
-  async function preloadCodexThreadColdContext(params, hostId, originalSendRequest) {
+  async function preloadCodexThreadColdContext(params, hostId, originalSendRequest, signal) {
     if (hostId !== "local" || !codexPerModelContextEnabled()
         || typeof originalSendRequest !== "function"
         || params?.excludeTurns || params?.config?.model_context_window) return false;
     const { threadId } = codexThreadModelRequestState("thread/resume", params);
     if (!threadId) return false;
+    const pending = window.__codexPlusContextRefreshPending ||= new Set();
+    if (pending.has(threadId) || window.__codexPlusConnectionRecoveryPending?.has(threadId)) return false;
+    pending.add(threadId);
     try {
+      signal?.throwIfAborted();
       const recoveryOptions = codexManagedSessionRecoveryOptions();
       const read = await originalSendRequest(
         "thread/read",
@@ -37780,6 +37835,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         && !!codexPlusBackendSettings.providerSyncEnabled;
       const targetProvider = typeof codexRemoteSessionTargetProvider === "function"
         ? codexRemoteSessionTargetProvider() : "";
+      const managedUrl = managed ? codexManagedSessionConnection()?.baseUrl : null;
       const sourceProvider = String(read?.thread?.modelProvider || "").trim();
       // 未开供应商同步且线程归属其他供应商时，不越过原生 modelProviderMismatch 提示强行加载。
       if (!providerSyncEnabled && !managed && targetProvider && sourceProvider && sourceProvider !== targetProvider) {
@@ -37807,7 +37863,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         model: context.model,
         signature: context.signature,
       });
-      const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
+      const checkCurrent = async () => {
+        const latest = await codexThreadRuntimeContext(modelHint ? { ...params, threadId, model: modelHint } : { ...params, threadId }, true);
+        if (!latest || latest.signature !== context.signature || latest.model !== context.model
+            || (typeof codexRemoteSessionTargetProvider === "function" && codexRemoteSessionTargetProvider() !== targetProvider)
+            || (managed && codexManagedSessionConnection()?.baseUrl !== managedUrl)) {
+          throw new Error("上下文配置已变化，请重新发送");
+        }
+        signal?.throwIfAborted();
+      };
+      const resumed = await resumeCodexThreadAfterClose(originalSendRequest, resumeParams, recoveryOptions,
+        "cold", signal, checkCurrent);
       noteCodexThreadRuntimeContext("thread/resume", resumeParams, resumed, hostId);
       return true;
     } catch (error) {
@@ -37818,6 +37884,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         });
       }
       return false;
+    } finally {
+      pending.delete(threadId);
     }
   }
 
@@ -37935,7 +38003,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         let restoreParams = { threadId, excludeTurns: true };
         if (resumeParams?.modelProvider) restoreParams.modelProvider = resumeParams.modelProvider;
         restoreParams = applyCodexManagedSessionConnection("thread/resume", restoreParams, "local");
-        await restore(restoreParams, recoveryOptions);
+        await resumeCodexThreadAfterClose((_method, request, opts) => restore(request, opts),
+          restoreParams, recoveryOptions, "context_restore");
       } catch (restoreError) {
         sendCodexPlusDiagnostic("thread_model_context_resubscribe_failed", {
           threadId,
@@ -51912,7 +51981,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             if (typeof preloadCodexThreadColdContext === "function") {
               codexPlusRpcColdContextResuming.add(threadId);
               try {
-                await preloadCodexThreadColdContext(params, hostId, sendRequest);
+                await preloadCodexThreadColdContext(params, hostId, sendRequest, signal);
               } finally {
                 codexPlusRpcColdContextResuming.delete(threadId);
               }
@@ -52091,7 +52160,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
               const connected = prepared?.client === client && prepared.preparedProvider
                 ? prepared.preparedProvider : cached.modelProvider;
               const target = codexRemoteSessionTargetProvider();
-              if (connected && target && connected !== target) warnCodexActiveOldProvider();
+              if (connected && (target || codexPlusBackendSettings.directOfficialTarget) && connected !== target) {
+                warnCodexActiveOldProvider(target ? "cache" : "unconfirmed");
+              }
             }
           } catch (error) {
             signal?.throwIfAborted();
@@ -63042,6 +63113,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   async function codexPlusRunSessionTitle(sessionId, firstMessage, lastMessage) {
+    const delegated = () => codexPlusExtensionListeners.get("codexpp/compact-title-request")?.size > 0;
+    if (delegated()) {
+      codexPlusEmitExtensionEvent("codexpp/compact-title-request", [{ sessionId }]);
+      return;
+    }
     const query = codexPlusServices.get("sessionQuery")?.value;
     const sessions = codexPlusServices.get("sessions")?.value;
     if (!query || !sessions) return;
@@ -63052,7 +63128,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         new Promise((resolve) => setTimeout(() => resolve(null), 30000)),
       ]);
       const next = String(result?.title ?? "").trim();
-      if (next && next !== title) await sessions.rename(sessionId, next.slice(0, 120));
+      if (next && next !== title && !delegated() && await query.readTitle(sessionId) === title) {
+        await sessions.rename(sessionId, next.slice(0, 120));
+      }
     } catch (error) {
       codexPlusMarkExtensionFailure("builtin:session-title-hook", String(error?.stack || error?.message || error));
     }

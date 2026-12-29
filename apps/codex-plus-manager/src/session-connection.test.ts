@@ -28,6 +28,7 @@ function runtime() {
   };
   const client = { async sendRequest(method: string, params: any) {
     calls.push({ method, params });
+    if (method === "thread/loaded/list") return { data: [] };
     if (method === "thread/read") return { thread: { modelProvider: state.provider, path: state.path, status: { type: state.status } } };
     if (state.rejectResume && method === "thread/resume" && params.config) throw new Error("resume failed");
     if (method === "thread/resume" && !params.config) return { ...state.snapshot, modelProvider: state.returnedProvider };
@@ -68,9 +69,29 @@ describe("managed aggregate session connection", () => {
     assert.equal(attempts.length, 2);
     assert.equal(attempts[0], attempts[1]);
     assert.deepEqual(api.calls.map((c: any) => c.method),
-      ["thread/read", "thread/resume", "thread/unsubscribe", "thread/resume", "turn/start"]);
+      ["thread/read", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume", "turn/start"]);
     assert.equal(api.calls.at(-1).params, turn);
     assert.equal(api.window.__codexPlusConnectionRecoveryPending.size, 0);
+  });
+
+  it("waits for managed unload and never submits a turn if still subscribed", async () => {
+    for (const blocked of [false, true]) {
+      const api = runtime();
+      api.state.path = "rollout.jsonl";
+      api.window.__codexPlusUnloadWaitTimeoutMs = blocked ? 0 : 1000;
+      api.window.__codexPlusUnloadWaitPollMs = 1;
+      api.observeError({ method: "error", params: { threadId: "thread", error: { message: "network" } } });
+      let polls = 0;
+      const request = api.send({ hostId: "local" }, async (method: string, params: any) => {
+        if (method === "thread/loaded/list") return { data: ++polls === 1 ? ["thread"] : [] };
+        if (method === "thread/resume" && params.config) assert.equal(polls, 2);
+        return api.client.sendRequest(method, params);
+      }, "turn/start", { threadId: "thread" });
+      if (blocked) await assert.rejects(request, /尚未卸载/);
+      else await request;
+      assert.equal(api.calls.filter((call: any) => call.method === "turn/start").length, blocked ? 0 : 1);
+      assert.equal(api.window.__codexPlusConnectionRecoveryPending.size, 0);
+    }
   });
 
   it("never retries a different thread, ambiguous RPC failure or a rejected user turn", async () => {
@@ -155,7 +176,7 @@ describe("managed aggregate session connection", () => {
     api.observeError({ method: "error", params: { threadId: "thread", error: { message: "network" } } });
     await api.send({ hostId: "local" }, api.client.sendRequest, "turn/start", { threadId: "thread" });
     assert.deepEqual(api.calls.map((call: any) => call.method),
-      ["thread/read", "thread/unsubscribe", "thread/resume", "turn/start"]);
+      ["thread/read", "thread/resume", "turn/start"]);
   });
 
   it("preserves asynchronous errors delivered before the turn acknowledgement", async () => {
@@ -601,9 +622,9 @@ describe("managed aggregate session connection", () => {
     api.state.path = "rollout.jsonl";
     await api.send(client, api.client.sendRequest, "turn/start", { ...params, model: "cpx-member-A/model" });
     assert.deepEqual(api.calls.map((call: any) => call.method),
-      ["turn/start", "thread/read", "thread/resume", "thread/unsubscribe", "thread/resume", "turn/start"]);
-    assert.equal(api.calls[4].params.model, "cpx-member-A/model");
-    assert.equal(api.calls[5].params.model, "cpx-member-A/model");
+      ["turn/start", "thread/read", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume", "turn/start"]);
+    assert.equal(api.calls.at(-2)?.params.model, "cpx-member-A/model");
+    assert.equal(api.calls.at(-1)?.params.model, "cpx-member-A/model");
     assert.equal(api.calls.filter((call: any) => call.method === "turn/start").length, 2);
   });
 
@@ -715,7 +736,7 @@ describe("managed aggregate session connection", () => {
     api.state.path = "rollout.jsonl";
     await api.send(client, api.client.sendRequest, "turn/start", params);
     assert.deepEqual(api.calls.map((call: any) => call.method),
-      ["thread/read", "thread/resume", "thread/unsubscribe", "thread/resume", "turn/start"]);
+      ["thread/read", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume", "turn/start"]);
     assert.equal(api.window.__codexPlusManagedSessionStarts.get("thread").needsRecovery, false);
   });
 
