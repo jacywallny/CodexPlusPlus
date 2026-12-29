@@ -2249,6 +2249,11 @@ impl LaunchHooks for DefaultLaunchHooks {
             let mut bridge_health_failures = 0u8;
             let mut bridge_reinject_backoff = BridgeReinjectBackoff::default();
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            // Codex can replace the first page while restoring the workspace.
+            // Probe only the bridge between regular watchdog ticks during startup.
+            let mut startup_probe = tokio::time::interval(std::time::Duration::from_secs(1));
+            startup_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let started = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     biased;
@@ -2278,6 +2283,17 @@ impl LaunchHooks for DefaultLaunchHooks {
                             ),
                         );
                         record_pet_overlay_sync_result(debug_port, helper_port, pet_result);
+                        startup_probe.reset();
+                    }
+                    _ = startup_probe.tick(), if started.elapsed().as_secs() < 15 => {
+                        check_and_reinject_bridge_inner(
+                            debug_port,
+                            helper_port,
+                            false,
+                            bridge_reinjector.clone(),
+                            &mut bridge_health_failures,
+                            &mut bridge_reinject_backoff,
+                        ).await;
                     }
                 }
             }
@@ -6501,6 +6517,12 @@ where
 pub(crate) const STREAM_CUT_MESSAGE: &str =
     "上游在完成事件前结束了响应流（stream ended before completion event）";
 
+/// 读上游正文失败的完整原因。reqwest 的 `Display` 只有一句「error decoding response body」，
+/// 连接重置、分块截断、HTTP/2 重置这些真正的原因都在 source 链里（#4005）。
+pub(crate) fn upstream_read_error(error: reqwest::Error) -> String {
+    crate::protocol_proxy::error_chain(&anyhow::Error::new(error.without_url()))
+}
+
 pub(crate) async fn next_upstream_chunk_cancellable<T, S>(
     chunks: &mut S,
     idle: std::time::Duration,
@@ -6510,7 +6532,7 @@ where
     S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
 {
     match (UpstreamWait { live_request_id, idle }).run(chunks.next()).await {
-        Ok(chunk) => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
+        Ok(chunk) => chunk.map(|result| result.map_err(upstream_read_error)),
         Err(error) => Some(Err(error.to_string())),
     }
 }
@@ -6753,7 +6775,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             }
             let next = match next {
                 Ok(None) => break,
-                Ok(Some(chunk)) => chunk.map_err(|error| error.without_url().to_string()),
+                Ok(Some(chunk)) => chunk.map_err(upstream_read_error),
                 Err(reason) => Err(reason),
             };
             match next {
@@ -12771,6 +12793,20 @@ mod proxy_stream_tests {
             forward_fixture(&without_stop, false, UpstreamWireApi::AnthropicMessages).await;
         assert!(failure.is_none(), "{failure:?}");
         assert!(output.contains("event: response.completed"));
+    }
+
+    /// 断流原因要带上底层错误，光一句「error decoding response body」分不清是谁断的（#4005）。
+    #[tokio::test]
+    async fn cut_stream_reports_the_underlying_transport_error() {
+        let created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+        let (failure, output) =
+            forward_fixture(created, true, UpstreamWireApi::Responses).await;
+        let failure = failure.expect("流中途断开必须报错");
+        assert!(failure.starts_with("error decoding response body: "), "{failure}");
+        assert!(failure.contains("unexpected EOF"), "{failure}");
+        assert!(!failure.contains("fixture-secret"), "{failure}");
+        assert!(crate::gateway::pipeline::stream_cut_off(&failure), "{failure}");
+        assert!(output.contains("event: response.failed"), "{output}");
     }
 
     #[tokio::test]
