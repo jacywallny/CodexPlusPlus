@@ -32,7 +32,10 @@ pub(crate) fn inspect(home: &Path, id: &str) -> anyhow::Result<Value> {
             let mut query = db.prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?;
             for edge in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
                 let (parent, child) = edge?;
-                edges.entry(parent).or_default().push(child);
+                // 历史边和 threads.id 可能分别使用 local: 前缀，必须统一后再遍历整棵树。
+                let parent = parent.strip_prefix("local:").unwrap_or(&parent);
+                let child = child.strip_prefix("local:").unwrap_or(&child);
+                edges.entry(parent.to_owned()).or_default().push(child.to_owned());
             }
         }
     }
@@ -84,6 +87,13 @@ mod tests {
         let preview = inspect(home, &id).unwrap();
         assert_eq!(preview["children"].as_array().unwrap().len(), 2);
         assert_eq!(preview["session_id"], id);
+        // 父、子两端混用带前缀和裸 UUID 时，预览不能漏掉任何一级子任务。
+        db.execute("UPDATE thread_spawn_edges SET parent_thread_id='local:' || parent_thread_id,
+            child_thread_id='local:' || child_thread_id WHERE parent_thread_id=?1", [&id]).unwrap();
+        assert_eq!(inspect(home, &id).unwrap(), preview);
+        db.execute("INSERT INTO thread_spawn_edges VALUES (?1, ?2)", [&id, &child]).unwrap();
+        assert!(inspect(home, &id).is_err());
+        db.execute("DELETE FROM thread_spawn_edges WHERE parent_thread_id=?1", [&id]).unwrap();
         fs::create_dir(home.join("sqlite")).unwrap();
         let other = Connection::open(home.join("sqlite/state_5.sqlite")).unwrap();
         other.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY)").unwrap();
