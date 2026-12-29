@@ -45,18 +45,24 @@ impl Session {
         account_id(&format!("{}:{}:{}", self.desktop, self.live.hub_pid,
             self.live.email().unwrap_or_default()))
     }
-    // 账号列表和每次真正切换前共用判定，避免「状态未知」被误报成用户有草稿。
-    fn state(&self) -> &'static str {
-        if let Err(issue) = self.live.personal_email.as_ref() {
-            return issue.state();
-        }
+    // 切号和核验失败后的回滚都要保护窗口中的任务，与当前登录是否可识别无关。
+    fn close_blocker(&self) -> Option<&'static str> {
         match (self.windows, self.live.activity) {
-            (0, _) => "noWindow",
-            (2.., _) => "multipleWindows",
-            (1, Activity::Running) => "busy",
-            (1, Activity::Unknown) => "activityUnknown",
-            (1, Activity::Unavailable) => "activityUnavailable",
-            (1, Activity::Idle) => "ready",
+            (0, _) => Some("noWindow"),
+            (2.., _) => Some("multipleWindows"),
+            (1, Activity::Running) => Some("busy"),
+            (1, Activity::Unknown) => Some("activityUnknown"),
+            (1, Activity::Unavailable) => Some("activityUnavailable"),
+            (1, Activity::Idle) => None,
+        }
+    }
+    fn state(&self) -> &'static str {
+        if let Some(blocker) = self.close_blocker() {
+            return blocker;
+        }
+        match &self.live.personal_email {
+            Ok(_) => "ready",
+            Err(issue) => issue.state(),
         }
     }
 }
@@ -555,9 +561,15 @@ async fn switch(
         let _ = vault.mark_used(verified, now_ms());
         return snapshot(vault, Some(next));
     }
-    // 启动后 45 秒核验未通过：若可安全优雅关闭刚拉起的新实例且凭据仍归本次写入，则完整回滚保护原未保存登录。
-    if let Some(new_session) = last_new_session.as_ref()
-        && desktop.close(new_session).await.is_ok()
+    // 核验超时后只读复查，避免依据旧快照关闭刚开始任务或已被替换的实例。
+    if let Some(last) = last_new_session.as_ref()
+        && last.close_blocker().is_none()
+        && let Ok(Some(fresh)) = desktop.observe().await
+        && fresh.desktop == last.desktop
+        && fresh.live.hub_pid == last.live.hub_pid
+        && fresh.live.http_port == last.live.http_port
+        && fresh.close_blocker().is_none()
+        && desktop.close(&fresh).await.is_ok()
         && rollback_all().is_ok()
     {
         let _ = desktop.launch().await;
@@ -629,6 +641,7 @@ mod tests {
         loading: AtomicBool,
         launches_observed: AtomicU32,
         stale_observation: AtomicU32,
+        alter_observation: Option<(u32, fn(&mut Session))>,
         rewritten: AtomicBool,
         pid: AtomicU32,
         stops: AtomicU32,
@@ -650,7 +663,7 @@ mod tests {
             Self {
                 home, unified: Mutex::new(None), scoped: Mutex::new(std::collections::BTreeMap::new()),
                 login_page: false.into(), loading: false.into(), rewritten: false.into(),
-                launches_observed: 0.into(), stale_observation: 0.into(),
+                launches_observed: 0.into(), stale_observation: 0.into(), alter_observation: None,
                 login: Mutex::new(Some(ORIGINAL.into())), pid: AtomicU32::new(100),
                 stops: AtomicU32::new(0), busy: false.into(), draft: false.into(),
                 multiple: false.into(), reject: false.into(), wrong_user: false.into(),
@@ -723,7 +736,7 @@ mod tests {
             let stale = pid > 100 && self.launches_observed.fetch_add(1, SeqCst) + 1 == self.stale_observation.load(SeqCst);
             let is_b = self.data(self.selection()?.active()).lock().unwrap().as_deref().unwrap_or_default().contains(B)
                 && !self.wrong_host.load(SeqCst) && !stale;
-            Ok(Some(Session {
+            let mut session = Session {
                 desktop: pid.to_string(), windows: if self.multiple.load(SeqCst) { 2 } else { 1 },
                 live: LiveHostSnapshot {
                     hub_pid: pid + 100, http_port: 2222,
@@ -737,7 +750,13 @@ mod tests {
                     models: vec![if is_b { "Carbon" } else { "Neon" }.to_string()],
                     activity: if self.busy.load(SeqCst) { Activity::Running } else { Activity::Idle },
                 },
-            }))
+            };
+            if let Some((probe, alter)) = self.alter_observation
+                && self.launches_observed.load(SeqCst) == probe
+            {
+                alter(&mut session);
+            }
+            Ok(Some(session))
         }
         async fn close(&self, _: &Session) -> anyhow::Result<()> {
             ensure!(!self.draft.load(SeqCst), "veto");
@@ -772,6 +791,64 @@ mod tests {
     async fn session(f: &Fixture) -> String {
         f.observe().await.unwrap().unwrap().fingerprint()
     }
+
+    #[tokio::test]
+    async fn agy_native_recovery_requires_one_idle_window_even_with_unconfirmed_identity() {
+        use super::super::host::LoginIssue;
+        let issues: [fn(&mut Session); 2] = [
+            |s| s.live.personal_email = Err(LoginIssue::UnconfirmedTier),
+            |s| s.live.personal_email = Err(LoginIssue::Conflict),
+        ];
+        for alter in issues {
+            let f = Fixture { alter_observation: Some((0, alter)), ..Fixture::default() };
+            let expected = session(&f).await;
+            let target = account_id(B);
+            let mut current = checked_session(&f, &expected, &target).await.unwrap();
+            assert!(matches!(current.state(), "unconfirmedTier" | "identityConflict"));
+            for (windows, activity, state) in [
+                (0, Activity::Idle, "noWindow"),
+                (2, Activity::Idle, "multipleWindows"),
+                (1, Activity::Running, "busy"),
+                (1, Activity::Unknown, "activityUnknown"),
+                (1, Activity::Unavailable, "activityUnavailable"),
+            ] {
+                current.windows = windows;
+                current.live.activity = activity;
+                assert_eq!(current.state(), state);
+            }
+            f.busy.store(true, SeqCst);
+            assert!(checked_session(&f, &expected, &target).await.is_err());
+            assert_eq!(f.stops.load(SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_native_timeout_rechecks_the_new_desktop_before_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = seed(&tmp, now_ms() + 3600000);
+        let changes: [fn(&mut Session); 8] = [
+            |s| s.live.activity = Activity::Running,
+            |s| s.live.activity = Activity::Unknown,
+            |s| s.live.activity = Activity::Unavailable,
+            |s| s.windows = 0,
+            |s| s.windows = 2,
+            |s| s.desktop = "external".into(),
+            |s| s.live.hub_pid += 1,
+            |s| s.live.http_port += 1,
+        ];
+        for alter in changes {
+            // 第一次读取新窗口时空闲但尚未登录。第二次是超时后关闭前的只读复查。
+            let f = Fixture { alter_observation: Some((2, alter)), ..Fixture::default() };
+            f.login_page.store(true, SeqCst);
+            let expected = session(&f).await;
+            assert!(switch(&f, &f, &f, &vault, &expected, &account_id(B), 1).await.is_err());
+            assert_eq!(f.launches_observed.load(SeqCst), 2);
+            assert_eq!(f.stops.load(SeqCst), 1, "仅允许关闭切号前的旧窗口");
+            assert_eq!(f.pid.load(SeqCst), 101);
+            assert!(f.read_system_raw(Slot::Classic).unwrap().unwrap().contains(B));
+        }
+    }
+
     #[tokio::test]
     async fn agy_native_never_confirms_a_target_that_reverts_to_the_original_account() {
         let tmp = tempfile::tempdir().unwrap();
