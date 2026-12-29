@@ -7905,22 +7905,6 @@ fn relay_config_set_goals_override(config: &str, enabled: bool) -> String {
     codex_plus_core::relay_config::normalize_config_text(&doc.to_string())
 }
 
-fn normalize_provider_sync_provider_list(values: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
-    for value in values {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            continue;
-        }
-        if seen.insert(trimmed.to_string()) {
-            result.push(trimmed.to_string());
-        }
-    }
-    result.sort();
-    result
-}
-
 fn relay_combined_common_config(settings: &BackendSettings) -> String {
     relay_join_config_sections(&[
         &settings.relay_common_config_contents,
