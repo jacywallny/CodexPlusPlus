@@ -1,19 +1,7 @@
 name: Release dependency cache
 
-# 给 release-assets.yml 预热 release profile 的第三方依赖缓存。
-# PR build 推送 main 时只跑测试 / check，不再编 release，发版那边就没有现成的 release 依赖可读；
-# 依赖只在 Cargo.lock 变化时才变，所以只在这时（以及每周一次防止 7 天未访问被逐出、手动触发）编一遍。
-# rust-cache 只缓存第三方依赖（会剔除本仓库 crate），shared-key 必须与 release-assets.yml 一致。
-
+# 个人版使用 JACY 本地依赖缓存。只在手动启用云端构建时按需预热。
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/release-cache.yml"
-  schedule:
-    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       platform:

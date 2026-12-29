@@ -4,6 +4,8 @@
 
 ## 个人版默认使用 JACY 直接发布
 
+Windows 个人版由自己的 JACY 实体机通过局域网接收源码、本地编译、测试和打包。控制台和 JACY 只比较上传速度，选中哪台上传都使用 JACY 生成的同一批文件。GitHub 托管源码并发布正式附件。个人仓推送 main、推送版本标签和每周定时任务不再自动编译。外部 PR 的托管检查保留，云端构建和依赖预热仍可手动调度。下文旧版本的自动构建流程仅作历史记录。
+
 在已提交开发改动的仓库根目录执行。一次只对 JACY 的同一个工作目录发起一个命令。下面的命令按需分开使用，示意版本号替换成实际新版本。
 
 1. 测试程序用 `node scripts/jacy-dev.mjs build --pull --fast`。保留 `--fast` 兼容入口，和正式发布同用 `cargo build --release --locked -p codex-plus-manager --bin codex-plus-plus`、`target\release` 及增量缓存。拉回位置仍为 `dist/jacy-dev/codex-plus-plus.exe`，正在使用该文件时不要覆盖。

@@ -1,16 +1,7 @@
 name: Release assets
 
-# 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
-#   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     个人版默认只构建 Windows，其他平台手动选择
-#   收尾     生成 SHA256SUMS.txt 与 latest.json，附件齐了才公开发布
-# 草稿期间用户看不到这一版，某个平台失败也不会让「检查更新」读到缺附件的 Latest。
-# 手动在网页上发布 Release 不再触发构建；补跑某个平台用 workflow_dispatch。
-
+# Windows 个人版由 JACY 本地编译打包并直发。保留手动云端发布作为备用。
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:

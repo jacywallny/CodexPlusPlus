@@ -5,11 +5,7 @@ on:
     paths-ignore:
       - "docs/**"
       - "**/*.md"
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+  # 个人版 main 在 JACY 本地验收和发布，推送时避免再跑云端构建。
   workflow_dispatch:
     inputs:
       platform:
