@@ -17,6 +17,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkAgentPaths } from "./check-agent-paths.mjs";
 import { isFullJacyTest, releaseBuildArgs } from "./jacy-pipeline.mjs";
+import { remoteUploadEnv, uploadEnv, buildWithProbes } from "./jacy-upload.mjs";
 import { windowsReleaseVersion } from "./release-meta.mjs";
 
 const REPO_SLUG = "jacywallny/CodexPlusPlus";
@@ -62,19 +63,6 @@ export function buildSshTransport({
     target: host,
     commonArgs: ["-o", "ConnectTimeout=15"],
   };
-}
-
-export function shouldUseJacyDirectUpload({
-  forceLocalUpload = false,
-  forceDirectUpload = false,
-  ghReady = false,
-  isLan = false,
-} = {}) {
-  if (forceLocalUpload) return false;
-  if (forceDirectUpload) return Boolean(ghReady);
-  // 同局域网时优先走千兆 scp 拉回 18127（上行 ~2 MB/s），避开 JACY 约 240 KB/s 的宽带上行瓶颈。
-  if (isLan) return false;
-  return Boolean(ghReady);
 }
 
 export function parseLanCandidateIps(text) {
@@ -322,7 +310,6 @@ function parseSyncProbe(output) {
   const lines = String(output || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const hasHead = lines.includes("HAS_HEAD");
   const isAtHead = lines.includes("AT_HEAD");
-  const ghReady = lines.includes("GH_READY");
   const headLine = lines.find((line) => line.startsWith("REMOTE_HEAD="));
   const remoteHead = headLine ? headLine.slice("REMOTE_HEAD=".length).trim() : "";
   const fpLine = lines.find((line) => line.startsWith("SYNC_FP="));
@@ -330,7 +317,6 @@ function parseSyncProbe(output) {
   return {
     hasHead,
     isAtHead,
-    ghReady,
     remoteHead: /^[0-9a-f]{40}$/i.test(remoteHead) ? remoteHead : "",
     remoteSyncFp,
   };
@@ -344,7 +330,7 @@ export function computeFrontendFingerprint({ includeDirty = true } = {}) {
   return createHash("sha256").update(tree).update("\0").update(diff).digest("hex");
 }
 
-function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
+function syncToJacy({ includeDirty = true } = {}) {
   const head = runLocal("git", ["rev-parse", "HEAD"]).stdout.trim();
   const dirtyPatch = includeDirty ? runLocal("git", ["diff", "HEAD", "--binary"], { maxBuffer: 32 * 1024 * 1024 }).stdout : "";
   const syncFp = computeSyncFingerprint(head, dirtyPatch);
@@ -354,11 +340,10 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
   const patchPath = join(tmpDir, "dirty.patch");
 
   try {
-    // 单次探测同时检查 HEAD、同步指纹、确保目录存在，并按需探测 JACY gh 登录态，减少多次 SSH 往返
+    // 单次探测同时检查 HEAD、同步指纹、确保目录存在，减少多次 SSH 往返
     const probeOut = runJacyPwsh(
       `$ErrorActionPreference = 'SilentlyContinue'\n` +
       `New-Item -ItemType Directory -Force -Path '${JACY_ROOT}' | Out-Null\n` +
-      (probeGh ? `gh auth status 2>&1 | Out-Null; if ($LASTEXITCODE -eq 0) { Write-Output 'GH_READY' }\n` : "") +
       `$fpFile = '${JACY_ROOT}\\sync-state.sha256'\n` +
       `if (Test-Path -LiteralPath $fpFile) { Write-Output ('SYNC_FP=' + (Get-Content -LiteralPath $fpFile -Raw).Trim()) }\n` +
       `if (Test-Path -LiteralPath '${JACY_REPO}\\.git') {\n` +
@@ -374,11 +359,11 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
       { stream: false }
     ).stdout;
 
-    const { hasHead, isAtHead, ghReady, remoteHead, remoteSyncFp } = parseSyncProbe(probeOut);
+    const { hasHead, isAtHead, remoteHead, remoteSyncFp } = parseSyncProbe(probeOut);
 
     if (isAtHead && remoteSyncFp === syncFp) {
       console.error(`[jacy-dev] JACY 工作区与本地完全一致 (${head.slice(0, 9)})，跳过同步与 reset 以保留增量缓存`);
-      return { head, ghReady };
+      return { head };
     }
 
     const writeFpCmd = dirtyPatch.length === 0
@@ -451,7 +436,7 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
         { stream: true }
       );
     }
-    return { head, ghReady };
+    return { head };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -623,7 +608,7 @@ export function buildReleaseUploadBlock({
     const file = binaries[i];
     lines.push(
       `$upErr${i} = Join-Path ${psQuote(remoteStage)} 'gh-upload-${i}.err.log'`,
-      `$upArgs${i} = @('release', 'upload', ${psQuote(tag)}, '--repo', ${psQuote(repoSlug)}, '--clobber', (Join-Path ${psQuote(remoteStage)} ${psQuote(file)}))`,
+      `$upArgs${i} = @('release', 'upload', ${psQuote(tag)}, '--repo', ${psQuote(repoSlug)}, (Join-Path ${psQuote(remoteStage)} ${psQuote(file)}))`,
       `$upProc${i} = Start-Process -FilePath 'gh' -ArgumentList $upArgs${i} -NoNewWindow -PassThru -RedirectStandardError $upErr${i}`,
       `$uploadJobs += [pscustomobject]@{ Name = ${psQuote(file)}; Proc = $upProc${i}; ErrLog = $upErr${i} }`
     );
@@ -645,7 +630,7 @@ export function buildReleaseUploadBlock({
   return lines.join("\n");
 }
 
-function cmdRelease(tag, flags) {
+async function cmdRelease(tag, flags) {
   if (!tag || !/^v\d+\.\d+\.\d+(?:\.[1-9]\d*)?$/.test(tag)) {
     throw new Error("请提供正式版本标签，例如: node scripts/jacy-dev.mjs release v2.9.19.10");
   }
@@ -658,6 +643,7 @@ function cmdRelease(tag, flags) {
   const setupOnly = flags.includes("--setup-only");
   const forceLocalUpload = flags.includes("--local-upload");
   const forceDirectUpload = flags.includes("--jacy-upload");
+  if (forceLocalUpload && forceDirectUpload) throw new Error("不能同时指定两个上传主机");
   checkAgentPaths();
   runLocal("node", ["scripts/release-meta.mjs", "check", tag], { stdio: "inherit" });
   const notes = runLocal("node", ["scripts/release-meta.mjs", "notes", tag]).stdout;
@@ -700,8 +686,7 @@ function cmdRelease(tag, flags) {
     }
   }
 
-  const probeGhOnJacy = !forceLocalUpload && (forceDirectUpload || !activeTransport.isLan);
-  const { ghReady, head: syncedHead } = syncToJacy({ includeDirty: false, probeGh: probeGhOnJacy });
+  const { head: syncedHead } = syncToJacy({ includeDirty: false });
   if (syncedHead !== head) throw new Error("同步期间 HEAD 已变化，停止发布");
   const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
@@ -734,20 +719,8 @@ function cmdRelease(tag, flags) {
   ].join("\n");
   const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
 
-  const canDirectRelease = shouldUseJacyDirectUpload({
-    forceLocalUpload,
-    forceDirectUpload,
-    ghReady,
-    isLan: activeTransport.isLan,
-  });
-  if (activeTransport.isLan && !forceDirectUpload && !forceLocalUpload) {
-    console.error("[jacy-dev] 检测到局域网直连：打包后将自动走千兆 scp 拉回 18127 上传 GitHub（如需强制 JACY 直传可加 --jacy-upload）");
-  } else if (!canDirectRelease && !forceLocalUpload) {
-    console.error("[jacy-dev] JACY 本机 gh 登录态不可用，打包后将回退到 18127 拉回上传（在 JACY 运行 gh auth login 可开启直传）");
-  }
-
-  console.error(`[jacy-dev] 在 JACY 执行路线 B 极速构建与打包 (${tag}, NSIS=${fastCompress ? "zlib" : "lzma"}, upload=${canDirectRelease ? "jacy-direct" : "local-scp"})...`);
-  runJacyPwsh(
+  console.error(`[jacy-dev] 在 JACY 构建并打包 ${tag}，同时测速 GitHub 上传线路`);
+  const buildScript =
     `${jacyEnvPrelude()}\n` +
     `Set-Location -LiteralPath $repoDir\n` +
     `$swTotal = [System.Diagnostics.Stopwatch]::StartNew()\n` +
@@ -793,50 +766,58 @@ function cmdRelease(tag, flags) {
     `}\n` +
     `$info | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
     `$swPack.Stop()\n` +
-    `$swUpload = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    (canDirectRelease
-      ? [
-          `$notesText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${psQuote(Buffer.from(body, "utf8").toString("base64"))}))`,
-          `$notesPath = Join-Path ${psQuote(remoteStage)} 'release-notes.md'`,
-          `Set-Content -LiteralPath $notesPath -Value $notesText -Encoding utf8NoBOM`,
-          `$assetNames = @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json'`})`,
-          `$shaLines = @()`,
-          `$shaMap = @{}`,
-          `foreach ($n in $assetNames) {`,
-          `  $h = (Get-FileHash -LiteralPath (Join-Path ${psQuote(remoteStage)} $n) -Algorithm SHA256).Hash.ToLowerInvariant()`,
-          `  $shaLines += "$h  $n"`,
-          `  $shaMap[$n] = $h`,
-          `}`,
-          `$sumsPath = Join-Path ${psQuote(remoteStage)} 'SHA256SUMS.txt'`,
-          `Set-Content -LiteralPath $sumsPath -Value (($shaLines -join "\`n") + "\`n") -Encoding utf8NoBOM`,
-          `$latestAssets = @()`,
-          `foreach ($n in @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json', 'SHA256SUMS.txt'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json', 'SHA256SUMS.txt'`})) {`,
-          `  $item = [ordered]@{ name = $n; url = "${baseUrl}/" + [System.Uri]::EscapeDataString($n) }`,
-          `  if ($shaMap.ContainsKey($n)) { $item.sha256 = $shaMap[$n] }`,
-          `  $latestAssets += $item`,
-          `}`,
-          `$latestObj = [ordered]@{ version = ${psQuote(tag)}; url = "https://github.com/${REPO_SLUG}/releases/tag/${tag}"; body = $notesText; assets = $latestAssets }`,
-          `$latestPath = Join-Path ${psQuote(remoteStage)} 'latest.json'`,
-          `$latestObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM`,
-          buildReleaseUploadBlock({
-            tag,
-            repoSlug: REPO_SLUG,
-            head,
-            remoteStage,
-            setupName,
-            zipName,
-            setupOnly,
-          }),
-        ].join("\n") + "\n"
-      : "") +
-    `$swUpload.Stop()\n` +
     `$swTotal.Stop()\n` +
-    `Write-Host ("[jacy-dev] JACY 阶段耗时: frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, parallel=" + [Math]::Round($swPipeline.Elapsed.TotalSeconds,1) + "s, cargo-release=" + ($validation.build.ms / 1000) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, upload=" + [Math]::Round($swUpload.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
-    `Write-Output "JACY_RELEASE_PACKAGED=$exeHash"`
-  );
+    `Write-Host ("[jacy-dev] JACY 阶段耗时: frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, parallel=" + [Math]::Round($swPipeline.Elapsed.TotalSeconds,1) + "s, cargo-release=" + ($validation.build.ms / 1000) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
+    `Write-Output "JACY_RELEASE_PACKAGED=$exeHash"`;
 
-  if (canDirectRelease) {
-    console.log(`Released ${tag} (jacy-direct) -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
+  const { winner } = await buildWithProbes({
+    transport: activeTransport, localOnly: forceLocalUpload, jacyOnly: forceDirectUpload,
+  }, () => runJacyPwsh(buildScript));
+  if (head !== runLocal("git", ["rev-parse", "HEAD"]).stdout.trim() || hasPendingInputs()) {
+    throw new Error("测速或构建期间本地源码发生变化，停止发布");
+  }
+  console.error(`[jacy-dev] 最快上传线路 ${winner.host}/${winner.mode} ${winner.mbps.toFixed(2)} Mbps`);
+  const started = Date.now();
+  if (winner.host === "jacy") {
+    runJacyPwsh([
+      "$ErrorActionPreference = 'Stop'",
+      remoteUploadEnv(winner),
+      `Set-Location -LiteralPath ${psQuote(remoteStage)}`,
+      `$info = Get-Content -Raw -LiteralPath 'build-info.json' | ConvertFrom-Json`,
+      `if ($info.commit -ne ${psQuote(head)} -or $info.releaseTag -ne ${psQuote(tag)}) { throw 'Unexpected release build' }`,
+      `$notesText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${psQuote(Buffer.from(body, "utf8").toString("base64"))}))`,
+      `$notesPath = Join-Path ${psQuote(remoteStage)} 'release-notes.md'`,
+      `Set-Content -LiteralPath $notesPath -Value $notesText -Encoding utf8NoBOM`,
+      `$assetNames = @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json'`})`,
+      `$shaLines = @()`,
+      `$shaMap = @{}`,
+      `foreach ($n in $assetNames) {`,
+      `  $h = (Get-FileHash -LiteralPath (Join-Path ${psQuote(remoteStage)} $n) -Algorithm SHA256).Hash.ToLowerInvariant()`,
+      `  $shaLines += "$h  $n"`,
+      `  $shaMap[$n] = $h`,
+      `}`,
+      `$sumsPath = Join-Path ${psQuote(remoteStage)} 'SHA256SUMS.txt'`,
+      `Set-Content -LiteralPath $sumsPath -Value (($shaLines -join "\`n") + "\`n") -Encoding utf8NoBOM`,
+      `$latestAssets = @()`,
+      `foreach ($n in @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json', 'SHA256SUMS.txt'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json', 'SHA256SUMS.txt'`})) {`,
+      `  $item = [ordered]@{ name = $n; url = "${baseUrl}/" + [System.Uri]::EscapeDataString($n) }`,
+      `  if ($shaMap.ContainsKey($n)) { $item.sha256 = $shaMap[$n] }`,
+      `  $latestAssets += $item`,
+      `}`,
+      `$latestObj = [ordered]@{ version = ${psQuote(tag)}; url = "https://github.com/${REPO_SLUG}/releases/tag/${tag}"; body = $notesText; assets = $latestAssets }`,
+      `$latestPath = Join-Path ${psQuote(remoteStage)} 'latest.json'`,
+      `$latestObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM`,
+      buildReleaseUploadBlock({
+        tag,
+        repoSlug: REPO_SLUG,
+        head,
+        remoteStage,
+        setupName,
+        zipName,
+        setupOnly,
+      }),
+    ].join("\n"));
+    console.log(`Released ${tag} (jacy/${winner.mode}, ${((Date.now()-started)/1000).toFixed(1)}s) -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
     return;
   }
 
@@ -859,6 +840,8 @@ function cmdRelease(tag, flags) {
   const scpSec = ((Date.now() - tScpStart) / 1000).toFixed(1);
   console.error(`[jacy-dev] 从 JACY 拉回产物耗时: ${scpSec}s`);
 
+  const info = JSON.parse(readFileSync(join(localStage, "build-info.json"), "utf8"));
+  if (info.commit !== head || info.releaseTag !== tag) throw new Error("拉回产物版本或提交不一致");
   const hashTargets = setupOnly ? [setupName, "build-info.json"] : [setupName, zipName, "build-info.json"];
   const shaEntries = hashTargets.map((name) => [name, sha256File(join(localStage, name))]);
   const checksumsText = shaEntries.map(([name, sha]) => `${sha}  ${name}\n`).join("");
@@ -907,9 +890,9 @@ function cmdRelease(tag, flags) {
       "--latest",
       ...uploadAssetPaths,
     ],
-    { stdio: "inherit" }
+    { stdio: "inherit", env: uploadEnv(winner), windowsHide: true }
   );
-  console.log(`Released ${tag} -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
+  console.log(`Released ${tag} (local/${winner.mode}, 含回传 ${((Date.now()-started)/1000).toFixed(1)}s) -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
 }
 
 const isMain = process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -929,7 +912,7 @@ if (isMain) {
   } else if (subcmd === "build") {
     cmdBuild(rest);
   } else if (subcmd === "release") {
-    cmdRelease(rest[0], rest.slice(1));
+    await cmdRelease(rest[0], rest.slice(1));
   } else {
     console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|verify|build|release> [args...]");
     process.exit(2);
