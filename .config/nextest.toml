@@ -17,6 +17,11 @@ test-group = 'serial-data'
 filter = 'package(codex-plus-core) & test(multi_worker::windows_process_tree::native_tests)'
 test-group = 'serial-process-tree'
 
+# 33 MiB 双向帧的调试版编解码需要独占测试线程。保留大小、响应内容与超时断言。
+[[profile.default.overrides]]
+filter = 'test(helper_ws_accepts_large_long_session_message_above_legacy_limits)'
+threads-required = "num-test-threads"
+
 # JACY 远程非交互会话发版门禁档：
 # - 限制并发线程为 8，避免 6C12T / 16GB 机器与前端测试并行时资源争抢导致超时；
 # - 跳过依赖交互桌面窗口 HWND 或在非交互会话下高并发拉起 8 个重型子进程夹具的 5 项既有环境敏感用例。
