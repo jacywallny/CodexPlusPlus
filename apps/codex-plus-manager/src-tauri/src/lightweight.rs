@@ -9,10 +9,10 @@
 //! 等待期间窗口被重新打开（或获得焦点）就取消这次销毁。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Listener, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewWindow};
+use tauri::{AppHandle, Listener, Manager, Runtime};
 
 /// 主窗口前端注册好托盘请求监听后发出：快捷面板的请求可以发过去了。
 pub const MAIN_WINDOW_READY_EVENT: &str = "codex-plus-main-window-ready";
@@ -28,15 +28,8 @@ static ENABLED: OnceLock<AtomicBool> = OnceLock::new();
 static MAIN_WINDOW_READY: AtomicBool = AtomicBool::new(false);
 /// 销毁计划的代号：每次排期或取消都加一，到点时代号变了就说明这次计划已作废。
 static RELEASE_GENERATION: AtomicU64 = AtomicU64::new(0);
-/// 销毁前记下的窗口位置与大小，重建时恢复，免得每次都回到默认尺寸。
-static LAST_GEOMETRY: Mutex<Option<Geometry>> = Mutex::new(None);
-
-#[derive(Debug, Clone, Copy)]
-struct Geometry {
-    /// 非最大化时的外框位置与内容区大小；最大化时不更新，保留最大化前的值。
-    bounds: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
-    maximized: bool,
-}
+mod geometry;
+pub use geometry::{remember_geometry, restore_geometry, schedule_geometry, was_maximized};
 
 fn read_enabled_from_disk() -> bool {
     codex_plus_core::gateway::store::GatewayStore::default()
@@ -117,64 +110,6 @@ fn release_if_hidden<R: Runtime>(app: &AppHandle<R>, generation: u64) {
         "manager.lightweight_release",
         serde_json::json!({ "ok": result.is_ok() }),
     );
-}
-
-/// 关窗前记下位置和大小。最小化时的坐标不可信（Windows 上是 -32000），不记。
-pub fn remember_geometry<R: Runtime>(window: &WebviewWindow<R>) {
-    if !enabled() || window.is_minimized().unwrap_or(false) {
-        return;
-    }
-    let maximized = window.is_maximized().unwrap_or(false);
-    let Ok(mut slot) = LAST_GEOMETRY.lock() else {
-        return;
-    };
-    let previous = slot.and_then(|geometry| geometry.bounds);
-    let bounds = if maximized {
-        previous
-    } else {
-        match (window.outer_position(), window.inner_size()) {
-            (Ok(position), Ok(size)) => Some((position, size)),
-            _ => previous,
-        }
-    };
-    *slot = Some(Geometry { bounds, maximized });
-}
-
-/// 重建的窗口恢复上次的位置与大小（窗口仍隐藏）。位置不在任何屏幕上时（例如外接屏已拔掉）只恢复大小。
-pub fn restore_geometry<R: Runtime>(window: &WebviewWindow<R>) {
-    let Some((position, size)) = LAST_GEOMETRY
-        .lock()
-        .ok()
-        .and_then(|slot| slot.and_then(|geometry| geometry.bounds))
-    else {
-        return;
-    };
-    let _ = window.set_size(size);
-    let on_screen = window.available_monitors().is_ok_and(|monitors| {
-        monitors.iter().any(|monitor| {
-            let origin = monitor.position();
-            let extent = monitor.size();
-            // 标题栏附近的一点落在屏幕内即可拖回来。
-            let x = position.x + 40;
-            let y = position.y + 10;
-            x >= origin.x
-                && y >= origin.y
-                && x < origin.x + extent.width as i32
-                && y < origin.y + extent.height as i32
-        })
-    });
-    if on_screen {
-        let _ = window.set_position(position);
-    }
-}
-
-/// 上次关窗时是否最大化。只在重建后第一次显示时使用（隐藏状态下最大化在部分平台会直接显示窗口）。
-pub fn was_maximized() -> bool {
-    LAST_GEOMETRY
-        .lock()
-        .ok()
-        .and_then(|slot| slot.map(|geometry| geometry.maximized))
-        .unwrap_or(false)
 }
 
 fn wait_until_ready(timeout: Duration) -> bool {

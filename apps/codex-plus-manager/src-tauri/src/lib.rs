@@ -418,9 +418,10 @@ pub fn run() {
             lightweight::install_ready_listener(app.handle());
             // 先按隐藏创建主窗口，等前端加载完成（监听、主题底色同步与首帧绘制就绪）再显示：
             // 直接可见地创建会先闪一帧未渲染的空白窗口（#3794、#3909）。等不到就绪时超时兜底显示。
-            build_main_window(app.handle(), url, false)?;
+            let main_window = build_main_window(app.handle(), url, false)?;
+            lightweight::restore_geometry(&main_window);
             if !start_minimized {
-                schedule_show_main_window_when_ready(app.handle(), false);
+                schedule_show_main_window_when_ready(app.handle(), lightweight::was_maximized());
             }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
@@ -952,6 +953,9 @@ pub fn run() {
                     false
                 };
                 if start_shutdown {
+                    if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                        lightweight::remember_geometry(&window);
+                    }
                     APP_EXITING.store(true, Ordering::SeqCst);
                     shutdown_watchdog::arm(
                         std::time::Duration::from_secs(SHUTDOWN_WATCHDOG),
@@ -1443,6 +1447,9 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
     let theme_event_window = event_window.clone();
 
     event_window.on_window_event(move |event| match event {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            lightweight::schedule_geometry(&close_event_window);
+        }
         WindowEvent::Focused(true) => {
             // 主动隐藏到托盘后短时间内到达的滞后焦点事件不能把窗口重新拉回可见，
             // 也不能取消刚刚排期的轻量模式释放。
@@ -1655,7 +1662,9 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     let Some((window, created)) = ensure_main_window(app_handle) else {
         return;
     };
-    let restore_maximized = created && lightweight::was_maximized();
+    let hidden = !window.is_visible().unwrap_or(true);
+    if !created && hidden { lightweight::restore_geometry(&window); }
+    let restore_maximized = (created || hidden) && lightweight::was_maximized();
     if lightweight::should_wait_for_ready_before_show(created, lightweight::is_main_window_ready())
     {
         schedule_show_main_window_when_ready(app_handle, restore_maximized);
