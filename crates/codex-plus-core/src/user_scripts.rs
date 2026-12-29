@@ -3763,7 +3763,20 @@ fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
     }
     match &script.package {
         Some(package) if package.error.is_some() => None,
-        Some(package) => Some(package_source(package)),
+        Some(package) => {
+            let source = package_source(package);
+            // 只兼容原版用户包，手工改过的脚本继续按原文件执行。
+            if script.key == "user:compact-session-title" && package.version == "1.1.1"
+                && package.id == "compact-session-title"
+            {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(source.replace("\r\n", "\n").as_bytes());
+                if format!("{digest:x}") == "d0bbb31ea74b6cda765bb8ee022054394d1b3fe91163a8a1d8df3c516aa7e0bb" {
+                    return Some(crate::bundled_extensions::compact_title_renderer());
+                }
+            }
+            Some(source)
+        },
         None => {
             let source = fs::read_to_string(&script.path).unwrap_or_else(|error| {
                 format!("throw new Error({});", json!(error.to_string()))

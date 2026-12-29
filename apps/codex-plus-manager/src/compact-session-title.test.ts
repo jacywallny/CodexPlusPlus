@@ -53,6 +53,7 @@ function completionFixture({
   old = false, firstTurn = "turn-1", newerTitle = "", historyTitle = "",
   useNative = false, nativeStatus = "completed", nativeHasMore = false,
   available = ["nanlab/test"], direct = "", stale = false, switched = false,
+  renameFailures = 0, missingLatest = false, secondTurn = false, browser = {},
   original = "请帮我确认一下自动标题缩短功能的中文长标题示例是否能够正常显示",
 } = {}) {
   const renames: [string, string][] = [];
@@ -80,10 +81,11 @@ function completionFixture({
       return {};
     },
   };
-  let lists = 0;
+  let lists = 0, reads = 0, writes = 0;
   const listeners = new Map<string, (event: object) => Promise<void>>();
   let poll: () => Promise<void>;
-  const createdAt = Math.floor(Date.now() / 1000) - (old ? 60 : 0);
+  const now = Date.now();
+  const createdAt = Math.floor(now / 1000) - (old ? 60 : 0);
   const services = {
     sessionQuery: {
       readSession: async (id: string) => ({
@@ -92,17 +94,25 @@ function completionFixture({
           { type: "turn/start", data: { turn: firstTurn } },
           { type: "user/message", data: { text: original } },
           { type: "turn/complete", data: { turn: firstTurn, lastMessage: "PMUT 阵列电极" } },
+          ...(secondTurn && reads++ > 0 ? [{ type: "turn/start", data: { turn: "turn-2" } }] : []),
         ],
       }),
       readTitle: async () => newerTitle || original,
     },
     sessions: {
-      list: async () => ({ data: [{ id: "test-thread", createdAt, name: lists++ && newerTitle ? newerTitle : customName || original, preview: original }] }),
-      rename: async (id: string, title: string) => { renames.push([id, title]); },
+      list: async () => ({ data: missingLatest && lists > 0 ? [] : [{ id: "test-thread", createdAt, name: lists++ && newerTitle ? newerTitle : customName || original, preview: original }] }),
+      rename: async (id: string, title: string) => {
+        if (++writes <= renameFailures) throw new Error("write failed");
+        renames.push([id, title]);
+      },
     },
   };
   let handler: (value: object, next: (value: object) => object) => Promise<object>;
   const context = createContext({
+    Date: { now: () => now }, crypto: globalThis.crypto, TextEncoder,
+    navigator: { locks: { request: (_: string, fn: () => unknown) => fn() } },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    ...browser,
     setTimeout: timeout ? (fn: () => void) => setTimeout(fn, 1) : setTimeout, clearTimeout,
     nativeClientStub: ai ? aiStub : { sendRequest: async () => ({ data: [{ id: firstTurn, status: nativeStatus }], nextCursor: nativeHasMore ? "older" : null }) },
     codexPlus: {
@@ -127,7 +137,7 @@ function completionFixture({
   });
   runInContext(`${source}\n${main.replaceAll("await compactTitleLocalClient()", "nativeClientStub")}`, context);
   const notify = (status = "completed") => listeners.get("codex/turn/completed")!({ threadId: "test-thread", turn: { id: "turn-1", status } });
-  return { renames, notify, requests, selected, poll: () => poll() };
+  return { renames, notify, requests, selected, writes: () => writes, poll: () => poll() };
 }
 
 test("direct provider uses the unprefixed model, gateway model takes precedence", async () => {
@@ -221,4 +231,55 @@ test("ignores old sessions, later turns, aborted turns, and titles changed durin
   const aborted = completionFixture();
   await aborted.notify("interrupted");
   assert.deepEqual(aborted.renames, []);
+});
+
+test("rename failures only retry the write, even after repeated polling", async () => {
+  for (const renameFailures of [1, 9]) {
+    const f = completionFixture({ ai: true, renameFailures });
+    await Promise.all([f.notify(), f.poll()]);
+    for (let i = 0; i < 4; i++) await f.poll();
+    assert.equal(f.requests.filter(method => method === "turn/start").length, 1);
+    assert.equal(f.writes(), Math.min(renameFailures + 1, 3));
+    assert.equal(f.renames.length, renameFailures === 1 ? 1 : 0);
+  }
+});
+
+test("a missing row or second turn after generation cannot resubmit or overwrite", async () => {
+  for (const options of [{ missingLatest: true }, { secondTurn: true }]) {
+    const f = completionFixture({ ai: true, ...options });
+    await f.notify();
+    await f.poll();
+    assert.equal(f.requests.filter(method => method === "turn/start").length, 1);
+    assert.equal(f.writes(), 0);
+  }
+});
+
+test("two windows and reload share a claim without persisting the exchange", async () => {
+  const stored = new Map<string, string>();
+  let queue = Promise.resolve();
+  const browser = { crypto: globalThis.crypto, TextEncoder,
+    navigator: { locks: { request: (_: string, run: () => void) => (queue = queue.then(run)) } },
+    localStorage: { getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value) } };
+  const windows = [0, 1, 2].map(() => completionFixture({ ai: true, browser }));
+  await Promise.all(windows.slice(0, 2).map(w => w.notify()));
+  await windows[2].notify();
+  assert.equal(windows.flatMap(w => w.requests).filter(m => m === "turn/start").length, 1);
+  assert.equal(windows.flatMap(w => w.renames).length, 1);
+  assert.doesNotMatch(JSON.stringify([...stored]), /test-thread|turn-1|PMUT|标题/);
+});
+
+test("host title hook delegates to the compact title owner without rewriting manual names", async () => {
+  const code = readFileSync(new URL("../../../assets/inject/renderer-inject/96-builtin-extensions.js", import.meta.url), "utf8");
+  const start = code.indexOf("  async function codexPlusRunSessionTitle(");
+  const end = code.indexOf("\n  }", start) + 4;
+  assert.ok(start > 0 && end > start);
+  const notifications: string[] = [];
+  const run = new Function("codexPlusExtensionListeners", "codexPlusEmitExtensionEvent",
+    code.slice(start, end) + "\nreturn codexPlusRunSessionTitle;")(
+      new Map([["codexpp/compact-title-request", new Set(["user:compact-session-title"])]]),
+      (name: string) => notifications.push(name),
+    );
+  await run("test", "user", "reply");
+  assert.deepEqual(notifications, ["codexpp/compact-title-request"]);
 });

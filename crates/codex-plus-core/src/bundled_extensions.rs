@@ -154,6 +154,11 @@ pub fn proxy_request_status_files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// 已安装的原版 1.1.1 用户包复用同权限的修复版渲染逻辑，不改写用户文件或开关。
+pub(crate) fn compact_title_renderer() -> String {
+    format!("{COMPACT_SESSION_TITLE_TITLE}\n;\n{COMPACT_SESSION_TITLE_MAIN}")
+}
+
 /// 简洁会话标题拓展包的全部文件。
 pub fn compact_session_title_files() -> Vec<(&'static str, Vec<u8>)> {
     vec![

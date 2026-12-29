@@ -159,13 +159,36 @@ codexPlus.extension((ctx) => {
       return cleaned;
     } finally {
       clearTimeout(timer);
-      lease?.[Symbol.dispose]?.();
+      try { lease?.[Symbol.dispose]?.(); } catch { /* 继续释放临时会话 */ }
       if (turnId && !completed) {
         await client.sendRequest("turn/interrupt", { threadId: id, turnId }, options).catch(() => {});
       }
       await client.sendRequest("thread/unsubscribe", { threadId: id }, options).catch(() => {});
     }
   }
+  // 只在临界区内登记，不持锁等待网络。每个窗口共用同一来源的匿名首轮记录。
+  const claimFirstTurn = async (threadId, firstId) => {
+    try {
+      if (!navigator.locks || !globalThis.crypto?.subtle) return false;
+      const key = "codex-plus:compact-title:claims:v1";
+      const input = new TextEncoder().encode(JSON.stringify(["local", threadId, firstId, "title"]));
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", input)),
+        byte => byte.toString(16).padStart(2, "0")).join("");
+      return await navigator.locks.request(key, () => {
+        if (ctx.disposed) return false;
+        const now = Date.now();
+        const claims = JSON.parse(localStorage.getItem(key) || "[]")
+          .filter(row => Array.isArray(row) && row[1] > now - 7 * 86400000);
+        if (claims.some(row => row[0] === hash)) return false;
+        localStorage.setItem(key, JSON.stringify([...claims.slice(-1023), [hash, now]]));
+        return true;
+      });
+    } catch {
+      // 无法确认是否已经提交时，保留原名，不冒险再次消耗额度。
+      return false;
+    }
+  };
+
   const processing = new Set();
   const finished = new Set();
   ctx.intercept("session/title", async (value, next) => {
@@ -257,6 +280,12 @@ codexPlus.extension((ctx) => {
           markFinished(threadId);
           return;
         }
+        // 生成开始前即终结本轮的调度。后续通知和轮询不能再次触发生成。
+        markFinished(threadId);
+        if (!await claimFirstTurn(threadId, firstId) || ctx.disposed) return;
+        const initialName = query?.readTitle ? await query.readTitle(threadId) : thread.name;
+        if (initialName && initialName !== thread.name && initialName !== thread.preview
+            && initialName !== session.title) return;
         const lastMessage = end.data?.lastMessage || "";
         let generated = "";
         if (ctx.config.useAI === true && !ctx.disposed) {
@@ -269,10 +298,25 @@ codexPlus.extension((ctx) => {
         }
         const result = await ctx.waterfall("session/title", { sessionId: threadId, title: generated || title, firstMessage, lastMessage });
         if (!ctx.disposed && result?.title && result.title !== title) {
-          const latest = await findRecent(sessions, threadId);
-          if (!latest) return;
-          if (!ctx.disposed && latest.name === thread.name && latest.preview === thread.preview) {
-            await sessions.rename(threadId, result.title);
+          // 重试只限写回；包括结果未知在内，每次写入前都先核对原始首轮和标题。
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt) await new Promise(resolve => setTimeout(resolve, 150 * attempt));
+            if (ctx.disposed) return;
+            const latest = await findRecent(sessions, threadId);
+            if (!latest || latest.archived || latest.name !== thread.name || latest.preview !== thread.preview
+                || latest.name === result.title) return;
+            const check = await readFirstTurn(query, latest);
+            const turns = check.events.filter(event => event.type === "turn/start");
+            if (check.session?.archived || turns.length !== 1 || turns[0].data?.turn !== firstId
+                || !check.events.some(event => event.type === "turn/complete" && event.data?.turn === firstId)) return;
+            const observed = query?.readTitle ? await query.readTitle(threadId) : latest.name;
+            if (ctx.disposed || observed === result.title || observed !== initialName) return;
+            try {
+              await sessions.rename(threadId, result.title);
+              break;
+            } catch {
+              if (attempt === 2) return;
+            }
           }
         }
       }
@@ -282,6 +326,8 @@ codexPlus.extension((ctx) => {
     }
   };
 
+  // 内置标题观察器与原生通知、轮询都经过同一个首轮校验和改名入口。
+  ctx.on("codexpp/compact-title-request", ({ sessionId }) => shorten(sessionId));
   ctx.on("codex/turn/completed", async ({ threadId, turn } = {}) => {
     if (typeof threadId === "string" && threadId && turn?.status === "completed" && turn.id) await shorten(threadId, turn.id);
   });

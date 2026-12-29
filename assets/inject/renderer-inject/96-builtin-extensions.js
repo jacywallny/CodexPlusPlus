@@ -520,6 +520,11 @@
   }
 
   async function codexPlusRunSessionTitle(sessionId, firstMessage, lastMessage) {
+    const delegated = () => codexPlusExtensionListeners.get("codexpp/compact-title-request")?.size > 0;
+    if (delegated()) {
+      codexPlusEmitExtensionEvent("codexpp/compact-title-request", [{ sessionId }]);
+      return;
+    }
     const query = codexPlusServices.get("sessionQuery")?.value;
     const sessions = codexPlusServices.get("sessions")?.value;
     if (!query || !sessions) return;
@@ -530,7 +535,9 @@
         new Promise((resolve) => setTimeout(() => resolve(null), 30000)),
       ]);
       const next = String(result?.title ?? "").trim();
-      if (next && next !== title) await sessions.rename(sessionId, next.slice(0, 120));
+      if (next && next !== title && !delegated() && await query.readTitle(sessionId) === title) {
+        await sessions.rename(sessionId, next.slice(0, 120));
+      }
     } catch (error) {
       codexPlusMarkExtensionFailure("builtin:session-title-hook", String(error?.stack || error?.message || error));
     }
