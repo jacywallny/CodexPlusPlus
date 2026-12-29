@@ -212,7 +212,7 @@ if ((isFourPartRelease || isPersonalFork) && !pushTagFlag) {
   console.log(`\n✓ 已推送 ${tag} 版本号提交到 ${releaseRemote.name}/main（按个人版门禁未直推 tag）。`);
   if (isPersonalFork) {
     console.log("  1. node scripts/jacy-dev.mjs build --pull（或 node scripts/confirm-windows-hybrid.mjs --start-jacy）");
-    console.log("  2. 完成本机隔离验收与测试确认。");
+    console.log("  2. 完成本机隔离验收。需要提前全量验证时用 node scripts/jacy-dev.mjs verify，发布时会自动核验和复用记录。");
     console.log(`  3. 仅在获准发布该版本后执行：node scripts/jacy-dev.mjs release ${tag}`);
     process.exit(0);
   }

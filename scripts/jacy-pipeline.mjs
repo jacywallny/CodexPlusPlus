@@ -1,0 +1,214 @@
+// JACY 物理机上的验证和编译。这里没有 GitHub 凭据操作、打包或发布入口。
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { VERSION_FILES, cargoBaseVersion } from "./release-meta.mjs";
+
+const manager = "apps/codex-plus-manager";
+const versionFiles = VERSION_FILES.filter(entry => !entry.cargoWorkspace);
+const maxAge = 24 * 60 * 60 * 1000;
+const hash = data => createHash("sha256").update(data).digest("hex");
+const read = path => readFileSync(path, "utf8");
+const command = (exe, ...args) => execFileSync(exe, args, {
+  windowsHide: true, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+});
+const git = (...args) => command("git", ...args);
+
+export const releaseBuildArgs = ["build", "--release", "--locked", "-p", "codex-plus-manager", "--bin", "codex-plus-plus"];
+
+export function assertCheckout(head, runGit = git) {
+  if (!/^[0-9a-f]{40}$/.test(head) || runGit("rev-parse", "HEAD").trim() !== head ||
+      runGit("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none").trim()) {
+    throw new Error("JACY 工作区有额外文件、未提交修改或提交号不符，停止验证和发布");
+  }
+}
+
+// 不按文件名忽略整个 package-lock / shim。只有发布脚本能逐字节重现的版本变动可复用。
+export function sameInputs(before, head, runGit = git) {
+  if (!/^[0-9a-f]{40}$/.test(before) || !/^[0-9a-f]{40}$/.test(head)) return false;
+  if (before === head) return true;
+  try {
+    runGit("merge-base", "--is-ancestor", before, head);
+    const changes = runGit("diff", "--name-only", "--no-renames", "-z", before, head, "--").split("\0")
+      .filter(file => file && file !== "CHANGELOG.md");
+    if (!changes.length) return true;
+    if (changes.length !== versionFiles.length || !versionFiles.every(v => changes.includes(v.file))) return false;
+    let from, to;
+    for (const entry of versionFiles) {
+      const previous = runGit("show", before + ":" + entry.file);
+      const current = runGit("show", head + ":" + entry.file);
+      from ??= entry.read(previous);
+      to ??= entry.read(current);
+      if (!from || !to || from === to || cargoBaseVersion(from) !== cargoBaseVersion(to) ||
+          !/^\d+\.\d+\.\d+\+[1-9]\d*$/.test(to) ||
+          entry.read(previous) !== from || entry.read(current) !== to ||
+          entry.bump(previous, from, to) !== current) return false;
+    }
+    return true;
+  } catch {
+    return false; // 老提交不可读或历史不相连时正常回归
+  }
+}
+
+export function isReusable(record, { stage, head, toolchain, now = Date.now() }, compare = sameInputs) {
+  return record?.schema === 1 && record.stage === stage && record.passed === true &&
+    record.scope === "full" && record.toolchain === toolchain && Number.isSafeInteger(record.finished) &&
+    now >= record.finished && now - record.finished <= maxAge && compare(record.commit, head);
+}
+
+function readRecord(path) {
+  try { return JSON.parse(read(path)); } catch { return null; }
+}
+
+function save(path, value) {
+  const pending = path + "." + randomUUID() + ".tmp";
+  writeFileSync(pending, JSON.stringify(value), { flag: "wx" });
+  renameSync(pending, path);
+}
+
+function run(exe, args, cwd = ".", env = process.env) {
+  return new Promise((ok, fail) => {
+    const child = spawn(exe, args, { cwd, stdio: "inherit", windowsHide: true, env });
+    child.once("error", fail);
+    child.once("close", (code, signal) => {
+      if (code === 0) ok();
+      else fail(new Error([exe, ...args].join(" ") + " failed (" + (signal || code) + ")"));
+    });
+  });
+}
+
+export function rustCommands(nextest, packages = [], quiet = false) {
+  const targets = packages.length ? packages.flatMap(pkg => ["-p", pkg]) : ["--workspace"];
+  if (nextest) return [["nextest", "run", "--profile", "jacy-ci", ...targets, "--locked",
+    ...(quiet ? ["--status-level", "fail"] : [])]];
+  const data = ["test", "--locked", "-p", "codex-plus-data", "--", "--test-threads=1"];
+  return packages.length
+    ? packages.map(pkg => pkg === "codex-plus-data" ? data : ["test", "--locked", "-p", pkg])
+    : [["test", "--workspace", "--locked", "--exclude", "codex-plus-data"], data];
+}
+
+// 只接受无筛选的 JACY 全量命令。单包、过滤器、分片或未知参数不产生可复用记录。
+export function isFullJacyTest(args) {
+  const rest = [...args];
+  for (const group of [["--profile", "jacy-ci"], ["--workspace"], ["--status-level", "fail"]]) {
+    const i = rest.indexOf(group[0]);
+    if (i < 0 && group[0] === "--status-level") continue;
+    if (i < 0 || !group.every((value, offset) => rest[i + offset] === value)) return false;
+    rest.splice(i, group.length);
+  }
+  return rest.length === 0;
+}
+
+// 并行任务先全部收尾，任一出错都不交付结果。计时为各自墙钟时间，不做相加。
+export async function runStages({ mode, head, toolchain, records, fresh, packages = [], tasks,
+  check, compare = sameInputs, log = console.log }) {
+  if (!["rust", "verify", "release"].includes(mode)) throw new Error("Unknown validation mode");
+  const stages = mode === "rust" ? ["rust"] : ["frontend", "rust"];
+  const results = {};
+  const pending = [];
+  check();
+  for (const stage of stages) {
+    const original = records.get(stage);
+    const full = stage !== "rust" || packages.length === 0;
+    if (full && !fresh && isReusable(original, { head, stage, toolchain }, compare)) {
+      log("[jacy-dev] " + stage + " 复用全量通过记录 " + original.commit.slice(0, 9));
+      results[stage] = { reused: true, testedCommit: original.commit, finished: original.finished, ms: 0 };
+    } else {
+      // 复测中断也不能继续使用这次复测前的绿灯。
+      records.set(stage, { passed: false });
+      pending.push(stage);
+    }
+  }
+  if (mode === "release") pending.push("build");
+  const jobs = pending.map(async stage => {
+    const started = performance.now();
+    log("[jacy-dev] 启动 " + stage);
+    await tasks[stage](pending.includes("rust") && pending.includes("build"));
+    const ms = Math.round(performance.now() - started);
+    log("[jacy-dev] " + stage + " 完成 " + ms + " ms");
+    results[stage] = { reused: false, testedCommit: head, finished: Date.now(), ms };
+  });
+  const failures = (await Promise.allSettled(jobs)).filter(r => r.status === "rejected");
+  if (failures.length) throw new Error(failures.map(r => String(r.reason)).join("\n"));
+  check();
+  for (const stage of stages) {
+    if (results[stage].reused || (stage === "rust" && packages.length)) continue;
+    records.set(stage, { schema: 1, stage, scope: "full", passed: true, commit: head,
+      toolchain, finished: results[stage].finished });
+  }
+  return results;
+}
+
+const npmArgs = script => ["-NoProfile", "-NonInteractive", "-Command",
+  "$ErrorActionPreference = 'Stop'; " + script + "; exit $LASTEXITCODE"];
+const npmRun = script => run("pwsh", npmArgs("npm " + script), manager);
+
+function environmentKey(nextestVersion) {
+  const env = process.env;
+  const config = ["config", "config.toml"].map(name => join(env.CARGO_HOME, name));
+  const installed = join(manager, "node_modules", ".package-lock.json");
+  return hash(JSON.stringify([
+    process.platform, process.arch, process.version, command("pwsh", ...npmArgs("npm --version")).trim(),
+    command("rustc", "-vV"), command("cargo", "-V"), nextestVersion,
+    env.RUSTFLAGS, env.CARGO_ENCODED_RUSTFLAGS, env.CARGO_BUILD_TARGET, env.RUSTUP_TOOLCHAIN,
+    env.NODE_OPTIONS, env.NODE_ENV, env.CI, env.RUST_TEST_THREADS, env.CARGO_PROFILE_TEST_OPT_LEVEL,
+    ...[...config, installed].map(file => existsSync(file) ? hash(readFileSync(file)) : null),
+  ]));
+}
+
+async function main() {
+  const [mode, head, ...flags] = process.argv.slice(2);
+  const target = process.env.CARGO_TARGET_DIR;
+  if (!target || !process.env.CARGO_HOME || !["verify", "release", "rust"].includes(mode)) {
+    throw new Error("请通过 jacy-dev.mjs 在 JACY 工作目录运行");
+  }
+  mkdirSync(target, { recursive: true });
+  const check = () => assertCheckout(head);
+  let nextest;
+  if (!flags.includes("--cargo-test")) {
+    const found = command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
+      "[bool](Get-Command cargo-nextest -ErrorAction SilentlyContinue)").trim();
+    if (found === "True") nextest = command("cargo", "nextest", "--version").trim();
+  }
+  const runId = flags.find(f => f.startsWith("--run-id="))?.slice(9);
+  if (mode === "release" && !runId) throw new Error("Missing release run ID");
+  const packages = flags.filter(f => f.startsWith("--package=")).map(f => f.slice(10));
+  const stageFile = stage => join(target, "jacy-tested-" + stage + ".json");
+  const records = {
+    get: stage => readRecord(stageFile(stage)),
+    set: (stage, value) => save(stageFile(stage), value),
+  };
+  const toolchain = environmentKey(nextest);
+  const compared = new Map();
+  const compare = before => {
+    if (!compared.has(before)) compared.set(before, sameInputs(before, head));
+    return compared.get(before);
+  };
+  const options = { mode, head, toolchain, records, packages, check, compare,
+    fresh: mode === "rust" || flags.includes("--fresh-tests") || flags.includes("--cargo-test") };
+  // JACY 的测试编译和正式编译共享内存，重叠时限制并发，保留更严格的用户设置。
+  const jobs = Math.min(4, Number(process.env.CARGO_BUILD_JOBS) || 4);
+  const cargoEnv = overlap => overlap ? { ...process.env, CARGO_BUILD_JOBS: String(jobs) } : process.env;
+  const result = await runStages({
+    ...options,
+    tasks: {
+      frontend: async () => {
+        await npmRun("run check");
+        await npmRun("test");
+      },
+      rust: async overlap => {
+        for (const args of rustCommands(nextest, packages, flags.includes("--quiet-tests"))) {
+          await run("cargo", args, ".", cargoEnv(overlap));
+        }
+      },
+      build: overlap => run("cargo", releaseBuildArgs, ".", cargoEnv(overlap)),
+    },
+  });
+  if (mode === "release") save(join(target, "jacy-release-result.json"), { head, packages, runId, ...result });
+}
+
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

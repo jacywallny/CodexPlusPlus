@@ -4,17 +4,19 @@
 //   node scripts/jacy-dev.mjs sync
 //   node scripts/jacy-dev.mjs check [cargo check 参数...]
 //   node scripts/jacy-dev.mjs test [--cargo-test] [cargo test / nextest 参数...]
+//   node scripts/jacy-dev.mjs verify [--fresh-tests]
 //   node scripts/jacy-dev.mjs build [--pull] [--fast] [--skip-frontend]
-//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--skip-tests] [--skip-frontend-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload] [--jacy-upload]
+//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--fresh-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload] [--jacy-upload]
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkAgentPaths } from "./check-agent-paths.mjs";
+import { isFullJacyTest, releaseBuildArgs } from "./jacy-pipeline.mjs";
 import { windowsReleaseVersion } from "./release-meta.mjs";
 
 const REPO_SLUG = "jacywallny/CodexPlusPlus";
@@ -144,6 +146,8 @@ async function initJacyTransport() {
 const FRONTEND_INPUT_PATHS = [
   "apps/codex-plus-manager/src",
   "apps/codex-plus-manager/public",
+  "apps/codex-plus-manager/web-preview",
+  "apps/codex-plus-manager/src-tauri/tauri.conf.json",
   "apps/codex-plus-manager/index.html",
   "apps/codex-plus-manager/package.json",
   "apps/codex-plus-manager/package-lock.json",
@@ -245,11 +249,69 @@ export function shouldUseNextest(cargoArgs, { forceCargoTest = false } = {}) {
   return true;
 }
 
-export function selectBuildProfile(flags) {
-  const fast = flags.includes("--fast");
-  return fast
-    ? { cargoFlags: ["--profile", "fast-release"], targetSubdir: "fast-release", label: "fast-release" }
-    : { cargoFlags: ["--release"], targetSubdir: "release", label: "release" };
+export function selectBuildProfile() {
+  // --fast 继续兼容。两条入口使用同一个优化档和 target/release 增量目录。
+  return { cargoFlags: ["--release"], targetSubdir: "release", label: "release" };
+}
+
+// 在 Tauri 读取前先写完前端资源。测试记录不能代替本次版本的 dist。
+export function frontendBlock(fingerprint, skip = false) {
+  return [
+    "$skipFe = " + (skip ? "$true" : "$false"),
+    "$feFp = " + psQuote(fingerprint),
+    "$fpFile = Join-Path $preflightRoot 'frontend-dist.sha256'",
+    "$distIndex = Join-Path $repoDir 'apps\\codex-plus-manager\\dist\\index.html'",
+    "if (-not $skipFe -and $feFp -and (Test-Path -LiteralPath $distIndex) -and (Test-Path -LiteralPath $fpFile)) {",
+    "  $skipFe = (Get-Content -LiteralPath $fpFile -Raw).Trim() -eq $feFp",
+    "}",
+    "if (-not $skipFe) {",
+    "  Push-Location apps/codex-plus-manager",
+    "  try {",
+    "    if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }",
+    // 构建中断不能留下指向上一次完整 dist 的成功标记。
+    "    Set-Content -LiteralPath $fpFile -Value 'building' -Encoding utf8NoBOM",
+    "    npm run vite:build",
+    "    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "    if (!(Test-Path -LiteralPath $distIndex)) { throw 'Missing frontend dist' }",
+    "  } finally { Pop-Location }",
+    "  Set-Content -LiteralPath $fpFile -Value $feFp -Encoding utf8NoBOM",
+    "} else { Write-Host '[jacy-dev] 跳过 vite:build，使用现有 dist' }",
+  ].join("\n");
+}
+
+export function pipelineBlock({ mode, head, fingerprint, flags = [], packages = [] }) {
+  const runId = randomUUID();
+  const args = [mode, head, "--run-id=" + runId, ...flags, ...(packages ?? []).map(pkg => "--package=" + pkg)];
+  return [
+    "if ((git rev-parse HEAD) -ne " + psQuote(head) + " -or $LASTEXITCODE -ne 0) { throw 'Unexpected JACY HEAD' }",
+    "node scripts/prepare-sherpa-cache.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "$swFe = [System.Diagnostics.Stopwatch]::StartNew()",
+    mode === "rust" ? "" : frontendBlock(fingerprint),
+    "$swFe.Stop()",
+    "$swPipeline = [System.Diagnostics.Stopwatch]::StartNew()",
+    "node scripts/jacy-pipeline.mjs " + args.map(psQuote).join(" "),
+    "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "$swPipeline.Stop()",
+    ...(mode === "release" ? [
+      "$validation = Get-Content -Raw -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'jacy-release-result.json') | ConvertFrom-Json",
+      "if ($validation.head -ne " + psQuote(head) + " -or $validation.runId -ne " + psQuote(runId) + " -or !$validation.frontend -or !$validation.rust -or !$validation.build) { throw 'Missing release validation' }",
+    ] : []),
+  ].join("\n");
+}
+
+function hasPendingInputs() {
+  // 本机规则可能只存在于控制台。本轮验证只承认同步后的干净提交。
+  const changes = runLocal("git", ["diff", "--name-only", "--no-renames", "-z", "HEAD"]).stdout.split("\0");
+  const untracked = runLocal("git", ["ls-files", "--others", "--exclude-standard", "--", "apps", "assets", "crates", "scripts", ".config", ".cargo"]).stdout;
+  return Boolean(untracked.trim()) || changes.some(path => path && !["AGENTS.md", ".agents/rules/windows-release.md"].includes(path));
+}
+
+function cmdVerify(mode, flags) {
+  if (hasPendingInputs()) throw new Error("请先提交待验收的源码，verify 只验证已提交版本");
+  const { head } = syncToJacy({ includeDirty: false });
+  const fingerprint = mode === "rust" ? "" : computeFrontendFingerprint({ includeDirty: false });
+  runJacyPwsh([jacyEnvPrelude(), "Set-Location -LiteralPath $repoDir",
+    pipelineBlock({ mode, head, fingerprint, flags })].join("\n"));
 }
 
 export function computeSyncFingerprint(head, dirtyPatch) {
@@ -275,16 +337,16 @@ function parseSyncProbe(output) {
 }
 
 export function computeFrontendFingerprint({ includeDirty = true } = {}) {
-  const tree = runLocal("git", ["ls-tree", "-r", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout;
+  const tree = runLocal("git", ["ls-tree", "-r", "HEAD", "--", ...FRONTEND_INPUT_PATHS]).stdout;
   const diff = includeDirty
-    ? runLocal("git", ["diff", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { allowFail: true }).stdout
+    ? runLocal("git", ["diff", "--binary", "HEAD", "--", ...FRONTEND_INPUT_PATHS], { maxBuffer: 32 * 1024 * 1024 }).stdout
     : "";
   return createHash("sha256").update(tree).update("\0").update(diff).digest("hex");
 }
 
 function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
   const head = runLocal("git", ["rev-parse", "HEAD"]).stdout.trim();
-  const dirtyPatch = includeDirty ? runLocal("git", ["diff", "HEAD", "--binary"]).stdout : "";
+  const dirtyPatch = includeDirty ? runLocal("git", ["diff", "HEAD", "--binary"], { maxBuffer: 32 * 1024 * 1024 }).stdout : "";
   const syncFp = computeSyncFingerprint(head, dirtyPatch);
   const tmpDir = join(tmpdir(), `jacy-sync-${process.pid}`);
   mkdirSync(tmpDir, { recursive: true });
@@ -377,7 +439,7 @@ function syncToJacy({ includeDirty = true, probeGh = false } = {}) {
         (hasHead
           ? `git -C '${JACY_REPO}' reset --hard ${head} | Out-Null\ngit -C '${JACY_REPO}' checkout --force ${head} | Out-Null\n`
           : "") +
-        `git -C '${JACY_REPO}' apply --whitespace=nowarn '${JACY_ROOT}\\dirty.patch'\n` +
+        `git -C '${JACY_REPO}' apply --whitespace=nowarn '${JACY_ROOT}\\dirty.patch'\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
         `foreach ($kv in $savedMeta.GetEnumerator()) {\n` +
         `  if (Test-Path -LiteralPath $kv.Key -PathType Leaf) {\n` +
         `    $newHash = (Get-FileHash -LiteralPath $kv.Key -Algorithm SHA256).Hash\n` +
@@ -410,6 +472,9 @@ function cmdCheck(cargoArgs) {
 }
 
 function cmdTest(rawArgs) {
+  if (isFullJacyTest(rawArgs) && !hasPendingInputs()) {
+    return cmdVerify("rust", rawArgs.includes("--status-level") ? ["--quiet-tests"] : []);
+  }
   const forceCargoTest = rawArgs.includes("--cargo-test");
   const cargoArgs = rawArgs.filter((a) => a !== "--cargo-test");
   syncToJacy({ includeDirty: true });
@@ -438,10 +503,12 @@ function cmdTest(rawArgs) {
 function cmdBuild(flags) {
   const pull = flags.includes("--pull");
   const skipFrontend = flags.includes("--skip-frontend");
-  const profile = selectBuildProfile(flags);
-  syncToJacy({ includeDirty: true });
-  const frontendFp = skipFrontend ? "" : computeFrontendFingerprint({ includeDirty: true });
-  const cargoBuildArgs = ["build", ...profile.cargoFlags, "--locked", "-p", "codex-plus-manager", "--bin", "codex-plus-plus"]
+  const profile = selectBuildProfile();
+  // 仅本机规则不同不必切换已验证工作区的同步状态。
+  const includeDirty = hasPendingInputs();
+  syncToJacy({ includeDirty });
+  const frontendFp = skipFrontend ? "" : computeFrontendFingerprint({ includeDirty });
+  const cargoBuildArgs = releaseBuildArgs
     .map(psQuote)
     .join(", ");
 
@@ -451,26 +518,7 @@ function cmdBuild(flags) {
     `Set-Location -LiteralPath $repoDir\n` +
     `node scripts/prepare-sherpa-cache.mjs\n` +
     `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `$skipFe = ${skipFrontend ? "$true" : "$false"}\n` +
-    `$feFp = ${psQuote(frontendFp)}\n` +
-    `$fpFile = Join-Path $preflightRoot 'frontend-dist.sha256'\n` +
-    `$distIndex = Join-Path $repoDir 'apps\\codex-plus-manager\\dist\\index.html'\n` +
-    `if (-not $skipFe -and $feFp -and (Test-Path -LiteralPath $distIndex) -and (Test-Path -LiteralPath $fpFile)) {\n` +
-    `  $prevFp = (Get-Content -LiteralPath $fpFile -Raw).Trim()\n` +
-    `  if ($prevFp -eq $feFp) {\n` +
-    `    Write-Host '[jacy-dev] 前端源码未变化，复用已有 dist，跳过 vite:build'\n` +
-    `    $skipFe = $true\n` +
-    `  }\n` +
-    `}\n` +
-    `if (-not $skipFe) {\n` +
-    `  Push-Location apps/codex-plus-manager\n` +
-    `  try {\n` +
-    `    if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
-    `    npm run vite:build\n` +
-    `    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `  } finally { Pop-Location }\n` +
-    `  if ($feFp) { Set-Content -LiteralPath $fpFile -Value $feFp -Encoding utf8NoBOM }\n` +
-    `}\n` +
+    frontendBlock(frontendFp, skipFrontend) + "\n" +
     `$buildArgs = @(${cargoBuildArgs})\n` +
     `& cargo @buildArgs\n` +
     `exit $LASTEXITCODE`
@@ -555,85 +603,6 @@ export function detectChangedTestPackages(changedFiles, { versionOnlyCargoFiles 
   return pkgs.size > 0 ? [...pkgs] : ["codex-plus-manager"];
 }
 
-export function buildReleaseTestBlock({
-  skipTests,
-  skipFrontendTests,
-  forceCargoTest,
-  packages = null,
-  buildFrontendInParallel = false,
-}) {
-  if (skipTests) {
-    return "Write-Host '[jacy-dev] 已按 --skip-tests 跳过全量测试'";
-  }
-  const pkgFlags = Array.isArray(packages) && packages.length > 0
-    ? packages.map((p) => `-p ${p}`).join(" ")
-    : "--workspace";
-  const scopeLabel = Array.isArray(packages) && packages.length > 0
-    ? `变更包 (${packages.join(", ")})`
-    : "全量 Rust 测试 (codex-plus-data 组内串行)";
-  const fallbackCargoBlock = Array.isArray(packages) && packages.length > 0
-    ? packages
-        .map((p) =>
-          p === "codex-plus-data"
-            ? "cargo test --locked -p codex-plus-data -- --test-threads=1; $rustExit = $LASTEXITCODE"
-            : `cargo test --locked -p ${p}; $rustExit = $LASTEXITCODE`
-        )
-        .join("\nif ($rustExit -eq 0) { ") + " }".repeat(Math.max(0, packages.length - 1))
-    : [
-        "cargo test --workspace --locked --exclude codex-plus-data; $rustExit = $LASTEXITCODE",
-        "if ($rustExit -eq 0) { cargo test --locked -p codex-plus-data -- --test-threads=1; $rustExit = $LASTEXITCODE }",
-      ].join("\n");
-
-  const rustTestBlock = forceCargoTest
-    ? fallbackCargoBlock
-    : [
-        "$hasNextest = [bool](Get-Command cargo-nextest -ErrorAction SilentlyContinue)",
-        "if ($hasNextest) {",
-        `  Write-Host '[jacy-dev] 使用 cargo-nextest (--profile jacy-ci) 并行执行 ${scopeLabel}...'`,
-        `  cargo nextest run --profile jacy-ci ${pkgFlags} --locked; $rustExit = $LASTEXITCODE`,
-        "} else {",
-        fallbackCargoBlock,
-        "}",
-      ].join("\n");
-
-  if (skipFrontendTests) {
-    return [
-      "Write-Host '[jacy-dev] 已按 --skip-frontend-tests 跳过 JACY 侧前端测试'",
-      rustTestBlock,
-      "if ($rustExit -ne 0) { exit $rustExit }",
-    ].join("\n");
-  }
-
-  const feBuildSnippet = buildFrontendInParallel
-    ? "; if (`$env:JACY_SKIP_FE -ne '1') { npm run vite:build; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; if (`$env:JACY_FE_FP -and `$env:JACY_FE_FP_FILE) { Set-Content -LiteralPath `$env:JACY_FE_FP_FILE -Value `$env:JACY_FE_FP -Encoding utf8NoBOM } }"
-    : "";
-  const fePreInstallSnippet = buildFrontendInParallel
-    ? "if (!(Test-Path -LiteralPath 'node_modules')) { node ../../scripts/windows-npm-ci.mjs; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE } }; "
-    : "";
-  const feLabel = buildFrontendInParallel ? "check+vite:build+test" : "check+test";
-
-  return [
-    "$feOutLog = Join-Path $preflightRoot 'release-fe-test.out.log'",
-    "$feErrLog = Join-Path $preflightRoot 'release-fe-test.err.log'",
-    "Remove-Item -LiteralPath $feOutLog, $feErrLog -Force -ErrorAction SilentlyContinue",
-    `$feScript = "Set-Location -LiteralPath '$repoDir\\apps\\codex-plus-manager'; ${fePreInstallSnippet}npm run check; if (\`$LASTEXITCODE -ne 0) { exit \`$LASTEXITCODE }${feBuildSnippet}; npm test; exit \`$LASTEXITCODE"`,
-    "$feProc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $feScript) -RedirectStandardOutput $feOutLog -RedirectStandardError $feErrLog -PassThru",
-    `Write-Host '[jacy-dev] 前端 ${feLabel} 与 Rust 测试并行启动...'`,
-    rustTestBlock,
-    "if (-not $feProc.HasExited) { $feProc.WaitForExit() }",
-    "$feExit = $feProc.ExitCode",
-    "Write-Host \"[jacy-dev] 并行测试结束: Rust exit=$rustExit, Frontend exit=$feExit\"",
-    "if ($feExit -ne 0) {",
-    "  Write-Host '--- Frontend stdout ---'",
-    "  if (Test-Path -LiteralPath $feOutLog) { Get-Content -LiteralPath $feOutLog -Tail 80 }",
-    "  Write-Host '--- Frontend stderr ---'",
-    "  if (Test-Path -LiteralPath $feErrLog) { Get-Content -LiteralPath $feErrLog -Tail 80 }",
-    "  exit $feExit",
-    "}",
-    "if ($rustExit -ne 0) { exit $rustExit }",
-  ].join("\n");
-}
-
 export function buildReleaseUploadBlock({
   tag,
   repoSlug = REPO_SLUG,
@@ -680,10 +649,11 @@ function cmdRelease(tag, flags) {
   if (!tag || !/^v\d+\.\d+\.\d+(?:\.[1-9]\d*)?$/.test(tag)) {
     throw new Error("请提供正式版本标签，例如: node scripts/jacy-dev.mjs release v2.9.19.10");
   }
-  const skipTests = flags.includes("--skip-tests");
-  const skipFrontendTests = flags.includes("--skip-frontend-tests");
-  const changedTests = flags.includes("--changed-tests");
-  const forceCargoTest = flags.includes("--cargo-test");
+  if (flags.includes("--skip-tests") || flags.includes("--skip-frontend-tests")) {
+    console.error("[jacy-dev] 已改为自动核验通过记录，未命中时将执行测试。");
+  }
+  if (hasPendingInputs()) throw new Error("发布前请先提交源码、脚本和版本改动");
+  const changedTests = flags.includes("--changed-tests") && !flags.includes("--fresh-tests");
   const fastCompress = !flags.includes("--lzma");
   const setupOnly = flags.includes("--setup-only");
   const forceLocalUpload = flags.includes("--local-upload");
@@ -691,6 +661,7 @@ function cmdRelease(tag, flags) {
   checkAgentPaths();
   runLocal("node", ["scripts/release-meta.mjs", "check", tag], { stdio: "inherit" });
   const notes = runLocal("node", ["scripts/release-meta.mjs", "notes", tag]).stdout;
+  if (!notes.trim()) throw new Error("版本说明为空，停止发布");
 
   // 确认 HEAD 已推送到 fork/main，且标签尚不存在
   const head = runLocal("git", ["rev-parse", "HEAD"]).stdout.trim();
@@ -710,11 +681,11 @@ function cmdRelease(tag, flags) {
   }
 
   let testPackages = null;
-  if (changedTests && !skipTests) {
+  if (changedTests) {
     const prevTagRes = runLocal("git", ["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD~1"], { allowFail: true });
     if (prevTagRes.status === 0 && prevTagRes.stdout.trim()) {
       const prevTag = prevTagRes.stdout.trim();
-      const diffFiles = runLocal("git", ["diff", "--name-only", `${prevTag}..HEAD`], { allowFail: true })
+      const diffFiles = runLocal("git", ["diff", "--name-only", `${prevTag}..HEAD`])
         .stdout.split(/\r?\n/)
         .filter(Boolean);
       const versionOnlyCargoFiles = ["Cargo.toml", "Cargo.lock"].filter((cargoFile) => {
@@ -730,16 +701,13 @@ function cmdRelease(tag, flags) {
   }
 
   const probeGhOnJacy = !forceLocalUpload && (forceDirectUpload || !activeTransport.isLan);
-  const { ghReady } = syncToJacy({ includeDirty: false, probeGh: probeGhOnJacy });
+  const { ghReady, head: syncedHead } = syncToJacy({ includeDirty: false, probeGh: probeGhOnJacy });
+  if (syncedHead !== head) throw new Error("同步期间 HEAD 已变化，停止发布");
   const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
-  const overlapFrontendBuild = !skipTests && !skipFrontendTests;
-  const testSteps = buildReleaseTestBlock({
-    skipTests,
-    skipFrontendTests,
-    forceCargoTest,
-    packages: testPackages,
-    buildFrontendInParallel: overlapFrontendBuild,
+  const validationBlock = pipelineBlock({
+    mode: "release", head, fingerprint: frontendFp, packages: testPackages,
+    flags: flags.filter(flag => ["--fresh-tests", "--cargo-test"].includes(flag)),
   });
   const viVersion = (() => {
     const m = winVersion.match(/^(\d+\.\d+\.\d+)(?:\.(\d+))?/);
@@ -783,43 +751,14 @@ function cmdRelease(tag, flags) {
     `${jacyEnvPrelude()}\n` +
     `Set-Location -LiteralPath $repoDir\n` +
     `$swTotal = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    `node scripts/prepare-sherpa-cache.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `$swFe = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    `$feFp = ${psQuote(frontendFp)}\n` +
-    `$fpFile = Join-Path $preflightRoot 'frontend-dist.sha256'\n` +
-    `$distIndex = Join-Path $repoDir 'apps\\codex-plus-manager\\dist\\index.html'\n` +
-    `$skipFe = $false\n` +
-    `if ($feFp -and (Test-Path -LiteralPath $distIndex) -and (Test-Path -LiteralPath $fpFile)) {\n` +
-    `  if ((Get-Content -LiteralPath $fpFile -Raw).Trim() -eq $feFp) {\n` +
-    `    Write-Host '[jacy-dev] 前端源码未变化，复用已有 dist，跳过 vite:build'\n` +
-    `    $skipFe = $true\n` +
-    `  }\n` +
-    `}\n` +
-    `$overlapFe = ${overlapFrontendBuild ? "$true" : "$false"}\n` +
-    `$env:JACY_SKIP_FE = if ($skipFe) { '1' } else { '0' }\n` +
-    `$env:JACY_FE_FP = $feFp\n` +
-    `$env:JACY_FE_FP_FILE = $fpFile\n` +
-    `if (-not $skipFe -and -not $overlapFe) {\n` +
-    `  Push-Location apps/codex-plus-manager\n` +
-    `  try {\n` +
-    `    if (!(Test-Path -LiteralPath node_modules)) { node ../../scripts/windows-npm-ci.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }\n` +
-    `    npm run vite:build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `  } finally { Pop-Location }\n` +
-    `  if ($feFp) { Set-Content -LiteralPath $fpFile -Value $feFp -Encoding utf8NoBOM }\n` +
-    `}\n` +
-    `$swFe.Stop()\n` +
-    `$swTests = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    `${testSteps}\n` +
-    `$swTests.Stop()\n` +
-    `$swCargo = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    `cargo build --release --locked -p codex-plus-manager --bin codex-plus-plus; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n` +
-    `$swCargo.Stop()\n` +
+    validationBlock + "\n" +
     `$swPack = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     `if (Test-Path -LiteralPath ${psQuote(remoteStage)}) { Remove-Item -LiteralPath ${psQuote(remoteStage)} -Recurse -Force }\n` +
     `New-Item -ItemType Directory -Force -Path ${psQuote(remoteStage)} | Out-Null\n` +
     `$releaseBinDir = Join-Path $env:CARGO_TARGET_DIR 'release'\n` +
     `$exePath = Join-Path $releaseBinDir 'codex-plus-plus.exe'\n` +
     `if (!(Test-Path -LiteralPath $exePath)) { throw "Missing release binary: $exePath" }\n` +
+    `if ((Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion -ne ${psQuote(pkgVersion)}) { throw "Incorrect EXE version" }\n` +
     `$nsisDir = Join-Path $repoDir 'scripts\\installer\\windows'\n` +
     `$zipPath = Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}\n` +
     `$setupPath = Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}\n` +
@@ -847,11 +786,12 @@ function cmdRelease(tag, flags) {
     `  runnerOS = 'Windows'\n` +
     `  runnerName = 'jacy-direct'\n` +
     `  rustVersion = (rustc --version)\n` +
-    `  buildMode = ${psQuote(skipTests ? "jacy-direct-skip-tests" : "jacy-direct")}\n` +
+    "  buildMode = 'jacy-direct'\n" +
+    "  validation = $validation\n" +
     `  releaseTag = ${psQuote(tag)}\n` +
     `  exeSha256 = $exeHash\n` +
     `}\n` +
-    `$info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
+    `$info | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
     `$swPack.Stop()\n` +
     `$swUpload = [System.Diagnostics.Stopwatch]::StartNew()\n` +
     (canDirectRelease
@@ -891,7 +831,7 @@ function cmdRelease(tag, flags) {
       : "") +
     `$swUpload.Stop()\n` +
     `$swTotal.Stop()\n` +
-    `Write-Host ("[jacy-dev] JACY 阶段耗时: frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, tests=" + [Math]::Round($swTests.Elapsed.TotalSeconds,1) + "s, cargo-release=" + [Math]::Round($swCargo.Elapsed.TotalSeconds,1) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, upload=" + [Math]::Round($swUpload.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
+    `Write-Host ("[jacy-dev] JACY 阶段耗时: frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, parallel=" + [Math]::Round($swPipeline.Elapsed.TotalSeconds,1) + "s, cargo-release=" + ($validation.build.ms / 1000) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, upload=" + [Math]::Round($swUpload.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
     `Write-Output "JACY_RELEASE_PACKAGED=$exeHash"`
   );
 
@@ -972,7 +912,7 @@ function cmdRelease(tag, flags) {
   console.log(`Released ${tag} -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   await initJacyTransport();
   const [, , subcmd, ...rest] = process.argv;
@@ -983,12 +923,15 @@ if (isMain) {
     cmdCheck(rest);
   } else if (subcmd === "test") {
     cmdTest(rest);
+  } else if (subcmd === "verify") {
+    if (rest.some(flag => flag !== "--fresh-tests")) throw new Error("verify 仅支持 --fresh-tests");
+    cmdVerify("verify", rest);
   } else if (subcmd === "build") {
     cmdBuild(rest);
   } else if (subcmd === "release") {
     cmdRelease(rest[0], rest.slice(1));
   } else {
-    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|build|release> [args...]");
+    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|verify|build|release> [args...]");
     process.exit(2);
   }
 }

@@ -6,7 +6,7 @@
 // 命令行用法（CI 用）：
 //   node scripts/release-meta.mjs check <版本号>   # 所有版本号文件都等于该版本，否则退出码 1
 //   node scripts/release-meta.mjs notes <版本号>   # 把 CHANGELOG.md 里该版的说明打到 stdout，没有则退出码 1
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -199,6 +199,6 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2));
 }

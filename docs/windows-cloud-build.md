@@ -2,6 +2,17 @@
 
 本文记录如何在 `jacywallny/CodexPlusPlus` 使用 GitHub Actions 构建 Windows 成品，适用于只验证云端编译、不改动本机安装的场景。
 
+## 个人版默认使用 JACY 直接发布
+
+在已提交开发改动的仓库根目录执行。一次只对 JACY 的同一个工作目录发起一个命令。下面的命令按需分开使用，示意版本号替换成实际新版本。
+
+1. 测试程序用 `node scripts/jacy-dev.mjs build --pull --fast`。保留 `--fast` 兼容入口，和正式发布同用 `cargo build --release --locked -p codex-plus-manager --bin codex-plus-plus`、`target\release` 及增量缓存。拉回位置仍为 `dist/jacy-dev/codex-plus-plus.exe`，正在使用该文件时不要覆盖。
+2. 需要提前做完整回归时，用 `node scripts/jacy-dev.mjs verify`。它会在 JACY 核对提交、准备前端资源和验证前后端，不打包或上传。已执行 `node scripts/jacy-dev.mjs test --profile jacy-ci --workspace --status-level fail` 的干净提交也可单独复用 Rust 结果。手写日志、单包和筛选测试不作为全量通过依据。
+3. 更新 `CHANGELOG.md`，按仓库原流程执行 `node scripts/release.mjs X.Y.Z.N`。不要预推标签。用户确认发布后执行 `node scripts/jacy-dev.mjs release vX.Y.Z.N`。默认自动核对测试记录、补跑缺项，与正式编译并行。任何一项失败、工作区污染、提交漂移或 EXE 版本不符都会阻止打包和上传。发布后核对 GitHub 附件和清单。
+4. 前端与 Rust 各自记录最近的全量成功结果，有效期 24 小时，复用不会续期。须为当前提交或其祖先，工具链指纹相同，Git 内容仅允许更新日志及同一三段版本内由发版脚本精确重现的应用版本变化。变更依赖、Cargo 版本、源码、测试、脚本等均重新验证。脚本升级后的首次使用没有旧记录，需要完整验证。
+5. 用 `verify --fresh-tests` 或 `release vX.Y.Z.N --fresh-tests` 强制全量重测。旧的 `--skip-tests` 与 `--skip-frontend-tests` 会提示改用核验记录，缺记录时正常测试。`--changed-tests` 是显式的局部回归选项，局部结果不写入全量通过记录。版本一致性检查、前端资源校验、正式编译和打包不依赖测试记录跳过。
+6. `build-info.json` 的 `validation` 给出各项测试是否复用、来源提交、时间及本次编译耗时。并行阶段的实际用时查看日志中的 `parallel`，不能把各任务时长相加。JACY 上的记录位于 `E:\codexpp-preflight\target\jacy-tested-{frontend,rust}.json`。仅需 GitHub Actions 审计时参阅下文的混合方案。
+
 ## Windows 并行构建与验收
 
 个人仓 main 的 Windows 全量手动调度默认走四路并行。GitHub 第一台 Windows 运行器执行除数据包以外的完整 Rust 回归。第二台独立执行全部 codex-plus-data 测试，仍使用单线程以隔离内存预算。第三台执行前端和原生脚本回归、浏览器检查器校验、TypeScript 检查及 Rust 工作区全目标检查。第一台和第三台分别构建所需的前端资源。JACY 复用 E 盘缓存，编译同一提交、离线实测并直接上传。四个任务均须成功。其他平台和筛选测试保持云端默认，PR 和普通推送不调度 JACY。

@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   buildBundleArgs,
   buildNsisArgs,
-  buildReleaseTestBlock,
+  pipelineBlock,
   buildReleaseUploadBlock,
   buildSshTransport,
   computeSyncFingerprint,
@@ -51,17 +51,10 @@ test("shouldUseNextest falls back to cargo test for --doc, passthrough --, or --
   assert.equal(shouldUseNextest(["-p", "codex-plus-core", "--lib"], { forceCargoTest: true }), false);
 });
 
-test("selectBuildProfile supports fast-release for local testing and release by default", () => {
-  assert.deepEqual(selectBuildProfile(["--pull"]), {
-    cargoFlags: ["--release"],
-    targetSubdir: "release",
-    label: "release",
-  });
-  assert.deepEqual(selectBuildProfile(["--pull", "--fast"]), {
-    cargoFlags: ["--profile", "fast-release"],
-    targetSubdir: "fast-release",
-    label: "fast-release",
-  });
+test("build --fast reuses the production release profile and output directory", () => {
+  const profile = { cargoFlags: ["--release"], targetSubdir: "release", label: "release" };
+  assert.deepEqual(selectBuildProfile(["--pull"]), profile);
+  assert.deepEqual(selectBuildProfile(["--pull", "--fast"]), profile);
 });
 
 test("Cargo.toml defines release & fast-release profiles, NSIS supports FAST_COMPRESS, and nextest.toml configures jacy-ci", () => {
@@ -131,18 +124,13 @@ test("buildNsisArgs enables FAST_COMPRESS by default and supports lzma, OUT_FILE
   assert.ok(!buildNsisArgs({ version: "2.9.20.1", viVersion: "2.9.20.1", fastCompress: false }).includes("/DFAST_COMPRESS"));
 });
 
-test("buildReleaseTestBlock waits safely on exited frontend process, overlaps vite:build when requested, and uses jacy-ci profile", () => {
-  const block = buildReleaseTestBlock({
-    skipTests: false,
-    skipFrontendTests: false,
-    forceCargoTest: false,
-    packages: ["codex-plus-manager"],
-    buildFrontendInParallel: true,
-  });
-  assert.match(block, /\$feProc\.WaitForExit\(\)/);
-  assert.doesNotMatch(block, /Wait-Process -Id \$feProc\.Id/);
-  assert.match(block, /npm run vite:build/);
-  assert.match(block, /cargo nextest run --profile jacy-ci -p codex-plus-manager --locked/);
+test("JACY prepares Vite before running the validation/build pipeline and stops on failure", () => {
+  const block = pipelineBlock({ head: "1".repeat(40), mode: "release", fingerprint: "abc" });
+  assert.ok(block.indexOf("npm run vite:build") >= 0);
+  assert.ok(block.indexOf("npm run vite:build") < block.indexOf("node scripts/jacy-pipeline.mjs"));
+  assert.match(block, /node scripts\/jacy-pipeline\.mjs 'release' [^\n]+\nif \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/);
+  assert.match(block, /Missing release validation/);
+  assert.doesNotMatch(pipelineBlock({ mode: "rust", head: "1".repeat(40) }), /vite:build/);
 });
 
 test("buildSshTransport and parseLanCandidateIps prefer direct LAN OpenSSH when reachable and fall back to ssh-config", () => {
