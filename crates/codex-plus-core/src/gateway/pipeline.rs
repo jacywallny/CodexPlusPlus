@@ -625,6 +625,10 @@ async fn open_candidates(
     cache_session: Option<&str>,
     dispatch_gate: &mut DispatchGate,
 ) -> anyhow::Result<GatewayOutcome> {
+    // 共享连接的权限和本地历史隔离依赖连接作用域。跨任务丢失时禁止按本机请求处理。
+    if super::lan_share::is_lan_agent(&plan.agent) && !super::lan_share::checking_device() {
+        return Err(DispatchBlocked.into());
+    }
     let mut trace = RequestTrace {
         model: plan.source_model.clone(),
         ..RequestTrace::default()

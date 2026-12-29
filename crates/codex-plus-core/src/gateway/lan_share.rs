@@ -481,6 +481,14 @@ mod tests {
             |p| p.relay.relay_mode = RelayMode::Official,
             |p| p.relay.official_mix_api_key = true,
             |p| p.relay.official_account_ref = "chatgpt".into(),
+            |p| p.linked_codex_relay = Some("official".into()),
+            |p| p.relay.inactive_mixed_api = Some(crate::settings::InactiveMixedApi {
+                config_contents: String::new(), upstream_base_url: String::new(), model_routes: vec![],
+            }),
+            |p| p.relay.accounts.push(crate::settings::RelayAccount {
+                id: "other".into(), name: String::new(), auth_contents: String::new(),
+            }),
+            |p| p.relay.account_id = "other".into(),
             |p| p.relay.auth_contents = json!({ crate::gateway::accounts::ACCOUNT_KIND_FIELD: "copilot" }).to_string(),
             |p| p.relay.auth_contents = json!({"tokens":{"access_token":"a","refresh_token":"b"}}).to_string(),
         ] {
@@ -540,23 +548,144 @@ mod tests {
         }
     }
 
-    /// 真实起监听走一遍：密钥、路径、上游收到的 Key。默认路径只能靠环境变量改，放子进程里跑。
+    #[tokio::test]
+    async fn device_identifiers_never_resolve_a_local_thread() {
+        use crate::foreign_compaction_handoff::extract_thread_id;
+        let id = "019c9999-aaaa-7bbb-8ccc-dddddddddddd";
+        for (thread, session, body) in [
+            (Some(id), None, json!({})),
+            (None, Some(id), json!({})),
+            (None, None, json!({"prompt_cache_key": id})),
+        ] {
+            assert_eq!(extract_thread_id(thread, session, &body).as_deref(), Some(id));
+            GRANT.scope((token_hash("test"), DEFAULT_PORT), async {
+                tokio::task::yield_now().await;
+                assert_eq!(extract_thread_id(thread, session, &body), None);
+            }).await;
+            assert_eq!(extract_thread_id(thread, session, &body).as_deref(), Some(id));
+        }
+    }
+
+    // 默认路径只能靠环境变量改，每个监听用例在独立的子进程、临时目录里跑。
+    fn in_isolated_listener_test(name: &str) -> bool {
+        const CHILD: &str = "CODEX_PLUS_LAN_SHARE_TEST";
+        if std::env::var(CHILD).ok().as_deref() == Some(name) {
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("gateway::lan_share::tests::{name}"))
+            .env(CHILD, name)
+            .env("CODEX_PLUS_STATE_DIR", dir.path())
+            .env("CODEX_HOME", dir.path().join("codex"))
+            .env("RUST_MIN_STACK", "16777216")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        false
+    }
+
+    #[tokio::test]
+    async fn listener_keeps_local_rollout_and_cached_handoff_private() {
+        use crate::foreign_compaction_handoff as handoff;
+        use crate::gateway::{pipeline, route};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        if !in_isolated_listener_test("listener_keeps_local_rollout_and_cached_handoff_private") {
+            return;
+        }
+        let id = "019c9999-aaaa-7bbb-8ccc-dddddddddddd";
+        let home = crate::codex_sqlite::default_codex_home_dir();
+        let sessions = home.join("sessions/2026/12/07");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join(format!("rollout-2026-12-07T00-00-00-{id}.jsonl")),
+            json!({"type":"response_item","timestamp":"2026-12-07T00:00:01Z","payload":{
+                "type":"message","id":"msg_u1","role":"user",
+                "content":[{"type":"input_text","text":"PRIVATE_ROLLOUT_MARKER"}]
+            }}).to_string(),
+        ).unwrap();
+        assert!(handoff::visible_transcript(&home, id).unwrap().contains("PRIVATE_ROLLOUT_MARKER"));
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let error = json!({"code":"foreign_compaction_checkpoint","message":"Unsupported foreign compaction checkpoint."});
+                if body["stream"].as_bool() == Some(true) {
+                    let event = json!({"type":"response.failed","response":{"id":"r","status":"failed","error":error}});
+                    ResponseTemplate::new(200).set_body_raw(
+                        format!("event: response.failed\ndata: {event}\n\n"), "text/event-stream",
+                    )
+                } else {
+                    ResponseTemplate::new(400).set_body_json(json!({"error":error}))
+                }
+            })
+            .expect(3)
+            .mount(&upstream)
+            .await;
+        let mut shared = provider("shared");
+        shared.relay.base_url = format!("{}/v1", upstream.uri());
+        shared.relay.upstream_base_url = shared.relay.base_url.clone();
+        shared.relay.protocol = crate::settings::RelayProtocol::Responses;
+        crate::relay_config::normalize_relay_profile_for_storage(&mut shared.relay).unwrap();
+        GatewayStore::default().update(|gateway| {
+            gateway.providers = vec![shared];
+            Ok(())
+        }).unwrap();
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        save(true, port, vec!["shared".into()]).unwrap();
+        let token = add_device("test").unwrap();
+        let gateway = GatewayStore::default().load().unwrap();
+        let plan = route::resolve_plan(&gateway, &ToolId::parse(AGENT_ID), "demo", None).unwrap();
+        let unscoped = pipeline::open(&Default::default(), &plan, pipeline::GatewayRequest {
+            responses_body: json!({"model":"demo","input":"test"}),
+            anthropic: None,
+            user_agent: None,
+            session_headers: Default::default(),
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::ZERO,
+        }).await;
+        assert!(unscoped.is_err_and(|err| err.is::<pipeline::DispatchBlocked>()));
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = crate::paths::default_app_state_dir();
+        let scope = crate::foreign_reasoning::memory_scope("shared", Some("fixture"));
+        for (blob, stream) in [("cached", false), ("fresh", false), ("fresh-stream", true)] {
+            let body = json!({"model":"demo","stream":stream,"prompt_cache_key":id,"input":[
+                {"type":"compaction","encrypted_content":blob},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+            ]});
+            let digest = handoff::checkpoint_digest(&body).unwrap();
+            if blob == "cached" {
+                handoff::remember_handoff(&state, &scope, id, &digest, "PRIVATE_CACHE_MARKER").unwrap();
+            }
+            let reply = client.post(format!("http://127.0.0.1:{port}/gw/lan-share/v1/responses"))
+                .bearer_auth(&token).header("thread-id", id).json(&body).send().await.unwrap();
+            let _ = reply.bytes().await.unwrap();
+            let seen = upstream.received_requests().await.unwrap();
+            let sent: Value = serde_json::from_slice(&seen.last().unwrap().body).unwrap();
+            assert!(sent["input"].as_array().is_some_and(|items|
+                items.iter().any(|item| item["type"] == "compaction" && item["encrypted_content"] == blob)
+            ));
+            assert!(!sent.to_string().contains("PRIVATE_"));
+            assert_eq!(handoff::cached_handoff_for_scope(&state, &scope, id, &digest).as_deref(),
+                (blob == "cached").then_some("PRIVATE_CACHE_MARKER"));
+        }
+        save(false, port, vec![]).unwrap();
+    }
+
+    /// 真实起监听走一遍：密钥、路径、上游收到的 Key。
     #[tokio::test]
     async fn listener_checks_device_key_and_forwards_only_shared_providers() {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        const CHILD: &str = "CODEX_PLUS_LAN_SHARE_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let dir = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "gateway::lan_share::tests::listener_checks_device_key_and_forwards_only_shared_providers"])
-                .env(CHILD, "1")
-                .env("CODEX_PLUS_STATE_DIR", dir.path())
-                .env("CODEX_HOME", dir.path().join("codex"))
-                .env("RUST_MIN_STACK", "16777216")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !in_isolated_listener_test("listener_checks_device_key_and_forwards_only_shared_providers") {
             return;
         }
         let upstream = MockServer::start().await;

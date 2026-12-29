@@ -194,6 +194,11 @@ pub(crate) fn extract_thread_id(
     session_id: Option<&str>,
     body: &Value,
 ) -> Option<String> {
+    // 设备给出的会话标识只在设备侧有效。桥接恢复、缓存命中和 HTTP / SSE
+    // 拒收后的摘要都在这里取本机线程，必须在进入 spawn_blocking 前隔离。
+    if crate::gateway::lan_share::checking_device() {
+        return None;
+    }
     let candidates = [
         thread_id,
         session_id,
