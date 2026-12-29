@@ -226,7 +226,7 @@ export function CodexProviderList({
   /** 直连模式下选择使用某家直连供应商。 */
   onSwitchProfile: (profileId: string) => void;
   /** 直连模式下选择使用某个 ChatGPT 账号（写入登录态 + 切到官方直连）。 */
-  onSwitchChatgptDirect?: (accountRef: string, accountName: string) => void;
+  onSwitchChatgptDirect?: (accountRef: string, accountName: string, accountRevision?: string) => void;
   onAdd: () => void;
   /** 空态里一键恢复显示其他 Agent 的供应商。 */
   onShowOtherAgents?: () => void;
@@ -234,6 +234,7 @@ export function CodexProviderList({
   // 「账号与分配」：打开的是哪一家；打开过就一直挂着，关掉后登录提示照样在。
   const [credentialsId, setCredentialsId] = useState<string | null>(null);
   const [credentialsUsed, setCredentialsUsed] = useState(false);
+  const [reloginId, setReloginId] = useState<string | null>(null);
   // 共享供应商的就地编辑 / 同步 / 价格 / 代理 / 限速 / 测试弹窗。
   const [poolDialog, setPoolDialog] = useState<PoolProviderDialogState | null>(null);
   const [editHostUsed, setEditHostUsed] = useState(false);
@@ -537,7 +538,7 @@ export function CodexProviderList({
             <button
               className="cx-secondary"
               disabled={switching}
-              onClick={() => onSwitchChatgptDirect?.(entry.id, entry.name)}
+              onClick={() => onSwitchChatgptDirect?.(entry.id, entry.name, entry.accountRevision)}
               title={t("把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务")}
               type="button"
             >
@@ -619,6 +620,12 @@ export function CodexProviderList({
               </MenuItem>
               {poolActions}
               {!entry.account && <MenuItem disabled={busy !== null} onClick={() => void copyPoolToDirect(entry)}>{t("复制到直连")}</MenuItem>}
+              {entry.account && !entry.linkedCodexRelay && entry.source !== "native:external" ? (
+                <MenuItem disabled={busy !== null || reloginId !== null} onClick={() => {
+                  setCredentialsUsed(true);
+                  setReloginId(entry.id);
+                }}>{t("重新登录")}</MenuItem>
+              ) : null}
               {hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
@@ -652,7 +659,8 @@ export function CodexProviderList({
     <div className="gw-pool-lists">
       {credentialsUsed ? (
         <Suspense fallback={null}>
-          <ProviderCredentialsHost notify={notify} onClose={() => setCredentialsId(null)} openId={credentialsId} payload={payload} run={run} />
+          <ProviderCredentialsHost notify={notify} onClose={() => setCredentialsId(null)} openId={credentialsId} payload={payload} run={run}
+            reloginId={reloginId} onReloginDone={() => setReloginId(null)} />
         </Suspense>
       ) : null}
       {editHostUsed ? (

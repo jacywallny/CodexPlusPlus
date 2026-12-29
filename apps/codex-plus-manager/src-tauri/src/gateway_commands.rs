@@ -70,6 +70,9 @@ pub struct GatewayPoolEntry {
     pub auto_compact: codex_plus_core::gateway::store::ProviderAutoCompact,
     /// 登录得到的账号：`chatgpt` / `copilot` / `grok`；普通供应商为空。
     pub account: String,
+    /// 直连「使用」可能先断开本地服务，写入时仍要核对点击时的主账号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_revision: Option<String>,
     /// 订阅账号的套餐（如「ChatGPT Pro」「Copilot Pro+」）；普通供应商为空。
     pub plan: String,
     pub subscription_until_ms: Option<u64>,
@@ -210,6 +213,7 @@ pub struct GatewaySourceEntry {
 #[serde(rename_all = "camelCase")]
 pub struct NativeAuthAccount {
     pub id: String,
+    pub account_revision: String,
     pub name: String,
     pub email: String,
     pub workspace_id: String,
@@ -373,6 +377,7 @@ fn pool_entry(
     upstream: (Vec<String>, Vec<String>),
 ) -> GatewayPoolEntry {
     let models = codex_plus_core::gateway::route::relay_models(relay);
+    let account = account_kind(relay);
     GatewayPoolEntry {
         agy_direct_supported: false,
         pool_owner: None,
@@ -396,7 +401,12 @@ fn pool_entry(
         auto_compact: Default::default(),
         model_metadata: relay.model_metadata.clone(),
         image_models: codex_plus_core::gateway::images::provider_image_models(relay),
-        account: account_kind(relay),
+        account_revision: if account == "chatgpt" {
+            codex_plus_core::native_auth::saved_account_revision(&relay.auth_contents)
+        } else {
+            None
+        },
+        account,
         plan: codex_plus_core::gateway::accounts::account_plan(relay),
         subscription_until_ms: codex_plus_core::gateway::accounts::subscription_until_ms(relay),
         lent_to_codex: codex_plus_core::official_login::is_lent_to_codex(relay),
@@ -831,14 +841,20 @@ fn saved_native_accounts(
             gateway.provider(&id).is_none().then_some((id, &entry.name, &entry.auth_contents))
         }));
         for (id, name, auth) in entries {
-            if codex_plus_core::official_login::official_login_from_auth_contents(auth).is_none() { continue; }
+            if !codex_plus_core::native_auth::can_select_native_login(auth) { continue; }
+            let Some(account_revision) = codex_plus_core::native_auth::saved_account_revision(auth) else {
+                continue;
+            };
             let priority = if selected_ref == Some(id.as_str()) { 3 }
                 else if provider.source != "native:external" { 2 } else { 1 };
             if !live.trim().is_empty() && codex_plus_core::native_auth::same_account(live, auth) {
                 matching.insert(id.clone(), priority);
             }
             let item = NativeAuthAccount {
-                id, name: name.clone(), email: String::new(),
+                id,
+                account_revision,
+                name: name.clone(),
+                email: String::new(),
                 workspace_id: codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(auth),
                 source: provider.source.clone(),
             };
@@ -1093,7 +1109,7 @@ pub async fn repair_codex_login_metadata(
 #[tauri::command]
 pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<NativeAuthState> {
     let kind = if account_ref.is_some() { "account" } else { "none" };
-    set_codex_login_identity(kind.to_string(), account_ref)
+    set_codex_login_identity(kind.to_string(), account_ref, None)
 }
 
 /// 「Codex 登录身份」：`account` / `current`（ChatGPT 账号）、`api`（切回纯 API，解锁开关照上次的来）、
@@ -1103,6 +1119,7 @@ pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<Nat
 pub fn set_codex_login_identity(
     kind: String,
     account_ref: Option<String>,
+    account_revision: Option<String>,
 ) -> CommandResult<NativeAuthState> {
     let result = (|| -> anyhow::Result<NativeAuthState> {
         let home = codex_plus_core::relay_config::default_codex_home_dir();
@@ -1114,12 +1131,11 @@ pub fn set_codex_login_identity(
                 let credential = gateway
                     .credential(&account_ref)
                     .context("所选 ChatGPT 账号不存在")?;
-                if codex_plus_core::official_login::official_login_from_auth_contents(
-                    &credential.auth_contents,
-                )
-                .is_none()
-                {
-                    anyhow::bail!("所选供应商没有可用的 ChatGPT 登录凭据");
+                if !codex_plus_core::native_auth::can_select_native_login(&credential.auth_contents) {
+                    anyhow::bail!("所选 ChatGPT 账号凭据不完整，请重新登录后再选择");
+                }
+                if let Some(expected) = account_revision.as_deref() {
+                    codex_plus_core::native_auth::check_saved_account_revision(&credential.auth_contents, expected)?;
                 }
                 Some(account_ref)
             }
@@ -1155,13 +1171,16 @@ pub fn set_codex_login_identity(
                 account_ref.as_deref().context("请刷新当前桌面登录")?,
             )?;
         } else {
-            // 先还原假登录：之后写原生登录时读到的是接入前的真实 auth.json。
-            codex_plus_core::chatgpt_compat_apply::release(&home)?;
             let store = SettingsStore::default();
             // 用户在纯 API 下亲手开关过，就以这次为准；切账号、或想恢复却用不了时才继续记着。
             let explicit = matches!(kind.as_str(), "local" | "none") || local;
-            apply_chatgpt_compat_and_native_selection(&store, local, explicit, || {
-                codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())
+            codex_plus_core::chatgpt_compat_apply::with_released_login(&home, || {
+                apply_chatgpt_compat_and_native_selection(&store, local, explicit, || {
+                    if let Some((reference, expected)) = account_ref.as_deref().zip(account_revision.as_deref()) {
+                        return codex_plus_core::native_auth::select_saved_native_login(reference, expected);
+                    }
+                    codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())
+                })
             })?;
         }
         notify_settings_changed();
@@ -1211,9 +1230,15 @@ fn apply_chatgpt_compat_and_native_selection(
         store.save(&settings)?;
     }
     if let Err(error) = apply_selection() {
-        if changed && let Ok(mut current) = store.load() {
+        if changed {
+            let mut current = store.load().context("恢复原登录设置时读取失败")?;
+            anyhow::ensure!(
+                (current.chatgpt_compat_enabled, current.chatgpt_compat_restore) == next
+                    && current.native_auth_selection == settings.native_auth_selection,
+                "登录设置已被其他操作更新，已保留新设置，请刷新后重试"
+            );
             (current.chatgpt_compat_enabled, current.chatgpt_compat_restore) = previous;
-            let _ = store.save(&current);
+            store.save(&current).context("恢复原登录设置失败")?;
         }
         return Err(error);
     }
@@ -1240,12 +1265,20 @@ mod native_auth_restart_tests {
                 RelayAccount { id:"second".into(), name:"Second".into(), auth_contents: auth("second") },
                 RelayAccount { id:"fake".into(), name:"Virtual".into(), auth_contents: auth("acc-local") },
                 RelayAccount { id:"bad".into(), name:"Broken".into(), auth_contents: "{}".into() },
+                RelayAccount { id:"partial".into(), name:"Legacy".into(),
+                    auth_contents: r#"{"tokens":{"account_id":"legacy","access_token":"access"}}"#.into() },
             ], ..Default::default()
         };
         let mut gateway = GatewaySettings::default();
         gateway.providers.push(GatewayProvider::new(relay, "login:chatgpt"));
         let (accounts, selected, label) = super::saved_native_accounts(&gateway, &auth("second"), Some("pool~second"));
         assert_eq!(accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["pool", "pool~second"]);
+        let serialized = serde_json::to_value(&accounts).unwrap();
+        for (index, id) in ["first", "second"].iter().enumerate() {
+            let revision = codex_plus_core::native_auth::saved_account_revision(&auth(id)).unwrap();
+            assert_eq!(serialized[index]["accountRevision"], revision);
+        }
+        assert_ne!(accounts[0].account_revision, accounts[1].account_revision);
         assert_eq!(selected.as_deref(), Some("pool~second"));
         assert_eq!(label.as_deref(), Some("Second"));
         assert!(!serde_json::to_string(&accounts).unwrap().contains("fixture-secret"));
@@ -2691,15 +2724,30 @@ pub fn replace_gateway_provider_key(
 pub fn remove_gateway_provider_account(
     id: String,
     credential_id: String,
+    revision: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "账号已移除。",
         "移除账号失败",
-        refresh_agents(codex_plus_core::gateway::credentials::remove_account(
+        refresh_agents(codex_plus_core::gateway::credentials::remove_account_if_current(
             &GatewayStore::default(),
             &id,
             &credential_id,
+            revision.as_deref(),
         )),
+    )
+}
+
+/// 管理器一次提交分配方式、拖动顺序和凭据设置，按打开弹窗时的凭据版本校验。
+#[tauri::command]
+pub fn save_gateway_credentials(
+    id: String,
+    changes: codex_plus_core::gateway::credentials::CredentialChanges,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "已保存。",
+        "保存失败",
+        codex_plus_core::gateway::credentials::save_credentials(&GatewayStore::default(), &id, changes),
     )
 }
 
@@ -5073,6 +5121,7 @@ pub async fn login_gateway_chatgpt(
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
     pool_owner: Option<String>,
+    relogin: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let before = GatewayStore::default().load().unwrap_or_default();
     use codex_plus_core::gateway::accounts;
@@ -5080,6 +5129,11 @@ pub async fn login_gateway_chatgpt(
     let outcome = cancellable_login(async move {
         let account = accounts::chatgpt_login(open_in_browser).await?;
         let store = GatewayStore::default();
+        if relogin == Some(true) {
+            return codex_plus_core::gateway::credentials::relogin(
+                &store, provider_id.as_deref().unwrap_or_default(), &accounts::chatgpt_relay(&account, &[]),
+            );
+        }
         // 在一家里点「添加账号」：账号加进这一家，不新建。
         if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
             ensure_provider_pool_owner(&provider_id, pool_owner.as_deref())?;
@@ -5250,8 +5304,14 @@ fn add_account_provider(
     skip_agents: Option<&[String]>,
     provider_id: Option<&str>,
     pool_owner: Option<&str>,
+    relogin: Option<bool>,
 ) -> anyhow::Result<String> {
     use codex_plus_core::gateway::accounts::ACCOUNT_KIND_FIELD;
+    if relogin == Some(true) {
+        return codex_plus_core::gateway::credentials::relogin(
+            &GatewayStore::default(), provider_id.unwrap_or_default(), &relay,
+        );
+    }
     // 在一家里点「添加账号」：账号加进这一家，不新建。
     if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
         ensure_provider_pool_owner(provider_id, pool_owner)?;
@@ -5332,6 +5392,7 @@ pub async fn start_gateway_copilot_login()
 /// Copilot 登录第二步：等用户在 GitHub 上授权，换 Copilot token，加进网关池。
 #[tauri::command]
 pub async fn finish_gateway_copilot_login(
+    relogin: Option<bool>,
     code: codex_plus_core::gateway::accounts::DeviceCode,
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
@@ -5347,6 +5408,7 @@ pub async fn finish_gateway_copilot_login(
             skip_agents.as_deref(),
             provider_id.as_deref(),
             pool_owner.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5356,6 +5418,7 @@ pub async fn finish_gateway_copilot_login(
 /// 在网关里登录 SuperGrok：浏览器登录后加进网关池。与 Grok CLI 自己的登录互不影响。
 #[tauri::command]
 pub async fn login_gateway_grok(
+    relogin: Option<bool>,
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
     pool_owner: Option<String>,
@@ -5374,6 +5437,7 @@ pub async fn login_gateway_grok(
             skip_agents.as_deref(),
             provider_id.as_deref(),
             pool_owner.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5384,6 +5448,7 @@ pub async fn login_gateway_grok(
 /// Agent 的指令原样保留。与 ChatGPT（Codex 订阅）是两种独立的登录。
 #[tauri::command]
 pub async fn login_gateway_chatgpt_api(
+    relogin: Option<bool>,
     skip_agents: Option<Vec<String>>,
     provider_id: Option<String>,
     pool_owner: Option<String>,
@@ -5407,6 +5472,7 @@ pub async fn login_gateway_chatgpt_api(
             skip_agents.as_deref(),
             provider_id.as_deref(),
             pool_owner.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5465,6 +5531,7 @@ pub async fn start_gateway_subscription_login(
 /// 同一个账号已在池里时只换凭据。
 #[tauri::command]
 pub async fn finish_gateway_subscription_login(
+    relogin: Option<bool>,
     kind: String,
     start: codex_plus_core::gateway::subscriptions::LoginStart,
     skip_agents: Option<Vec<String>>,
@@ -5489,6 +5556,7 @@ pub async fn finish_gateway_subscription_login(
             skip_agents.as_deref(),
             provider_id.as_deref(),
             pool_owner.as_deref(),
+            relogin,
         )
     })
     .await;
@@ -5803,16 +5871,19 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "remove_gateway_provider_account" => to_value(remove_gateway_provider_account(
                 arg(&args, "id")?,
                 arg(&args, "credentialId")?,
+                arg(&args, "revision")?,
             )),
             "login_gateway_chatgpt" => to_value(tauri::async_runtime::block_on(login_gateway_chatgpt(
                 None,
                 arg(&args, "providerId")?,
                 arg(&args, "poolOwner")?,
+                arg(&args, "relogin")?,
             ))),
             "login_gateway_chatgpt_api" => to_value(tauri::async_runtime::block_on(
-                login_gateway_chatgpt_api(None, arg(&args, "providerId")?, arg(&args, "poolOwner")?),
+                login_gateway_chatgpt_api(arg(&args, "relogin")?, None, arg(&args, "providerId")?, arg(&args, "poolOwner")?),
             )),
             "login_gateway_grok" => to_value(tauri::async_runtime::block_on(login_gateway_grok(
+                arg(&args, "relogin")?,
                 None,
                 arg(&args, "providerId")?,
                 arg(&args, "poolOwner")?,
@@ -5857,6 +5928,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "set_codex_login_identity" => to_value(set_codex_login_identity(
                 arg(&args, "kind")?,
                 arg(&args, "accountRef")?,
+                arg(&args, "accountRevision")?,
             )),
             other => return Err(format!("不支持的网关命令 {other}")),
         })

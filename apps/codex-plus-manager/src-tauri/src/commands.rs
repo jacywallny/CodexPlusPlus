@@ -16,6 +16,7 @@ use codex_plus_core::session_sources::{
 };
 use codex_plus_core::settings::{
     BackendSettings, RelayMode, RelayProfile, RelaySessionProvider, SettingsStore,
+    normalize_provider_sync_provider_list,
 };
 use codex_plus_core::status::{LaunchStatus, StatusStore};
 use codex_plus_core::user_scripts::UserScriptManager;
@@ -8400,12 +8401,13 @@ pub async fn sync_providers_now(
     .map_err(|error| anyhow::anyhow!("provider sync task failed: {error}"));
     match result {
         Ok(sync) => {
+            let mut selection_error = None;
             if is_success_sync_status(&sync.status) {
-                persist_provider_sync_selection(
+                selection_error = SettingsStore::default().save_provider_sync_selection(
                     target_for_settings
                         .as_deref()
                         .unwrap_or(&sync.target_provider),
-                );
+                ).err();
                 finish_codex_app_state_after_provider_switch(
                     &home,
                     "manager.sync_providers_now.after",
@@ -8422,7 +8424,11 @@ pub async fn sync_providers_now(
                     "skippedLockedRolloutFiles": sync.skipped_locked_rollout_files.len(),
                 }),
             );
-            provider_sync_command_result(sync)
+            let mut response = provider_sync_command_result(sync);
+            if let Some(error) = selection_error {
+                response.message.push_str(&format!(" 未能保存本次同步目标：{error}"));
+            }
+            response
         }
         Err(error) => {
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
@@ -8513,28 +8519,6 @@ fn provider_sync_command_result(sync: codex_plus_data::ProviderSyncResult) -> Co
     } else {
         failed(&failure_message, payload)
     }
-}
-
-fn persist_provider_sync_selection(provider: &str) {
-    let trimmed = provider.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let store = SettingsStore::default();
-    let mut settings = store.load().unwrap_or_default();
-    settings.provider_sync_last_selected_provider = trimmed.to_string();
-    if !settings
-        .provider_sync_saved_providers
-        .iter()
-        .any(|item| item == trimmed)
-    {
-        settings
-            .provider_sync_saved_providers
-            .push(trimmed.to_string());
-    }
-    settings.provider_sync_saved_providers =
-        normalize_provider_sync_provider_list(settings.provider_sync_saved_providers);
-    let _ = store.save(&settings);
 }
 
 #[tauri::command]
@@ -11781,6 +11765,8 @@ pub fn save_relay_file(request: SaveRelayFileRequest) -> CommandResult<RelayFile
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayProfileSwitchRequest {
+    #[serde(default)]
+    pub account_revision: Option<String>,
     pub settings: BackendSettings,
     #[serde(default)]
     pub previous_active_relay_id: String,
@@ -11831,12 +11817,13 @@ pub fn switch_relay_profile(
             "liveConflictResolution": format!("{resolution:?}")
         }),
     );
-    match codex_plus_core::relay_switch::switch_relay_profile_in_home_resolving_conflict(
+    match codex_plus_core::relay_switch::switch_relay_profile_with_account_revision(
         &store,
         &home,
         settings,
         &previous_active_relay_id,
         resolution,
+        request.account_revision.as_deref(),
     ) {
         Ok((result, outcome)) => {
             let status = codex_plus_core::relay_config::relay_status_from_home(&home);
@@ -11953,6 +11940,7 @@ pub fn provider_page_host() -> codex_plus_core::provider_page::ProviderPageHost 
         }),
         switch: std::sync::Arc::new(|settings, previous_active_relay_id, live_conflict_resolution| {
             let result = switch_relay_profile(RelayProfileSwitchRequest {
+                account_revision: None,
                 settings,
                 previous_active_relay_id,
                 live_conflict_resolution,

@@ -182,6 +182,8 @@ export type GatewayPoolEntry = {
   linkedCodexRelay?: string | null;
   /** 登录得到的账号：chatgpt / copilot / grok；普通供应商为空。 */
   account?: string;
+  /** 直连登录时核对点击的主账号。 */
+  accountRevision?: string;
   subscriptionPolicy?: SubscriptionPolicyInput | null;
   /** 后端合并同账号所有别名策略后的准入结果。 */
   subscriptionBlockReason?: string | null;
@@ -265,6 +267,8 @@ export type CredentialSettings = {
 /** 一个 Key 或登录账号（打码）。`id` 是凭据标识：第一个账号是 primary / official。 */
 export type CredentialView = {
   id: string;
+  /** 后端生成的编辑版本，同一槽位更换凭据或修改设置后失效。 */
+  revision?: string;
   kind: "account" | "key";
   label: string;
   /** 用户给 API Key 填写的备注名（#3367）。 */

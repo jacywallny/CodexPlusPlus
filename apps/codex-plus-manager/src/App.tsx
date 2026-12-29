@@ -7,7 +7,7 @@ import { setSponsorAds } from "./sponsor-store";
 import { keepUserScriptRuntime, managerExtensionPages, managerPageOverrideConflicts, managerPageOverrides, type ManagerExtensionPage } from "./extension-manager-pages";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import { Button } from "@/components/ui/button";
-import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase";
+import { rebaseSettingsEdits } from "./settings-rebase";
 import { contextEntriesByKind } from "./context-config-text";
 import { type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppDialogHost, appConfirm } from "./app-dialog";
@@ -326,8 +326,9 @@ export function App() {
     args: Record<string, unknown> | undefined,
     snapshot: BackendSettings | undefined,
   ): Promise<T | null> => {
-    const previous = settingsRef.current?.settings;
-    if (!snapshot || !previous) return null;
+    // 使用发起请求的那次渲染对应的基线。等待期间更新的 ref 不能拿来判定旧快照改过哪些字段。
+    const previous = settings?.settings;
+    if (!snapshot || !previous || previous.revision !== snapshot.revision) return null;
     let latest: SettingsResult;
     try {
       latest = await invoke<SettingsResult>("load_settings");
@@ -337,11 +338,9 @@ export function App() {
     if (!latest || !isSuccessStatus(latest.status)) return null;
     const base = normalizeSettings(previous);
     const fresh = normalizeSettings(latest.settings);
-    const merged = mergeRotatedAuthContents(
-      rebaseSettingsEdits(normalizeSettings(snapshot), base, fresh),
-      base,
-      fresh,
-    );
+    let profileConflict = false;
+    const merged = rebaseSettingsEdits(normalizeSettings(snapshot), base, fresh, () => { profileConflict = true; });
+    if (profileConflict) return null;
     try {
       const retried = await invoke<T>("save_settings", {
         ...args,
@@ -1730,7 +1729,8 @@ export function App() {
     }
   };
   /** 直连模式下点击某个 ChatGPT 账号的「使用」：必要时先自动断开本地服务，再切到官方直连并写入该账号登录态。 */
-  const switchChatgptDirect = async (accountRef: string, accountName: string) => {
+  const switchChatgptDirect = async (accountRef: string, accountName: string, accountRevision?: string) => {
+    if (!accountRevision) { await showNotice(t("切换供应商"), t("账号已变化，请刷新后重试"), "failed"); return; }
     if (codexConnecting || relaySwitching) return;
     setCodexConnecting(true);
     try {
@@ -1839,7 +1839,7 @@ export function App() {
       }
       const switched = await switchRelayProfile(
         syncLegacyRelayFields({ ...current, relayProfiles: nextProfiles, activeRelayId: official.id }),
-        current.activeRelayId,
+        current.activeRelayId, undefined, accountRevision,
       );
       if (!switched) return;
       await refreshSettings(true);
@@ -2281,7 +2281,7 @@ export function App() {
                 setLegacyDisconnectOpen(true);
               }}
               onSwitchDirectFromGateway={(profileId) => void switchDirectFromGateway(profileId)}
-              onSwitchChatgptDirect={(accountRef, accountName) => void switchChatgptDirect(accountRef, accountName)}
+              onSwitchChatgptDirect={(accountRef, accountName, revision) => void switchChatgptDirect(accountRef, accountName, revision)}
               advancedOpen={relayAdvancedOpen}
               connection={(
                 <LegacyRelayGatewayHint

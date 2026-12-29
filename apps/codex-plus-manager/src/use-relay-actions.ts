@@ -147,6 +147,7 @@ export function useRelayActions({
     next: BackendSettings,
     previousActiveRelayId = settingsForm.activeRelayId,
     liveConflictResolution?: LiveConflictResolution,
+    accountRevision?: string,
   ): Promise<boolean> => {
     if (relaySwitchingRef.current) {
       showNotice(t("供应商切换中"), t("上一次切换还没有完成，请稍后再试。"), "failed");
@@ -154,7 +155,7 @@ export function useRelayActions({
     }
     relaySwitchingRef.current = true;
     try {
-      return await performRelaySwitch(next, previousActiveRelayId, liveConflictResolution);
+      return await performRelaySwitch(next, previousActiveRelayId, liveConflictResolution, accountRevision);
     } finally {
       relaySwitchingRef.current = false;
     }
@@ -164,6 +165,7 @@ export function useRelayActions({
     next: BackendSettings,
     previousActiveRelayId: string,
     liveConflictResolution?: LiveConflictResolution,
+    accountRevision?: string,
   ): Promise<boolean> => {
     let switchSettings = normalizeSettings(next);
     if (!switchSettings.relayProfilesEnabled) {
@@ -208,7 +210,7 @@ export function useRelayActions({
     try {
       const result = await run(() =>
         call<RelaySwitchResult>("switch_relay_profile", {
-          request: { settings: switchSettings, previousActiveRelayId, liveConflictResolution },
+          request: { settings: switchSettings, previousActiveRelayId, liveConflictResolution, accountRevision },
         }),
       );
       if (!result) {
@@ -267,7 +269,7 @@ export function useRelayActions({
       choice: choice ?? "cancel",
     });
     if (!choice) return false;
-    return performRelaySwitch(next, previousActiveRelayId, choice);
+    return performRelaySwitch(next, previousActiveRelayId, choice, accountRevision);
   };
 
   const snapshotActiveRelayFilesBeforeSwitch = async (
