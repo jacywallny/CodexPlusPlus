@@ -1565,6 +1565,80 @@ mod tests {
         .expect("fixture peer should register")
     }
 
+    #[tokio::test]
+    async fn loopback_websocket_reconnects_the_phone_without_replacing_the_host()
+    -> anyhow::Result<()> {
+        use tokio_tungstenite::{WebSocketStream, client_async};
+
+        async fn connect_peer(
+            listener: &TcpListener,
+            state: &Arc<StdMutex<RelayState>>,
+            room: &str,
+            role: &str,
+        ) -> anyhow::Result<(
+            WebSocketStream<TcpStream>,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+        )> {
+            let addr = listener.local_addr()?;
+            let (socket, (incoming, peer_addr)) =
+                tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+            assert_eq!(socket.local_addr()?, peer_addr);
+            let handler = tokio::spawn(handle_websocket_connection(
+                incoming,
+                peer_addr,
+                Arc::clone(state),
+            ));
+            let url = format!("ws://{addr}/{role}?room={room}&token=loopback-test");
+            let (mut peer, response) = client_async(url, socket).await?;
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            let ack = peer
+                .next()
+                .await
+                .context("connection closed before registration")??;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(ack.to_text()?)?,
+                serde_json::json!({"type": "registered", "room": room, "role": role})
+            );
+            Ok((peer, handler))
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let room = format!("loopback-{}", listener.local_addr()?.port());
+            let state = Arc::new(StdMutex::new(RelayState::default()));
+            let (mut host, host_handler) = connect_peer(&listener, &state, &room, "host").await?;
+            for attempt in 0..2_u8 {
+                let (mut phone, phone_handler) =
+                    connect_peer(&listener, &state, &room, "client").await?;
+                assert_eq!(relay_status(&state).active_connections, 2);
+                let request = Message::Text(format!("request-{attempt}").into());
+                phone.send(request.clone()).await?;
+                assert_eq!(host.next().await.context("host disconnected")??, request);
+                let reply = Message::Binary(vec![attempt, 42].into());
+                host.send(reply.clone()).await?;
+                assert_eq!(phone.next().await.context("phone disconnected")??, reply);
+
+                // Wait for unregister_peer and writer shutdown before reusing the client slot.
+                phone.close(None).await?;
+                phone_handler.await??;
+                let status = relay_status(&state);
+                assert_eq!(status.active_connections, 1);
+                assert_eq!(status.rooms, 1);
+            }
+
+            host.close(None).await?;
+            host_handler.await??;
+            let status = relay_status(&state);
+            assert_eq!(status.total_connections, 3);
+            assert_eq!(status.forwarded_messages, 4);
+            assert_eq!(status.active_connections, 0);
+            assert_eq!(status.rooms, 0);
+            Ok(())
+        })
+        .await
+        .context("loopback relay did not finish within 10 seconds")?
+    }
+
     #[test]
     fn queued_bytes_are_released_when_messages_leave_the_queue() {
         let (peer, mut receiver) = sender(2);
