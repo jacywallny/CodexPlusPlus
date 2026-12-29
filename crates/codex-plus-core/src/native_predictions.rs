@@ -17,6 +17,42 @@ pub(crate) struct RuntimeSettings {
     /// 当前生效配置是否为本机自定义 API（含通过 Codex++ 网关保留登录态的连接）。
     pub native_predictions_local_api_configured: bool,
     pub native_predictions_independent_relay_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub codex_app_prediction_cache: bool,
+}
+
+/// 仅给恢复模块返回身份摘要。换账号、工作区、独立供应商或 Key 后不复用旧建议。
+pub(crate) fn prediction_context(settings: &BackendSettings) -> (Option<String>, Option<String>) {
+    use sha2::{Digest, Sha256};
+    let home = crate::codex_home::default_codex_home_dir();
+    let Some(config) = std::fs::read_to_string(home.join("config.toml")).ok() else { return (None, None) };
+    let provider = crate::native_fast::effective_responses_provider(&config)
+        .filter(|(_, auth, url)| !auth || crate::protocol_proxy::is_managed_protocol_proxy_base_url(url.as_str()))
+        .map(|(id, _, _)| id);
+    if !settings.codex_app_prediction_cache || !settings.codex_app_native_predictions {
+        return (provider, None);
+    }
+    let auth = match std::fs::read_to_string(home.join("auth.json")) {
+        Ok(raw) => match crate::native_auth::account_scope(&raw) {
+            Some(account) => account,
+            None if serde_json::from_str::<Value>(&raw).ok()
+                .is_some_and(|v| v.get("tokens").is_none()) => raw,
+            None => return (provider, None),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && provider.is_some() => String::new(),
+        Err(_) => return (provider, None),
+    };
+    let profile = settings.active_relay_profile();
+    let relay = if provider.is_none() { selected_relay(settings) } else { None };
+    let mut hash = Sha256::new();
+    hash.update(b"cpp.prediction-cache.scope.v1\0");
+    for field in [auth.as_str(), profile.id.as_str(), profile.official_account_ref.as_str(),
+        profile.api_key.as_str(), relay.map_or("", |r| r.id.as_str()),
+        relay.map_or("", |r| r.base_url.as_str()), relay.map_or("", |r| r.api_key.as_str())] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    (provider, Some(format!("{:x}", hash.finalize())))
 }
 
 pub(crate) fn runtime_settings(settings: &BackendSettings) -> RuntimeSettings {
@@ -42,6 +78,7 @@ pub(crate) fn runtime_settings_with_local_api(
         enhancements_enabled: settings.enhancements_enabled,
         codex_app_native_predictions: settings.codex_app_native_predictions,
         native_predictions_local_api_configured: local_api_configured,
+        codex_app_prediction_cache: settings.codex_app_prediction_cache,
         native_predictions_independent_relay_id: if local_api_configured {
             String::new()
         } else {

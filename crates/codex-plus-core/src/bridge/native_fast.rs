@@ -1003,6 +1003,7 @@ mod tests {
                 codex_app_native_predictions: predictions,
                 native_predictions_local_api_configured: local_api,
                 native_predictions_independent_relay_id: String::new(),
+                codex_app_prediction_cache: false,
             },
         }
     }

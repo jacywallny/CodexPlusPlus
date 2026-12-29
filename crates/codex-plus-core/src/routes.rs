@@ -1614,6 +1614,7 @@ fn settings_payload_value(
     let active_relay_profile_public = public_active_relay_profile(&settings);
     let catalog_fingerprint = model_catalog_fingerprint(&settings);
     let catalog_source_identity = model_catalog_source_identity(&settings);
+    let (prediction_provider, prediction_scope) = crate::native_predictions::prediction_context(&settings);
     let mut value = serde_json::to_value(settings)?;
     fn remove_named_keys(value: &mut Value) {
         match value {
@@ -1697,6 +1698,8 @@ fn settings_payload_value(
         );
         object.insert("nativePredictionsLocalApiConfigured".to_string(),
             Value::Bool(native_predictions.native_predictions_local_api_configured));
+        object.insert("nativePredictionsProvider".to_string(), json!(prediction_provider));
+        object.insert("nativePredictionCacheScope".to_string(), json!(prediction_scope));
         object.insert("nativePredictionsIndependentRelayId".to_string(),
             Value::String(native_predictions.native_predictions_independent_relay_id));
         object.insert("nativePredictionRelays".to_string(), Value::Array(prediction_relays));

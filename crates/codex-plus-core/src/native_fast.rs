@@ -34,6 +34,10 @@ fn local_api_configured_from_config(contents: &str) -> bool {
 }
 
 pub(crate) fn responses_provider_config(contents: &str) -> Option<(bool, reqwest::Url)> {
+    effective_responses_provider(contents).map(|(_, auth, url)| (auth, url))
+}
+
+pub(crate) fn effective_responses_provider(contents: &str) -> Option<(String, bool, reqwest::Url)> {
     let Ok(document) = contents.parse::<DocumentMut>() else {
         return None;
     };
@@ -85,7 +89,7 @@ pub(crate) fn responses_provider_config(contents: &str) -> Option<(bool, reqwest
     let base_url = provider.get("base_url").and_then(Item::as_str)?;
     let url = reqwest::Url::parse(base_url.trim()).ok()?;
     (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-        .then_some((native_auth, url))
+        .then_some((provider_id.to_owned(), native_auth, url))
 }
 
 #[cfg(test)]

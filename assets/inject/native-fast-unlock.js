@@ -830,7 +830,15 @@
       ? matchedEntries
       : [...matchedEntries.slice(0, 16), ...matchedEntries.slice(-(maxEntries - 16))];
     const rspack = root.__codexPlusNativeFastRspack;
-    const predictions = active.some(item => item.id === "predictions")
+    // 持久化只由已加载的原生编辑器插件管理，避免两个入口各自采样。
+    const cacheRenderer = root.__codexPlusNativePredictionsRspack
+      && root.__codexPlusNativePredictions?.state?.settings?.codexAppPredictionCache === true
+      && active.some(item => item.id === "predictions")
+      && entries.length > 0 && entries.every(url => /\/\d+\.[a-f\d]+\.js$/.test(url));
+    if (cacheRenderer && active.length === 1 && !features.fast && !features.picker) {
+      return { ok: true, modules: [], diagnostics: { format: "rspack", reason: "renderer-only", rewriters: { predictions: "renderer" } } };
+    }
+    const predictions = !cacheRenderer && active.some(item => item.id === "predictions")
       ? root.__codexPlusNativePredictions : null;
     if ((features.fast || features.picker || predictions) && rspack) {
       const candidates = [];
@@ -855,6 +863,7 @@
           const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource, {
             ...features, predictions: predictionPlan?.ok === true,
           });
+          if (cacheRenderer) prepared.diagnostics.rewriters.predictions = "renderer";
           if (predictionPlan) {
             prepared.diagnostics.rewriters.predictions = prepared.ok && predictionPlan.ok
               ? "patched" : predictionPlan.reason ?? prepared.diagnostics.reason;

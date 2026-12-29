@@ -169,6 +169,8 @@
           enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
           codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
           nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+          ...(codexPlusBackendSettings.nativePredictionsProvider ? { nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider } : {}),
+          ...(codexPlusBackendSettings.codexAppPredictionCache === true ? { codexAppPredictionCache: true, nativePredictionCacheScope: codexPlusBackendSettings.nativePredictionCacheScope } : {}),
           nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
         });
         if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, true);
@@ -3267,6 +3269,10 @@
                 </div>`;
     }).join("")}` : "";
     const predictionRelay = item.key === "codexAppNativePredictions" ? `
+                <div class="codex-plus-row" data-codex-plus-builtin-param="true">
+                  <div><div class="codex-plus-row-title">本机未采纳的预测</div><div class="codex-plus-row-description">清理所有账号的本机预测记录，保留草稿和会话。</div></div>
+                  <button type="button" class="codex-plus-menu-trigger" data-codex-prediction-clear>清理建议</button>
+                </div>
                 <div class="codex-plus-row" data-codex-plus-setting-row="composerPredictionRelayId" data-codex-plus-builtin-param="true">
                   <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div><div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
                   <div class="codex-plus-extensions-sort">
@@ -3789,6 +3795,25 @@
         return;
       }
       const backendToggle = target?.closest("[data-codex-backend-setting]");
+      const clearPrediction = target?.closest("[data-codex-prediction-clear]");
+      if (clearPrediction) {
+        if (clearPrediction.dataset.confirm !== "true") {
+          clearPrediction.dataset.confirm = "true";
+          clearPrediction.textContent = "确认清理全部建议";
+          setTimeout(() => {
+            delete clearPrediction.dataset.confirm;
+            clearPrediction.textContent = "清理建议";
+          }, 5000);
+          return;
+        }
+        delete clearPrediction.dataset.confirm;
+        clearPrediction.textContent = "清理建议";
+        try {
+          window.__codexPlusCreatePredictionCache.clear(window);
+          showToast("已清理本机未采纳的预测");
+        } catch { showToast("无法清理本机预测，请检查存储权限"); }
+        return;
+      }
       const predictionChoice = target?.closest("[data-codex-prediction-relay-choice]");
       if (predictionChoice) {
         const button = predictionChoice.closest("[data-codex-prediction-relay-choices]")?.parentElement

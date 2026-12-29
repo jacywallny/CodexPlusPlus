@@ -1775,6 +1775,8 @@ pub struct BackendSettings {
     pub codex_app_native_predictions: bool,
     #[serde(rename = "composerPredictionRelayId", default)]
     pub composer_prediction_relay_id: String,
+    #[serde(rename = "codexAppPredictionCache", default)]
+    pub codex_app_prediction_cache: bool,
     /// 第三方模型回答完自动折叠过程（#2659）：本地代理给没带阶段标记的助手消息补 `phase`。默认关。
     #[serde(rename = "codexAppThirdPartyReasoningCollapse", default)]
     pub codex_app_third_party_reasoning_collapse: bool,
@@ -2235,6 +2237,7 @@ impl Default for BackendSettings {
             codex_app_native_fast_unlock: false,
             codex_app_native_predictions: false,
             composer_prediction_relay_id: String::new(),
+            codex_app_prediction_cache: false,
             codex_app_third_party_reasoning_collapse: false,
             codex_app_offline_auto_review: false,
             codex_app_statsig_overrides: false,
@@ -4691,6 +4694,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     if let Some(id) = source.get("composerPredictionRelayId").and_then(Value::as_str) {
         target.insert("composerPredictionRelayId".to_owned(), Value::String(id.trim().to_owned()));
     }
+    merge_bool_setting(target, source, "codexAppPredictionCache");
     merge_bool_setting(target, source, "codexAppThirdPartyReasoningCollapse");
     merge_bool_setting(target, source, "codexAppOfflineAutoReview");
     merge_bool_setting(target, source, "codexAppStatsigOverrides");
