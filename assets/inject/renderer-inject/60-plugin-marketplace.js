@@ -974,9 +974,72 @@
     }
   }
 
+  /**
+   * 会话被 Codex 加载后会一直占着写锁，本地删除只能拒绝（#4012）。改由 Codex 自己停掉写入再删。
+   * 这样删没有备份，调用前必须让用户确认过。
+   */
+  async function previewLoadedLocalSession(ref) {
+    const threadId = normalizedCodexThreadUuid(ref.session_id);
+    if (ref.host_id !== "local" || !threadId) return null;
+    let client;
+    try { client = await discoverNativeHostClient(ref); } catch {}
+    client ||= nativeHostClient("local");
+    if (!client || client.disposed || (client.hostId !== undefined && client.hostId !== "local")) return null;
+    const snapshot = await postJson("/session-delete/preview", ref);
+    if (snapshot?.host_id !== "local" || snapshot.session_id !== threadId
+        || !snapshot.database || !Array.isArray(snapshot.children)) return null;
+    // 写锁也可能来自维护任务，必须核对当前本机客户端已加载的会话。
+    let cursor = null;
+    for (let page = 0; page < 10; page++) {
+      const loaded = await client.sendRequest("thread/loaded/list", { cursor, limit: 100 }, { timeoutMs: 5000 });
+      if (Array.isArray(loaded?.data) && loaded.data.includes(threadId)) {
+        return { client, threadId, snapshot, identity: JSON.stringify([threadId, snapshot.database, snapshot.children]) };
+      }
+      if (!loaded?.nextCursor || cursor === loaded.nextCursor) break;
+      cursor = loaded.nextCursor;
+    }
+    return null;
+  }
+
+  async function deleteLoadedLocalSession(ref, expected) {
+    const failed = message => ({ status: "failed", session_id: ref.session_id, message, undo_token: null, backup_path: null });
+    if (ref.host_id !== "local" || !expected?.identity) return failed("无法确定会话主机归属，未删除");
+    const pending = deleteLoadedLocalSession.pending ??= new Set();
+    if (pending.has(expected.threadId)) return failed("删除结果待核实，请先刷新列表");
+    pending.add(expected.threadId);
+    let uncertain = false;
+    try {
+      const current = await previewLoadedLocalSession(ref);
+      if (!current || current.identity !== expected.identity) return failed("会话或子任务已变化，未删除");
+      const { threadId, client } = current;
+      const deleted = () => ({ status: "server_deleted", session_id: ref.session_id,
+        message: "已由 Codex 永久删除，无法撤销", undo_token: null, backup_path: null });
+      try {
+        const result = await client.sendRequest("thread/delete", { threadId }, { timeoutMs: 15000 });
+        if (!result || result.error || result.status === "failed") throw new Error(result?.error?.message || "删除未确认");
+        return deleted();
+      } catch (error) {
+        const reason = String(error?.message || "");
+        if (!/timeout|timed.out|超时|断开|disconnect|closed|未确认/i.test(reason)) {
+          return failed(reason ? "Codex 未能删除这个会话：" + reason : "Codex 未能删除这个会话");
+        }
+        uncertain = true;
+        // 响应可能丢失。只查询状态，绝不重发删除。
+        try {
+          const state = await client.sendRequest("thread/read", { threadId, includeTurns: false }, { timeoutMs: 5000 });
+          if (state?.thread?.id === threadId) return failed("删除未确认，会话仍存在，请刷新列表核对");
+        } catch (lookup) {
+          if (lookup?.code === "thread_not_found" || lookup?.data?.code === "thread_not_found") return deleted();
+        }
+        return failed("删除结果未知，请刷新会话列表核对，未重复发送");
+      }
+    } catch { return failed("无法复核当前本机会话，未删除"); }
+    finally { if (!uncertain) pending.delete(expected.threadId); }
+  }
+
   if (window.__CODEX_PLUS_TEST_SESSION_REF__) {
     Object.assign(window.__codexPlusSessionRefTest, {
-      registerNativeHostClient, deleteRemoteSession, deletePayloadHost,
+      registerNativeHostClient, deleteRemoteSession, deleteLoadedLocalSession, deletePayloadHost,
     });
   }
 

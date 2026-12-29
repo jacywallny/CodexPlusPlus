@@ -959,6 +959,13 @@ pub async fn handle_bridge_request(
             Err(error) => Err(error),
         },
         "/skills/quick-list" => Ok(quick_list_skills_value()),
+        "/session-delete/preview" => {
+            let session = session_from_payload(&payload);
+            session.require_local_delete()?;
+            let home = crate::codex_sqlite::default_codex_home_dir();
+            let id = session.session_id.trim().strip_prefix("local:").unwrap_or(session.session_id.trim()).to_owned();
+            tokio::task::spawn_blocking(move || crate::session_retention_guard::delete_preview::inspect(&home, &id)).await?
+        }
         "/delete" => {
             let session = session_from_payload(&payload);
             match session.require_local_delete() {

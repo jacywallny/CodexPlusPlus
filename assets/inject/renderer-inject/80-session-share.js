@@ -307,7 +307,7 @@
       .replaceAll("'", "&#39;");
   }
 
-  function confirmDelete(title, hostId = "local", uncreated = false) {
+  function confirmDelete(title, hostId = "local", uncreated = false, loaded = false, preview = null) {
     document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => {
       node.__codexDeleteConfirmCleanup?.();
       node.remove();
@@ -319,10 +319,11 @@
       overlay.innerHTML = `
         <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="删除会话">
           <div class="codex-delete-confirm-title">删除会话</div>
-          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : ""}</div>
+          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : loaded ? "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。" : ""}</div>
+          ${loaded && preview ? '<div style="max-height:30vh;overflow:auto;overflow-wrap:anywhere"><div>本机会话 ' + escapeHtml(preview.session_id) + '</div><div>受影响的子任务（' + preview.children.length + '）</div>' + preview.children.map(id => '<div>' + escapeHtml(id) + '</div>').join("") + '</div>' : ""}
           <div class="codex-delete-confirm-actions">
             <button type="button" data-codex-delete-cancel="true">取消</button>
-            <button type="button" data-codex-delete-confirm="true">删除</button>
+            <button type="button" data-codex-delete-confirm="true">${loaded ? "永久删除" : "删除"}</button>
           </div>
         </div>
       `;
@@ -675,9 +676,27 @@
       }
       releaseDeleteFocus(row, button);
       const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
-      const result = await postJson("/delete", ref);
+      let result = await postJson("/delete", ref) ?? { status: "failed" };
+      if (ref.host_id === "local" && result.status === "writer_busy") {
+        // 后端什么都没改。交给 Codex 删就没有备份了，即使开了「不再确认」也要再问一次。
+        if (result.session_id !== ref.session_id.replace(/^local:/, "") || result.undo_token || result.backup_path) {
+          showToast("无法确认删除范围，未执行永久删除", null);
+          return;
+        }
+        let preview;
+        try { preview = await previewLoadedLocalSession(ref); } catch {}
+        if (!preview) { showToast("无法确认原生占用或本机归属，未删除", null); return; }
+        if (!await confirmDelete(ref.title, ref.host_id, false, true, preview.snapshot)) return;
+        if (!row.isConnected || !sameDeletedSessionRef(archived ? archivedRefFromRow(row) : sessionRefFromRow(row), ref)) {
+          showToast("会话已变化，请重新选择后删除", null);
+          return;
+        }
+        result = await deleteLoadedLocalSession(ref, preview);
+      }
+      const matchesRequest = !result.session_id || result.session_id === ref.session_id
+        || (ref.host_id === "local" && result.session_id === ref.session_id.replace(/^local:/, ""));
       if (result.status === "server_deleted" || result.status === "local_deleted") {
-        if (result.session_id && result.session_id !== ref.session_id) {
+        if (!matchesRequest) {
           showToast("删除结果与请求会话不一致，未更新界面", null);
           return;
         }

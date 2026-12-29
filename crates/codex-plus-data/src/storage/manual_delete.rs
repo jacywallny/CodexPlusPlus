@@ -18,6 +18,7 @@ pub(super) fn delete(
     let id = normalize_codex_thread_id(&session.session_id);
     let home = adapter.codex_home.as_deref();
     let mut progress = Progress::default();
+    let mut target_busy = false;
     let outcome = (|| -> anyhow::Result<()> {
         if session.host_id.is_some() {
             session.require_local_delete()?;
@@ -34,7 +35,10 @@ pub(super) fn delete(
             .transpose()?;
         provider_sync::ensure_no_pending_recovery(&recovery_home)?;
         let mut writers = adapter.writer_locks()?;
-        writers.lock_thread(&id)?;
+        if writers.delete_target_busy(&id)? {
+            target_busy = managed && session.host_id.as_deref() == Some("local");
+            anyhow::bail!("该会话的原生写锁被占用，尚未修改会话。请回到原 Codex 窗口处理。");
+        }
         let mut targets = paths.to_vec();
         let mut references = adapter.allowed_db_paths.clone();
         if let Some(home) = home {
@@ -158,6 +162,11 @@ pub(super) fn delete(
         Ok(())
     })();
     if let Err(error) = outcome {
+        if target_busy {
+            let mut busy = failed(&id, error.to_string());
+            busy.status = DeleteStatus::WriterBusy;
+            return busy;
+        }
         progress.failures.push(error.to_string());
     }
     progress.result(&id)

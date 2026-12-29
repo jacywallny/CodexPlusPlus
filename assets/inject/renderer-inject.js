@@ -541,7 +541,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "51";
+  const codexAppServerModelRequestPatchVersion = "53";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -1035,6 +1035,7 @@
     "Codex 插件市场暂时不可用": "Codex plugin marketplace is temporarily unavailable",
     "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex Plugin Marketplace currently only supports local installation. Please switch to the local host.",
     "Codex 插件市场请求失败": "Codex plugin marketplace request failed",
+    "Codex 未能删除这个会话": "Codex could not delete this chat",
     "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex local service connection is off. Sign-in selection is saved; connect it before applying.",
     "Codex 没有返回授权地址": "Codex did not return an authorization URL",
     "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。": "Codex is currently in direct mode. Browse aggregate providers below, then click Switch to aggregate to connect to Local Service.",
@@ -1050,6 +1051,7 @@
     "Codex 自带、但设置里没有入口的几项。保存后新会话立即生效，已打开的会话保持原样；同时写进 Codex++ 通用配置，切换供应商不会丢。": "Built-in Codex options without native settings UI. Takes effect immediately for new chats while open chats stay unchanged; saved to Codex++ common config so switching providers won't lose them.",
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Route Codex requests through macOS / Windows system proxy settings.",
     "Codex 跑任务时让电脑不进入睡眠。": "Keep your computer awake while Codex is running tasks.",
+    "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。": "Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone.",
     "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
     "Codex 配置已由其他工具接管；请先恢复本地服务连接": "Another tool has taken over the Codex configuration. Restore the local service connection first.",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Added \"Codex++ Extension Hooks\" to Codex config. Trust it once in Codex Hooks settings; it takes effect in new chats.",
@@ -2022,6 +2024,8 @@
     "已保存分配方式。": "Distribution saved.",
     "已保存机器人": "Robot configured",
     "已保存的 Key 只显示首尾几位；选中哪一把，保存后 Codex 就用哪一把。": "Saved keys show only the first and last few characters; whichever key is selected will be used by Codex after saving.",
+    "已保存重置请求，下一条消息开启新会话，原历史保留。": "Reset saved; the next message will start a new session while preserving history.",
+    "已保存，下一条微信消息生效。": "Saved; takes effect on the next WeChat message.",
     "已保存，新建本地项目会使用此目录。": "Saved. New local projects will use this directory.",
     "已保存，留空保留": "Saved. Leave blank to keep it.",
     "已保存，重启 Codex 后生效。": "Saved. Restart Codex to apply the change.",
@@ -2070,8 +2074,10 @@
     "已更新「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Updated Available Reasoning Efforts and verified (reload Codex if new chats in this window do not update immediately).",
     "已添加消息书签": "Message bookmarked",
     "已添加的项目目录": "Added project directories",
+    "已清理本机未采纳的预测": "Cleared unused predictions on this device",
     "已生效": "Active",
     "已生效：当前 Codex 版本已适配。": "Active: compatible with this Codex version.",
+    "已由 Codex 永久删除，无法撤销": "Permanently deleted by Codex. This cannot be undone.",
     "已知开关": "Known Flags",
     "已知限制": "Known limitations",
     "已确认完成": "Confirmed complete",
@@ -2169,6 +2175,7 @@
     "当前没有可用于聚合的供应商。仅支持直连模式的供应商不会经本地服务转发，切到「直连」后可点「使用」。": "No aggregate-capable providers available. Direct-only providers bypass Local Service—switch to Direct and click Use.",
     "当前没有可用模型，请检查供应商配置。": "No available models found. Check your provider configuration.",
     "当前没有可直接直连的供应商。仅支持聚合模式的供应商需经本地服务转发或转换协议，切到「聚合」后即可启用。": "No direct-capable providers available. Aggregate-only providers require Local Service for forwarding or protocol conversion—switch to Aggregate to enable them.",
+    "当前没有待确认的微信二维码。": "There is no WeChat QR code waiting for confirmation.",
     "当前版本不兼容": "Incompatible with current version",
     "当前版本不支持这种类型，Codex 会跳过": "Unsupported hook type in this version; Codex will skip it",
     "当前环境不支持麦克风录音": "Microphone recording is not supported in this environment",
@@ -2194,11 +2201,16 @@
     "待重载物化": "Reload to Materialize",
     "待验收": "In review",
     "微信会话同步": "WeChat session sync",
+    "微信已确认登录，但网关未返回完整凭据。": "WeChat confirmed sign-in, but the gateway did not return complete credentials.",
     "微信扫码登录": "WeChat QR login",
     "微信扫码登录成功，正在启动连接。": "WeChat QR sign-in succeeded; starting connection.",
+    "微信登录二维码已更新，请使用当前二维码。": "The WeChat sign-in QR code was updated. Use the current QR code.",
+    "微信登录成功，但连接运行锁已损坏。": "WeChat sign-in succeeded, but the connection lock is damaged.",
     "微信连接": "WeChat Connect",
+    "微信连接已停止。": "WeChat connection stopped.",
     "微信连接操作失败": "WeChat connection action failed",
     "微信连接未启动。": "WeChat connection is not running.",
+    "微信连接正在启动。": "WeChat connection is starting.",
     "微信连接由 Codex++ 管理工具托管：Codex 没开着也能在微信里发消息给 Codex。": "WeChat connection is hosted by Codex++ Manager: you can message Codex from WeChat even when Codex is closed.",
     "微信里发起的会话及时出现在 Codex 桌面会话列表，并归到对应项目": "Makes sessions started from WeChat show up in the Codex desktop session list under the right project",
     "微信里的新会话用这个模型；推理强度跟着模型走。": "New WeChat sessions use this model; reasoning effort follows the model.",
@@ -2636,6 +2648,7 @@
     "本月": "This month",
     "本期": "This period",
     "本机旧链接会立即失效，已配对设备无需重新配对。": "Old local links stop working immediately. Paired devices do not need to pair again.",
+    "本机未采纳的预测": "Unused predictions on this device",
     "本机源码": "Local source",
     "本机用量历史": "Local usage history",
     "本机访问链接": "Link on this computer",
@@ -2719,6 +2732,7 @@
     "正在做": "In progress",
     "正在停止": "Stopping",
     "正在停止。已经撤销的操作不会自动重做，原对话会保留。": "Stopping. Already undone actions will not be redone, and the original conversation will be kept.",
+    "正在停止微信连接。": "Stopping the WeChat connection.",
     "正在写入前置 Statsig 与实验开关…": "Writing prerequisite Statsig and experimental flags…",
     "正在准备…": "Preparing…",
     "正在准备安装…": "Preparing installation…",
@@ -2813,6 +2827,7 @@
     "没有声明任何能力。": "It declares no capabilities.",
     "没有已保存的 Key。": "No saved keys.",
     "没有找到 Codex 的 app-server 连接（Codex 版本不兼容）": "Codex app-server connection not found (incompatible Codex version)",
+    "没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除": "Could not find Codex's delete function, so nothing was deleted. Delete the chat from its menu in Codex.",
     "没有找到 Node 运行时": "No Node runtime found",
     "没有找到 git": "Git was not found.",
     "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "No usable network address found. Check that this computer is on Wi-Fi.",
@@ -2853,6 +2868,8 @@
     "添加账号": "Add account",
     "添加项目": "Add project",
     "添加项目目录（绝对路径）": "Add project directory (absolute path)",
+    "清理建议": "Clear predictions",
+    "清理所有账号的本机预测记录，保留草稿和会话。": "Clear predictions for all accounts on this device. Drafts and conversations will be kept.",
     "清空": "Clear",
     "清空记录": "Clear Log",
     "清除": "Clear",
@@ -2945,6 +2962,7 @@
     "确认 Codex 里的皮肤有没有装上、素材有没有加载。": "Verify whether Dream Skin is active in Codex and assets have loaded.",
     "确认 GitHub 账号": "Verify GitHub account",
     "确认 git 身份": "Verify Git identity",
+    "确认清理全部建议": "Clear all predictions?",
     "示例事件 JSON（stdin）": "Sample event JSON (stdin)",
     "社区": "Community",
     "社区拓展": "Community",
@@ -3069,6 +3087,7 @@
     "至少填一个模型": "Enter at least one model",
     "获取": "Fetch",
     "获取中…": "Fetching…",
+    "获取或检查登录状态失败，请刷新二维码重试。": "Failed to fetch or check sign-in status. Refresh the QR code and try again.",
     "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
     "被限流": "Rate limited",
@@ -3142,6 +3161,7 @@
     "请先安装 GitHub CLI，再运行 gh auth login 登录": "Install GitHub CLI, then run gh auth login.",
     "请先安装皮肤拓展": "Install the skin extension first.",
     "请先开启实验性轮次回退，原对话保留。": "Enable experimental turn rollback first; original conversation kept.",
+    "请先扫码登录微信。": "Sign in to WeChat with the QR code first.",
     "请先确认皮肤操作": "Confirm the skin action first.",
     "请先等待当前回复结束，再应用上下文配置": "Please wait for the current response to finish before applying the context configuration",
     "请先结束原生语音输入": "Please stop native Dictation first",
@@ -3154,6 +3174,7 @@
     "请填写名称": "Enter a name",
     "请填写机器人 Webhook。": "Please enter the bot webhook URL.",
     "请填写语音模型。": "Please enter a speech model.",
+    "请填写需要重置的微信联系人 ID": "Enter the WeChat contact ID to reset",
     "请填写需要重置的微信联系人 ID。": "Please enter the WeChat contact ID to reset.",
     "请填整数": "Enter an integer",
     "请安装 Codex App（自带 Node）或 Node.js 后再导入。": "Install the Codex app (includes Node) or Node.js before importing.",
@@ -3205,6 +3226,7 @@
     "账号": "Account",
     "账号与订阅": "Accounts & subscriptions",
     "账号偏好控制": "Account preference",
+    "账号设置尚未保存，请保存后重试": "Account settings are not saved yet. Save them and try again",
     "资源": "Asset",
     "赞助商推荐：支持 Codex++ 的服务": "Sponsors: services that support Codex++",
     "走 Realtime 后端的语音对话，需要官方登录。": "Voice conversation via the Realtime backend (requires official sign-in).",
@@ -4089,6 +4111,24 @@
     [/^「(.+)」连续 3 次继续后额度仍不够，已暂停自动继续$/, "\"$1\" hit the quota limit 3 times in a row after auto-continue; paused"],
     [/^替换 (.+)？$/, "Replace $1?"],
     [/^本地拓展 (.+) 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。$/, "Local extension $1 may contain unpublished changes. Installing will replace local files and move the existing folder to the backup directory."],
+    [/^删除“(.+)”？Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。$/, "Delete \"$1\"? Codex is still using this chat, so only Codex can delete it. The chat and its subtasks will be permanently deleted and cannot be undone."],
+    [/^Codex 未能删除这个会话：(.+)$/, "Codex could not delete this chat: $1"],
+    [/^(.+) \(不可用\)$/, "$1 (Unavailable)"],
+    [/^(.+) \(当前值\)$/, "$1 (Current value)"],
+    [/^未知操作：(.+)$/, "Unknown action: $1"],
+    [/^查询微信扫码状态失败：(.+)$/, "Failed to check WeChat QR status: $1"],
+    [/^生成微信登录二维码失败：(.+)$/, "Failed to generate the WeChat sign-in QR code: $1"],
+    [/^微信登录成功，但读取连接设置失败：(.+)$/, "WeChat sign-in succeeded, but reading connection settings failed: $1"],
+    [/^微信登录成功，但保存连接凭据失败：(.+)$/, "WeChat sign-in succeeded, but saving connection credentials failed: $1"],
+    [/^微信登录成功，但旧连接退出异常：(.+)$/, "WeChat sign-in succeeded, but the previous connection did not exit cleanly: $1"],
+    [/^微信登录成功，但启动连接失败：(.+)$/, "WeChat sign-in succeeded, but starting the connection failed: $1"],
+    [/^保存微信连接设置失败：(.+)$/, "Failed to save WeChat connection settings: $1"],
+    [/^启动微信连接失败：(.+)$/, "Failed to start the WeChat connection: $1"],
+    [/^已请求停止微信连接，但保存设置失败，下次启动时可能自动连接：(.+)$/, "Stop requested, but saving settings failed. The connection may start automatically next time: $1"],
+    [/^保存重置请求失败：(.+)$/, "Failed to save the reset request: $1"],
+    [/^读取微信连接设置失败：(.+)$/, "Failed to read WeChat connection settings: $1"],
+    [/^无法读取当前工作目录：(.+)$/, "Could not read the current working directory: $1"],
+    [/^读取微信连接项目失败：(.+)$/, "Failed to read WeChat connection projects: $1"],
     [/^(preview|screenshots)：发布包中未找到有效图片或地址不受支持：(.+)$/, "$1: Image is missing from the package or the URL is unsupported: $2"],
     [/^(.+) 声明版本 (.+)，与清单版本 (.*) 不一致，发布不会改写脚本$/, "$1 declares version $2, but the manifest says $3. Publishing will not rewrite the script."],
     [/^发布包中缺少有效的 renderer 入口：(.*)$/, "Missing or invalid renderer entry in the package: $1"],
@@ -4353,6 +4393,7 @@
     "Codex 插件市场暂时不可用": "Codex 外掛市場暫時不可用",
     "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex 外掛市場目前僅支援本機安裝，請切換到本機。",
     "Codex 插件市场请求失败": "Codex 外掛市場請求失敗",
+    "Codex 未能删除这个会话": "Codex 未能刪除這個會話",
     "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex 本機服務連線未啟用；登入選擇已儲存，接入後再應用",
     "Codex 没有返回授权地址": "Codex 沒有返回授權地址",
     "Codex 状态 API 不可用 ({0})": "Codex 狀態 API 不可用 ({0})",
@@ -4369,6 +4410,7 @@
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Codex 請求使用 macOS / Windows 的系統代理設定。",
     "Codex 读不了写入后的配置：{0}": "Codex 讀不了寫入後的組態：{0}",
     "Codex 跑任务时让电脑不进入睡眠。": "Codex 跑任務時讓電腦不進入睡眠。",
+    "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。": "Codex 還在使用這個會話，只能由 Codex 永久刪除，它的子任務也會一起刪除，無法撤銷。",
     "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex 還沒有釋放此對話，自訂上下文暫時無法生效。請重新啟動 Codex 後再傳送，或將上下文恢復預設",
     "Codex 配置已由其他工具接管；请先恢复本地服务连接": "Codex 組態已由其他工具接管；請先恢復本機服務連線",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效",
@@ -5314,6 +5356,7 @@
     "在左边列表里点一个任务，或用 ↑ ↓ 切换。": "在左邊列表裡點一個任務，或用 ↑ ↓ 切換。",
     "在手机上用": "在手機上用",
     "在本地实时语音/视觉会话中推送本地画面帧。": "在本機即時語音/視覺會話中推送本機畫面幀。",
+    "在本机保留未采纳的预测": "在本機保留未採納的預測",
     "在本机按计划起会话。": "在本機按計劃起會話。",
     "在本机运行这条命令？": "在本機執行這條命令？",
     "在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。{0}": "在瀏覽器或手機上檢視 Codex 的會話、發訊息、停止，處理命令審批和模型提問，切換模型、權限和計劃模式。{0}",
@@ -5606,8 +5649,10 @@
     "已添加「{0}」。": "已新增「{0}」。",
     "已添加消息书签": "已新增訊息書籤",
     "已添加的项目目录": "已新增的專案目錄",
+    "已清理本机未采纳的预测": "已清理本機未採納的預測",
     "已生效": "已生效",
     "已生效：当前 Codex 版本已适配。": "已生效：當前 Codex 版本已適配。",
+    "已由 Codex 永久删除，无法撤销": "已由 Codex 永久刪除，無法撤銷",
     "已知开关": "已知開關",
     "已知限制": "已知限制",
     "已确认完成": "已確認完成",
@@ -6256,6 +6301,7 @@
     "本机已有来自 {0} 的同名拓展 {1}，安装会替换它（旧版本移到备份目录）。": "本機已有來自 {0} 的同名擴充套件 {1}，安裝會替換它（舊版本移到備份目錄）。",
     "本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。": "本機已裝 {0} 的{1}版本 {2}，社群裡的同 id 擴充套件不能替換它。",
     "本机旧链接会立即失效，已配对设备无需重新配对。": "本機舊連結會立即失效，已配對裝置無需重新配對。",
+    "本机未采纳的预测": "本機未採納的預測",
     "本机源码": "本機原始碼",
     "本机用量历史": "本機用量歷史",
     "本机访问链接": "本機存取連結",
@@ -6468,6 +6514,7 @@
     "没有声明任何能力。": "沒有宣告任何能力。",
     "没有已保存的 Key。": "沒有已儲存的 Key。",
     "没有找到 Codex 的 app-server 连接（Codex 版本不兼容）": "沒有找到 Codex 的 app-server 連線（Codex 版本不相容）",
+    "没有找到 Codex 的删除接口，未删除。请在 Codex 的聊天菜单里删除": "沒有找到 Codex 的刪除介面，未刪除。請在 Codex 的聊天選單裡刪除",
     "没有找到 Node 运行时": "沒有找到 Node 執行時",
     "没有找到 git": "沒有找到 git",
     "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "沒有找到可用的網路地址，檢查一下是否連著 Wi-Fi。",
@@ -6511,6 +6558,8 @@
     "添加项目目录（绝对路径）": "新增專案目錄（絕對路徑）",
     "清单 {0}/{1}": "清單 {0}/{1}",
     "清单完成 {1} / {2}": "清單完成 {1} / {2}",
+    "清理建议": "清理建議",
+    "清理所有账号的本机预测记录，保留草稿和会话。": "清理所有帳號的本機預測紀錄，保留草稿和會話。",
     "清空": "清空",
     "清空记录": "清空記錄",
     "清除": "清除",
@@ -6612,6 +6661,7 @@
     "确认 GitHub 账号": "確認 GitHub 帳號",
     "确认 git 身份": "確認 git 身份",
     "确认后 Codex 会完整切换到直连供应商「{0}」：先备份当前配置、收回借给 Codex 的登录，再写入。": "確認後 Codex 會完整切換到直連供應商「{0}」：先備份當前組態、收回借給 Codex 的登入，再寫入。",
+    "确认清理全部建议": "確認清理全部建議",
     "示例事件 JSON（stdin）": "示例事件 JSON（stdin）",
     "社区": "社群",
     "社区列表更新于 {0} 分钟前": "社群列表更新於 {0} 分鐘前",
@@ -14559,12 +14609,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
         nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
       });
-      // 原生输入预测只接收自己的开关和本机 API 布尔投影。
+      // 预测用供应商 ID 核对实际会话，不能转发完整的供应商配置。
       globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        ...(codexPlusBackendSettings.codexAppPredictionCache === true ? { codexAppPredictionCache: true, nativePredictionCacheScope: codexPlusBackendSettings.nativePredictionCacheScope } : {}),
         nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
+        ...(codexPlusBackendSettings.nativePredictionsProvider ? { nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider } : {}),
       });
     } catch (_) {
       return false;
@@ -16049,6 +16101,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
           codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
           nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+          ...(codexPlusBackendSettings.nativePredictionsProvider ? { nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider } : {}),
+          ...(codexPlusBackendSettings.codexAppPredictionCache === true ? { codexAppPredictionCache: true, nativePredictionCacheScope: codexPlusBackendSettings.nativePredictionCacheScope } : {}),
           nativePredictionsIndependentRelayId: codexPlusBackendSettings.nativePredictionsIndependentRelayId || "",
         });
         if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, true);
@@ -19147,6 +19201,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
                 </div>`;
     }).join("")}` : "";
     const predictionRelay = item.key === "codexAppNativePredictions" ? `
+                <div class="codex-plus-row" data-codex-plus-builtin-param="true">
+                  <div><div class="codex-plus-row-title">本机未采纳的预测</div><div class="codex-plus-row-description">清理所有账号的本机预测记录，保留草稿和会话。</div></div>
+                  <button type="button" class="codex-plus-menu-trigger" data-codex-prediction-clear>清理建议</button>
+                </div>
                 <div class="codex-plus-row" data-codex-plus-setting-row="composerPredictionRelayId" data-codex-plus-builtin-param="true">
                   <div><div class="codex-plus-row-title">本机官方对话的灰字供应商</div><div class="codex-plus-row-description">选用已保存的 API 后，会把刚完成回合的用户文字和最终回复发给该供应商，使用档案默认模型并消耗 API 额度。</div></div>
                   <div class="codex-plus-extensions-sort">
@@ -19669,6 +19727,25 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         return;
       }
       const backendToggle = target?.closest("[data-codex-backend-setting]");
+      const clearPrediction = target?.closest("[data-codex-prediction-clear]");
+      if (clearPrediction) {
+        if (clearPrediction.dataset.confirm !== "true") {
+          clearPrediction.dataset.confirm = "true";
+          clearPrediction.textContent = "确认清理全部建议";
+          setTimeout(() => {
+            delete clearPrediction.dataset.confirm;
+            clearPrediction.textContent = "清理建议";
+          }, 5000);
+          return;
+        }
+        delete clearPrediction.dataset.confirm;
+        clearPrediction.textContent = "清理建议";
+        try {
+          window.__codexPlusCreatePredictionCache.clear(window);
+          showToast("已清理本机未采纳的预测");
+        } catch { showToast("无法清理本机预测，请检查存储权限"); }
+        return;
+      }
       const predictionChoice = target?.closest("[data-codex-prediction-relay-choice]");
       if (predictionChoice) {
         const button = predictionChoice.closest("[data-codex-prediction-relay-choices]")?.parentElement
@@ -29730,6 +29807,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     copied: "",
     copyTimer: null,
     pollTimer: null,
+    pollRequest: null,
     tickTimer: null,
     deviceCount: null,
     robots: null,
@@ -29817,6 +29895,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   async function codexPlusRemoteRun(action, args = {}, busy = action) {
     const state = codexPlusRemotePageState;
+    // 操作可能先于旧状态请求完成，旧回执此后不能再回写页面。
+    state.pollRequest = null;
     state.busy = busy;
     state.error = "";
     renderCodexPlusRemotePage();
@@ -30181,13 +30261,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   /** 手机配上、设备活动、别处（管理器）改了开关：静默刷新；倒计时每秒走。 */
   function codexPlusRemotePoll() {
     const state = codexPlusRemotePageState;
-    if (!document.querySelector("[data-codex-remote-panel]") || state.busy || document.hidden) return;
-    void codexPlusRemoteRequest("status").then((data) => {
-      if (state.busy) return;
+    if (state.pollRequest || !document.querySelector("[data-codex-remote-panel]") || state.busy || document.hidden) return;
+    const request = state.pollRequest = codexPlusRemoteRequest("status");
+    void request.then((data) => {
+      if (state.pollRequest !== request || state.busy) return;
       const before = JSON.stringify(state.data);
       codexPlusRemoteApply(data);
       if (JSON.stringify(state.data) !== before) renderCodexPlusRemotePage();
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      if (state.pollRequest === request) state.pollRequest = null;
+    });
   }
 
   function codexPlusRemoteTick() {
@@ -30268,6 +30351,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       clearInterval(state.tickTimer);
       clearTimeout(state.copyTimer);
       state.pollTimer = null;
+      state.pollRequest = null;
       state.tickTimer = null;
       state.robotEdit = null;
       window.removeEventListener("keydown", codexPlusRemoteCaptureKeydown, true);
@@ -30424,7 +30508,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (generation !== state.qrGeneration || !document.querySelector("[data-codex-weixin-panel]")) return;
       let next;
       try {
-        next = await codexPlusWeixinRequest("qrStatus");
+        next = await codexPlusWeixinRequest("qrStatus", { qrGeneration: result.qrGeneration });
       } catch (error) {
         if (generation !== state.qrGeneration) return;
         state.qr = null;
@@ -34242,9 +34326,72 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
 
+  /**
+   * 会话被 Codex 加载后会一直占着写锁，本地删除只能拒绝（#4012）。改由 Codex 自己停掉写入再删。
+   * 这样删没有备份，调用前必须让用户确认过。
+   */
+  async function previewLoadedLocalSession(ref) {
+    const threadId = normalizedCodexThreadUuid(ref.session_id);
+    if (ref.host_id !== "local" || !threadId) return null;
+    let client;
+    try { client = await discoverNativeHostClient(ref); } catch {}
+    client ||= nativeHostClient("local");
+    if (!client || client.disposed || (client.hostId !== undefined && client.hostId !== "local")) return null;
+    const snapshot = await postJson("/session-delete/preview", ref);
+    if (snapshot?.host_id !== "local" || snapshot.session_id !== threadId
+        || !snapshot.database || !Array.isArray(snapshot.children)) return null;
+    // 写锁也可能来自维护任务，必须核对当前本机客户端已加载的会话。
+    let cursor = null;
+    for (let page = 0; page < 10; page++) {
+      const loaded = await client.sendRequest("thread/loaded/list", { cursor, limit: 100 }, { timeoutMs: 5000 });
+      if (Array.isArray(loaded?.data) && loaded.data.includes(threadId)) {
+        return { client, threadId, snapshot, identity: JSON.stringify([threadId, snapshot.database, snapshot.children]) };
+      }
+      if (!loaded?.nextCursor || cursor === loaded.nextCursor) break;
+      cursor = loaded.nextCursor;
+    }
+    return null;
+  }
+
+  async function deleteLoadedLocalSession(ref, expected) {
+    const failed = message => ({ status: "failed", session_id: ref.session_id, message, undo_token: null, backup_path: null });
+    if (ref.host_id !== "local" || !expected?.identity) return failed("无法确定会话主机归属，未删除");
+    const pending = deleteLoadedLocalSession.pending ??= new Set();
+    if (pending.has(expected.threadId)) return failed("删除结果待核实，请先刷新列表");
+    pending.add(expected.threadId);
+    let uncertain = false;
+    try {
+      const current = await previewLoadedLocalSession(ref);
+      if (!current || current.identity !== expected.identity) return failed("会话或子任务已变化，未删除");
+      const { threadId, client } = current;
+      const deleted = () => ({ status: "server_deleted", session_id: ref.session_id,
+        message: "已由 Codex 永久删除，无法撤销", undo_token: null, backup_path: null });
+      try {
+        const result = await client.sendRequest("thread/delete", { threadId }, { timeoutMs: 15000 });
+        if (!result || result.error || result.status === "failed") throw new Error(result?.error?.message || "删除未确认");
+        return deleted();
+      } catch (error) {
+        const reason = String(error?.message || "");
+        if (!/timeout|timed.out|超时|断开|disconnect|closed|未确认/i.test(reason)) {
+          return failed(reason ? "Codex 未能删除这个会话：" + reason : "Codex 未能删除这个会话");
+        }
+        uncertain = true;
+        // 响应可能丢失。只查询状态，绝不重发删除。
+        try {
+          const state = await client.sendRequest("thread/read", { threadId, includeTurns: false }, { timeoutMs: 5000 });
+          if (state?.thread?.id === threadId) return failed("删除未确认，会话仍存在，请刷新列表核对");
+        } catch (lookup) {
+          if (lookup?.code === "thread_not_found" || lookup?.data?.code === "thread_not_found") return deleted();
+        }
+        return failed("删除结果未知，请刷新会话列表核对，未重复发送");
+      }
+    } catch { return failed("无法复核当前本机会话，未删除"); }
+    finally { if (!uncertain) pending.delete(expected.threadId); }
+  }
+
   if (window.__CODEX_PLUS_TEST_SESSION_REF__) {
     Object.assign(window.__codexPlusSessionRefTest, {
-      registerNativeHostClient, deleteRemoteSession, deletePayloadHost,
+      registerNativeHostClient, deleteRemoteSession, deleteLoadedLocalSession, deletePayloadHost,
     });
   }
 
@@ -38236,9 +38383,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const originalSendRequest = (client.__codexPlusModelOriginalSendRequest || client.sendRequest).bind(client);
     client.__codexPlusModelOriginalSendRequest = originalSendRequest;
     client.__codexPlusThreadModels = client.__codexPlusThreadModels || new Map();
-    client.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options) {
+    client.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options, ...rest) {
       const managed = codexPlusPluginNativeInterceptClient(method, params, options,
-        (nextOptions) => originalSendRequest(method, params, nextOptions), client.hostId);
+        (nextOptions) => originalSendRequest(method, params, nextOptions, ...rest), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
       if (requestMethod === "account/logout"
@@ -38283,7 +38430,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         String(method || ""), nextParams, options, modelContextRefresh);
       if (managedTurn) return managedTurn.result;
       const result = await sendAppServerRequestThroughExchange(client, method, nextParams,
-        () => originalSendRequest(method, nextParams, options));
+        () => originalSendRequest(method, nextParams, options, ...rest));
       noteCodexGatewayThreadStart(String(method || ""), nextParams, result, client.hostId, gatewayGeneration);
       verifyCodexPureApiResumeResult(String(method || ""), nextParams, result, client.hostId);
       noteCodexManagedSessionStart(String(method || ""), nextParams, result, client.hostId);
@@ -38497,11 +38644,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const originalSendRequest = proto.__codexPlusModelOriginalSendRequest || proto.sendRequest;
     proto.__codexPlusModelOriginalSendRequest = originalSendRequest;
     proto.__codexPlusThreadModels = proto.__codexPlusThreadModels || new Map();
-    proto.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options) {
+    proto.sendRequest = async function codexPlusModelPatchedSendRequest(method, params, options, ...rest) {
       const client = this;
       registerNativeHostClient(client);
       const managed = codexPlusPluginNativeInterceptClient(method, params, options,
-        (nextOptions) => originalSendRequest.call(client, method, params, nextOptions), client.hostId);
+        (nextOptions) => originalSendRequest.call(client, method, params, nextOptions, ...rest), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
       if (requestMethod === "account/logout"
@@ -38548,7 +38695,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         String(method || ""), nextParams, options, modelContextRefresh);
       if (managedTurn) return managedTurn.result;
       const result = await sendAppServerRequestThroughExchange(client, method, nextParams,
-        () => originalSendRequest.call(client, method, nextParams, options));
+        () => originalSendRequest.call(client, method, nextParams, options, ...rest));
       noteCodexGatewayThreadStart(String(method || ""), nextParams, result, client.hostId, gatewayGeneration);
       verifyCodexPureApiResumeResult(String(method || ""), nextParams, result, client.hostId);
       noteCodexManagedSessionStart(String(method || ""), nextParams, result, client.hostId);
@@ -42070,7 +42217,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       .replaceAll("'", "&#39;");
   }
 
-  function confirmDelete(title, hostId = "local", uncreated = false) {
+  function confirmDelete(title, hostId = "local", uncreated = false, loaded = false, preview = null) {
     document.querySelectorAll(".codex-delete-confirm-overlay").forEach((node) => {
       node.__codexDeleteConfirmCleanup?.();
       node.remove();
@@ -42082,10 +42229,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       overlay.innerHTML = `
         <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="删除会话">
           <div class="codex-delete-confirm-title">删除会话</div>
-          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : ""}</div>
+          <div class="codex-delete-confirm-message">删除“${escapeHtml(title)}”？${uncreated ? "这将关闭尚未创建成功的会话，无法撤销。" : hostId !== "local" ? "这将永久删除远端任务及其子任务，无法撤销。" : loaded ? "Codex 还在使用这个会话，只能由 Codex 永久删除，它的子任务也会一起删除，无法撤销。" : ""}</div>
+          ${loaded && preview ? '<div style="max-height:30vh;overflow:auto;overflow-wrap:anywhere"><div>本机会话 ' + escapeHtml(preview.session_id) + '</div><div>受影响的子任务（' + preview.children.length + '）</div>' + preview.children.map(id => '<div>' + escapeHtml(id) + '</div>').join("") + '</div>' : ""}
           <div class="codex-delete-confirm-actions">
             <button type="button" data-codex-delete-cancel="true">取消</button>
-            <button type="button" data-codex-delete-confirm="true">删除</button>
+            <button type="button" data-codex-delete-confirm="true">${loaded ? "永久删除" : "删除"}</button>
           </div>
         </div>
       `;
@@ -42438,9 +42586,27 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       releaseDeleteFocus(row, button);
       const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
-      const result = await postJson("/delete", ref);
+      let result = await postJson("/delete", ref) ?? { status: "failed" };
+      if (ref.host_id === "local" && result.status === "writer_busy") {
+        // 后端什么都没改。交给 Codex 删就没有备份了，即使开了「不再确认」也要再问一次。
+        if (result.session_id !== ref.session_id.replace(/^local:/, "") || result.undo_token || result.backup_path) {
+          showToast("无法确认删除范围，未执行永久删除", null);
+          return;
+        }
+        let preview;
+        try { preview = await previewLoadedLocalSession(ref); } catch {}
+        if (!preview) { showToast("无法确认原生占用或本机归属，未删除", null); return; }
+        if (!await confirmDelete(ref.title, ref.host_id, false, true, preview.snapshot)) return;
+        if (!row.isConnected || !sameDeletedSessionRef(archived ? archivedRefFromRow(row) : sessionRefFromRow(row), ref)) {
+          showToast("会话已变化，请重新选择后删除", null);
+          return;
+        }
+        result = await deleteLoadedLocalSession(ref, preview);
+      }
+      const matchesRequest = !result.session_id || result.session_id === ref.session_id
+        || (ref.host_id === "local" && result.session_id === ref.session_id.replace(/^local:/, ""));
       if (result.status === "server_deleted" || result.status === "local_deleted") {
-        if (result.session_id && result.session_id !== ref.session_id) {
+        if (!matchesRequest) {
           showToast("删除结果与请求会话不一致，未更新界面", null);
           return;
         }
@@ -48986,7 +49152,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 新版跨进程代理的属性也是代理。只暴露已核实归属的请求入口，保留原方法的接收者。
       if (typeof client.getHostId !== "function" ||
           await client.getHostId() !== "local") return null;
-      return { hostId: "local", sendRequest: (method, params) => client.sendRequest(method, params) };
+      return { hostId: "local", sendRequest: (...args) => client.sendRequest(...args) };
     };
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
@@ -50662,7 +50828,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return {
       turns: kept,
       truncatedTurns: baseTruncatedTurns + dropped,
-      earlierCursor: dropped > 0 ? null : earlierCursor,
+      // 裁剪后新首轮和原游标不再匹配，省略该字段以回退到 before 锚点。
+      earlierCursor: dropped > 0 ? undefined : earlierCursor,
     };
   }
 
@@ -50682,7 +50849,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (before && cursor) {
       const page = await codexPlusRemoteTurns(client, threadId, before, cursor, limit);
       const normalized = codexPlusNormalizeViewTurns(threadId, page.turns);
-      return codexPlusApplyTurnsByteBudget(normalized, page.truncatedTurns ?? 0, page.earlierCursor ?? null);
+      return codexPlusApplyTurnsByteBudget(normalized, page.truncatedTurns ?? 0, page.earlierCursor);
     }
     const header = tailOnly ? null : await client.sendRequest("thread/read", { threadId, includeTurns: false });
     const thread = header?.thread;
@@ -50720,7 +50887,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const budgeted = codexPlusApplyTurnsByteBudget(
       normalized,
       (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
-      page?.earlierCursor,
+      turns.length > limit ? undefined : page?.earlierCursor,
     );
     return {
       threadId, title: thread?.name || state?.title || thread?.preview || "", cwd: state?.cwd ?? thread?.cwd,
@@ -61346,10 +61513,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const result = new Map(), roots = new Map(), seen = new Set();
     const normalize = raw => {
       if (typeof raw !== "string" || !/^(?:\/|[A-Za-z]:[\\/])/.test(raw) || /[\x00-\x1f]/.test(raw)) return "";
-      const path = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+      // 去掉末尾斜杠后盘符根目录只剩 `C:`，大小写折叠也依赖盘符后的斜杠。
+      let path = raw.replace(/\\/g, "/");
+      if (path !== "/") path = path.replace(/\/+$/, "");
+      if (/^[A-Za-z]:$/.test(path)) path += "/";
       if (!path || path.startsWith("//") || path.split("/").some(p => p === ".." || p === ".")) return "";
       return /^[A-Za-z]:\//.test(path) ? path.toLowerCase() : path;
     };
+    const folderName = path => path === "/" ? "/" : (path.split("/").filter(Boolean).at(-1) || path);
     for (const p of projects) {
       const id = p?.projectId || p?.id;
       if (typeof id !== "string" || !id || p.archived || (p.hostId && p.hostId !== "local")) continue;
@@ -61357,7 +61528,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (!paths.length) continue;
       const key = "p:" + id;
       for (const path of paths) roots.set(path, roots.has(path) && roots.get(path) !== key ? null : key);
-      result.set(key, { key, label: String(p.name || p.label || paths[0].split("/").at(-1)), path: paths[0], threads: [] });
+      result.set(key, { key, label: String(p.name || p.label || folderName(paths[0])), path: paths[0], threads: [] });
     }
     for (const t of threads) {
       const thread = normalizedCodexThreadUuid(t?.id);
@@ -61369,7 +61540,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 原生无项目会话可能各有一个自动生成的工作目录，不将它们变成几百个空项目。
       if (!known && (known === null || (t.source === "vscode" && t.originator === "Codex Desktop"))) continue;
       const key = known || "d:" + path;
-      if (!result.has(key)) result.set(key, { key, label: path.split("/").at(-1), path, threads: [] });
+      if (!result.has(key)) result.set(key, { key, label: folderName(path), path, threads: [] });
       const title = String(t.name || t.preview || "").trim().split(/\r?\n/)[0].slice(0, 100);
       result.get(key).threads.push({ thread, title: title || thread.slice(0, 8) });
       seen.add(thread);
@@ -62661,7 +62832,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 「关」处理（builtin_takeover），顶替它的拓展用 preload（页面最早期脚本）、launch（启动前后）、网关中间件写等价功能。
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
-      { id: "native-predictions", name: "原生输入预测" },
+      { id: "native-predictions", name: "原生输入预测", apply(ctx) {
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          resolveRuntime: codexRspackRuntime,
+          options() {
+            const s = codexPlusBackendSettings;
+            return {
+              manual: false,
+              cache: s.codexAppPredictionCache === true,
+              source: s.nativePredictionCacheScope || null,
+            };
+          },
+        });
+      } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },

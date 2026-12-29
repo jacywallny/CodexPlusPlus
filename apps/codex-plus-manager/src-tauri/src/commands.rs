@@ -7404,7 +7404,7 @@ fn undo_delete_local_sessions_blocking(token: &str) -> CommandResult<DeleteResul
         }
     };
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
+    let db_paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home);
     let Some(primary) = db_paths.first().cloned() else {
         return failed_delete_result(
             "找不到 Codex 会话数据库，无法撤销删除。".to_string(),
@@ -7471,7 +7471,7 @@ fn delete_local_session_under_guard(
         host_id: Some("local".into()),
     };
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-    let allowed_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
+    let allowed_paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(&home);
     let mut candidate_paths = Vec::new();
     if let Some(path) = request
         .db_path
@@ -7497,6 +7497,7 @@ fn delete_local_session_under_guard(
         };
         candidate_paths.push(allowed_path.clone());
     }
+    let selected_db = candidate_paths.first().cloned();
     for path in allowed_paths {
         if !candidate_paths.iter().any(|candidate| candidate == &path) {
             candidate_paths.push(path);
@@ -7514,13 +7515,14 @@ fn delete_local_session_under_guard(
                 .collect::<Vec<_>>(),
         }),
     );
-    let result = codex_plus_data::delete_local_from_paths(
+    let result = codex_plus_data::storage::delete_selected_local_from_paths(
         candidate_paths.clone(),
         codex_plus_data::BackupStore::new(
             codex_plus_core::paths::default_app_state_dir().join("backups"),
         ),
         &session,
         Some(&home),
+        selected_db.as_deref(),
     );
     log_manager_event(
         "manager.delete_local_session.finish",

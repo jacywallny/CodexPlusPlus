@@ -7,6 +7,8 @@ use anyhow::{Context, ensure};
 
 use crate::watcher::{ProcessSnapshotEntry, checked_process_snapshot};
 
+pub(crate) mod delete_preview;
+
 const LOCK_DIRECTORY: &str = "thread-writer-locks";
 const COORDINATION_FILE: &str = ".coordination.lock";
 
@@ -102,6 +104,14 @@ impl SessionWriterLocks {
         }
     }
 
+    /// 只有目标文件上的原生 WouldBlock 才给出占用信号。全局锁、权限和打开失败仍返回错误。
+    pub fn delete_target_busy(&mut self, thread_id: &str) -> Result<bool, GuardDeferReason> {
+        match &mut self.0 {
+            Some(guard) => guard.target_busy(thread_id),
+            None => Ok(false),
+        }
+    }
+
     pub fn lock_thread(&mut self, thread_id: &str) -> Result<(), GuardDeferReason> {
         if let Some(guard) = &mut self.0 {
             guard.lock_thread(thread_id)?;
@@ -124,24 +134,34 @@ fn acquire_coordination_lock(home: &Path) -> Result<RetentionMaintenanceLock, Gu
 
 impl RetentionMaintenanceLock {
     fn lock_thread(&mut self, thread_id: &str) -> Result<(), GuardDeferReason> {
+        if self.target_busy(thread_id)? {
+            return Err(GuardDeferReason::WriterLockBusy(thread_id.into()));
+        }
+        Ok(())
+    }
+
+    fn target_busy(&mut self, thread_id: &str) -> Result<bool, GuardDeferReason> {
         if self.threads.contains_key(thread_id) {
-            return Ok(());
+            return Ok(false);
         }
         validate_thread_id(thread_id)?;
         let path = self.directory.join(format!("{thread_id}.lock"));
         match fs::symlink_metadata(&path) {
             // 原生写入者要先拿协调锁才能创建线程锁。不存在时不用创建占位文件。
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(GuardDeferReason::WriterLockBusy(err.to_string())),
             Ok(_) => {}
         }
         let thread = open_lock_file(&path)
             .map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
-        thread
-            .try_lock()
-            .map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
-        self.threads.insert(thread_id.into(), thread);
-        Ok(())
+        match thread.try_lock() {
+            Ok(()) => {
+                self.threads.insert(thread_id.into(), thread);
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(err) => Err(GuardDeferReason::WriterProtocolUnverified(err.to_string())),
+        }
     }
 }
 
@@ -411,6 +431,11 @@ mod tests {
         locks.lock_thread("idle").unwrap();
         locks.lock_thread("idle").unwrap();
         assert!(locks.lock_thread("busy").is_err());
+        assert!(locks.delete_target_busy("busy").unwrap());
+        assert!(!locks.delete_target_busy("idle").unwrap());
+        assert!(!locks.delete_target_busy("missing").unwrap());
+        fs::create_dir(directory.join("directory.lock")).unwrap();
+        assert!(locks.delete_target_busy("directory").is_err());
         locks.lock_thread("other").unwrap();
         assert!(idle.try_lock().is_err());
         assert!(other.try_lock().is_err());
