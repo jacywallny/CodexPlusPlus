@@ -2743,26 +2743,19 @@ async fn default_provider_sync_enabled_fails_instead_of_silently_skipping() {
 }
 
 #[test]
-fn launcher_macos_cleanup_command_targets_specific_app_bundle() {
-    let command = build_macos_cleanup_command(
-        Path::new("/Applications/OpenAI Codex.app"),
-        MacosCleanupPolicy::QuitIfNotPreviouslyRunning,
-    )
-    .expect("cleanup command should be allowed");
-
-    assert_eq!(command[0], "osascript");
-    assert!(command.iter().any(|part| part.contains("OpenAI Codex")));
-    assert!(!command.iter().any(|part| part == "Codex"));
+fn launcher_macos_cleanup_requires_the_captured_process_generation() {
+    let policy = MacosCleanupPolicy::QuitIfNotPreviouslyRunning;
+    assert!(policy.permits_quit(Some((15, 100)), (15, 100)));
+    assert!(!policy.permits_quit(Some((15, 100)), (16, 100)));
+    assert!(!policy.permits_quit(Some((15, 100)), (15, 101)));
+    assert!(!policy.permits_quit(None, (15, 100)));
+    assert!(!policy.permits_quit(Some((15, 0)), (15, 0)));
 }
 
 #[test]
 fn launcher_macos_cleanup_is_skipped_when_app_was_already_running() {
-    let command = build_macos_cleanup_command(
-        Path::new("/Applications/OpenAI Codex.app"),
-        MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning,
-    );
-
-    assert_eq!(command, None);
+    let policy = MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning;
+    assert!(!policy.permits_quit(Some((15, 100)), (15, 100)));
 }
 
 #[test]

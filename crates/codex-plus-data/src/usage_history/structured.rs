@@ -19,6 +19,7 @@ mod index_budget;
 mod live_receipts;
 mod native_endpoints;
 mod oversized;
+pub(crate) use oversized::Spool as OversizedRow;
 mod provider_cache;
 mod provider_capture;
 mod segments;
