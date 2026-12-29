@@ -7,6 +7,7 @@
 //! - 仅在用户显式点击时触发；参考库按需缓存到应用状态目录，打分 100% 在本地离线完成，
 //!   绝不把 API Key 或模型回复发往第三方服务。
 
+pub mod direct;
 mod engine;
 
 use std::fs;
@@ -544,13 +545,6 @@ pub async fn fingerprint_provider_with_cache(
         .with_context(|| format!("供应商不存在：{relay_id}"))?;
     let mut relay = provider.relay.clone();
     let model = pick_model(&relay, model)?;
-    let rounds_count = options.rounds.unwrap_or(3).clamp(1, 3);
-    let reasoning_effort = options
-        .reasoning_effort
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-
     let used_key = if let Some(id) = options.account_id {
         if options.key_id.is_some()
             || !crate::official_login::member_uses_official_login_transport(&relay)
@@ -566,6 +560,28 @@ pub async fn fingerprint_provider_with_cache(
     } else {
         select_key(&mut relay, options.key_id)?
     };
+
+    sample(settings, gateway, relay, model, used_key, &options, cache_dir, data_sources, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sample(
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    relay: RelayProfile,
+    model: String,
+    used_key: String,
+    options: &FingerprintOptions<'_>,
+    cache_dir: &Path,
+    data_sources: &[&str],
+    before_round: Option<&(dyn Fn() -> anyhow::Result<()> + Sync)>,
+) -> anyhow::Result<FingerprintReport> {
+    let rounds_count = options.rounds.unwrap_or(3).clamp(1, 3);
+    let reasoning_effort = options
+        .reasoning_effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
 
     let mut report = FingerprintReport {
         model: model.clone(),
@@ -669,6 +685,9 @@ pub async fn fingerprint_provider_with_cache(
         }
         if index > 0 {
             tokio::time::sleep(ROUND_GAP).await;
+        }
+        if let Some(check) = before_round {
+            check()?;
         }
         let round_started = Instant::now();
         let attempt = match tokio::time::timeout(

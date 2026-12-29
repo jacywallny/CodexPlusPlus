@@ -679,6 +679,8 @@ pub fn run() {
             gateway_commands::cancel_gateway_model_reasoning_probe,
             fingerprint_commands::get_fingerprint_bank_status,
             fingerprint_commands::refresh_fingerprint_bank,
+            fingerprint_commands::describe_direct_fingerprint,
+            fingerprint_commands::run_direct_model_fingerprint,
             fingerprint_commands::run_gateway_model_fingerprint,
             fingerprint_commands::cancel_gateway_model_fingerprint,
             gateway_commands::refresh_gateway_reset_credits,

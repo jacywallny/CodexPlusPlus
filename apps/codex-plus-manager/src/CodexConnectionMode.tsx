@@ -51,6 +51,8 @@ const AgentModelPicker = lazy(() => import("./GatewayAgents").then((module) => (
 // 「账号与分配」弹窗连着账号登录，也在大模块里：点开时才加载。
 const ProviderCredentialsHost = lazy(() => import("./ProviderCredentialsHost").then((module) => ({ default: module.ProviderCredentialsHost })));
 // 共享供应商的就地编辑与测试弹窗：按需加载，避免拖大主包。
+import type { DirectFingerprint } from "./ProviderFingerprintDialog";
+const DirectFingerprintDialog = lazy(() => import("./ProviderFingerprintDialog").then(module => ({ default: module.DirectFingerprintDialog })));
 import type { PoolProviderDialogState } from "./CodexPoolEditHost";
 const PoolProviderEditHost = lazy(() => import("./CodexPoolEditHost").then((module) => ({ default: module.PoolProviderEditHost })));
 
@@ -235,6 +237,29 @@ export function CodexProviderList({
   // 共享供应商的就地编辑 / 同步 / 价格 / 代理 / 限速 / 测试弹窗。
   const [poolDialog, setPoolDialog] = useState<PoolProviderDialogState | null>(null);
   const [editHostUsed, setEditHostUsed] = useState(false);
+  const [fingerprint, setFingerprint] = useState<DirectFingerprint | null>(null);
+  const [loadingFingerprint, setLoadingFingerprint] = useState(false);
+  const openDirectFingerprint = async (id: string) => {
+    if (loadingFingerprint) return;
+    setLoadingFingerprint(true);
+    try {
+      const result = await invoke<DirectFingerprint & { status: string; message: string }>(
+        "describe_direct_fingerprint", { id },
+      );
+      if (result.status !== "ok" || result.id !== id || !result.choices?.length) {
+        notify(t("数字指纹"), t(result.message || "这个供应商还没有模型，先在「模型」一行添加"), "failed");
+        return;
+      }
+      setFingerprint(result);
+    } catch (error) {
+      notify(t("数字指纹"), String(error), "failed");
+    } finally {
+      setLoadingFingerprint(false);
+    }
+  };
+  useEffect(() => {
+    if (mode !== "direct" || (fingerprint && !profiles.some(p => p.id === fingerprint.id))) setFingerprint(null);
+  }, [mode, profiles, fingerprint]);
   // 底部「仅支持另一模式」的折叠状态。
   const [foldedOpen, setFoldedOpen] = useState(false);
   const [legacyProxyIds, setLegacyProxyIds] = useState<Set<string>>(new Set());
@@ -551,6 +576,15 @@ export function CodexProviderList({
                   {t("测试")}
                 </MenuItem>
               ) : null}
+              {mode === "direct" && !folded ? (
+                <MenuItem
+                  disabled={switching || loadingFingerprint || isAggregateRelayProfile(profile)}
+                  title={isAggregateRelayProfile(profile) ? t("聚合供应商会在真实对话中轮转成员，请测试成员供应商") : undefined}
+                  onClick={() => { if (!isAggregateRelayProfile(profile)) void openDirectFingerprint(profile.id); }}
+                >
+                  {t("数字指纹")}
+                </MenuItem>
+              ) : null}
               <MenuSeparator />
               <MenuItem
                 disabled={!multiLaunchSupported(profile) || actions.multiLaunchPending === profile.id}
@@ -642,6 +676,11 @@ export function CodexProviderList({
             </button>
           ) : null}
         </CxBanner>
+      ) : null}
+      {fingerprint && mode === "direct" ? (
+        <Suspense fallback={null}>
+          <DirectFingerprintDialog target={fingerprint} onClose={() => setFingerprint(null)} />
+        </Suspense>
       ) : null}
       {takenOverByGateway && mode === "direct" ? (
         <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info">

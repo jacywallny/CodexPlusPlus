@@ -43,8 +43,32 @@ const REASONING_EFFORT_OPTIONS = [
   { value: "high", label: "高（high）" },
 ];
 
+export type DirectFingerprint = {
+  id: string;
+  name: string;
+  choices: Array<{
+    model: string;
+    upstream: string;
+    targetName: string;
+    official: boolean;
+    revision: string;
+    keys: NonNullable<GatewayPoolEntry["keys"]>;
+    accounts: Array<{ id: string; label: string }>;
+    accountId: string;
+  }>;
+};
+
+export function DirectFingerprintDialog({ target, onClose }: { target: DirectFingerprint; onClose: () => void }) {
+  const entry: GatewayPoolEntry = {
+    id: target.id, name: target.name, models: target.choices.map(choice => choice.model),
+    official: target.choices[0]?.official ?? false, baseUrl: "", keyCount: 0, protocol: "responses",
+  };
+  return <ProviderFingerprintDialog entry={entry} direct={target} keyId={null} onClose={onClose} />;
+}
+
 export function ProviderFingerprintDialog({
   entry,
+  direct,
   keyId,
   initialModel,
   initialAccountId,
@@ -53,6 +77,7 @@ export function ProviderFingerprintDialog({
   onClose,
 }: {
   entry: GatewayPoolEntry;
+  direct?: DirectFingerprint;
   keyId: string | null;
   initialModel?: string;
   initialAccountId?: string;
@@ -63,12 +88,14 @@ export function ProviderFingerprintDialog({
   const imageModels = (entry.imageModels ?? []).map((model) => model.toLowerCase());
   const models = entry.models.filter((model) => !imageModels.includes(model.toLowerCase()));
   if (initialModel && !models.includes(initialModel)) models.unshift(initialModel);
-  const keys = entry.keys ?? [];
   const [model, setModel] = useState(initialModel ?? models[0] ?? "");
+  const choice = direct?.choices.find(item => item.model === model);
+  const keys = choice?.keys ?? entry.keys ?? [];
   const [key, setKey] = useState(keyId ?? CURRENT_KEY);
-  const accounts = entry.account === "chatgpt" ? entry.credentials?.filter((item) => item.kind === "account") ?? [] : [];
+  const accounts = choice?.accounts ?? (entry.account === "chatgpt"
+    ? entry.credentials?.filter((item) => item.kind === "account") ?? [] : []);
   const [accountId, setAccountId] = useState(
-    initialAccountId ?? accounts.find((item) => item.id === "official")?.id ?? accounts[0]?.id ?? "",
+    choice?.accountId ?? initialAccountId ?? accounts.find((item) => item.id === "official")?.id ?? accounts[0]?.id ?? "",
   );
   const [rounds, setRounds] = useState("3");
   const [reasoningEffort, setReasoningEffort] = useState("");
@@ -79,7 +106,7 @@ export function ProviderFingerprintDialog({
   const [report, setReport] = useState<FingerprintReport | null>(null);
   const [error, setError] = useState("");
 
-  const selected = accounts.find((item) => item.id === accountId);
+  const selected = !direct && entry.credentials?.find((item) => item.kind === "account" && item.id === accountId);
   const quotaEntry = selected && selected.id !== "official"
     ? { ...entry, quota: selected.quota, subscriptionBlockReason: undefined }
     : entry;
@@ -157,7 +184,7 @@ export function ProviderFingerprintDialog({
   };
 
   const start = async () => {
-    if (!model || runningRef.current || refreshingBank || subscriptionBlockReason(quotaEntry)) return;
+    if (!model || (direct && !choice) || runningRef.current || refreshingBank || subscriptionBlockReason(quotaEntry)) return;
     const current = ++seq.current;
     runningRef.current = true;
     setRunning(true);
@@ -165,8 +192,10 @@ export function ProviderFingerprintDialog({
     setError("");
     setBankError("");
     try {
-      const response = await invoke<FingerprintResponse>("run_gateway_model_fingerprint", {
-        id: entry.id,
+      const command = direct ? "run_direct_model_fingerprint" : "run_gateway_model_fingerprint";
+      const response = await invoke<FingerprintResponse>(command, {
+        id: direct?.id ?? entry.id,
+        ...(choice ? { revision: choice.revision } : {}),
         model,
         keyId: key || null,
         accountId: accountId || null,
@@ -207,7 +236,7 @@ export function ProviderFingerprintDialog({
   ];
   const usedKey = report?.keyId ? keys.find((item) => item.id === report.keyId)?.masked ?? "" : "";
   const verdict = report ? fingerprintVerdict(report) : null;
-  const hints = report ? fingerprintHints(report, Boolean(entry.account)) : [];
+  const hints = report ? fingerprintHints(report, choice?.official ?? Boolean(entry.account)) : [];
   const tokenSummary = report ? formatFingerprintTokens(report.totalInputTokens, report.totalOutputTokens) : null;
 
   return createPortal(
@@ -237,7 +266,14 @@ export function ProviderFingerprintDialog({
                 <AppSelect
                   ariaLabel={t("测试用的模型")}
                   disabled={running || lockModel}
-                  onChange={(value) => { clearResult(); setModel(value); }}
+                  onChange={(value) => {
+                    clearResult();
+                    if (direct) {
+                      setKey(CURRENT_KEY);
+                      setAccountId(direct.choices.find(item => item.model === value)?.accountId ?? "");
+                    }
+                    setModel(value);
+                  }}
                   options={models.map((item) => ({ value: item, label: item }))}
                   value={model}
                 />
@@ -245,6 +281,13 @@ export function ProviderFingerprintDialog({
                 <span className="pf-note" data-tone="error">{t("这个供应商还没有模型，先在「模型」一行添加")}</span>
               )}
             </div>
+            {choice ? (
+              <p className="pf-note">
+                {t("直连")} · {maskAccountName(choice.targetName)} · {choice.upstream}
+                {choice.official && accounts.length === 1 ? " · " + maskAccountName(accounts[0].label) : null}
+                {keys.length === 1 ? " · " + keys[0].masked : null}
+              </p>
+            ) : null}
             {keys.length > 1 ? (
               <div className="pf-field">
                 <span>Key</span>
@@ -445,7 +488,7 @@ export function ProviderFingerprintDialog({
           ) : (
             <Button onClick={close} size="sm" type="button" variant="secondary">{t("关闭")}</Button>
           )}
-          <Button disabled={running || refreshingBank || !model || Boolean(subscriptionBlocked)} size="sm" type="submit">
+          <Button disabled={running || refreshingBank || !model || Boolean(direct && !choice) || Boolean(subscriptionBlocked)} size="sm" type="submit">
             <Fingerprint className="h-3.5 w-3.5" />
             {report || error ? t("再测一次") : t("开始指纹测试")}
           </Button>

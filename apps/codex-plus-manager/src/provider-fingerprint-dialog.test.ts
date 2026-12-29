@@ -36,7 +36,7 @@ function findNode(node: any, predicate: (el: Element) => boolean): Element | nul
   return node.props?.children ? findNode(node.props.children, predicate) : null;
 }
 
-function harness(options: { policy?: SubscriptionPolicyInput; quota?: ProviderQuota } = {}) {
+function harness(options: { direct?: import("./ProviderFingerprintDialog").DirectFingerprint; policy?: SubscriptionPolicyInput; quota?: ProviderQuota } = {}) {
   const entry: GatewayPoolEntry = {
     id: "provider-fp",
     name: "Fixture Provider",
@@ -52,6 +52,7 @@ function harness(options: { policy?: SubscriptionPolicyInput; quota?: ProviderQu
   const hooks: any[] = [];
   const cleanups = new Map<number, () => void>();
   const runRequests: Array<{ args: Record<string, unknown>; result: ReturnType<typeof deferred<unknown>> }> = [];
+  const commands: string[] = [];
   let cursor = 0;
   let bankCalls = 0;
   let cancellations = 0;
@@ -105,7 +106,8 @@ function harness(options: { policy?: SubscriptionPolicyInput; quota?: ProviderQu
           cancellations += 1;
           return Promise.resolve({ status: "ok", message: "cancelled" });
         }
-        if (command === "run_gateway_model_fingerprint") {
+        if (command === "run_gateway_model_fingerprint" || command === "run_direct_model_fingerprint") {
+          commands.push(command);
           const result = deferred<unknown>();
           runRequests.push({ args, result });
           return result.promise;
@@ -143,7 +145,7 @@ function harness(options: { policy?: SubscriptionPolicyInput; quota?: ProviderQu
   });
 
   return {
-    runRequests,
+    runRequests, commands,
     bankCalls: () => bankCalls,
     cancellations: () => cancellations,
     closes: () => closes,
@@ -155,7 +157,8 @@ function harness(options: { policy?: SubscriptionPolicyInput; quota?: ProviderQu
       cursor = 0;
       return exports.ProviderFingerprintDialog({
         entry,
-        keyId: "k1",
+        direct: options.direct,
+        keyId: options.direct ? null : "k1",
         initialModel: "gpt-5.4",
         onClose: () => { closes += 1; },
       });
@@ -296,4 +299,33 @@ test("模型指纹弹窗：支持选择思考档位并在切换时清空旧结�
   assert.equal(ui.runRequests[1].args.reasoningEffort, null);
 
   ui.unmount();
+});
+
+test("direct fingerprints use the direct ID and pinned account; changing model resets credentials", async () => {
+  const ui = harness({ direct: { id: "direct", name: "direct", choices: [
+    { model: "gpt-5.4", upstream: "gpt-5.4", targetName: "login", revision: "rev-a", official: true,
+      accounts: [{ id: "a", label: "Account A" }, { id: "b", label: "Account B" }], accountId: "b", keys: [] },
+    { model: "other", upstream: "upstream", targetName: "api", revision: "rev-b", official: false,
+      accounts: [], accountId: "", keys: [{ id: "api", name: "", masked: "masked" }] },
+  ] } });
+  let tree = ui.render();
+  await flush();
+  assert.equal(ui.runRequests.length, 0);
+  const submit = () => findNode(tree, el => el.type === "form")!.props.onSubmit({ preventDefault() {} });
+  submit();
+  assert.equal(ui.commands[0], "run_direct_model_fingerprint");
+  assert.deepEqual({ ...ui.runRequests[0].args }, {
+    id: "direct", revision: "rev-a", model: "gpt-5.4", accountId: "b", keyId: null,
+    autoDownload: true, reasoningEffort: null, rounds: 3,
+  });
+  ui.runRequests[0].result.resolve({ status: "cancelled" });
+  await flush();
+  tree = ui.render();
+  findNode(tree, el => el.props.ariaLabel === "测试用的模型")!.props.onChange("other");
+  tree = ui.render();
+  submit();
+  assert.equal(ui.runRequests[1].args.accountId, null);
+  assert.equal(ui.runRequests[1].args.revision, "rev-b");
+  ui.unmount();
+  assert.equal(ui.cancellations(), 1);
 });

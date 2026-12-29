@@ -1888,6 +1888,11 @@ impl GatewayStore {
         Self { path: path.into() }
     }
 
+    /// 直连指纹的只读快照。查看模型不会发布同步后的网关配置。
+    pub fn fingerprint_snapshot(&self) -> anyhow::Result<GatewaySettings> {
+        Ok(read_store(&self.path)?.0)
+    }
+
     /// 读状态；文件不存在或为空视作全部关闭。
     ///
     /// Codex 直连供应商的引用在这里同步（见 [`crate::gateway::codex_link::sync`]）：有新引用、旧复制品转成引用

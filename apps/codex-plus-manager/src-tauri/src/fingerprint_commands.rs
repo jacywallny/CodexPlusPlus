@@ -74,6 +74,48 @@ pub async fn run_gateway_model_fingerprint(
         .await
     });
 
+    finish_fingerprint(handle).await
+}
+
+#[tauri::command]
+pub fn describe_direct_fingerprint(id: String) -> CommandResult<Option<serde_json::Value>> {
+    let result = (|| {
+        let settings = SettingsStore::default().load()?;
+        let gateway = GatewayStore::default().fingerprint_snapshot()?;
+        fingerprint::direct::describe(&settings, &gateway, &id)
+    })();
+    match result {
+        Ok(view) => ok("", Some(view)),
+        Err(error) => failed(&error.to_string(), None),
+    }
+}
+
+#[tauri::command]
+pub async fn run_direct_model_fingerprint(
+    id: String,
+    revision: String,
+    model: String,
+    key_id: Option<String>,
+    account_id: Option<String>,
+    rounds: Option<usize>,
+    reasoning_effort: Option<String>,
+    auto_download: Option<bool>,
+) -> CommandResult<Option<FingerprintReport>> {
+    let handle = tauri::async_runtime::spawn(async move {
+        fingerprint::direct::run(&id, &model, &revision, FingerprintOptions {
+            key_id: key_id.as_deref(),
+            account_id: account_id.as_deref(),
+            rounds,
+            reasoning_effort: reasoning_effort.as_deref(),
+            auto_download: auto_download.unwrap_or(true),
+        }).await
+    });
+    finish_fingerprint(handle).await
+}
+
+async fn finish_fingerprint(
+    handle: tauri::async_runtime::JoinHandle<anyhow::Result<FingerprintReport>>,
+) -> CommandResult<Option<FingerprintReport>> {
     let seq = FINGERPRINT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let abort = handle.inner().abort_handle();
     if let Some((_, previous)) = fingerprint_slot().replace((seq, Box::new(move || abort.abort())))
