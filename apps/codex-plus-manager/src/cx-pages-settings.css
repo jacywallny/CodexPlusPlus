@@ -570,26 +570,41 @@
   font-size: var(--fs-body);
 }
 
-:root .shell .home-help-tip {
-  display: inline-grid;
-  place-items: center;
-  width: 15px;
-  height: 15px;
+:root .shell .home-takeover-help {
+  display: flex;
   flex: none;
-  padding: 0;
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--radius-full);
-  background: transparent;
-  color: hsl(var(--muted-foreground));
-  font: inherit;
-  font-size: var(--fs-nano);
-  line-height: 1;
-  cursor: default;
+  margin-inline: -3px;
 }
 
-:root .shell .home-help-tip:focus-visible {
-  outline: 2px solid hsl(var(--ring));
-  outline-offset: 2px;
+:root .shell .home-takeover-help .cx-icon-button {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-full);
+}
+
+:root .shell .home-takeover-help .cx-icon-button[aria-expanded="true"] {
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+.home-takeover-info {
+  z-index: 80;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-md);
+  background: hsl(var(--popover));
+  box-shadow: var(--shadow-xl);
+  color: hsl(var(--foreground));
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.home-takeover-info > div + div {
+  margin-top: 6px;
+  color: hsl(var(--muted-foreground));
 }
 
 :root .shell .home-takeover-controls {

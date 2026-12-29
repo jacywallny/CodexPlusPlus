@@ -4,6 +4,7 @@ import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility"
 import { Plug } from "lucide-react";
 import { CxBadge, CxRow, CxStatusIcon } from "./cx-layout";
 import { Switch } from "./gateway-ui";
+import { TakeoverHelp } from "./TakeoverHelp";
 import { Menu, MenuItem } from "./ManagementPages";
 import { t, tf } from "./i18n";
 import { announceBackendSettingsChanged } from "./settings-events";
@@ -204,7 +205,7 @@ export function ClaudeAutoTakeoverRow({
           <div className="home-takeover-title">
             <span>{title ?? t("自动接管官方 App")}</span>
             {enabled ? <CxBadge tone={toneOf[summary.tone]}>{labelText(summary)}</CxBadge> : null}
-            <button aria-label={t("自动接管说明")} className="home-help-tip" title={`${offDetail}\n${tooltip}`} type="button">?</button>
+            <TakeoverHelp description={offDetail} warning={tooltip} />
           </div>
           <div className="home-takeover-controls">
             {enabled ? (

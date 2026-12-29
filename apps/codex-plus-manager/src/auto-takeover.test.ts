@@ -110,6 +110,21 @@ test("auto-takeover switch is on the home screen, integrated into the Codex card
   assert.match(home, /actions\.setWatcherEnabled\(true\)/, "没开登录自启时首页要能直接打开");
 });
 
+test("home takeover help uses a separate accessible info button for both cards", () => {
+  const read = (file: string) => readFileSync(path.join(root, "src", file), "utf8");
+  for (const file of ["HomeScreen.tsx", "ClaudeAutoTakeover.tsx"]) {
+    assert.match(read(file), /<TakeoverHelp description=\{[^}]+\} warning=\{[^}]+\}/);
+  }
+  const help = read("TakeoverHelp.tsx");
+  assert.match(help, /<Info aria-hidden="true"/);
+  assert.match(help, /aria-label=\{t\("自动接管说明"\)\}/);
+  assert.match(help, /aria-expanded=\{open\}/);
+  assert.match(help, /<button[\s\S]*?onClick=[\s\S]*?<\/button>/);
+  assert.match(help, /usePopoverLayer\(/);
+  assert.match(help, /createPortal\([\s\S]*?role="note"[\s\S]*?\{description\}[\s\S]*?\{warning\}/);
+  assert.doesNotMatch(help, /setAutoTakeover|setWatcherEnabled|invoke\(/);
+});
+
 test("turning the switch on does not read the stale settings closure", () => {
   // setAutoTakeover 闭包里的 settings 还是旧值（关）；照它判断会把状态清空，状态行一直显示「未运行」。
   assert.ok(appSource.includes("await refreshAutoTakeover(true, true);"), "打开开关后刷新必须显式传 enabled");
