@@ -540,6 +540,7 @@ export function ProviderFormDialog({
             {picker ? (
               <ModelPicker
                 autoFocusSearch={pickerAutoFocus}
+                currentModels={models}
                 onApply={(chosen, added, removed) => {
                   setDraft((previous) => withModels(previous, chosen));
                   setPicker(null);
@@ -784,11 +785,13 @@ export type PickerState = { rows: PickerRow[]; selected: Set<string>; query: str
  * 再列上游新增的（默认不勾）。可搜索，「全选 / 全不选」只作用于搜索结果里的新增模型。 */
 export function ModelPicker({
   picker,
+  currentModels,
   setPicker,
   onApply,
   autoFocusSearch = true,
 }: {
   picker: PickerState;
+  currentModels?: string[];
   setPicker: (next: PickerState | null) => void;
   onApply: (models: string[], added: number, removed: number) => void;
   autoFocusSearch?: boolean;
@@ -797,7 +800,7 @@ export function ModelPicker({
   const visibleFamilies = useMemo(() => modelFamilies(visible.map((row) => row.model)), [visible]);
   const rowByModel = useMemo(() => new Map(picker.rows.map((row) => [row.model, row])), [picker.rows]);
   const visibleNew = visible.filter((row) => !row.inList).map((row) => row.model);
-  const outcome = pickerOutcome(picker.rows, picker.selected);
+  const outcome = pickerOutcome(picker.rows, picker.selected, currentModels);
   // 勾选列表也是一层：Esc 只收起它，不关掉整个表单。
   useEscapeLayer(true, () => setPicker(null));
   const toggleOne = (model: string) => {

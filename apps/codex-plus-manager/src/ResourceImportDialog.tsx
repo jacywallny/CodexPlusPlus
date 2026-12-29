@@ -22,6 +22,8 @@ export type McpImportPayload = {
   kind: "mcp";
   items: McpImportItem[];
   targetAgents: string[];
+  unavailableAgents?: string[];
+  completedAgents?: string[];
 };
 
 export type SkillImportPayload = {

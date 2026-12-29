@@ -1,6 +1,7 @@
 // 管理器主界面（App 与各页面）共用的后端载荷与设置类型。
 import type { ManagerPageSummary } from "./extension-manager-pages";
 import type { CodexContextEntries, ContextKind } from "./context-config-text";
+import type { McpSaveOptions } from "./agent-mcp-model";
 import type { BlockedInstall, CuratedPackage } from "./CuratedPackages";
 import type { ExtensionConfigField } from "./extension-config-form";
 import type { UsageCost } from "./gateway-model";
@@ -1012,7 +1013,7 @@ export type ScriptMarketResult = CommandResult<{
 }>;
 export type Theme = "dark" | "light";
 
-export type AutoSaveOutcome = { status: "saved" } | { status: "invalid" | "failed"; message: string };
+export type AutoSaveOutcome = { status: "saved"; settings: BackendSettings; observed?: BackendSettings } | { status: "invalid" | "failed"; message: string };
 
 export type Actions = {
   refreshCurrent: () => Promise<void>;
@@ -1032,7 +1033,7 @@ export type Actions = {
   checkUpdate: () => Promise<void>;
   performUpdate: () => Promise<void>;
   saveSettings: () => Promise<void>;
-  saveSettingsValue: (settings: BackendSettings, silent?: boolean) => Promise<BackendSettings | null>;
+  saveSettingsValue: (settings: BackendSettings, silent?: boolean, expectedRevision?: string) => Promise<BackendSettings | null>;
   autoSaveSettings: (settings: BackendSettings) => Promise<AutoSaveOutcome>;
   /// 乐观写入表单（不落盘）：拖拽排序松手时先让列表立即重排，落位动画才连贯。
   previewSettingsForm: (settings: BackendSettings) => void;
@@ -1086,7 +1087,7 @@ export type Actions = {
   applyPureApiInjection: () => Promise<boolean>;
   clearRelayInjection: () => Promise<boolean>;
   saveRelayFile: (kind: "config" | "auth", contents: string, silent?: boolean) => Promise<void>;
-  applyContextEntry: (settings: BackendSettings, kind: ContextKind, id: string, tomlBody: string | null) => Promise<boolean>;
+  applyContextEntry: (settings: BackendSettings, kind: ContextKind, id: string, tomlBody: string | null, options?: McpSaveOptions) => Promise<boolean>;
   previewMcpServersJson: (json: string) => Promise<McpImportPreviewResult | null>;
   importMcpServersJson: (settings: BackendSettings, json: string) => Promise<BackendSettings | null>;
   extractRelayCommonConfig: (configContents: string) => Promise<ExtractRelayCommonConfigResult | null>;

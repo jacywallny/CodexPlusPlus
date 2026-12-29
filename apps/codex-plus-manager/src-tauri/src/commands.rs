@@ -5753,7 +5753,15 @@ pub fn save_imported_settings(
 pub fn save_settings(
     settings: BackendSettings,
     expected_revision: Option<String>,
+    validate_app_path: Option<bool>,
 ) -> CommandResult<SettingsPayload> {
+    // 已保存路径临时离线时仍可修改其他设置；明确选择路径时即使与旧值相同也要检查。
+    if validate_app_path == Some(true)
+        && !settings.codex_app_path.trim().is_empty()
+        && normalized_codex_app_path_for_save(&settings.codex_app_path).is_empty()
+    {
+        return failed("无效的 Codex 应用路径，请选择已安装的 Codex 应用。", fallback_settings_payload());
+    }
     save_settings_inner(settings, expected_revision, false)
 }
 
@@ -5765,6 +5773,7 @@ fn save_settings_inner(
     if let Some(revision) = expected_revision {
         settings.settings_revision = revision;
     }
+    let requested_app_path = settings.codex_app_path.trim().to_owned();
     let mut settings = normalize_settings_before_save(settings);
     // 保存诊断：供应商模型列表被改小/改大时能直接看出「提交上来的到底是什么」。
     // 用户反馈过「删掉一行保存后又变回三行」，只有把每次保存的行数记下来才能区分
@@ -5810,6 +5819,13 @@ fn save_settings_inner(
             );
         }
     };
+    if !requested_app_path.is_empty() && settings.codex_app_path.is_empty() {
+        if requested_app_path != previous.codex_app_path && !importing {
+            return failed("无效的 Codex 应用路径，请选择已安装的 Codex 应用。", fallback_settings_payload());
+        }
+        // 升级后路径暂时失效或跨机器导入时，保留本机选择。只有显式清空才移除。
+        settings.codex_app_path.clone_from(&previous.codex_app_path);
+    }
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
     settings.chatgpt_compat_restore = previous.chatgpt_compat_restore;
@@ -7797,7 +7813,7 @@ fn normalized_codex_app_path_for_save(raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    codex_plus_core::app_paths::normalize_codex_app_path(Path::new(raw))
+    codex_plus_core::app_paths::normalize_codex_app_path(Path::new(raw.trim()))
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default()
 }
@@ -11196,8 +11212,24 @@ pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
 }
 
 #[tauri::command]
-pub fn set_relay_proxy(profile_id: String, proxy_url: String) -> CommandResult<Value> {
-    match codex_plus_core::relay_proxy::set_proxy_for_profile(&profile_id, &proxy_url) {
+pub fn set_relay_proxy(
+    profile_id: String,
+    proxy_url: String,
+    linked_proxy: Option<codex_plus_core::gateway::apply::LinkedProxyChange>,
+    expected_proxy: Option<String>,
+) -> CommandResult<Value> {
+    let result = match linked_proxy {
+        Some(change) => codex_plus_core::gateway::apply::set_linked_provider_proxies(
+            &codex_plus_core::gateway::store::GatewayStore::default(),
+            &profile_id,
+            &proxy_url,
+            &change,
+        ),
+        None => codex_plus_core::relay_proxy::set_proxy_if_current(
+            &profile_id, &proxy_url, expected_proxy.as_deref(),
+        ),
+    };
+    match result {
         Ok(()) => ok(
             if proxy_url.trim().is_empty() {
                 "供应商独立代理已清除。请保存并重新应用该供应商，然后重启 Codex 使会话请求生效。"
@@ -11947,7 +11979,7 @@ pub fn provider_page_host() -> codex_plus_core::provider_page::ProviderPageHost 
     use codex_plus_core::provider_page::{ProviderLiveConflict, ProviderPageHost, ProviderSwitchResult};
     ProviderPageHost {
         save: std::sync::Arc::new(|settings, revision| {
-            let result = save_settings(settings, revision);
+            let result = save_settings(settings, revision, None);
             if result.status == "failed" { Err(result.message) } else { Ok(result.message) }
         }),
         switch: std::sync::Arc::new(|settings, previous_active_relay_id, live_conflict_resolution| {
@@ -12699,7 +12731,7 @@ fn apply_context_entry_blocking(
             },
         );
     }
-    let saved = save_settings(changed.payload.settings, None);
+    let saved = save_settings(changed.payload.settings, None, None);
     if saved.status != "ok" {
         return failed(
             &saved.message,
@@ -15365,7 +15397,7 @@ cwd = \"/tmp\"
         let revision = stale.settings_revision.clone();
         store.update(json!({"providerSyncEnabled":true})).unwrap();
         let current_revision = store.revision().unwrap();
-        let result = save_settings(stale, Some(revision));
+        let result = save_settings(stale, Some(revision), None);
         codex_plus_core::paths::set_settings_path_for_tests(previous);
         assert_eq!(result.status, "failed");
         assert!(result.message.contains("revision_conflict"));
@@ -15475,7 +15507,7 @@ cwd = \"/tmp\"
             current.native_auth_selection = selection.clone();
             store.save(&current).unwrap();
             let revision = store.revision().unwrap();
-            let result = save_settings(stale.clone(), Some(revision));
+            let result = save_settings(stale.clone(), Some(revision), None);
             outcomes.push((result.status, store.load().unwrap().native_auth_selection, selection));
         }
         codex_plus_core::paths::set_settings_path_for_tests(previous);

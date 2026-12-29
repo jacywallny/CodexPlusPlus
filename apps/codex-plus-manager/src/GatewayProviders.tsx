@@ -29,6 +29,7 @@ import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layo
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import { providerHeadersSummary } from "./relay-headers";
+import { authJsonLooksLikeChatGptSubscription } from "./native-auth-model";
 import {
   glanceAgents,
   defaultProviderAgents,
@@ -2113,20 +2114,31 @@ export function PasteAuthJsonDialog({
 }) {
   const titleId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const readSequence = useRef(0);
+  const [reading, setReading] = useState(false);
   const [fileError, setFileError] = useState("");
+  const valid = useMemo(() => authJsonLooksLikeChatGptSubscription(value, true), [value]);
+  const canSubmit = busy === null && !reading && !fileError && valid;
+  useEffect(() => () => { readSequence.current += 1; }, []);
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const handleFileChange = async (file: File | undefined) => {
     if (!file) return;
+    const request = ++readSequence.current;
+    onChange("");
     setFileError("");
     if (file.size > 1024 * 1024) {
+      setReading(false);
       setFileError(t("文件超过 1 MB，请选择单个 auth.json 凭据文件。"));
       return;
     }
+    setReading(true);
     try {
       const content = await file.text();
-      onChange(content);
+      if (request === readSequence.current) onChange(content);
     } catch (error) {
-      setFileError(tf("读取文件失败：{0}", [String(error)]));
+      if (request === readSequence.current) setFileError(tf("读取文件失败：{0}", [String(error)]));
+    } finally {
+      if (request === readSequence.current) setReading(false);
     }
   };
   return createPortal(
@@ -2161,11 +2173,15 @@ export function PasteAuthJsonDialog({
               onClick={() => fileInputRef.current?.click()}
               type="button"
             >
-              {t("从文件读取…")}
+              {reading ? t("正在读取…") : t("从文件读取…")}
             </button>
           </div>
           {fileError ? <p className="gw-error" role="alert" style={{ margin: 0 }}>{fileError}</p> : null}
+          {!reading && !fileError && value.trim() && !valid ? (
+            <p className="gw-error" role="alert" style={{ margin: 0 }}>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</p>
+          ) : null}
           <textarea
+            disabled={busy !== null}
             rows={8}
             className="pf-mono"
             style={{ width: "100%", padding: 10, borderRadius: 8, border: "1px solid var(--border, #d4d4d8)", background: "var(--surface, transparent)", fontSize: 12 }}
@@ -2173,6 +2189,8 @@ export function PasteAuthJsonDialog({
             spellCheck={false}
             value={value}
             onChange={(event) => {
+              readSequence.current += 1;
+              setReading(false);
               if (fileError) setFileError("");
               onChange(event.currentTarget.value);
             }}
@@ -2180,7 +2198,7 @@ export function PasteAuthJsonDialog({
         </div>
         <footer className="pf-foot">
           <button className="cx-secondary" onClick={onClose} type="button">{t("取消")}</button>
-          <button className="cx-primary" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+          <button className="cx-primary" disabled={!canSubmit} onClick={() => { if (canSubmit) onSubmit(); }} type="button">
             {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
           </button>
         </footer>

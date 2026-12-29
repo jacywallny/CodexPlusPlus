@@ -4194,7 +4194,9 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     assert.match(html, /data-codex-plus-builtin="dream-skin">[\s\S]*?data-codex-plus-setting="dreamSkinEnabled"/);
     const ambientSection = sections.find((section) => section.rows.some((row) => row.key === ambientKey));
     const inputRows = sections.find((section) => section.rows.some((row) => row.key === "codexAppNativePredictions"))!.rows;
-    const relayRow = inputRows[inputRows.findIndex((row) => row.key === "codexAppNativePredictions") + 1];
+    const predictionIndex = inputRows.findIndex((row) => row.key === "codexAppNativePredictions");
+    assert.match(inputRows[predictionIndex + 1].control, /data-codex-prediction-clear/);
+    const relayRow = inputRows[predictionIndex + 2];
     assert.equal(relayRow.key, relayKey);
     assert.match(relayRow.control, /aria-haspopup="menu"[\s\S]*data-codex-prediction-relay/);
     assert.match(relayRow.description, /该供应商[\s\S]*API 额度/);

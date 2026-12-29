@@ -99,9 +99,10 @@ test("只剩一个账号时仍能撤销它的停用草稿并保存模型设置",
   assert.equal(saved[0].settings.primary.disabled, false);
 });
 
-test("卡片重新登录只对所选订阅发起一次定向登录", async () => {
+for (const poolOwner of [undefined, "agy"] as const) {
+test("卡片重新登录只对所选订阅发起一次定向登录 " + (poolOwner ?? "codex"), async () => {
   const ui = gatewayUI(undefined, { useEffect: effect => { effect(); } });
-  const provider = entry("selected", { account: "chatgpt" });
+  const provider = entry("selected", { account: "chatgpt", poolOwner });
   const calls: unknown[] = [];
   let finished = 0;
   const host = ui.mount(ui.ProviderCredentialsHost, {
@@ -116,9 +117,10 @@ test("卡片重新登录只对所选订阅发起一次定向登录", async () =>
   host();
   host();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, [["login_gateway_chatgpt", { skipAgents: undefined, providerId: "selected", relogin: true }]]);
+  assert.deepEqual(calls, [["login_gateway_chatgpt", { skipAgents: undefined, providerId: "selected", poolOwner, relogin: true }]]);
   assert.equal(finished, 1);
 });
+}
 
 test("换唯一启用账号、分配方式和顺序只提交一次，并带上原列表的版本", async () => {
   const ui = gatewayUI();

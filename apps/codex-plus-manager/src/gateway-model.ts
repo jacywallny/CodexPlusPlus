@@ -2145,6 +2145,7 @@ export type ProviderDraft = {
   priceInput: string;
   priceCached: string;
   priceOutput: string;
+  fastPrice?: Pick<ProviderPrice, "fastMultiplier" | "fastInput" | "fastCachedInput" | "fastOutput">;
   /** 单独走的 HTTP 代理，空串表示不单独走代理（沿用系统代理）。 */
   proxy: string;
   /** 按模型的价格：新添加时按公开价格表自动查；不带表示不改。 */
@@ -2190,6 +2191,7 @@ export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderD
 
 /** 编辑已有供应商：Key 不回显（留空表示不改）。 */
 export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
+  const { currency, input, cachedInput, output, ...fastPrice } = entry.price ?? {};
   return {
     name: entry.name,
     baseUrl: entry.baseUrl,
@@ -2197,10 +2199,11 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     protocol: entry.protocol,
     model: entry.models[0] ?? "",
     modelList: entry.models.join("\n"),
-    priceCurrency: entry.price?.currency || "CNY",
-    priceInput: entry.price ? String(entry.price.input) : "",
-    priceCached: entry.price ? String(entry.price.cachedInput) : "",
-    priceOutput: entry.price ? String(entry.price.output) : "",
+    priceCurrency: currency || "CNY",
+    priceInput: String(input ?? ""),
+    priceCached: String(cachedInput ?? ""),
+    priceOutput: String(output ?? ""),
+    fastPrice,
     proxy: entry.proxy ?? "",
     stripImageGenerationTool: entry.stripImageGenerationTool === true,
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
@@ -2255,7 +2258,8 @@ function priceNumber(text: string): number {
 /** 三个价格都没填（或都是 0）时不带价格。 */
 export function priceFromDraft(draft: ProviderDraft): ProviderPrice | null {
   const price = { currency: draft.priceCurrency || "CNY", input: priceNumber(draft.priceInput), cachedInput: priceNumber(draft.priceCached), output: priceNumber(draft.priceOutput) };
-  return price.input || price.cachedInput || price.output ? price : null;
+  if (!price.input && !price.cachedInput && !price.output) return null;
+  return { ...price, ...draft.fastPrice };
 }
 
 /** 供应商代理设成这个值：不走任何代理，直接连上游（与后端 `relay_proxy::DIRECT_PROXY` 一致，#2760）。 */
@@ -2269,7 +2273,13 @@ export function isDirectProxy(proxy: string | undefined): boolean {
 export function proxyAddressError(proxy: string): string | null {
   const value = proxy.trim();
   if (!value || isDirectProxy(value)) return null;
-  return /^(https?|socks5h?):\/\/\S+$/i.test(value) ? null : "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+  const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+  if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+  try {
+    return new URL(value).hostname ? null : error;
+  } catch {
+    return error;
+  }
 }
 
 /** 表单校验：返回中文错误原文，没问题返回 null。编辑时可以不填 Key。 */

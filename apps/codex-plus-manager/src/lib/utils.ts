@@ -16,3 +16,12 @@ export function homePath(path: string | null | undefined): string {
     .replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")
     .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~");
 }
+
+export async function tryWriteClipboardText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
