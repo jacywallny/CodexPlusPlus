@@ -39,6 +39,8 @@ test("模型列表可以手动编辑、从上游同步，后台发现的差异�
 });
 
 test("共享供应商顶栏的搜索框和按钮同高、不带按钮自己的上边距", () => {
+  // 让供应商工具栏优先于后加载的通用按钮高度。
+  assert.match(read("GatewayPage.css"), /:root \.shell \.gw-provider-search-row \.cx-primary \{\s*box-sizing: border-box;\s*height: 34px;/);
   assert.match(read("GatewayPage.css"), /\.shell \.gw-provider-search-row \.cx-primary \{\s*margin-top: 0;/);
 });
 

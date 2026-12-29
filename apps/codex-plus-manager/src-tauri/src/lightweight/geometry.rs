@@ -62,7 +62,7 @@ fn geometry() -> &'static Mutex<Option<Geometry>> {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static WRITE: Mutex<()> = Mutex::new(());
 
-fn capture<R: Runtime>(window: &WebviewWindow<R>) -> Option<u64> {
+fn capture<R: Runtime>(window: &WebviewWindow<R>) -> Option<()> {
     if !window.is_visible().ok()? || window.is_minimized().ok()? || window.is_fullscreen().ok()? { return None; }
     let maximized = window.is_maximized().ok()?;
     let value = if maximized {
@@ -86,7 +86,7 @@ fn capture<R: Runtime>(window: &WebviewWindow<R>) -> Option<u64> {
     let mut slot = geometry().lock().ok()?;
     if slot.as_ref() == Some(&value) { return None; }
     *slot = Some(value);
-    Some(GENERATION.fetch_add(1, Ordering::SeqCst) + 1)
+    Some(())
 }
 
 fn flush(generation: u64) {
@@ -99,16 +99,27 @@ fn flush(generation: u64) {
 }
 
 pub fn schedule_geometry<R: Runtime>(window: &WebviewWindow<R>) {
-    let Some(generation) = capture(window) else { return };
+    // Windows 最大化会先收到 Moved（已经是最大化坐标），再收到 Resized
+    // 更新最大化标志。等事件稳定后再读取，避免把过渡尺寸当作普通窗口保存。
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let window = window.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        if GENERATION.load(Ordering::SeqCst) == generation { flush(generation); }
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        if GENERATION.load(Ordering::SeqCst) != generation { return; }
+        let current = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if GENERATION.load(Ordering::SeqCst) != generation { return; }
+            capture(&current);
+            // 即使此次事件没有改变尺寸也可能有一笔被下一次事件打断的写入。
+            tauri::async_runtime::spawn_blocking(move || flush(generation));
+        });
     });
 }
 
 pub fn remember_geometry<R: Runtime>(window: &WebviewWindow<R>) {
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     capture(window);
-    flush(GENERATION.load(Ordering::SeqCst));
+    flush(generation);
 }
 
 pub fn restore_geometry<R: Runtime>(window: &WebviewWindow<R>) {

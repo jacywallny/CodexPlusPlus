@@ -2455,7 +2455,7 @@ body.gw-sorting * {
 .shell .gw-provider-search-row .gw-sheet-search,
 .shell .gw-provider-search-row .gw-soft-button,
 .shell .gw-provider-search-row .gw-primary-button,
-.shell .gw-provider-search-row .cx-primary {
+:root .shell .gw-provider-search-row .cx-primary {
   box-sizing: border-box;
   height: 34px;
 }
