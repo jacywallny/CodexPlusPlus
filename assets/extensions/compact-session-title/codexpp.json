@@ -1,11 +1,42 @@
 {
   "id": "compact-session-title",
   "name": "简洁会话标题",
-  "version": "1.0.3",
-  "description": "首轮结束后自动整理会话标题，清理 Markdown 标题标记、口语和本机路径。",
+  "version": "1.1.1",
+  "description": "首轮结束后整理侧栏标题。AI 概括失败时优先保留完整短句，无法安全缩短时保留原标题。",
+  "permissions": { "routes": ["/settings/public", "/model-catalog/public"] },
   "engines": { "codexpp": 1 },
   "renderer": ["title.js", "main.js"],
   "config": {
+    "useAI": {
+      "type": "boolean",
+      "title": "AI 概括标题",
+      "description": "把新会话首轮问题和回答的节选交给指定模型，每次额外消耗一次模型调用。",
+      "default": false
+    },
+    "provider": {
+      "type": "string",
+      "title": "供应商 ID",
+      "description": "留空沿用当前路由。优先匹配网关前缀，直连时核对当前供应商的 ID 或完整名称和模型目录。",
+      "default": ""
+    },
+    "model": {
+      "type": "string",
+      "title": "标题模型",
+      "description": "填写模型列表中的模型名，例如 gpt-6-luna。单独填写供应商时省略模型名前缀。",
+      "default": "gpt-6-luna"
+    },
+    "prompt": {
+      "type": "string",
+      "title": "标题提示词",
+      "default": "用中文概括核心任务，优先保留项目名、版本号和具体动作，省略客套话和模糊指代。"
+    },
+    "timeoutSeconds": {
+      "type": "number",
+      "title": "模型等待时间（秒）",
+      "min": 5,
+      "max": 60,
+      "default": 25
+    },
     "maxLength": {
       "type": "number",
       "title": "标题最长字符数",
