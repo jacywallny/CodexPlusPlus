@@ -953,8 +953,15 @@ pub(crate) fn forget_thread(home: &Path, id: &str, files: &[Value]) -> anyhow::R
     cache.busy_timeout(Duration::from_secs(2))?;
     let tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if crate::storage::has_table(&tx, "files")? {
+        // Windows 归档目录遍历与旧缓存可能使用不同的分隔符。文件已经删除，
+        // 不能再靠 canonicalize 比对，也不能依赖旧缓存的 candidates 可解析。
+        #[cfg(windows)]
+        let delete_by_path =
+            "DELETE FROM files WHERE replace(path, '/', char(92)) = replace(?1, '/', char(92))";
+        #[cfg(not(windows))]
+        let delete_by_path = "DELETE FROM files WHERE path = ?1";
         for path in files.iter().filter_map(|file| file["path"].as_str()) {
-            tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+            tx.execute(delete_by_path, [path])?;
         }
         let mut stmt =
             tx.prepare("SELECT path, candidates FROM files WHERE instr(candidates, ?1) > 0")?;

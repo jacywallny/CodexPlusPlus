@@ -759,13 +759,22 @@ fn manual_delete_and_undo_defer_to_a_native_writer_and_preserve_its_append() {
         .with_codex_home(home);
     let request = SessionRef::new("local:t", "fixture").unwrap();
     let blocked = adapter.delete_local(&request);
+    // 旧调用方只有本地前缀、没有可信 host_id 时仍只报告失败，不开放原生永久删除入口。
     assert_eq!(blocked.status, DeleteStatus::Failed);
-    assert!(
-        blocked.message.contains("writer lock"),
-        "{}",
-        blocked.message
-    );
+    assert!(blocked.message.contains("原生写锁被占用"), "{}", blocked.message);
     assert!(blocked.undo_token.is_none());
+    let mut scoped = request.clone();
+    scoped.host_id = Some("remote".into());
+    let remote = adapter.delete_local(&scoped);
+    assert_eq!(remote.status, DeleteStatus::Failed);
+    assert!(remote.message.contains("不属于本机"), "{}", remote.message);
+    assert!(remote.undo_token.is_none());
+    scoped.host_id = Some("local".into());
+    let local = adapter.delete_local(&scoped);
+    assert_eq!(local.status, DeleteStatus::WriterBusy);
+    assert_eq!(serde_json::to_value(&local.status).unwrap(), "writer_busy");
+    assert!(local.undo_token.is_none());
+    assert!(local.backup_path.is_none());
     assert_eq!(count(&db), 1);
     writer.write_all(b"after\n").unwrap();
     writer.sync_all().unwrap();
