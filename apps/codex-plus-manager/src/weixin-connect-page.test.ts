@@ -141,12 +141,16 @@ test("宿主路由在管理器登记，每个动作调管理器微信页同一�
     "commands::weixin_connect_stop()",
     "commands::weixin_connect_status()",
     "commands::weixin_connect_catalog()",
-    "commands::weixin_connect_projects(None, None)",
+    "commands::weixin_connect_projects_impl(None, None)",
     "commands::weixin_connect_reset_session(peer_id, account_id)",
-    "commands::save_settings(settings, None, None)",
+    "commands::save_settings_impl(settings, None, None)",
   ]) {
     assert.ok(bridge.includes(call), `应复用 ${call}`);
   }
+  // Tauri 入口校验窗口后与微信桥复用同一份内部实现。
+  const commands = await read("../src-tauri/src/commands.rs");
+  assert.ok(commands.includes("weixin_connect_projects_impl(codex_path, work_dir).await"));
+  assert.ok(commands.includes("save_settings_impl(settings, expected_revision, validate_app_path)"));
   // 设置只合并白名单字段；改完通知管理器界面重新读取。
   assert.match(bridge, /page::apply_page_settings\(&mut settings, patch\)\?;/);
   assert.match(bridge, /notify_external_settings_change\(\)/);

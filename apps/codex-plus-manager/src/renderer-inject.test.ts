@@ -4548,13 +4548,15 @@ describe("拓展运行时内核", () => {
       hostId: () => {}, disposed: false, getHostId: async () => "local",
       sendRequest(method: string) { assert.equal(this, client); return method; },
     };
-    const page = {} as { __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest(method: string): string } | null> };
+    const service = () => Promise.resolve("service");
+    const page = {} as { __codexPlusBackendServiceCall: typeof service; __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest(method: string): string } | null> };
     new Function("window", "codexPlusAppServerClient", "codexPlusSessionsCall", "codexPlusServices",
-      "installCodexPlusLocaleWatcher", "syncCodexPlusBackendServices",
+      "installCodexPlusLocaleWatcher", "syncCodexPlusBackendServices", "codexPlusCallRegisteredBackend",
       `${source.slice(start, end + 4)}\ninstallCodexPlusBuiltinServices();`)(
         page, (host: string) => { assert.equal(host, "local"); return client; },
-        () => {}, { has: () => true }, () => {}, () => {},
+        () => {}, { has: () => true }, () => {}, () => {}, service,
       );
+    assert.equal(page.__codexPlusBackendServiceCall, service);
     const local = await page.__codexPlusResolveLocalHostClient();
     assert.equal(local?.hostId, "local");
     assert.equal(local?.sendRequest("mcpServerStatus/list"), "mcpServerStatus/list");
