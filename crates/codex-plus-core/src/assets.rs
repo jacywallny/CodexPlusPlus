@@ -633,11 +633,34 @@ pub fn pet_real_mouse_capability_probe_script() -> String {
     ...Array.from(document.querySelectorAll("link[href]") || []).map((link) => link.href),
     ...performance.getEntriesByType("resource").map((entry) => entry.name),
   ].filter((url) => url && url.includes("/assets/") && url.split("?")[0].endsWith(".js"));
+  const readSource = async (response) => {
+    const reader = response.body?.getReader?.();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        total += part.value.byteLength;
+        if (total > 4 * 1024 * 1024) {
+          await reader.cancel();
+          return "";
+        }
+        chunks.push(decoder.decode(part.value, { stream: true }));
+      }
+      chunks.push(decoder.decode());
+      return chunks.join("");
+    } finally {
+      reader.releaseLock();
+    }
+  };
   let dispatcherUrl = urls.find((url) => url.includes("vscode-api-"));
   if (!dispatcherUrl) {
     for (const url of urls) {
       try {
-        const source = await fetch(url).then((response) => response.ok ? response.text() : "");
+        const source = await fetch(url).then((response) => response.ok ? readSource(response) : "");
         const match = source.match(/["'](\.\/(?:assets\/)?vscode-api-[^"']+\.js)["']/);
         if (match) {
           dispatcherUrl = new URL(match[1], url).href;
@@ -820,12 +843,14 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
     let renderer_runtime = renderer_after_document_ready(renderer_for_settings(settings));
     let stepwise_runtime =
         if settings.codex_app_stepwise_enabled || settings.codex_app_answer_outline_enabled {
-            stepwise_script()
+            renderer_after_document_ready(stepwise_script())
         } else {
-            ""
+            String::new()
         };
+    // 原生灰字需尽早挂载。等主页面授权后，只有同一闭包内的灰字和浮窗能调用宿主桥。
+    let companion_scope = "(() => { let codexPlusCompanionBridge = null; const codexPlusAttachCompanionBridge = bridge => { codexPlusCompanionBridge = bridge; };";
     format!(
-        "{}window.__CODEX_SESSION_DELETE_HELPER__ = {};\nwindow.__CODEX_PLUS_VERSION__ = {};\nwindow.__CODEX_PLUS_BUILD__ = {};\nwindow.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true;\nwindow.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_REVISION__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_THEME__ = {};\nwindow.__CODEX_PLUS_PASTE_FIX__ = {};\nwindow.__CODEX_PLUS_FORCE_CHINESE_LOCALE__ = {};\nwindow.__CODEX_PLUS_STATSIG_OVERRIDES__ = {};\nwindow.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = {};\n{}\n{}\n{}",
+        "{}window.__CODEX_SESSION_DELETE_HELPER__ = {};\nwindow.__CODEX_PLUS_VERSION__ = {};\nwindow.__CODEX_PLUS_BUILD__ = {};\nwindow.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true;\nwindow.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_REVISION__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_THEME__ = {};\nwindow.__CODEX_PLUS_PASTE_FIX__ = {};\nwindow.__CODEX_PLUS_FORCE_CHINESE_LOCALE__ = {};\nwindow.__CODEX_PLUS_STATSIG_OVERRIDES__ = {};\nwindow.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = {};\n{companion_scope}\n{}\n{}\n}})();\n{}",
         instance_identity,
         serde_json::to_string(&helper_url).expect("helper URL should serialize"),
         serde_json::to_string(crate::version::current()).expect("version should serialize"),

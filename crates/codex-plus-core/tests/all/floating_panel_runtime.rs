@@ -14,7 +14,10 @@ fn runtime_fragments_expose_the_expected_contract() {
     assert!(dom.contains("function stripOwnUi"));
     assert!(dom.contains("function elementText"));
     assert!(bridge.contains("function bridgeCall"));
-    assert_eq!(bridge.matches("window[PAGE_BRIDGE]").count(), 2);
+    assert!(bridge.contains("codexPlusCompanionBridge(path, payload || {})"));
+    assert!(!bridge.contains("window[PAGE_BRIDGE]"));
+    assert!(!state.contains("__codexSessionDeleteBridge"));
+    assert!(state.contains("previous.bridgeGeneration === bridgeGeneration"));
     assert!(context.starts_with("/* Shared answer-context"));
     assert!(context.contains("function contextSnapshot"));
     assert!(context.contains("function findLatestAssistantMessage"));

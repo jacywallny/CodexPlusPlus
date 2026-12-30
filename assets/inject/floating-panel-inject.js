@@ -3,6 +3,7 @@
   window[API_KEY] = {
     version: SCRIPT_VERSION,
     instanceId: INSTANCE_ID,
+    bridgeGeneration,
     state,
     scan,
     start,

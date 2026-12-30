@@ -1,5 +1,42 @@
 use anyhow::Context;
 
+/// 读取外部 HTTP 响应体，并在声明长度或实际分块超过上限时立即拒绝。
+/// 需要把响应解析成 JSON 或文本的控制面请求统一使用这个函数，避免
+/// `reqwest::Response::json/text/bytes` 在异常上游响应下无界分配内存。
+pub(crate) async fn read_response_bytes_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        anyhow::bail!("HTTP 响应体超过 {limit} 字节限制");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            anyhow::bail!("HTTP 响应体超过 {limit} 字节限制");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+pub(crate) async fn read_response_text_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&read_response_bytes_limited(response, limit).await?).into_owned())
+}
+
+pub(crate) async fn read_response_json_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&read_response_bytes_limited(response, limit).await?)?)
+}
+
 pub(crate) fn apply_configured_ca_certificate(
     mut builder: reqwest::ClientBuilder,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
@@ -506,6 +543,20 @@ pub fn vlm_http_client_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn response_limit_counts_chunks_without_content_length() {
+        let response = || -> reqwest::Response {
+            let parts = futures_util::stream::iter([
+                Ok::<_, std::io::Error>(b"abc".to_vec()),
+                Ok(b"def".to_vec()),
+            ]);
+            http::Response::new(reqwest::Body::wrap_stream(parts)).into()
+        };
+        assert_eq!(response().content_length(), None);
+        assert_eq!(read_response_bytes_limited(response(), 6).await.unwrap(), b"abcdef");
+        assert!(read_response_bytes_limited(response(), 5).await.is_err());
+    }
 
     fn relay_with_base_url(base_url: &str) -> crate::settings::RelayProfile {
         crate::settings::RelayProfile {

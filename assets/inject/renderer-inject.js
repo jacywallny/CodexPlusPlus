@@ -539,6 +539,19 @@
   let codexPlusVersion = window.__CODEX_PLUS_VERSION__ || "unknown";
   const codexPlusBuild = window.__CODEX_PLUS_BUILD__ || "unknown";
   const codexPlusSettingsKey = "codexPlusSettings";
+  // 该对象只存在于这一份注入闭包。桥接函数把它登记到自己的闭包后，第三方脚本
+  // 即使能直接拿到 window.__codexSessionDeleteBridge，也没有 renderer 调用所需的授权值。
+  // 放在最前面的分片，避免早期启动的设置读取在 extension-api 分片执行前遇到 TDZ。
+  const codexPlusHostToken = Object.freeze({});
+  window.__codexPlusHostBridgeReady = typeof codexPlusAuthorizeHostBridge === "function"
+    ? codexPlusAuthorizeHostBridge()
+    : false;
+  // 与灰字、浮窗共享当前注入代际的宿主桥，绑定只存在于外层闭包。
+  if (window.__codexPlusHostBridgeReady && typeof codexPlusAttachCompanionBridge === "function") {
+    codexPlusAttachCompanionBridge(codexPlusHostBridge);
+  }
+  // 请求捕获可能在拓展运行时分片完成前由早期异步任务触发，先初始化最近的 app scope。
+  let codexPlusLastAppScope = null;
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
   const codexAppServerModelRequestPatchVersion = "53";
@@ -7911,10 +7924,12 @@
     window.__codexPlusRegistryLog.push(entry);
     if (window.__codexPlusRegistryLog.length > 200) window.__codexPlusRegistryLog.shift();
     try {
-      window.__codexSessionDeleteBridge?.("/diagnostics/log", {
-        event: "extension_registry",
-        detail: entry,
-      })?.catch?.(() => {});
+      if (typeof codexPlusHostBridge === "function") {
+        codexPlusHostBridge("/diagnostics/log", {
+          event: "extension_registry",
+          detail: entry,
+        })?.catch?.(() => {});
+      }
     } catch {}
   }
 
@@ -7992,10 +8007,12 @@
         Promise.resolve(sendCodexPlusDiagnostic("extension.kernel_failure", detail)).catch(() => {});
         return;
       }
-      window.__codexSessionDeleteBridge?.("/diagnostics/log", {
-        event: "extension.kernel_failure",
-        detail,
-      })?.catch?.(() => {});
+      if (typeof codexPlusHostBridge === "function") {
+        codexPlusHostBridge("/diagnostics/log", {
+          event: "extension.kernel_failure",
+          detail,
+        })?.catch?.(() => {});
+      }
     } catch {}
   }
   // 内置只读轮询共用一只定时器。这里只决定何时取数，不传递数据，也不绕过
@@ -34538,7 +34555,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       event,
       detail: detail || {},
       helperBase,
-      hasBridge: !!window.__codexSessionDeleteBridge,
+      hasBridge: typeof codexPlusHostBridge === "function",
       location: window.location?.href || "",
       userAgent: navigator.userAgent || "",
       timestamp: new Date().toISOString(),
@@ -34552,9 +34569,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       window.__codexPlusServiceTierTestDiagnostics.push(payload);
       return;
     }
-    if (window.__codexSessionDeleteBridge) {
+    if (typeof codexPlusHostBridge === "function") {
       try {
-        const response = await window.__codexSessionDeleteBridge("/diagnostics/log", payload);
+        const response = await codexPlusHostBridge("/diagnostics/log", payload);
         if (response?.status === "ok") return;
       } catch (_) {}
     }
@@ -35462,7 +35479,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         clearTimeout(timeoutId);
       }
     }
-    if (!window.__codexSessionDeleteBridge) {
+    if (typeof codexPlusHostBridge !== "function") {
       recordCodexPlusBridgeFailure();
       if (path === "/backend/status") {
         return await fetchBackendStatusFromHelper(path, payload);
@@ -35473,7 +35490,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     function bridgeWithBackendTimeout(path, payload) {
       let request;
       try {
-        request = window.__codexSessionDeleteBridge(path, payload);
+        request = codexPlusHostBridge(path, payload);
       } catch (error) {
         recordCodexPlusBridgeFailure();
         return Promise.resolve({ status: "failed", message: error?.message || "未连接" });
@@ -35510,7 +35527,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         });
         return fallback;
       }
-      const bridgeResult = await window.__codexSessionDeleteBridge(path, payload);
+      const bridgeResult = await codexPlusHostBridge(path, payload);
       recordCodexPlusBridgeSuccess();
       return bridgeResult;
     } catch (error) {
@@ -47977,6 +47994,32 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   const codexPlusExtensionCallCache = new Map();
   const codexPlusExtensionCallCacheLimit = 64;
 
+  function codexPlusBridgePayload(payload, kind, extension) {
+    const body = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...payload }
+      : { value: payload };
+    if (kind === "extension") {
+      body.__codexPlusExtensionId = extension?.id || "";
+      body.__codexPlusExtensionManifest = extension?.hasManifest === true;
+    }
+    return body;
+  }
+
+  function codexPlusAuthorizeHostBridge() {
+    const bridge = window.__codexSessionDeleteBridge;
+    const register = bridge?.__codexPlusRegisterHostToken;
+    if (typeof register !== "function" || register(codexPlusHostToken) !== true) return false;
+    try { delete bridge.__codexPlusRegisterHostToken; } catch {}
+    return true;
+  }
+
+  /** 内置页面和 Codex++ 自己的注入逻辑使用的桥接入口。没有挂到 window，第三方脚本不能伪造 host 调用。 */
+  function codexPlusHostBridge(route, payload = {}) {
+    const bridge = window.__codexSessionDeleteBridge;
+    if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
+    return Promise.resolve(bridge(route, codexPlusBridgePayload(payload, "host"), codexPlusHostToken, "host"));
+  }
+
   function codexPlusExtensionCallCacheKey(route, payload) {
     try {
       return `${route}\u0000${JSON.stringify(payload ?? {})}`;
@@ -48029,12 +48072,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return Promise.reject(new Error(`未开放的路由：${route}`));
     }
     const bridge = window.__codexSessionDeleteBridge;
-    if (typeof bridge !== "function") {
-      return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-    }
+    if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
+    const caller = options?.[codexPlusExtensionContextToken];
+    const scriptKey = caller?.scriptKey || codexPlusCurrentExtensionScriptKey(options);
+    const manifest = caller?.manifest || (scriptKey ? codexPlusExtensionManifest(scriptKey) : null);
+    const extensionPayload = codexPlusBridgePayload(payload, "extension", {
+      id: caller?.extensionId || manifest?.id || scriptKey || "",
+      hasManifest: caller ? caller.hasManifest : Boolean(manifest),
+    });
     const windowMs = codexPlusExtensionCoalesceWindowMs.get(route);
-    const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, payload) : "";
-    if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, payload, options, bridge);
+    const privilegedBridge = (bridgeRoute, bridgePayload) => bridge(bridgeRoute, bridgePayload, codexPlusHostToken, "extension");
+    const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, extensionPayload) : "";
+    if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, extensionPayload, options, privilegedBridge);
     const now = Date.now();
     const scheduler = route === "/proxy-status" ? window.__codexPlusReadScheduler : null;
     const statusVersion = scheduler?.statusVersion?.();
@@ -48043,7 +48092,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const staleStatus = scheduler && entry?.settled &&
       (entry.statusVersion !== statusVersion || (scheduler.active() && now - entry.at >= 1000));
     if (!entry || now - entry.at >= windowMs || staleStatus) {
-      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
+      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, extensionPayload, privilegedBridge) };
       entry = fresh;
       codexPlusExtensionCallCacheStore(cacheKey, fresh);
       // 失败不留在缓存里：否则一次偶发错误会在一个窗口内被放大给所有轮询者。
@@ -48113,6 +48162,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    * 第三方脚本无法获取这些 Symbol，因此无法通过 options.scriptKey 伪造 builtin:* 归属。
    */
   const codexPlusBuiltinContextToken = Symbol("codexPlusBuiltinContext");
+  const codexPlusExtensionContextToken = Symbol("codexPlusExtensionContext");
   const codexPlusPublicApiToken = Symbol("codexPlusPublicApi");
 
   function codexPlusMarkPublicExtensionOptions(options) {
@@ -48673,7 +48723,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   /** 内置的只读会话查询服务：方法名与参数对齐会话查询接口，经桥接转到 Codex++。 */
   function codexPlusSessionQueryService() {
     const invoke = (method, params) => {
-      const bridge = window.__codexSessionDeleteBridge;
+      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
       const normalized = params ?? null;
       const send = () =>
@@ -48796,7 +48846,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   let codexPlusManagerAtom = null;
   // issue #3480：切换会话时 React 会重建界面 fiber，现取 scope 可能瞬间失败；
   // 记住上一次成功的 scope 作回退（app 本身没重建时它仍然有效）。
-  let codexPlusLastAppScope = null;
 
   function codexPlusFindAppScope() {
     const isAppScope = (value) => value && typeof value === "object" && typeof value.get === "function"
@@ -49161,6 +49210,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function installCodexPlusBuiltinServices() {
+    window.__codexPlusBackendServiceCall = codexPlusCallRegisteredBackend;
     window.__codexPlusSessionsCall = codexPlusSessionsCall;
     // 同进程的注入脚本（协作页 MCP 刷新）在断点捕获失败时回退解析本机运行时（issue #3520）：
     // 严格锁死仅解析 "local"（不接收外部 hostId 参数），只校验并返回有效本机客户端。
@@ -49233,16 +49283,34 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    */
   const codexPlusBackendServiceEntries = new Map();
 
+  // MCP 和钩子仅能复用已登记的后台服务。不转交页面服务、路由名或调用方提供的授权字段。
+  function codexPlusCallRegisteredBackend(name, request) {
+    const backend = codexPlusBackendServiceEntries.get(name);
+    const active = codexPlusServices.get(name);
+    if (!backend || !active || active.owner !== `backend:${backend.key}`) {
+      return Promise.reject(new Error("后台服务尚未登记或已停用"));
+    }
+    const { method, args, timeoutMs } = request || {};
+    if (typeof method !== "string" || !method || method === "then" || !Array.isArray(args)) {
+      return Promise.reject(new Error("后台服务调用参数无效"));
+    }
+    const payload = { name, method, args };
+    if (Number.isSafeInteger(timeoutMs) && timeoutMs > 0) payload.timeoutMs = Math.min(timeoutMs, 24000);
+    return codexPlusInvokeBackendService(payload);
+  }
+
+  function codexPlusInvokeBackendService(payload) {
+    if (typeof codexPlusHostBridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
+    return Promise.resolve(codexPlusHostBridge("/extensions/services/call", payload)).then((result) => {
+      if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${payload.name}.${payload.method} 调用失败`);
+      return result?.result;
+    });
+  }
+
   function codexPlusBackendServiceProxy(name) {
     return new Proxy({}, {
-      get: (_, method) => (typeof method !== "string" || method === "then") ? undefined : (...args) => {
-        const bridge = window.__codexSessionDeleteBridge;
-        if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-        return Promise.resolve(bridge("/extensions/services/call", { name, method, args })).then((result) => {
-          if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${name}.${method} 调用失败`);
-          return result?.result;
-        });
-      },
+      get: (_, method) => (typeof method !== "string" || method === "then") ? undefined
+        : (...args) => codexPlusInvokeBackendService({ name, method, args }),
     });
   }
 
@@ -50024,9 +50092,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       });
     };
     const backendBridge = (path, payload) => {
-      const bridge = window.__codexSessionDeleteBridge;
+      const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-      return Promise.resolve(bridge(path, { key: scriptKey, instance: backendInstance, ...payload })).then((result) => {
+      return Promise.resolve(bridge(path, { ...payload, key: scriptKey, instance: backendInstance })).then((result) => {
         if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${path} 调用失败`);
         return result;
       });
@@ -50334,7 +50402,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
       /**
        * 调后端路由。拓展包只能调清单 permissions.routes 声明过的路由；单文件脚本
-       * 没有清单，沿用全局白名单。这是声明约束而非安全边界：拓展与页面同权。
+       * 没有清单，沿用全局白名单，Rust 宿主会再次核对公开路由和清单状态。
        */
       call(route, payload, callOptions) {
         if (manifest) {
@@ -50343,7 +50411,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             return Promise.reject(new Error(`拓展 ${extensionId} 未在 codexpp.json 声明路由权限：${route}`));
           }
         }
-        return codexPlusExtensionCall(route, payload, callOptions);
+        const options = {
+          ...(callOptions && typeof callOptions === "object" ? callOptions : {}),
+          [codexPlusExtensionContextToken]: {
+            scriptKey,
+            extensionId: manifest?.id || extensionId,
+            manifest,
+            hasManifest: Boolean(manifest),
+          },
+        };
+        return codexPlusExtensionCall(route, payload, options);
       },
       toast(message, toastOptions) {
         return runCodexPlusExtensionCallback(scriptKey, `${extensionId}.toast`, () => showToast(String(message ?? ""), toastOptions || {}));
@@ -50449,7 +50526,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       new Promise((resolve) => setTimeout(resolve, delayMs)).then(() => {
         // 等的这段时间里又注入了一次：交给更新的那一代去搬。
         if (window.__codexPlusRuntimeGeneration !== codexPlusInjectionGeneration) return null;
-        const bridge = window.__codexSessionDeleteBridge;
+        const bridge = typeof codexPlusHostBridge === "function" ? codexPlusHostBridge : null;
         if (typeof bridge !== "function") throw new Error("Codex 页面尚未连接");
         return bridge("/user-scripts/reload", {});
       }).then((result) => {
@@ -51991,7 +52068,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   async function codexPlusRpcPrepareConversationStart(params, hostId) {
     // 和旧版预创建一致：聚合模式先刷新一次受管连接，避免用页面加载时的旧端口。
-    if (hostId === "local" && window.__codexSessionDeleteBridge && typeof loadBackendSettingsState === "function"
+    if (hostId === "local" && typeof codexPlusHostBridge === "function" && typeof loadBackendSettingsState === "function"
         && typeof codexRemoteSessionActiveProfile === "function"
         && codexRemoteSessionActiveProfile()?.relayMode === "aggregate") {
       await loadBackendSettingsState(codexAppServerPreparationTimeoutMs);
@@ -65574,6 +65651,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 之后由内置拓展「消息导航条靠右」在装卸、读到 / 改了设置时调用（96-builtin-extensions.js），这里不再自己轮询。
     globalThis.__CODEX_PLUS_ACTIVITY_OVERLAY_SYNC__ = sync;
   })();
+  window.addEventListener("codex-plus-load-user-scripts", () => {
+    if (window.__codexPlusRuntimeGeneration !== codexPlusRuntimeGeneration) return;
+    codexPlusHostBridge("/user-scripts/load", {}).then((result) => {
+      if (result?.status === "failed") console.warn("[Codex++] user scripts:", result.message);
+    }).catch((error) => console.warn("[Codex++] user scripts:", error));
+  }, { once: true });
   installCodexConfigReadDeadline();
   void installCodexForkReadinessFallback();
   installCodexForkStatsigFallback();

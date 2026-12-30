@@ -22,6 +22,42 @@ import { readAppSource } from "./app-source.test-helper.ts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
+test("托盘读取专用快照，两个命令均已注册且只供托盘调用", () => {
+  const panel = read("./TrayPanel.tsx");
+  const lib = read("../src-tauri/src/lib.rs");
+  const commands = read("../src-tauri/src/commands.rs");
+  const gateway = read("../src-tauri/src/gateway_commands.rs");
+  for (const [name, module, source] of [
+    ["load_tray_settings", "commands", commands],
+    ["load_tray_gateway", "gateway_commands", gateway],
+  ] as const) {
+    assert.ok(panel.includes('("' + name + '")'), name);
+    assert.ok(lib.includes(module + "::" + name + ","), name);
+    const body = source.split("fn " + name + "(")[1]?.split("\n}")[0];
+    assert.ok(body?.includes("window.label() != crate::tray_panel::LABEL"), name);
+  }
+  assert.doesNotMatch(panel, /["']load_(?:settings|gateway)["']/);
+  assert.doesNotMatch(lib, /::(?:load_settings|load_gateway|save_settings|save_imported_settings)_impl,/);
+});
+
+test("完整设置、网关、微信目录和资源导入命令在主窗口校验后才执行", () => {
+  const commands = read("../src-tauri/src/commands.rs");
+  const gateway = read("../src-tauri/src/gateway_commands.rs");
+  const resources = read("../src-tauri/src/resource_import_commands.rs");
+  for (const [source, names] of [
+    [commands, ["load_settings", "save_settings", "save_imported_settings", "preview_import_settings",
+      "read_relay_files", "save_relay_file", "test_vlm", "test_relay_profile", "weixin_connect_projects"]],
+    [gateway, ["load_gateway"]],
+    [resources, ["resource_import_request"]],
+  ] as const) {
+    for (const name of names) {
+      const body = source.split("fn " + name + "(")[1]?.split("\n}")[0];
+      assert.ok(body?.includes("window.label() != crate::MAIN_WINDOW_LABEL"), name);
+      assert.ok(!body?.includes("fallback_settings_payload()"), name);
+    }
+  }
+});
+
 function memoryStorage(initial: Record<string, string> = {}) {
   const data = new Map(Object.entries(initial));
   return {

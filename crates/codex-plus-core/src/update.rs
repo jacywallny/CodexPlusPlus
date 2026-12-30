@@ -16,8 +16,11 @@ pub const DEFAULT_LATEST_JSON_URL: &str =
 pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/jacywallny/CodexPlusPlus/releases?per_page=15";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const CHECKSUMS_MAX_BYTES: usize = 1024 * 1024;
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// 安装包下载总大小上限，避免异常响应耗尽内存。
+const UPDATE_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 更新通道（#3461）：默认稳定通道；切到 `Beta` 时同时检测预发布（Pre-release）版本。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,14 +496,13 @@ fn select_update_asset_by(
 
 pub async fn fetch_latest_release(latest_json_url: &str) -> anyhow::Result<Release> {
     let client = update_http_client()?;
-    let payload = client
+    let response = client
         .get(latest_json_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
+        .error_for_status()?;
+    let payload = crate::http_client::read_response_json_limited(response, 4 * 1024 * 1024).await?;
     release_from_latest_json_payload(&payload)
 }
 
@@ -510,14 +512,14 @@ pub async fn fetch_latest_release_for_channel(channel: UpdateChannel) -> anyhow:
     }
     let client = update_http_client()?;
     let api_result = async {
-        let payload = client
+        let response = client
             .get(DEFAULT_RELEASES_API_URL)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
             .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
+            .error_for_status()?;
+        let payload =
+            crate::http_client::read_response_json_limited(response, 4 * 1024 * 1024).await?;
         let releases = payload
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("GitHub Releases API 响应不是数组"))?;
@@ -704,7 +706,7 @@ pub fn downloaded_installer(release: &Release, download_dir: &Path) -> Option<(P
     let path = download_dir.join(safe_asset_name(name).ok()?);
     let expected: u64 = std::fs::read_to_string(completion_marker(&path)).ok()?.trim().parse().ok()?;
     let actual = std::fs::metadata(&path).ok()?.len();
-    if expected == 0 || expected != actual {
+    if expected == 0 || expected != actual || actual > UPDATE_MAX_DOWNLOAD_BYTES {
         return None;
     }
     if let Some(expected_sha) = release.asset_sha256.as_deref().and_then(normalize_sha256_hex) {
@@ -768,11 +770,18 @@ async fn resolve_release_sha256(
         }
         let url = release.checksums_url.as_deref().filter(|url| url.starts_with("http://127.0.0.1:"))
             .ok_or_else(|| anyhow::anyhow!("测试缺少本地校验清单"))?;
-        let text = client.get(url).send().await?.error_for_status()?.text().await?;
-        return parse_sha256sums(&text, asset_name).ok_or_else(|| anyhow::anyhow!("缺少 SHA-256"));
+        return fetch_release_sha256(client, url, asset_name).await;
     }
-    let text = client.get(release_checksum_url(release)?)
-        .send().await?.error_for_status()?.text().await?;
+    fetch_release_sha256(client, &release_checksum_url(release)?, asset_name).await
+}
+
+async fn fetch_release_sha256(
+    client: &reqwest::Client,
+    url: &str,
+    asset_name: &str,
+) -> anyhow::Result<String> {
+    let response = client.get(url).send().await?.error_for_status()?;
+    let text = crate::http_client::read_response_text_limited(response, CHECKSUMS_MAX_BYTES).await?;
     parse_sha256sums(&text, asset_name)
         .ok_or_else(|| anyhow::anyhow!("发布校验文件缺少 {asset_name} 的 SHA-256"))
 }
@@ -852,6 +861,7 @@ where
     // 用流式读取替代 response.bytes()，让 UI 能拿到真实下载字节数；
     // 仍先把完整安装包收集到内存，写盘行为与旧实现保持一致。
     let total_bytes = response.content_length();
+    ensure_update_content_length(total_bytes)?;
     on_progress(UpdateProgress {
         stage: UpdateStage::Downloading,
         downloaded_bytes: 0,
@@ -874,7 +884,11 @@ where
                     break;
                 }
             };
-            downloaded_bytes += chunk.len() as u64;
+            let next_downloaded_bytes = downloaded_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("下载安装包大小溢出"))?;
+            ensure_update_download_size(next_downloaded_bytes, "安装包下载总大小")?;
+            downloaded_bytes = next_downloaded_bytes;
             bytes.extend_from_slice(&chunk);
             let percent = total_bytes
                 .filter(|total| *total > 0)
@@ -919,6 +933,7 @@ where
                 "读取安装包失败：{error}（已断点续传 {resumes} 次仍未完成，请检查网络或代理后重试）"
             ));
         };
+        ensure_update_content_length(next.content_length())?;
         if restarted {
             // 服务器不支持续传、整包重新发：丢掉已下载的部分。
             bytes.clear();
@@ -1007,6 +1022,20 @@ where
         }),
     );
     Ok((installer_path, downloaded_bytes, total_bytes))
+}
+
+fn ensure_update_content_length(content_length: Option<u64>) -> anyhow::Result<()> {
+    if let Some(size) = content_length {
+        ensure_update_download_size(size, "安装包 Content-Length")?;
+    }
+    Ok(())
+}
+
+fn ensure_update_download_size(size: u64, label: &str) -> anyhow::Result<()> {
+    if size > UPDATE_MAX_DOWNLOAD_BYTES {
+        anyhow::bail!("{label}超过 {} 字节限制", UPDATE_MAX_DOWNLOAD_BYTES);
+    }
+    Ok(())
 }
 
 /// 安装包下载半途断开时最多断点续传几次。
@@ -1515,6 +1544,16 @@ mod tests {
         assert_eq!(observed.last().map(|progress| progress.stage), Some(UpdateStage::Writing));
     }
 
+    #[test]
+    fn installer_download_size_limits_cover_content_length_and_stream_total() {
+        assert!(ensure_update_content_length(Some(UPDATE_MAX_DOWNLOAD_BYTES)).is_ok());
+        assert!(ensure_update_content_length(Some(UPDATE_MAX_DOWNLOAD_BYTES + 1)).is_err());
+        assert!(ensure_update_download_size(UPDATE_MAX_DOWNLOAD_BYTES, "下载总大小").is_ok());
+        assert!(
+            ensure_update_download_size(UPDATE_MAX_DOWNLOAD_BYTES + 1, "下载总大小").is_err()
+        );
+    }
+
     /// #3567：下载半途断开时按 Range 从断点续传，拼出完整安装包。
     #[tokio::test]
     async fn interrupted_download_resumes_from_the_received_bytes() {
@@ -1846,6 +1885,34 @@ mod tests {
         assert!(release_checksum_url(&release).is_err());
         release.asset_url = Some("https://example.test/setup.exe".into());
         assert!(release_checksum_url(&release).is_err());
+    }
+
+    #[tokio::test]
+    async fn personal_update_rejects_oversized_manifest_even_with_valid_first_line() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mut sums = format!("{}  setup.exe\n", sha256_hex(b"test-installer")).into_bytes();
+        sums.resize(CHECKSUMS_MAX_BYTES + 1, b' ');
+        Mock::given(method("GET"))
+            .and(path("/SHA256SUMS.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(sums))
+            .mount(&server)
+            .await;
+        let release = Release {
+            version: "v2.9.26.2".into(),
+            url: String::new(),
+            body: String::new(),
+            asset_name: Some("setup.exe".into()),
+            asset_url: Some(format!("{}/setup.exe", server.uri())),
+            asset_sha256: None,
+            checksums_url: Some(format!("{}/SHA256SUMS.txt", server.uri())),
+            prerelease: false,
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = resolve_release_sha256(&client, &release).await.unwrap_err();
+        assert!(error.to_string().contains(&CHECKSUMS_MAX_BYTES.to_string()), "{error:#}");
     }
 
     #[tokio::test]

@@ -101,6 +101,8 @@ const window = Object.assign(new EventTarget(), {
 const context = vm.createContext({
   window, document, Date, setTimeout, setInterval, clearTimeout, clearInterval, structuredClone,
   codexPlusBackendGeneration: 1, codexPlusBackendFailureCount: 0, codexPlusActiveEntry: () => null,
+  codexPlusHostToken: Object.freeze({}), codexPlusCurrentExtensionScriptKey: () => "fixture",
+  codexPlusExtensionManifest: () => null,
   checkBackendStatus: () => bridge("/backend/status"),
   codexPlusInjectionStillCurrent: () => true, codexPlusCurrentSessionId: () => sessionId,
   codexPlusWantsSessionWatch: () => true, sessionId,

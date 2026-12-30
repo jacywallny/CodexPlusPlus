@@ -171,16 +171,16 @@ export function TrayPanel() {
   };
   const loadSettings = async () => {
     try {
-      const result = await invoke<{ settings?: TraySettings }>("load_settings");
-      if (result.settings) setSettings(result.settings);
+      const result = await invoke<TraySettings & { status: string }>("load_tray_settings");
+      if (result.status === "ok" && Array.isArray(result.relayProfiles)) setSettings(result);
     } catch {
       // 同上。
     }
   };
   const loadGateway = async () => {
     try {
-      const result = await invoke<GatewayResult>("load_gateway");
-      if (result.gateway && Array.isArray(result.pool)) setPayload(result as GatewayPayload);
+      const result = await invoke<GatewayResult>("load_tray_gateway");
+      if (result.status === "ok" && result.gateway && Array.isArray(result.pool)) setPayload(result as GatewayPayload);
     } catch {
       // 网关读不到时网关页签显示说明。
     }

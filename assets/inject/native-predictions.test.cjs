@@ -171,7 +171,10 @@ function harness({ provider = "custom-relay", respond = true } = {}) {
     },
   };
   const deliver = (data) => { for (const listener of [...listeners]) listener({ data }); };
-  const context = vm.createContext({ module: { exports: {} }, window, queueMicrotask, Symbol, URL });
+  const context = vm.createContext({
+    module: { exports: {} }, window, queueMicrotask, Symbol, URL,
+    codexPlusCompanionBridge: (route, payload) => window.fixtureHostBridge?.(route, payload),
+  });
   vm.runInContext(helper, context);
   const api = window.__codexPlusNativePredictions;
   api.runtime.update(enabled);
@@ -651,7 +654,7 @@ async function runIndependentPredictionsTests() {
   api.observePreference(true);
   const calls = [];
   let reply;
-  window.__codexSessionDeleteBridge = (route, payload) => {
+  window.fixtureHostBridge = (route, payload) => {
     if (route === "/diagnostics/log") return;
     calls.push(JSON.parse(JSON.stringify({ route, payload })));
     return new Promise((resolve) => { reply = resolve; });
@@ -712,7 +715,7 @@ async function runLiveClientTests() {
   api.observePreference(true);
   api.gate(false, "local", "availability");
   const requests = [], calls = [];
-  window.__codexSessionDeleteBridge = async (route, payload) => {
+  window.fixtureHostBridge = async (route, payload) => {
     if (route !== "/composer-predictions/generate") return;
     calls.push(JSON.parse(JSON.stringify(payload)));
     return { status: "ok", text: '{"suggestion":"复核"}' };

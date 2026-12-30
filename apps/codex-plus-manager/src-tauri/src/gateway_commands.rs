@@ -1549,7 +1549,19 @@ fn notify_codex_model_catalog_changed() {
 /// 界面每隔几秒轮询一次：读设置、gateway.json、检查各 Agent 配置漂移都是文件 IO，
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
-pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<GatewayPayload>> {
+pub async fn load_gateway(
+    window: tauri::WebviewWindow,
+    rescan_agents: Option<bool>,
+) -> CommandResult<Option<GatewayPayload>> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", None);
+    }
+    load_gateway_impl(rescan_agents).await
+}
+
+pub(crate) async fn load_gateway_impl(
+    rescan_agents: Option<bool>,
+) -> CommandResult<Option<GatewayPayload>> {
     if let Err(error) = GatewayStore::default().separate_provider_pools() {
         return failed(&format!("供应商迁移未完成，已保留旧配置。{error}"), None);
     }
@@ -1561,6 +1573,38 @@ pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<G
     }).await {
         Ok(result) => result,
         Err(error) => failed(&format!("读取网关状态失败：{error}"), None),
+    }
+}
+
+/// 托盘面板使用的网关快照。与主窗口共用构造逻辑，但清除每个 Agent 的本地访问令牌。
+#[tauri::command]
+pub async fn load_tray_gateway(window: tauri::WebviewWindow) -> CommandResult<Option<GatewayPayload>> {
+    if window.label() != crate::tray_panel::LABEL {
+        return failed("请从托盘面板操作。", None);
+    }
+    let mut result = load_gateway_impl(None).await;
+    if let Some(payload) = result.payload.as_mut() {
+        clear_tray_gateway_credentials(&mut payload.gateway);
+        // 托盘只用网关池显示模型和额度，无需直连明细、代理凭据或自定义请求头。
+        payload.codex_providers.clear();
+        payload.agy_direct_providers.clear();
+        for provider in &mut payload.pool {
+            provider.base_url = crate::commands::tray_provider_origin(&provider.base_url);
+            provider.proxy.clear();
+            provider.custom_headers.clear();
+        }
+    }
+    result
+}
+
+fn clear_tray_gateway_credentials(gateway: &mut GatewaySettings) {
+    gateway.providers.clear();
+    gateway.agy_direct_providers.clear();
+    gateway.extra.clear();
+    for binding in gateway.bindings.values_mut() {
+        binding.token.clear();
+        binding.restore = Default::default();
+        binding.extra.clear();
     }
 }
 
@@ -4136,6 +4180,41 @@ mod tests {
     use super::parse_version;
 
     #[test]
+    fn tray_gateway_removes_tokens_and_private_pool_state_without_losing_routes() {
+        use codex_plus_core::gateway::store::GatewayProvider;
+        use super::{AgentBinding, GatewaySettings, RelayProfile};
+
+        let mut gateway = GatewaySettings::default();
+        let private = GatewayProvider::new(RelayProfile {
+            api_key: "fixture-private-key".into(),
+            ..RelayProfile::default()
+        }, "fixture");
+        gateway.providers.push(private.clone());
+        gateway.agy_direct_providers.push(private);
+        for agent in ["codex", "antigravity"] {
+            let mut binding = AgentBinding {
+                enabled: true,
+                model: "example-model".into(),
+                token: "fixture-private-token".into(),
+                ..AgentBinding::default()
+            };
+            binding.restore.restored_endpoint = Some("fixture-private-restore".into());
+            binding.extra.insert("fixture".into(), serde_json::json!("fixture-private-extra"));
+            gateway.bindings.insert(agent.into(), binding);
+        }
+        super::clear_tray_gateway_credentials(&mut gateway);
+        assert!(gateway.providers.is_empty());
+        assert!(gateway.agy_direct_providers.is_empty());
+        for agent in ["codex", "antigravity"] {
+            let binding = &gateway.bindings[agent];
+            assert!(binding.enabled);
+            assert_eq!(binding.model, "example-model");
+            assert!(binding.token.is_empty());
+        }
+        assert!(!serde_json::to_string(&gateway).unwrap().contains("fixture-private"));
+    }
+
+    #[test]
     fn session_usage_ranges_include_both_local_dates() {
         use serde_json::json;
         for (range, from, to) in [
@@ -5787,7 +5866,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     }
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
-            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway(None))),
+            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway_impl(None))),
             "probe_provider_row_billing" => {
                 let id: String = arg(&args, "id")?;
                 let direct: bool = arg(&args, "direct")?;

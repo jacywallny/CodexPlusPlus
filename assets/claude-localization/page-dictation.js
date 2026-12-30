@@ -25,6 +25,7 @@
   var STYLE_ID = 'claude-cn-dictation-style';
   /** 录到这么长自动停，避免用户忘了点停止一直占着麦克风。 */
   var MAX_RECORD_MS = 5 * 60 * 1000;
+  var MAX_RECORD_BYTES = 25 * 1024 * 1024;
 
   try {
     var isClaudeHost = /(^|\.)claude\.(ai|com)$/.test(location.hostname);
@@ -481,7 +482,15 @@
       state.phase = 'transcribing';
       renderButton();
       try {
+        if (blob.size > MAX_RECORD_BYTES) {
+          notify('录音超过 25 MiB 限制');
+          return;
+        }
         var wav = await toWav(blob);
+        if (wav.size > MAX_RECORD_BYTES) {
+          notify('录音超过 25 MiB 限制');
+          return;
+        }
         var audioBase64 = await base64Of(wav);
         var result = await callHost({
           action: 'transcribe',

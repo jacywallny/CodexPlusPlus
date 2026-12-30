@@ -91,7 +91,7 @@
     state.diagnostics.push(entry);
     if (state.diagnostics.length > 50) state.diagnostics.splice(0, state.diagnostics.length - 50);
     try {
-      const bridge = root.__codexSessionDeleteBridge;
+      const bridge = typeof codexPlusCompanionBridge === "function" ? codexPlusCompanionBridge : null;
       if (typeof bridge === "function") {
         Promise.resolve(bridge("/diagnostics/log", { event: `native_predictions.${event}`, detail })).catch(() => {});
       }
@@ -822,7 +822,7 @@
         if (thread?.id !== threadId || thread.modelProvider !== "openai") return;
         const context = completedTurnText(turn, target);
         const status = runtime.status();
-        const bridge = root.__codexSessionDeleteBridge;
+        const bridge = typeof codexPlusCompanionBridge === "function" ? codexPlusCompanionBridge : null;
         if (!context || entry.done || state.preference !== true || !status.enabled || status.independentRelayId !== relayId
           || (isCurrent && !isCurrent()) || typeof bridge !== "function") return;
         diagnostic("independent_prediction_started");

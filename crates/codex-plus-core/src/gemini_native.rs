@@ -248,11 +248,11 @@ pub(crate) async fn normalize(
             while !dec.is_finished() {
                 let mut out = Vec::new();
                 if let Some(chunk) = res.chunk().await? {
-                    for (_, data) in reader.push(&chunk) {
+                    for (_, data) in reader.push(&chunk)? {
                         out.extend(decode(&mut dec, &data)?);
                     }
                 } else {
-                    if let Some((_, data)) = reader.finish() {
+                    if let Some((_, data)) = reader.finish()? {
                         out.extend(decode(&mut dec, &data)?);
                     }
                     out.extend(finish(&mut dec)?);
@@ -373,6 +373,24 @@ mod tests {
             .build().unwrap();
         assert_eq!(req.headers()["x-goog-api-key"], "test-only");
         assert!(!req.headers().contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn gemini_native_sse_accepts_final_event_without_newline_and_rejects_oversized_line() {
+        let model = "gemini-4-neon-xhigh";
+        let response = |data: String| -> reqwest::Response {
+            http::Response::builder().header("content-type", "text/event-stream")
+                .body(reqwest::Body::from(data)).unwrap().into()
+        };
+        let event = json!({"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]});
+        let sse = normalize(response(format!("data: {event}")), model, true)
+            .await.unwrap().text().await.unwrap();
+        assert!(sse.contains("OK"));
+
+        // 同一个合法事件仅增加 JSON 前的空白，确认超限在 SSE 层终止，不作为正常回复交付。
+        let oversized = format!("data: {}{event}\n\n", " ".repeat(4 * 1024 * 1024));
+        let res = normalize(response(oversized), model, true).await.unwrap();
+        assert!(res.bytes().await.is_err());
     }
 
     #[tokio::test]

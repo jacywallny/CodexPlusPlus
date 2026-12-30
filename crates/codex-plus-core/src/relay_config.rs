@@ -2143,20 +2143,20 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
     )
 }
 
+// 纯官方登录测试固定走官方端点（含配置为空的 #1488），混合 API Key 沿用供应商地址。
+fn relay_test_base_url(profile: &RelayProfile) -> String {
+    if crate::official_login::is_official_login_profile(profile) {
+        crate::official_login::official_base_url()
+    } else {
+        relay_profile_base_url(profile)
+    }
+}
+
 pub async fn test_relay_profile(
     profile: &RelayProfile,
     model: &str,
 ) -> anyhow::Result<RelayProfileTestResult> {
-    // 官方 profile 的 `configContents` 在管理端归一化时会被清空
-    // （App.tsx 里 `relayMode === "official"` 分支写空串），于是 `relay_profile_base_url`
-    // 返回空串、被下面的空值校验直接拒绝 —— 而官方模式下界面根本没有 base_url 输入框，
-    // 用户无处可填（issue #1488）。这里给官方模式兜一个内置地址。
-    let mut base_url = relay_profile_base_url(profile);
-    if base_url.trim().is_empty()
-        && profile.relay_mode == crate::settings::RelayMode::Official
-    {
-        base_url = crate::official_login::official_base_url();
-    }
+    let base_url = relay_test_base_url(profile);
     let base_url = base_url.trim().trim_end_matches('/');
     if base_url.is_empty() {
         anyhow::bail!("Base URL 不能为空");
@@ -2228,7 +2228,7 @@ pub async fn test_relay_profile(
             .await?;
         let v1_status = v1_response.status().as_u16();
         if v1_status < 400 {
-            let response_text = v1_response.text().await.unwrap_or_default();
+            let response_text = read_relay_test_text(v1_response).await?;
             let (protocol_valid, completion_status) = validate_relay_test_response(profile.protocol, v1_status, &response_text);
             if protocol_valid { return Ok(RelayProfileTestResult {
                 protocol_valid,
@@ -2243,7 +2243,7 @@ pub async fn test_relay_profile(
         }
     }
 
-    let response_text = response.text().await.unwrap_or_default();
+    let response_text = read_relay_test_text(response).await?;
     let (protocol_valid, completion_status) = validate_relay_test_response(profile.protocol, http_status, &response_text);
     Ok(RelayProfileTestResult {
         http_status,
@@ -2252,6 +2252,17 @@ pub async fn test_relay_profile(
         protocol_valid,
         completion_status,
     })
+}
+
+const RELAY_TEST_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_relay_test_text(mut response: reqwest::Response) -> anyhow::Result<String> {
+    let bytes = crate::protocol_proxy::read_limited_upstream_body(
+        &mut response,
+        RELAY_TEST_RESPONSE_MAX_BYTES,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 模型协议验收与 HTTP 连通分开；合法但被 token 预算截断的响应显示警告。
@@ -9925,6 +9936,23 @@ fn account_label_from_jwt(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_test_pins_official_login_and_preserves_mixed_api_endpoint() {
+        let mut profile = RelayProfile {
+            relay_mode: RelayMode::Official,
+            official_mix_api_key: false,
+            base_url: "https://relay.example/v1".into(),
+            upstream_base_url: "https://relay.example/v1".into(),
+            ..RelayProfile::default()
+        };
+        assert_eq!(relay_test_base_url(&profile), crate::official_login::official_base_url());
+        profile.official_mix_api_key = true;
+        assert_eq!(relay_test_base_url(&profile), "https://relay.example/v1");
+        profile.relay_mode = RelayMode::PureApi;
+        profile.official_mix_api_key = false;
+        assert_eq!(relay_test_base_url(&profile), "https://relay.example/v1");
+    }
 
     #[test]
     fn failed_config_write_recovers_only_the_auth_generation_written_by_this_transaction() {

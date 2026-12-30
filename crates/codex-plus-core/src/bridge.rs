@@ -68,12 +68,31 @@ static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(100);
 /// 同一目标再次安装 Bridge 时，旧会话会在下一次消息循环中退出并关闭 socket，
 /// 避免多份 CDP 会话同时应答同一个页面请求。不同目标互不影响。
 static NEXT_BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(1);
-static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+// 仅在安装成功后一起发布代际和调用凭据，重装失败时仍保留旧桥。
+static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, BridgeGeneration>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+#[test]
+fn bridge_authorization_follows_successful_generations_only() {
+    let target = "bridge-generation-authorization-test";
+    let active = next_bridge_generation(target);
+    assert!(publish_bridge_generation(&active));
+    let failed = next_bridge_generation(target);
+    release_bridge_generation(&failed);
+    assert_eq!(bridge_capability_for_target(target).as_ref(), Some(&active.capability));
+    let next = next_bridge_generation(target);
+    assert!(publish_bridge_generation(&next));
+    release_bridge_generation(&active);
+    assert_eq!(bridge_capability_for_target(target).as_ref(), Some(&next.capability));
+    release_bridge_generation(&next);
+    assert!(bridge_capability_for_target(target).is_none());
+}
 
 #[derive(Clone)]
 struct BridgeGeneration {
     target: String,
+    capability: String,
     id: u64,
 }
 
@@ -88,6 +107,7 @@ struct CompletedBridgeCall {
 fn next_bridge_generation(target: &str) -> BridgeGeneration {
     BridgeGeneration {
         target: target.to_string(),
+        capability: uuid::Uuid::new_v4().to_string(),
         id: NEXT_BRIDGE_GENERATION.fetch_add(1, Ordering::SeqCst),
     }
 }
@@ -99,15 +119,15 @@ fn publish_bridge_generation(generation: &BridgeGeneration) -> bool {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if generations
             .get(&generation.target)
-            .is_some_and(|current| *current > generation.id)
+            .is_some_and(|current| current.id > generation.id)
         {
             return false;
         }
-        generations.insert(generation.target.clone(), generation.id)
+        generations.insert(generation.target.clone(), generation.clone())
     };
-    if let Some(old_id) = previous {
-        if old_id != generation.id {
-            release_capture_generation(old_id);
+    if let Some(old) = previous {
+        if old.id != generation.id {
+            release_capture_generation(old.id);
         }
     }
     true
@@ -118,7 +138,7 @@ fn bridge_generation_is_current(generation: &BridgeGeneration) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&generation.target)
-        .is_some_and(|current| *current == generation.id)
+        .is_some_and(|current| current.id == generation.id)
 }
 
 fn release_bridge_generation(generation: &BridgeGeneration) {
@@ -127,7 +147,7 @@ fn release_bridge_generation(generation: &BridgeGeneration) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if generations
         .get(&generation.target)
-        .is_some_and(|current| *current == generation.id)
+        .is_some_and(|current| current.id == generation.id)
     {
         generations.remove(&generation.target);
     }
@@ -135,7 +155,10 @@ fn release_bridge_generation(generation: &BridgeGeneration) {
     release_capture_generation(generation.id);
 }
 
-pub fn build_bridge_script(binding_name: &str) -> String {
+pub const BRIDGE_CAPABILITY_FIELD: &str = "__codexPlusBridgeCapability";
+const BRIDGE_HOST_TOKEN_REGISTRATION: &str = "__codexPlusRegisterHostToken";
+
+pub fn build_bridge_script(binding_name: &str, capability: &str) -> String {
     format!(
         r#"
 (() => {{
@@ -148,6 +171,8 @@ pub fn build_bridge_script(binding_name: &str) -> String {
     }});
   }}
   window.__codexSessionDeleteCallbacks = new Map();
+  const bridgeCapability = {capability};
+  let hostToken = null;
   window.__codexSessionDeleteSeq = Number.isFinite(window.__codexSessionDeleteSeq)
     ? window.__codexSessionDeleteSeq
     : 0;
@@ -165,14 +190,48 @@ pub fn build_bridge_script(binding_name: &str) -> String {
     window.__codexSessionDeleteCallbacks.delete(id);
     callback.resolve({{ status: "failed", message }});
   }};
-  window.__codexSessionDeleteBridge = (path, payload) => new Promise((resolve) => {{
+  window.__codexSessionDeleteBridge = (path, payload, authorization, requestedKind) => new Promise((resolve, reject) => {{
+    const body = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? {{ ...payload }}
+      : {{ value: payload }};
+    const kind = requestedKind || body.__codexPlusBridgeKind;
+    if (kind !== "extension" && kind !== "host") {{
+      reject(new Error("桥接请求缺少调用方类型"));
+      return;
+    }}
+    if ((kind === "host" || kind === "extension") && (hostToken === null || authorization !== hostToken) && authorization !== bridgeCapability) {{
+      reject(new Error("桥接请求未通过宿主授权"));
+      return;
+    }}
     const id = String(++window.__codexSessionDeleteSeq);
     window.__codexSessionDeleteCallbacks.set(id, {{ resolve }});
-    window.{binding_name}(JSON.stringify({{ id, path, payload }}));
+    body.__codexPlusBridgeKind = kind;
+    body["{capability_field}"] = bridgeCapability;
+    window.{binding_name}(JSON.stringify({{ id, path, payload: body }}));
+  }});
+  Object.defineProperty(window.__codexSessionDeleteBridge, "{host_token_registration}", {{
+    configurable: true,
+    value(token) {{
+      if (hostToken !== null || (typeof token !== "object" && typeof token !== "function") || token === null) return false;
+      hostToken = token;
+      return true;
+    }},
   }});
 }})();
-"#
+"#,
+        capability_field = BRIDGE_CAPABILITY_FIELD,
+        host_token_registration = BRIDGE_HOST_TOKEN_REGISTRATION,
+        capability = serde_json::to_string(capability).expect("bridge capability is valid JSON"),
     )
+}
+
+#[cfg(test)]
+fn bridge_capability_for_target(target: &str) -> Option<String> {
+    CURRENT_BRIDGE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(target)
+        .map(|generation| generation.capability.clone())
 }
 
 pub fn bridge_health_check_script() -> &'static str {
@@ -250,13 +309,21 @@ mod native_quota_settings_tests {
             .map(|profile| profile["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["agg", "login", "api"]);
-        assert_eq!(payload["aggregateRelayProfiles"][0]["members"][1]["relayId"], "api");
+        assert_eq!(
+            payload["aggregateRelayProfiles"][0]["members"][1]["relayId"],
+            "api"
+        );
         assert!(!payload.to_string().contains("sk-secret"), "{payload}");
 
         settings.active_relay_id = "login".to_string();
         let payload = native_quota_settings_from(&settings);
         assert_eq!(payload["relayProfiles"].as_array().unwrap().len(), 1);
-        assert!(payload["aggregateRelayProfiles"].as_array().unwrap().is_empty());
+        assert!(
+            payload["aggregateRelayProfiles"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -308,7 +375,13 @@ pub async fn evaluate_script_with_await_promise(
     script: &str,
     await_promise: bool,
 ) -> anyhow::Result<Value> {
-    evaluate_script_with_await_promise_timeout(websocket_url, script, await_promise, CDP_COMMAND_TIMEOUT).await
+    evaluate_script_with_await_promise_timeout(
+        websocket_url,
+        script,
+        await_promise,
+        CDP_COMMAND_TIMEOUT,
+    )
+    .await
 }
 
 pub(crate) async fn evaluate_script_with_await_promise_timeout(
@@ -331,7 +404,11 @@ pub(crate) async fn evaluate_script_with_await_promise_timeout(
 }
 
 /// 同上，但自定截止时间：页面里要等用户操作（拓展弹框提问）时，默认的 5 秒不够。
-pub async fn evaluate_script_with_timeout(websocket_url: &str, script: &str, timeout: Duration) -> anyhow::Result<Value> {
+pub async fn evaluate_script_with_timeout(
+    websocket_url: &str,
+    script: &str,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
     evaluate_script_with_await_promise_timeout(websocket_url, script, true, timeout).await
 }
 
@@ -754,7 +831,8 @@ pub fn parse_app_server_client_capture_location(value: &Value) -> Option<(String
 }
 
 /// 与渲染层 `codexAppServerClientCaptureMarker` / `Anchor` 相同（00-prelude.js）。
-const APP_SERVER_CLIENT_CAPTURE_MARKER: &str = "AppServerRequestClient is missing a message dispatcher";
+const APP_SERVER_CLIENT_CAPTURE_MARKER: &str =
+    "AppServerRequestClient is missing a message dispatcher";
 const APP_SERVER_CLIENT_CAPTURE_ANCHOR: &str = "async sendRequest(";
 /// 记录的资产脚本上限；新版 Codex 一页通常加载一两百个，按需 chunk 再多也够用。
 const PARSED_ASSET_SCRIPT_LIMIT: usize = 16_384;
@@ -860,7 +938,10 @@ where
         else {
             continue;
         };
-        let Some(text) = source.pointer("/result/scriptSource").and_then(Value::as_str) else {
+        let Some(text) = source
+            .pointer("/result/scriptSource")
+            .and_then(Value::as_str)
+        else {
             continue;
         };
         if let Some((line, column)) = locate_app_server_client_send_request(text) {
@@ -896,8 +977,7 @@ const APP_SERVER_CLIENT_CAPTURE_WATCH_CAP: Duration = Duration::from_secs(8 * 60
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT: Duration = Duration::from_secs(15);
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_ATTEMPTS: usize = 3;
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_RETRY_DELAY: Duration = Duration::from_secs(2);
-const APP_SERVER_CLIENT_CAPTURE_ON_CALL_FRAME: &str =
-    "(()=>{try{const ctor=this.constructor;if(typeof ctor!=='function'||ctor===Object||ctor===Function)return false;if(typeof ctor.prototype?.sendRequest!=='function'&&typeof this.sendRequest!=='function')return false;window.__codexPlusAppServerClientClass=ctor;try{window.__codexPlusModelCatalogRuntime?.installAppServerClientPrototypePatch?.()}catch{}return window.__codexPlusAppServerClientClass===ctor}catch{return false}})()";
+const APP_SERVER_CLIENT_CAPTURE_ON_CALL_FRAME: &str = "(()=>{try{const ctor=this.constructor;if(typeof ctor!=='function'||ctor===Object||ctor===Function)return false;if(typeof ctor.prototype?.sendRequest!=='function'&&typeof this.sendRequest!=='function')return false;window.__codexPlusAppServerClientClass=ctor;try{window.__codexPlusModelCatalogRuntime?.installAppServerClientPrototypePatch?.()}catch{}return window.__codexPlusAppServerClientClass===ctor}catch{return false}})()";
 const APP_SERVER_CLIENT_CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const APP_SERVER_CLIENT_CAPTURE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -982,21 +1062,17 @@ fn release_capture_generation(id: u64) {
 /// 平时捕获只在「模型白名单解锁 / 会话删除」开启时于桥接连接那一刻启动；这里复用该页面
 /// 当前的桥接代际，页面重载后循环随代际退出。每个代际（含启动捕获与按需捕获）最多开一次。返回是否真的新开了。
 pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
-    let Some(id) = CURRENT_BRIDGE_GENERATIONS
+    let Some(generation) = CURRENT_BRIDGE_GENERATIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(websocket_url)
-        .copied()
+        .cloned()
     else {
         return false;
     };
-    if !try_claim_capture_generation(id) {
+    if !try_claim_capture_generation(generation.id) {
         return false;
     }
-    let generation = BridgeGeneration {
-        target: websocket_url.to_string(),
-        id,
-    };
     spawn_app_server_client_capture_with(websocket_url, generation, true, true);
     true
 }
@@ -1077,17 +1153,29 @@ async fn run_app_server_client_capture(
             // 渲染层还给不出坐标：可能是新版产物让它看不到类所在的 chunk（#3052），由调试器按内容找。
             let now = tokio::time::Instant::now();
             let due = now.duration_since(started) >= APP_SERVER_CLIENT_DEBUGGER_LOCATE_AFTER
-                && last_debugger_locate
-                    .is_none_or(|at| now.duration_since(at) >= APP_SERVER_CLIENT_DEBUGGER_LOCATE_INTERVAL);
-            let gate_open = due && match debugger_locate_gate {
-                None => true,
-                Some(gate) => session
-                    .send_command(next_message_id(), "Runtime.evaluate", runtime_evaluate_params(gate))
-                    .await
-                    .ok()
-                    .and_then(|response| response.pointer("/result/result/value").and_then(Value::as_bool))
-                    == Some(true),
-            };
+                && last_debugger_locate.is_none_or(|at| {
+                    now.duration_since(at) >= APP_SERVER_CLIENT_DEBUGGER_LOCATE_INTERVAL
+                });
+            let gate_open = due
+                && match debugger_locate_gate {
+                    None => true,
+                    Some(gate) => {
+                        session
+                            .send_command(
+                                next_message_id(),
+                                "Runtime.evaluate",
+                                runtime_evaluate_params(gate),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|response| {
+                                response
+                                    .pointer("/result/result/value")
+                                    .and_then(Value::as_bool)
+                            })
+                            == Some(true)
+                    }
+                };
             if gate_open {
                 last_debugger_locate = Some(now);
                 match locate_app_server_client_via_debugger(&mut session, &generation).await {
@@ -1115,10 +1203,15 @@ async fn run_app_server_client_capture(
         return Ok(());
     };
     capture_app_server_client_at_location(
-        &mut session, &generation, (url_regex, line_number, column_number),
-        APP_SERVER_CLIENT_CAPTURE_COMMAND_TIMEOUT, APP_SERVER_CLIENT_CAPTURE_WATCH_CAP,
+        &mut session,
+        &generation,
+        (url_regex, line_number, column_number),
+        APP_SERVER_CLIENT_CAPTURE_COMMAND_TIMEOUT,
+        APP_SERVER_CLIENT_CAPTURE_WATCH_CAP,
         APP_SERVER_CLIENT_CAPTURE_CLEANUP_TIMEOUT,
-    ).await.map(|_| ())
+    )
+    .await
+    .map(|_| ())
 }
 
 #[derive(Default)]
@@ -1372,8 +1465,34 @@ pub async fn install_bridge(
     new_document_scripts: &[String],
 ) -> anyhow::Result<()> {
     let socket = connect_cdp_websocket(websocket_url).await?;
-    let mut session = CdpSession::new(socket).with_handler(handler);
     let generation = next_bridge_generation(websocket_url);
+    let handler_capability = generation.capability.clone();
+    let raw_handler = handler;
+    let authorized_handler: BridgeHandler = Arc::new(move |path, payload| {
+        let expected = handler_capability.clone();
+        let raw_handler = raw_handler.clone();
+        Box::pin(async move {
+            let mut payload = payload;
+            let Some(object) = payload.as_object_mut() else {
+                bail!("桥接请求缺少授权载荷");
+            };
+            let provided = object
+                .remove(BRIDGE_CAPABILITY_FIELD)
+                .and_then(|value| value.as_str().map(str::to_owned));
+            if provided.as_deref() != Some(expected.as_str()) {
+                bail!("桥接请求授权已失效");
+            }
+            let kind = object
+                .get("__codexPlusBridgeKind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !matches!(kind, "host" | "extension") {
+                bail!("桥接请求缺少调用方类型");
+            }
+            raw_handler(path, payload).await
+        })
+    });
+    let mut session = CdpSession::new(socket).with_handler(authorized_handler);
     session = session.with_generation(generation.clone());
     let mut registered_script_ids = Vec::new();
 
@@ -1393,7 +1512,7 @@ pub async fn install_bridge(
             .send_command(3, "Runtime.addBinding", json!({ "name": binding_name }))
             .await?;
 
-        let bridge_script = build_bridge_script(binding_name);
+        let bridge_script = build_bridge_script(binding_name, &generation.capability);
         let response = session
             .send_command(
                 4,
@@ -1412,6 +1531,18 @@ pub async fn install_bridge(
         check_install_evaluation(response, 5)?;
 
         for script in new_document_scripts {
+            // 单个 preload 的语法错误只登记该拓展的报错脚本，避免回滚整个桥接和其余拓展。
+            let fallback = crate::extension_launch::preload_parse_failure(script);
+            let script = if let Some(failure) = fallback.as_ref() {
+                let compiled = session.send_command(
+                    next_message_id(),
+                    "Runtime.compileScript",
+                    json!({ "expression": script, "sourceURL": "codex-plus-preload.js", "persistScript": false }),
+                ).await?;
+                if compiled.pointer("/result/exceptionDetails").is_some() { failure } else { script }
+            } else {
+                script
+            };
             let message_id = next_message_id();
             let response = session
                 .send_command(
@@ -1723,11 +1854,13 @@ where
             self.wait_for_id(message_id, method.to_string()).await
         })
         .await
-        .map_err(|error| anyhow::Error::new(error).context(CdpCommandTimeout {
-            method: method.to_string(),
-            message_id,
-            seconds: timeout.as_secs(),
-        }))?
+        .map_err(|error| {
+            anyhow::Error::new(error).context(CdpCommandTimeout {
+                method: method.to_string(),
+                message_id,
+                seconds: timeout.as_secs(),
+            })
+        })?
     }
 
     async fn send_command_without_wait(
@@ -1816,7 +1949,8 @@ where
                     if is_codex_asset_script_url(url)
                         && self.parsed_asset_scripts.len() < PARSED_ASSET_SCRIPT_LIMIT
                     {
-                        self.parsed_asset_scripts.push((id.to_string(), url.to_string()));
+                        self.parsed_asset_scripts
+                            .push((id.to_string(), url.to_string()));
                     }
                 }
             }
@@ -2375,7 +2509,12 @@ mod native_quota_lifecycle_tests {
 
     #[tokio::test]
     async fn native_quota_cancellation_never_disposes_the_page_policy() {
-        for cancel_at in ["Runtime.enable", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate", "serving"] {
+        for cancel_at in [
+            "Runtime.enable",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Runtime.evaluate",
+            "serving",
+        ] {
             let commands = cancelled_session(cancel_at).await;
             let evaluates = commands
                 .iter()
@@ -2849,9 +2988,15 @@ assert.equal(throwingCalls, 1);
         let expected: usize = second_line[..brace].chars().map(char::len_utf16).sum();
         assert_eq!(column as usize, expected);
         // 锚点离标记太远（不是同一个方法）或缺失时不能乱定位。
-        let far = format!("async sendRequest(){{{}}}AppServerRequestClient is missing a message dispatcher", "x".repeat(300));
+        let far = format!(
+            "async sendRequest(){{{}}}AppServerRequestClient is missing a message dispatcher",
+            "x".repeat(300)
+        );
         assert_eq!(locate_app_server_client_send_request(&far), None);
-        assert_eq!(locate_app_server_client_send_request("no marker here"), None);
+        assert_eq!(
+            locate_app_server_client_send_request("no marker here"),
+            None
+        );
     }
 
     #[test]
@@ -2860,14 +3005,20 @@ assert.equal(throwingCalls, 1);
             escape_js_regex("app://-/assets/async/739301.37a39f26d6.js"),
             "app://-/assets/async/739301\\.37a39f26d6\\.js"
         );
-        assert_eq!(escape_js_regex("a+b(c)[d]{e}|f^g$h?i*j\\k"), "a\\+b\\(c\\)\\[d\\]\\{e\\}\\|f\\^g\\$h\\?i\\*j\\\\k");
-        assert!(is_codex_asset_script_url("app://-/assets/async/739301.37a39f26d6.js"));
-        assert!(is_codex_asset_script_url("app://-/assets/app-shared-AbC.js?v=1"));
+        assert_eq!(
+            escape_js_regex("a+b(c)[d]{e}|f^g$h?i*j\\k"),
+            "a\\+b\\(c\\)\\[d\\]\\{e\\}\\|f\\^g\\$h\\?i\\*j\\\\k"
+        );
+        assert!(is_codex_asset_script_url(
+            "app://-/assets/async/739301.37a39f26d6.js"
+        ));
+        assert!(is_codex_asset_script_url(
+            "app://-/assets/app-shared-AbC.js?v=1"
+        ));
         assert!(!is_codex_asset_script_url("blob:app://-/1234"));
         assert!(!is_codex_asset_script_url("app://-/index.html"));
         assert!(!is_codex_asset_script_url(""));
     }
-
 
     /// #3052：Codex 26.1106 的类在按需 chunk 里，渲染层看不到；调试器按 scriptParsed 列出的脚本逐个搜。
     #[tokio::test]
@@ -2884,7 +3035,9 @@ assert.equal(throwingCalls, 1);
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let mut searched = Vec::new();
             loop {
-                let Some(Ok(message)) = socket.next().await else { break };
+                let Some(Ok(message)) = socket.next().await else {
+                    break;
+                };
                 let Ok(text) = message.to_text() else { break };
                 let command: Value = serde_json::from_str(text).unwrap();
                 let id = command["id"].clone();
@@ -2897,10 +3050,17 @@ assert.equal(throwingCalls, 1);
                             ("3", "app://-/assets/async/739301.37a39f26d6.js"),
                             ("4", "blob:app://-/abcd"),
                         ] {
-                            socket.send(Message::Text(json!({
-                                "method": "Debugger.scriptParsed",
-                                "params": { "scriptId": script_id, "url": url }
-                            }).to_string().into())).await.unwrap();
+                            socket
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Debugger.scriptParsed",
+                                        "params": { "scriptId": script_id, "url": url }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
                         }
                         json!({ "id": id, "result": { "debuggerId": "mock" } })
                     }
@@ -2921,7 +3081,10 @@ assert.equal(throwingCalls, 1);
                     }
                     other => panic!("unexpected command {other}"),
                 };
-                socket.send(Message::Text(reply.to_string().into())).await.unwrap();
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
                 if command["method"] == "Debugger.getScriptSource" {
                     break;
                 }
@@ -2938,7 +3101,10 @@ assert.equal(throwingCalls, 1);
             .unwrap()
             .unwrap();
         assert_eq!(location.0, "app://-/assets/async/739301\\.37a39f26d6\\.js");
-        assert_eq!((location.1, location.2), locate_app_server_client_send_request(chunk_source).unwrap());
+        assert_eq!(
+            (location.1, location.2),
+            locate_app_server_client_send_request(chunk_source).unwrap()
+        );
         server.await.unwrap();
         release_bridge_generation(&generation);
     }

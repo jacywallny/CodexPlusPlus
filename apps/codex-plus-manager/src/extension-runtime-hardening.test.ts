@@ -72,6 +72,9 @@ function harness(options: { native?: { context?: boolean; providerSync?: boolean
     codexPlusRegisterExtensionSlot: () => () => {},
     codexPlusExtensionCall: () => Promise.resolve({ status: "ok" }),
   };
+  scope.codexPlusHostBridge = window.__codexSessionDeleteBridge;
+  scope.codexPlusLastAppScope = null;
+  scope.codexPlusExtensionContextToken = Symbol("extensionContext");
   const factory = new Function(...Object.keys(scope), native
     ? `${registrySource}\n${rpcSource}\nreturn {};`
     : `${registrySource}\n${kernelSource}\n${rpcSource}
@@ -366,8 +369,9 @@ describe("没有归属脚本的失败进诊断日志", () => {
         return Promise.resolve({ status: "ok" });
       }),
     };
-    const mark = new Function("window", "document", "sendCodexPlusDiagnostic",
-      `${registrySource}\nreturn codexPlusMarkExtensionFailure;`)(window, {}, extra.sendDiagnostic) as (key: string, message: string) => void;
+    const mark = new Function("window", "document", "sendCodexPlusDiagnostic", "codexPlusHostBridge",
+      `${registrySource}\nreturn codexPlusMarkExtensionFailure;`)(window, {}, extra.sendDiagnostic,
+        (...args: any[]) => window.__codexSessionDeleteBridge?.(...args)) as (key: string, message: string) => void;
     const logged = () => calls.filter((call) => call.payload.event === "extension.kernel_failure").map((call) => call.payload.detail);
     return { window, mark, calls, logged };
   }

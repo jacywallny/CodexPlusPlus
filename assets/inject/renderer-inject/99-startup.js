@@ -1,3 +1,9 @@
+  window.addEventListener("codex-plus-load-user-scripts", () => {
+    if (window.__codexPlusRuntimeGeneration !== codexPlusRuntimeGeneration) return;
+    codexPlusHostBridge("/user-scripts/load", {}).then((result) => {
+      if (result?.status === "failed") console.warn("[Codex++] user scripts:", result.message);
+    }).catch((error) => console.warn("[Codex++] user scripts:", error));
+  }, { once: true });
   installCodexConfigReadDeadline();
   void installCodexForkReadinessFallback();
   installCodexForkStatsigFallback();

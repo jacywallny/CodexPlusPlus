@@ -32,7 +32,7 @@
   const MARK_ATTR = "data-codex-stepwise-outline-id";
   const HIGHLIGHT_CLASS = "codex-stepwise-outline-target-flash";
   const SCRIPT_VERSION = "2.0.8";
-  const PAGE_BRIDGE = "__codexSessionDeleteBridge";
+  const bridgeGeneration = window.__codexPlusRuntimeGeneration;
   const CONVERSATION_TURN_SELECTOR = "div.contents[data-content-search-turn-key]";
   const POPOVER_ID = "codex-stepwise-popover";
   const POSITION_KEY = "codex-stepwise-float-position-v2";
@@ -203,6 +203,7 @@
     && document.getElementById(STYLE_ID)?.dataset.codexStepwiseStyleVersion === SCRIPT_VERSION;
   if (previous?.version === SCRIPT_VERSION
     && previous?.state?.destroyed !== true
+    && previous.bridgeGeneration === bridgeGeneration
     && previousRuntimeHealthy) {
     previous.syncSettings?.();
     previous.start?.();

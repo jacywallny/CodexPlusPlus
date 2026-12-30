@@ -120,9 +120,10 @@ impl ModuleSettings {
 }
 
 fn bootstrap_script(settings: ModuleSettings) -> String {
+    // 预备模块时不要覆盖主注入已绑定宿主桥的预测实现，只需刷新开关。
     // 只发送功能开关和本机 API 身份投影，不能序列化含供应商凭据的后端 settings。
     format!(
-        "{}\n;window.__codexPlusNativeFastUnlock.runtime.update({});\n{}\n;window.__codexPlusNativePredictions.runtime.update({});\nwindow.__codexPlusNativeFastPatchState='armed';\nwindow.__codexPlusNativeFastAssetPatchReady=true;",
+        "{}\n;window.__codexPlusNativeFastUnlock.runtime.update({});\n;if (typeof window.__codexPlusNativePredictions?.runtime?.update !== 'function') {{\n{}\n}}\n;window.__codexPlusNativePredictions.runtime.update({});\nwindow.__codexPlusNativeFastPatchState='armed';\nwindow.__codexPlusNativeFastAssetPatchReady=true;",
         crate::assets::native_fast_unlock_script(),
         json!(settings.fast),
         crate::assets::native_predictions_script(),
@@ -201,7 +202,13 @@ pub(super) async fn install(
     }
     diagnostic("bridge.native_fast_interceptor_ready", json!({}));
     tokio::spawn(async move {
-        let result = watch(&mut session, &generation, &prefixes, &state.prepared_responses).await;
+        let result = watch(
+            &mut session,
+            &generation,
+            &prefixes,
+            &state.prepared_responses,
+        )
+        .await;
         cleanup(&mut session, &generation, &state).await;
         if result.is_err() {
             // 不把 Runtime 异常或响应正文写入诊断。
@@ -266,12 +273,18 @@ async fn initialize_module_with_assets(
         }
         .await;
         match preparation {
-            Err(error) if navigation_retries < 2
-                && bridge_generation_is_current(generation)
-                && error.to_string().ends_with("(code Some(-32000)): Inspected target navigated or closed") =>
+            Err(error)
+                if navigation_retries < 2
+                    && bridge_generation_is_current(generation)
+                    && error
+                        .to_string()
+                        .ends_with("(code Some(-32000)): Inspected target navigated or closed") =>
             {
                 navigation_retries += 1;
-                diagnostic("bridge.native_module_preparation_navigation_retry", json!({ "attempt": navigation_retries }));
+                diagnostic(
+                    "bridge.native_module_preparation_navigation_retry",
+                    json!({ "attempt": navigation_retries }),
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             result => break result?,
@@ -538,8 +551,10 @@ fn rspack_asset_name(name: &str) -> bool {
     name.strip_suffix(".js")
         .and_then(|path| path.split_once('.'))
         .is_some_and(|(id, hash)| {
-            !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())
-                && !hash.is_empty() && hash.bytes().all(|c| c.is_ascii_hexdigit())
+            !id.is_empty()
+                && id.bytes().all(|c| c.is_ascii_digit())
+                && !hash.is_empty()
+                && hash.bytes().all(|c| c.is_ascii_hexdigit())
         })
 }
 
@@ -619,7 +634,10 @@ async fn handle_prepared_response(
         if let Some(phrase) = params["responseStatusText"].as_str() {
             fulfill["responsePhrase"] = json!(phrase);
         }
-        if command(session, "Fetch.fulfillRequest", fulfill).await.is_ok() {
+        if command(session, "Fetch.fulfillRequest", fulfill)
+            .await
+            .is_ok()
+        {
             diagnostic(
                 "bridge.native_fast_asset_patched",
                 json!({"transport":"same_origin_response"}),
@@ -854,7 +872,10 @@ async fn cleanup(session: &mut Session, generation: &BridgeGeneration, state: &I
 fn module_preparation_diagnostics(value: &Value) -> Value {
     let mut matches = serde_json::Map::new();
     // 只记录已知门控的计数，不把模块源码或任意 renderer 字段写进日志。
-    if let Some(counts) = value.pointer("/diagnostics/matches").and_then(Value::as_object) {
+    if let Some(counts) = value
+        .pointer("/diagnostics/matches")
+        .and_then(Value::as_object)
+    {
         for gate in [
             "ui-access",
             "request-access",
@@ -984,7 +1005,10 @@ mod tests {
 
     #[test]
     fn module_diagnostics_do_not_invent_counts_when_matches_are_unavailable() {
-        assert_eq!(module_preparation_diagnostics(&json!({}))["matches"], json!({}));
+        assert_eq!(
+            module_preparation_diagnostics(&json!({}))["matches"],
+            json!({})
+        );
         for matches in [Value::Null, json!([]), json!("unavailable"), json!(1)] {
             let value = json!({ "diagnostics": { "matches": matches } });
             assert_eq!(module_preparation_diagnostics(&value)["matches"], json!({}));
@@ -1162,15 +1186,27 @@ mod tests {
                 let message: Value = serde_json::from_str(&text).unwrap();
                 let method = message["method"].as_str().unwrap();
                 let result = match method {
-                    "Runtime.enable" | "Page.enable" | "Fetch.enable" | "Fetch.disable"
-                    | "Page.removeScriptToEvaluateOnNewDocument" | "Fetch.continueResponse" => json!({}),
-                    "Page.addScriptToEvaluateOnNewDocument" => json!({"identifier":"rspack-script"}),
-                    "Runtime.evaluate" if message["params"]["expression"].as_str().unwrap()
-                        .contains("prepareDocumentModules()") => json!({"result":{"value":{
+                    "Runtime.enable"
+                    | "Page.enable"
+                    | "Fetch.enable"
+                    | "Fetch.disable"
+                    | "Page.removeScriptToEvaluateOnNewDocument"
+                    | "Fetch.continueResponse" => json!({}),
+                    "Page.addScriptToEvaluateOnNewDocument" => {
+                        json!({"identifier":"rspack-script"})
+                    }
+                    "Runtime.evaluate"
+                        if message["params"]["expression"]
+                            .as_str()
+                            .unwrap()
+                            .contains("prepareDocumentModules()") =>
+                    {
+                        json!({"result":{"value":{
                             "ok":true,
                             "modules":[{"url":URL,"patchedSource":MODULE_COMPLETION_MARKER}],
                             "diagnostics":{"format":"rspack","rewriters":{"fast":"patched"}}
-                        }}}),
+                        }}})
+                    }
                     "Runtime.evaluate" | "Fetch.fulfillRequest" => json!({}),
                     other => panic!("unexpected Rspack command {other}"),
                 };
@@ -1178,7 +1214,10 @@ mod tests {
                 if method == "Fetch.fulfillRequest" && message["params"]["requestId"] == "error" {
                     reply = json!({"id":message["id"],"error":{"code":-32000,"message":"mock fulfillment error"}});
                 }
-                socket.send(Message::Text(reply.to_string().into())).await.unwrap();
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
                 commands.push(message);
             }
             commands
@@ -1198,7 +1237,12 @@ mod tests {
         .unwrap();
         assert!(state.fetch_attempted);
         for (id, url, mime, kind) in [
-            ("other", "https://example.com/assets/883398.12d9a6e686.js", "text/javascript", "Script"),
+            (
+                "other",
+                "https://example.com/assets/883398.12d9a6e686.js",
+                "text/javascript",
+                "Script",
+            ),
             ("fetch", URL, "text/javascript", "Fetch"),
             ("mime", URL, "text/html", "Script"),
             ("success", URL, "text/javascript", "Script"),
@@ -1207,17 +1251,29 @@ mod tests {
             let mut event = paused(id, url, mime);
             event["params"]["resourceType"] = json!(kind);
             event["params"]["request"]["method"] = json!("GET");
-            handle_prepared_response(&mut session, &event, &state.prepared_responses).await.unwrap();
+            handle_prepared_response(&mut session, &event, &state.prepared_responses)
+                .await
+                .unwrap();
         }
         cleanup(&mut session, &generation, &state).await;
         session.close().await;
         release_bridge_generation(&generation);
         let commands = server.await.unwrap();
-        let matching = |method: &str| commands.iter().filter(|m| m["method"] == method).collect::<Vec<_>>();
-        assert_eq!(matching("Fetch.enable")[0]["params"]["patterns"], json!([
-            {"urlPattern":URL,"resourceType":"Script","requestStage":"Response"}
-        ]));
-        let script = matching("Page.addScriptToEvaluateOnNewDocument")[0]["params"]["source"].as_str().unwrap();
+        let matching = |method: &str| {
+            commands
+                .iter()
+                .filter(|m| m["method"] == method)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            matching("Fetch.enable")[0]["params"]["patterns"],
+            json!([
+                {"urlPattern":URL,"resourceType":"Script","requestStage":"Response"}
+            ])
+        );
+        let script = matching("Page.addScriptToEvaluateOnNewDocument")[0]["params"]["source"]
+            .as_str()
+            .unwrap();
         assert!(!script.contains(";window.__codexPlusNativeFastUnlock.installModules("));
         // 新文档脚本必须装上页面侧超时守护，否则拦截没触发时会一直停在 armed（#3224）。
         assert!(script.ends_with(&format!(
@@ -1228,15 +1284,22 @@ mod tests {
         assert_eq!(completed.len(), 2);
         assert_eq!(completed[0]["params"]["requestId"], "success");
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.decode(
-                completed[0]["params"]["body"].as_str().unwrap()
-            ).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(completed[0]["params"]["body"].as_str().unwrap())
+                .unwrap(),
             MODULE_COMPLETION_MARKER.as_bytes(),
         );
-        assert!(completed[0]["params"]["responseHeaders"].as_array().unwrap().iter()
-            .any(|header| header["name"] == "Content-Security-Policy"));
-        let continued: Vec<_> = matching("Fetch.continueResponse").into_iter()
-            .map(|message| message["params"]["requestId"].as_str().unwrap()).collect();
+        assert!(
+            completed[0]["params"]["responseHeaders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|header| header["name"] == "Content-Security-Policy")
+        );
+        let continued: Vec<_> = matching("Fetch.continueResponse")
+            .into_iter()
+            .map(|message| message["params"]["requestId"].as_str().unwrap())
+            .collect();
         assert_eq!(continued, ["other", "fetch", "mime", "error"]);
         assert_eq!(matching("Fetch.disable").len(), 1);
         assert!(matching("Page.setBypassCSP").is_empty());
@@ -1414,7 +1477,14 @@ mod tests {
             )
             .await
             .unwrap();
-            watch(&mut session, &generation, &prefixes, &state.prepared_responses).await.unwrap();
+            watch(
+                &mut session,
+                &generation,
+                &prefixes,
+                &state.prepared_responses,
+            )
+            .await
+            .unwrap();
             cleanup(&mut session, &generation, &state).await;
         })
         .await
@@ -1523,6 +1593,7 @@ mod tests {
                 "nativeFastLocalApiConfigured": true,
             })
         );
+        assert!(bootstrap.contains("typeof window.__codexPlusNativePredictions?.runtime?.update !== 'function'"));
         let (_, update) = bootstrap
             .rsplit_once("\n;window.__codexPlusNativePredictions.runtime.update(")
             .unwrap();
@@ -1675,7 +1746,13 @@ mod tests {
         .unwrap();
         let watching_generation = generation.clone();
         let watcher = tokio::spawn(async move {
-            let result = watch(&mut interceptor, &watching_generation, FAST_PREFIXES, &state.prepared_responses).await;
+            let result = watch(
+                &mut interceptor,
+                &watching_generation,
+                FAST_PREFIXES,
+                &state.prepared_responses,
+            )
+            .await;
             cleanup(&mut interceptor, &watching_generation, &state).await;
             result
         });

@@ -58,6 +58,10 @@ function harness(options: { manifest?: unknown; bridge?: (path: string, payload:
   const styles = new Map<string, any>();
   const scope: Record<string, unknown> = {
     window,
+    // 91-extension-api.js 与 91-extension-runtime.js 在这里单独执行，不经过 00-prelude。
+    // 注入主产物中这两个值由 prelude 提前初始化，夹具也提供同一闭包级状态。
+    codexPlusHostToken: Object.freeze({}),
+    codexPlusLastAppScope: null,
     document: {
       hidden: false,
       documentElement: { lang: "zh-CN", setAttribute() {}, removeAttribute() {} },
@@ -447,6 +451,58 @@ describe("多实例（清单 instances）下注册项的 id", () => {
   });
 });
 
+describe("宿主和扩展的桥接身份", () => {
+  it("清单身份与缓存隔离，异步回调继续使用各自初始化时的身份", async () => {
+    const manifest = { id: "first", permissions: { routes: ["/proxy-status"] } };
+    const k = harness({ manifest });
+    let first: any, second: any;
+    k.runScript(k, (ctx: any) => { first = ctx; }, "user:first");
+    manifest.id = "second";
+    k.runScript(k, (ctx: any) => { second = ctx; }, "user:second");
+    await Promise.all([first.call("/proxy-status"), second.call("/proxy-status"), first.call("/proxy-status")]);
+    assert.deepEqual(k.calls("/proxy-status").map(({ payload }) => payload.__codexPlusExtensionId), ["first", "second"]);
+    assert.ok(k.calls("/proxy-status").every(({ payload }) => payload.__codexPlusExtensionManifest === true));
+    await assert.rejects(first.call("/request-log/recent"), /未在 codexpp.json 声明/);
+    assert.equal(k.calls("/request-log/recent").length, 0);
+  });
+
+  it("浮窗只调用本代闭包内的宿主桥，换代和未授权时不使用旧入口", async () => {
+    const bridgeSource = read("floating-panel/runtime/bridge-client.js");
+    const prelude = shard("00-prelude.js");
+    const from = prelude.indexOf("  const codexPlusHostToken =");
+    const to = prelude.indexOf("  let codexPlusLastAppScope", from);
+    assert.ok(from >= 0 && to > from);
+    const calls: string[] = [];
+    let owner: unknown;
+    const bridge = Object.assign(async (path: string, _body: unknown, token: unknown, kind: string) => {
+      calls.push(path);
+      assert.equal(kind, "host");
+      assert.ok(owner && token === owner);
+      return { status: "ok" };
+    }, {
+      __codexPlusRegisterHostToken: (token: unknown) => { owner = token; return true; },
+    });
+    const window = { __codexPlusRuntimeGeneration: 1, __codexSessionDeleteBridge: bridge, setTimeout, clearTimeout };
+    const scope = { window, codexPlusPageClass: "", codexPlusRailSelector: "", codexPlusRailDestinationSelector: "",
+      actionGroupClass: "", moreMenuClass: "" };
+    const mount = new Function(...Object.keys(scope), `
+      let codexPlusCompanionBridge = null;
+      const codexPlusAttachCompanionBridge = bridge => { codexPlusCompanionBridge = bridge; };
+      (() => { ${prelude.slice(from, to)}\n${apiSource} })();
+      const BRIDGE_TIMEOUT_MS = 1000, bridgeGeneration = window.__codexPlusRuntimeGeneration;
+      ${bridgeSource}
+      return bridgeCall;`);
+    const call = mount(...Object.values(scope));
+    assert.equal((await call("/stepwise/settings", {})).status, "ok");
+    assert.equal("codexPlusCompanionBridge" in window, false);
+    window.__codexPlusRuntimeGeneration++;
+    assert.ok((await call("/stepwise/generate", {})).error);
+    const unavailable = mount(...Object.values(scope));
+    assert.ok((await unavailable("/stepwise/settings", {})).error);
+    assert.deepEqual(calls, ["/stepwise/settings"]);
+  });
+});
+
 describe("codexPlus.call 的合并缓存", () => {
   const rows = () => ({ status: "ok", items: [{ id: 1 }, { id: 2 }, { id: 3 }] });
   /** 桥请求由用例手动放行。 */
@@ -775,5 +831,33 @@ describe("同页重复注入后把用户脚本搬到新内核上", () => {
     const mounted = startupSource.indexOf("window.codexPlus = buildCodexPlusExtensionApi();");
     const called = startupSource.indexOf("codexPlusRehomeUserScriptsAfterReinjection();");
     assert.ok(mounted >= 0 && called > mounted);
+  });
+});
+
+describe("独立 MCP 和钩子只调用已登记的后台服务", () => {
+  it("沿用宿主进程内的实例，不能传入路由、权限或调用本地页面服务", async () => {
+    const h = harness({ bridge: () => ({ status: "ok", result: 17 }) });
+    h.window.__codexPlusBackendServices = [{ name: "test.counter", key: "user:demo" }];
+    h.installBuiltins();
+    const bridge = h.window.__codexSessionDeleteBridge;
+    h.window.__codexSessionDeleteBridge = (path: string, payload: unknown, token: unknown, kind: string) => {
+      assert.equal(kind, "host");
+      assert.ok(token && Object.isFrozen(token));
+      return bridge(path, payload);
+    };
+    const call = h.window.__codexPlusBackendServiceCall;
+    const params = { method: "add", args: [2], timeoutMs: 31000, path: "/settings/set", __codexPlusExtensionId: "unknown" };
+    assert.equal(await call("test.counter", params), 17);
+    const calls = h.calls("/extensions/services/call");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].payload, {
+      name: "test.counter", method: "add", args: [2], timeoutMs: 24000,
+    });
+    await assert.rejects(call("sessions", params), /未登记/);
+    await assert.rejects(call("test.counter", { ...params, args: {} }), /参数无效/);
+    h.window.__codexPlusBackendServices = [];
+    h.installBuiltins();
+    await assert.rejects(call("test.counter", params), /未登记/);
+    assert.equal(h.calls("/extensions/services/call").length, 1);
   });
 });

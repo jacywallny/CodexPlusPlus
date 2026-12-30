@@ -15,7 +15,7 @@ use codex_plus_core::session_sources::{
     validate_source_group_key,
 };
 use codex_plus_core::settings::{
-    BackendSettings, RelayMode, RelayProfile, RelaySessionProvider, SettingsStore,
+    BackendSettings, RelayMode, RelayProfile, RelayProtocol, RelaySessionProvider, SettingsStore,
     normalize_provider_sync_provider_list,
 };
 use codex_plus_core::status::{LaunchStatus, StatusStore};
@@ -591,6 +591,26 @@ pub struct SettingsPayload {
     pub settings: BackendSettings,
     pub settings_path: String,
     pub user_scripts: Value,
+}
+
+/// 托盘快捷面板需要的设置摘要。这里不能复用 `SettingsPayload`，因为完整设置包含 API Key、登录快照和自定义请求头。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayRelayProfile {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub base_url: String,
+    pub protocol: RelayProtocol,
+    pub relay_mode: codex_plus_core::settings::RelayMode,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraySettingsPayload {
+    pub relay_profiles_enabled: bool,
+    pub active_relay_id: String,
+    pub relay_profiles: Vec<TrayRelayProfile>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5282,6 +5302,17 @@ pub async fn weixin_connect_catalog() -> Value {
 
 #[tauri::command]
 pub async fn weixin_connect_projects(
+    window: tauri::WebviewWindow,
+    codex_path: Option<String>,
+    work_dir: Option<String>,
+) -> Result<Value, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请从管理器主窗口操作。".to_string());
+    }
+    weixin_connect_projects_impl(codex_path, work_dir).await
+}
+
+pub(crate) async fn weixin_connect_projects_impl(
     codex_path: Option<String>,
     work_dir: Option<String>,
 ) -> Result<Value, String> {
@@ -5682,9 +5713,30 @@ pub async fn native_browser_status() -> NativeBrowserDiagnostics {
     }
 }
 
+// 拒绝其他窗口时不能调用 fallback_settings_payload，它会重新读取完整设置和脚本列表。
+fn denied_settings_command() -> CommandResult<SettingsPayload> {
+    failed(
+        "请从管理器主窗口操作。",
+        SettingsPayload {
+            revision: String::new(),
+            settings: BackendSettings::default(),
+            settings_path: String::new(),
+            user_scripts: Value::Null,
+        },
+    )
+}
+
 // 界面会轮询 / 聚焦时读：不占主线程。
 #[tauri::command(async)]
-pub fn load_settings() -> CommandResult<SettingsPayload> {
+pub fn load_settings(window: tauri::WebviewWindow) -> CommandResult<SettingsPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return denied_settings_command();
+    }
+    load_settings_impl()
+}
+
+// 供独立的模型目录迁移测试复用。仅上方命令注册到 Tauri。
+pub fn load_settings_impl() -> CommandResult<SettingsPayload> {
     let Ok(_guard) = relay_switch_mutex().lock() else {
         return failed(
             "供应商切换锁已损坏，请重启管理器后再试。",
@@ -5741,8 +5793,58 @@ pub fn load_settings() -> CommandResult<SettingsPayload> {
     }
 }
 
+/// 仅保留托盘图标和地址提示所需的来源，不转发用户信息、路径或查询参数。
+pub(crate) fn tray_provider_origin(raw: &str) -> String {
+    tauri::Url::parse(raw.trim())
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+fn tray_settings_payload(settings: BackendSettings) -> TraySettingsPayload {
+    TraySettingsPayload {
+        relay_profiles_enabled: settings.relay_profiles_enabled,
+        active_relay_id: settings.active_relay_id,
+        relay_profiles: settings.relay_profiles.iter().map(|profile| TrayRelayProfile {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            model: codex_plus_core::relay_config::relay_profile_model(profile),
+            base_url: tray_provider_origin(&profile.base_url),
+            protocol: profile.protocol,
+            relay_mode: profile.relay_mode,
+        }).collect(),
+    }
+}
+
+/// 托盘面板只读脱敏后的供应商摘要，不暴露完整设置或用户脚本清单。
+#[tauri::command(async)]
+pub fn load_tray_settings(window: tauri::WebviewWindow) -> CommandResult<TraySettingsPayload> {
+    if window.label() != crate::tray_panel::LABEL {
+        return failed("请从托盘面板操作。", TraySettingsPayload::default());
+    }
+    match SettingsStore::default().load() {
+        Ok(settings) => ok("托盘设置已加载。", tray_settings_payload(settings)),
+        Err(error) => failed(
+            &format!("读取托盘设置失败：{error}"),
+            TraySettingsPayload::default(),
+        ),
+    }
+}
+
 #[tauri::command]
 pub fn save_imported_settings(
+    window: tauri::WebviewWindow,
+    settings: BackendSettings,
+    expected_revision: String,
+) -> CommandResult<SettingsPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return denied_settings_command();
+    }
+    save_imported_settings_impl(settings, expected_revision)
+}
+
+fn save_imported_settings_impl(
     settings: BackendSettings,
     expected_revision: String,
 ) -> CommandResult<SettingsPayload> {
@@ -5751,6 +5853,18 @@ pub fn save_imported_settings(
 
 #[tauri::command]
 pub fn save_settings(
+    window: tauri::WebviewWindow,
+    settings: BackendSettings,
+    expected_revision: Option<String>,
+    validate_app_path: Option<bool>,
+) -> CommandResult<SettingsPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return denied_settings_command();
+    }
+    save_settings_impl(settings, expected_revision, validate_app_path)
+}
+
+pub(crate) fn save_settings_impl(
     settings: BackendSettings,
     expected_revision: Option<String>,
     validate_app_path: Option<bool>,
@@ -11433,7 +11547,7 @@ pub fn preview_import_settings(
     path: String,
 ) -> CommandResult<SettingsPayload> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
-        return failed("请从管理器主窗口操作。", fallback_settings_payload());
+        return denied_settings_command();
     }
     preview_import_settings_inner(path)
 }
@@ -11516,7 +11630,7 @@ pub fn set_settings_path(
     path: String,
 ) -> CommandResult<SettingsPayload> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
-        return failed("请从管理器主窗口操作。", fallback_settings_payload());
+        return denied_settings_command();
     }
     if codex_plus_core::paths::state_dir_override().is_some() {
         return failed(
@@ -11676,7 +11790,18 @@ pub fn relay_status() -> CommandResult<RelayPayload> {
 }
 
 #[tauri::command]
-pub fn read_relay_files() -> CommandResult<RelayFilesPayload> {
+pub fn read_relay_files(window: tauri::WebviewWindow) -> CommandResult<RelayFilesPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed(
+            "请从管理器主窗口操作。",
+            RelayFilesPayload {
+                config_path: String::new(),
+                auth_path: String::new(),
+                config_contents: String::new(),
+                auth_contents: String::new(),
+            },
+        );
+    }
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     match relay_files_payload_from_home(&home) {
         Ok(payload) => ok("配置文件内容已读取。", payload),
@@ -11758,7 +11883,21 @@ pub fn remove_env_conflicts(
 }
 
 #[tauri::command]
-pub fn save_relay_file(request: SaveRelayFileRequest) -> CommandResult<RelayFilesPayload> {
+pub fn save_relay_file(
+    window: tauri::WebviewWindow,
+    request: SaveRelayFileRequest,
+) -> CommandResult<RelayFilesPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed(
+            "请从管理器主窗口操作。",
+            RelayFilesPayload {
+                config_path: String::new(),
+                auth_path: String::new(),
+                config_contents: String::new(),
+                auth_contents: String::new(),
+            },
+        );
+    }
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let Ok(_guard) = relay_switch_mutex().lock() else {
         return failed(
@@ -11979,7 +12118,7 @@ pub fn provider_page_host() -> codex_plus_core::provider_page::ProviderPageHost 
     use codex_plus_core::provider_page::{ProviderLiveConflict, ProviderPageHost, ProviderSwitchResult};
     ProviderPageHost {
         save: std::sync::Arc::new(|settings, revision| {
-            let result = save_settings(settings, revision, None);
+            let result = save_settings_impl(settings, revision, None);
             if result.status == "failed" { Err(result.message) } else { Ok(result.message) }
         }),
         switch: std::sync::Arc::new(|settings, previous_active_relay_id, live_conflict_resolution| {
@@ -12731,7 +12870,7 @@ fn apply_context_entry_blocking(
             },
         );
     }
-    let saved = save_settings(changed.payload.settings, None, None);
+    let saved = save_settings_impl(changed.payload.settings, None, None);
     if saved.status != "ok" {
         return failed(
             &saved.message,
@@ -12808,7 +12947,26 @@ pub fn extract_relay_common_config(
 }
 
 #[tauri::command]
-pub async fn test_relay_profile(profile: RelayProfile) -> CommandResult<RelayProfileTestPayload> {
+pub async fn test_relay_profile(
+    window: tauri::WebviewWindow,
+    profile: RelayProfile,
+) -> CommandResult<RelayProfileTestPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed(
+            "请从管理器主窗口操作。",
+            RelayProfileTestPayload {
+                http_status: 0,
+                endpoint: String::new(),
+                response_preview: String::new(),
+                protocol_valid: false,
+                completion_status: "client_error".to_string(),
+            },
+        );
+    }
+    test_relay_profile_impl(profile).await
+}
+
+async fn test_relay_profile_impl(profile: RelayProfile) -> CommandResult<RelayProfileTestPayload> {
     let profile_name = if profile.name.trim().is_empty() {
         "未命名供应商"
     } else {
@@ -14182,13 +14340,32 @@ pub struct TestVlmResult {
 /// 支持复用已配置供应商、指定 VLM 协议（Chat/Anthropic/Responses）与图片编码方式；
 /// 失败也返回结构化 payload 供前端渲染精确诊断。
 #[tauri::command]
-pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
-    let encoding = codex_plus_core::vision::VlmImageEncoding::parse(&request.image_encoding);
-    let allow_http_url = encoding != codex_plus_core::vision::VlmImageEncoding::DataUrl;
-    // 加固 spec §4.1 第二道门：前端校验可被绕过（IPC 直调），类型与大小在
-    // 信任边界重新校验；非法输入不发起网络请求。
+pub async fn test_vlm(
+    window: tauri::WebviewWindow,
+    request: TestVlmRequest,
+) -> CommandResult<TestVlmResult> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed(
+            "请从管理器主窗口操作。",
+            TestVlmResult {
+                vlm_status: "client_error".to_string(),
+                http_code: None,
+                duration_ms: 0,
+                error: Some("请从管理器主窗口操作。".to_string()),
+                description: None,
+                model: request.model,
+                raw_request: None,
+                raw_response: None,
+            },
+        );
+    }
+    test_vlm_impl(request).await
+}
+
+async fn test_vlm_impl(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
+    // 所有编码都接受 HTTP(S) 输入。Data URL / Base64 由真实请求共用的准备步骤下载并转码。
     if let Err(reason) =
-        codex_plus_core::vision::validate_vlm_test_image(&request.image_data_url, allow_http_url)
+        codex_plus_core::vision::validate_vlm_test_image(&request.image_data_url, true)
     {
         return failed(
             "VLM 测试失败：invalid_image",
@@ -14390,6 +14567,75 @@ fn default_log_lines() -> usize {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn tray_settings_keep_display_fields_without_exporting_credentials() {
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: "fixture".into(),
+            relay_profiles: vec![RelayProfile {
+                id: "fixture".into(),
+                name: "Demo".into(),
+                model: "example-model".into(),
+                api_key: "fixture-private-key".into(),
+                auth_contents: "fixture-private-auth".into(),
+                base_url: "https://user:fixture-private-password@example.test:8443/fixture-private-path?key=fixture-private-query".into(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        let tray = serde_json::to_value(ok("ok", tray_settings_payload(settings))).unwrap();
+        assert_eq!(tray["status"], "ok");
+        assert_eq!(tray["activeRelayId"], "fixture");
+        assert_eq!(tray["relayProfilesEnabled"], true);
+        assert_eq!(tray["relayProfiles"][0]["name"], "Demo");
+        assert_eq!(tray["relayProfiles"][0]["baseUrl"], "https://example.test:8443");
+        assert!(tray.get("settings").is_none());
+        assert!(!tray.to_string().contains("fixture-private"));
+        assert!(tray_provider_origin("invalid").is_empty());
+        assert!(tray_provider_origin("file:///tmp/file").is_empty());
+    }
+
+    #[test]
+    fn denied_settings_reply_has_no_script_inventory_or_revision() {
+        let result = denied_settings_command();
+        assert_eq!(result.status, "failed");
+        assert!(result.payload.settings_path.is_empty());
+        assert!(result.payload.revision.is_empty());
+        assert!(result.payload.user_scripts.is_null());
+        assert_eq!(
+            result.payload.settings.relay_profiles,
+            BackendSettings::default().relay_profiles
+        );
+    }
+
+    #[test]
+    fn vlm_data_url_encoding_accepts_remote_image_input() {
+        // 留空模型和地址，让 IPC 校验通过后停在配置检查，不访问网络。
+        for (url, expected) in [
+            ("https://example.test/image.png", "client_error"),
+            ("ftp://example.test/image.png", "invalid_image"),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "imageEncoding": "dataUrl",
+                "imageDataUrl": url,
+            }))
+            .unwrap();
+            let result = tauri::async_runtime::block_on(super::test_vlm_impl(request));
+            assert_eq!(result.payload.vlm_status, expected);
+        }
+    }
+
+    #[test]
+    fn weixin_import_directory_checks_local_path_and_outbound_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_string_lossy().into_owned();
+        let check = super::weixin_connect_check_import_directory;
+        assert!(check(path.clone(), String::new(), false).is_ok());
+        assert!(check(root.path().join("missing").to_string_lossy().into_owned(), String::new(), false)
+            .unwrap_err().contains("不存在或无法访问"));
+        assert!(check(path, "*".into(), true).unwrap_err().contains("允许的微信用户 ID"));
+    }
+
+    #[test]
     fn weixin_qr_persists_the_bound_user_separately_from_allowed_contacts() {
         let root = tempfile::tempdir().unwrap();
         let store = super::SettingsStore::new(root.path().join("settings.json"));
@@ -14469,17 +14715,6 @@ mod tests {
         assert!(super::weixin_qr_state().session.is_none());
     }
 
-
-    #[test]
-    fn weixin_import_directory_checks_local_path_and_outbound_policy() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().to_string_lossy().into_owned();
-        let check = super::weixin_connect_check_import_directory;
-        assert!(check(path.clone(), String::new(), false).is_ok());
-        assert!(check(root.path().join("missing").to_string_lossy().into_owned(), String::new(), false)
-            .unwrap_err().contains("不存在或无法访问"));
-        assert!(check(path, "*".into(), true).unwrap_err().contains("允许的微信用户 ID"));
-    }
 
     #[test]
     fn claude_sensevoice_entry_asks_before_replacing_a_remote_dictation_setup() {
@@ -15350,6 +15585,33 @@ cwd = \"/tmp\"
     }
 
     #[test]
+    fn manager_manual_app_path_rejects_invalid_input_without_clearing_previous_path() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(Some(path.clone()));
+        let store = SettingsStore::default();
+        let app = temp.path().join("Codex.app");
+        fs::create_dir(&app).unwrap();
+        let initial = BackendSettings { codex_app_path: app.to_string_lossy().into_owned(), ..BackendSettings::default() };
+        store.save(&initial).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut request = store.load().unwrap();
+        request.codex_app_path = temp.path().join("missing.app").to_string_lossy().into_owned();
+        let failed = save_settings_impl(request, None, Some(true));
+        let after = fs::read(&path).unwrap();
+        let mut clear = store.load().unwrap();
+        clear.codex_app_path.clear();
+        let cleared = save_settings_impl(clear, None, Some(true));
+        let saved = store.load().unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(before, after);
+        assert_eq!(cleared.status, "ok", "{}", cleared.message);
+        assert!(saved.codex_app_path.is_empty());
+    }
+
+    #[test]
     fn manager_imports_session_source_rules_only_at_preview_revision() {
         let _guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
@@ -15366,11 +15628,11 @@ cwd = \"/tmp\"
             "enhancementsEnabled": false, "codexAppAutoTakeover": false}}).to_string()).unwrap();
         let preview = || preview_import_settings_inner(input.to_string_lossy().into_owned()).payload;
         let initial = preview();
-        let saved = save_imported_settings(initial.settings, initial.revision);
+        let saved = save_imported_settings_impl(initial.settings, initial.revision);
         let loaded = store.load().unwrap();
         let stale = preview();
         store.update(json!({"sessionSourceRules": []})).unwrap();
-        let conflict = save_imported_settings(stale.settings, stale.revision);
+        let conflict = save_imported_settings_impl(stale.settings, stale.revision);
         let latest = store.load().unwrap();
         codex_plus_core::paths::set_settings_path_for_tests(previous);
         assert_eq!(saved.status, "ok", "{}", saved.message);
@@ -15397,7 +15659,7 @@ cwd = \"/tmp\"
         let revision = stale.settings_revision.clone();
         store.update(json!({"providerSyncEnabled":true})).unwrap();
         let current_revision = store.revision().unwrap();
-        let result = save_settings(stale, Some(revision), None);
+        let result = save_settings_impl(stale, Some(revision), None);
         codex_plus_core::paths::set_settings_path_for_tests(previous);
         assert_eq!(result.status, "failed");
         assert!(result.message.contains("revision_conflict"));
@@ -15507,7 +15769,7 @@ cwd = \"/tmp\"
             current.native_auth_selection = selection.clone();
             store.save(&current).unwrap();
             let revision = store.revision().unwrap();
-            let result = save_settings(stale.clone(), Some(revision), None);
+            let result = save_settings_impl(stale.clone(), Some(revision), None);
             outcomes.push((result.status, store.load().unwrap().native_auth_selection, selection));
         }
         codex_plus_core::paths::set_settings_path_for_tests(previous);

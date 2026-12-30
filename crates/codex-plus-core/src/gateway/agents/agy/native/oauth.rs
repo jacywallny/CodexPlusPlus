@@ -11,7 +11,7 @@ use anyhow::{Context, bail, ensure};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::gateway::subscriptions::{google, oauth};
+use crate::gateway::subscriptions::{RESPONSE_BODY_LIMIT, google, oauth, read_response_text};
 
 use super::cred::{NativeCredential, Slot};
 
@@ -425,7 +425,10 @@ async fn refresh_token_with_url(
         .map_err(|e| RefreshError::Transient(format!("无法连接 Google 认证服务：{e}")))?;
 
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    // 读取失败或响应过大都保留本地授权。只有明确的 invalid_grant 才判定凭据失效。
+    let text = read_response_text(response, RESPONSE_BODY_LIMIT)
+        .await
+        .map_err(|_| RefreshError::Transient("Google 刷新响应读取失败或超过大小限制".into()))?;
     if !(200..300).contains(&status) {
         let error_code = serde_json::from_str::<Value>(&text)
             .ok()
@@ -671,6 +674,23 @@ mod tests {
         .await
         .unwrap();
         assert!(ensure_required_native_scopes(&fetched).is_err());
+    }
+
+    #[tokio::test]
+    async fn agy_native_oversized_refresh_response_keeps_login_recoverable() {
+        let server = MockServer::start().await;
+        let mut body = br#"{"error":"invalid_grant"}"#.to_vec();
+        body.resize(RESPONSE_BODY_LIMIT + 1, b' ');
+        Mock::given(method("POST"))
+            .and(path("/oversized"))
+            .respond_with(ResponseTemplate::new(400).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = refresh_token_with_url(
+            &http, &format!("{}/oversized", server.uri()), "fixture", &App::classic(),
+        ).await;
+        assert!(matches!(result, Err(RefreshError::Transient(_))));
     }
 
     #[tokio::test]

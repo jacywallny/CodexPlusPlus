@@ -28,6 +28,8 @@ function fixture(t: TestContext, enabled = true) {
     },
   });
   const ctx = vm.createContext({ window, document, Date, setTimeout, setInterval, clearTimeout, clearInterval,
+    codexPlusHostToken: Object.freeze({}), codexPlusCurrentExtensionScriptKey: () => "user:fixture",
+    codexPlusExtensionManifest: () => ({ id: "fixture" }),
     codexPlusBackendGeneration: 1, codexPlusBackendFailureCount: 0, codexPlusActiveEntry: () => null,
     checkBackendStatus: () => window.__codexSessionDeleteBridge("/backend/status"),
     codexPlusInjectionStillCurrent: () => true, codexPlusCurrentSessionId: () => "local-a",
