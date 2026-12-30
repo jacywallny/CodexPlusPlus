@@ -16855,8 +16855,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const focused = active?.getAttribute?.("data-codex-user-script-key");
     const focusedBrowse = active?.getAttribute?.("data-codex-extensions-browse");
     const focusedNav = !!active?.closest?.("[data-codex-plus-page-nav-body]");
-    const body = document.querySelector("[data-codex-plus-page-nav-body]");
-    if (body) body.innerHTML = renderCodexPlusExtensionsNav();
+    const body = refreshCodexPlusPageNav(codexPlusExtensionsTab);
     const detail = document.querySelector("[data-codex-plus-extensions-detail]");
     if (detail) {
       detail.innerHTML = renderCodexPlusExtensionsDetail();
@@ -17160,7 +17159,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   /** 左面板内容：拓展页是脚本列表，设置页是分组导航（分组从 root 里已渲染的页面读）。 */
   function renderCodexPlusPageNavItems(tab, root = document) {
     if (tab === codexPlusExtensionsTab) return renderCodexPlusExtensionsNav();
-    return renderCodexPlusSettingsNavItems(root);
+    // 页面选中态由 syncCodexPlusSettingsGroups 原地更新，切换分组不改变导航模板。
+    return renderCodexPlusSettingsNavItems(root, false);
   }
 
   /**
@@ -17227,6 +17227,25 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return "Codex++";
   }
 
+  /** 按下到松开之间替换按钮会让 Chromium 丢掉 click。合并补刷，等 click 后按届时的页面和清单重画。 */
+  function deferCodexPlusPageNavRefresh(body, refresh = refreshCodexPlusPageNav) {
+    if (body.__codexPlusNavPending) return true;
+    if (!body.querySelector("button:active")) return false;
+    body.__codexPlusNavPending = true;
+    const controller = new AbortController();
+    const finish = () => {
+      controller.abort();
+      setTimeout(() => {
+        body.__codexPlusNavPending = false;
+        if (body.isConnected) refresh();
+      }, 0);
+    };
+    for (const type of ["pointerup", "pointercancel", "keyup", "blur"]) {
+      window.addEventListener(type, finish, { capture: type !== "blur", signal: controller.signal });
+    }
+    return true;
+  }
+
   /**
    * 左面板内容随当前分组刷新（切 tab 后调用）。
    * 不传 tab 时按页面当前分组重画：拓展注册 / 撤销后的统一刷新（codexPlusRefreshExtensionHostsNow）不带参数，
@@ -17236,9 +17255,16 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const body = document.querySelector("[data-codex-plus-page-nav-body]");
     if (!body) return;
     const title = document.querySelector(".codex-plus-page-nav-title");
-    if (title) title.textContent = tab === codexPlusExtensionsTab ? "拓展" : "Codex++";
-    body.innerHTML = renderCodexPlusPageNavItems(tab);
+    const label = tab === codexPlusExtensionsTab ? "拓展" : "Codex++";
+    if (title && title.textContent !== label) title.textContent = label;
+    // 比较宿主上次生成的模板。翻译、选中态和拓展补入的入口都会改变实际 DOM。
+    const html = renderCodexPlusPageNavItems(tab);
+    if ((body.__codexPlusNavHtml !== html || !body.firstElementChild) && !deferCodexPlusPageNavRefresh(body)) {
+      body.innerHTML = html;
+      body.__codexPlusNavHtml = html;
+    }
     if (tab === "home" && typeof syncCodexPlusSettingsGroups === "function") syncCodexPlusSettingsGroups();
+    return body;
   }
 
   /**
@@ -17885,12 +17911,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     refreshCodexPlusPageNav(normalized);
   }
 
-  /** 入口的选中态统一以挂载页面的路由为准。 */
+  /** 无图标栏时可以在同一个页面内切换设置与拓展，挂载路由仍留给原生历史管理。 */
   function codexPlusActiveEntry() {
     const overlay = document.querySelector(`.${codexPlusPageClass}`);
     if (!overlay) return null;
-    if (overlay.dataset.codexPlusRoute) return overlay.dataset.codexPlusRoute;
+    const route = overlay.dataset.codexPlusRoute;
+    if (route && route !== "home" && route !== codexPlusExtensionsTab) return route;
     const tab = overlay.querySelector(".codex-plus-modal-content")?.dataset?.codexPlusActiveTab;
+    if (route) return tab === "home" || tab === codexPlusExtensionsTab ? tab : route;
     if (tab === codexPlusExtensionsTab) return "extensions";
     if (tab === codexPlusSponsorTab) return "sponsor";
     if (tab === codexPlusProviderTab) return "provider";
@@ -18383,7 +18411,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     overlay.dataset.codexPlusEmbedded = "true";
     const render = () => {
       const body = nav.isConnected ? nav.querySelector("[data-codex-plus-embedded-nav-body]") : null;
-      if (body) {
+      if (body && !deferCodexPlusPageNavRefresh(body, render)) {
         body.innerHTML = codexPlusSettingsPeekNavItems();
         if (codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(nav);
       }
@@ -18807,9 +18835,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     }).join("")}`;
   }
 
-  function renderCodexPlusSettingsNavItems(root = document) {
+  function renderCodexPlusSettingsNavItems(root = document, markActive = true) {
     const groups = codexPlusSettingsGroupNodes(root);
-    const active = codexPlusResolvedSettingsGroup(groups);
+    const active = markActive ? codexPlusResolvedSettingsGroup(groups) : "";
     let section = "";
     return codexPlusFoldedPagesNavHtml() + groups.map((node) => {
       const id = node.getAttribute("data-codex-plus-settings-group");
@@ -18862,9 +18890,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   /** 分组列表变了（清单读完、拓展菜单增减）时重画左栏；不在设置页时左栏属于别的页面，不动。 */
   function refreshCodexPlusSettingsNav() {
     if (document.querySelector(".codex-plus-modal-content")?.dataset.codexPlusActiveTab !== "home") return;
-    const body = document.querySelector("[data-codex-plus-page-nav-body]");
-    if (body) body.innerHTML = renderCodexPlusSettingsNavItems();
-    syncCodexPlusSettingsGroups();
+    if (!refreshCodexPlusPageNav("home")) syncCodexPlusSettingsGroups();
   }
 
   // ── 拓展注册的设置分区（registerSettingsSection，92-extension-views.js 登记）────────────

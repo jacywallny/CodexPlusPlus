@@ -1224,13 +1224,14 @@ describe("renderer injection header compatibility", () => {
     const runtime = new Function("postJson", `
       ${rendererSource("loadScriptMarket", "installScriptFromMarket", "codexPlusScriptMarketFromPayload", "codexPlusExtensionsFilters",
         "codexPlusPackageInstalling", "codexPlusPendingScriptReloads", "codexPlusInventoryRequest", "reloadUserScriptsAfterChange",
-        "applyCodexPlusUserScripts", "refreshCodexPlusExtensionsView")}
+        "applyCodexPlusUserScripts", "refreshCodexPlusExtensionsView", "refreshCodexPlusPageNav",
+        "codexPlusExtensionsTab", "renderCodexPlusPageNavItems", "deferCodexPlusPageNavRefresh")}
       let codexPlusScriptMarket = {}, codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
       const codexPlusAsk = async (question) => question.options.at(-1);
       let codexPlusExtensionsSelected = { kind: "market", key: "app" };
       const codexPlusExtensionSources = { community: {} }, syncCodexPlusBuiltinExtensionToggles = () => {};
       const codexPlusActiveEntry = () => "extensions", codexPlusExtensionsSelectionDetail = () => codexPlusExtensionsSelected;
-      const nav = {}, detail = {}, document = { querySelector: selector => ({
+      const nav = { querySelector: () => null }, detail = {}, document = { querySelector: selector => ({
         "[data-codex-plus-page-nav-body]": nav, "[data-codex-plus-extensions-detail]": detail,
       })[selector] };
       const renderCodexPlusExtensionsNav = () => codexPlusUserScripts.scripts[0]?.key;
@@ -1654,7 +1655,7 @@ return { changed: window.__codexPlusUserScripts.inventoryChanged, published: win
   it("keeps the 拓展 page nav when extension hosts refresh it without a tab", async () => {
     const pageNav = (activeTab: string) => new Function("activeTab", `
 const codexPlusExtensionsTab = "extensions";
-const title = { textContent: "拓展" }, body = { innerHTML: "" };
+const title = { textContent: "拓展" }, body = { innerHTML: "", querySelector: () => null };
 const document = { querySelector: (selector) => ({
   "[data-codex-plus-page-nav-body]": body,
   ".codex-plus-page-nav-title": title,
@@ -1662,7 +1663,7 @@ const document = { querySelector: (selector) => ({
 })[selector] };
 const renderCodexPlusPageNavItems = (tab) => "items:" + tab;
 ${segment(renderer, "  function codexPlusModalTab(", "  // ── 设置项清单")}
-${segment(renderer, "  function refreshCodexPlusPageNav(", "  /**\n   * 脚本清单变化后同步左面板")}
+${rendererSource("refreshCodexPlusPageNav", "deferCodexPlusPageNavRefresh")}
 refreshCodexPlusPageNav();
 return { title: title.textContent, body: body.innerHTML };`)(activeTab) as { title: string; body: string };
     // 拓展注册 / 撤销后统一刷新不带 tab：拓展页仍是拓展列表，不能换成 Codex++ 主页导航。
@@ -1670,6 +1671,90 @@ return { title: title.textContent, body: body.innerHTML };`)(activeTab) as { tit
     assert.deepEqual(pageNav("home"), { title: "Codex++", body: "items:home" });
     // 统一刷新确实是无参调用，这条默认值才有意义。
     assert.match(renderer, /for \(const refresh of \[\s*refreshCodexPlusPageNav,/);
+  });
+
+  it("keeps settings buttons across host refreshes and commits changed navigation after release", () => {
+    const api = new Function(`
+      ${rendererSource("codexPlusModalTab", "codexPlusExtensionsTab", "refreshCodexPlusPageNav", "deferCodexPlusPageNavRefresh",
+        "refreshCodexPlusSettingsNav", "renderCodexPlusPageNavItems", "renderCodexPlusSettingsNavItems")}
+      let selected = "input", label = "下一步建议", pressed = false, writes = 0, syncs = 0;
+      const modal = { dataset: { codexPlusActiveTab: "home" } };
+      const nav = {
+        set innerHTML(value) { this.firstElementChild = { value }; writes++; },
+        querySelector: selector => selector === "button:active" && pressed ? nav.firstElementChild : null,
+        isConnected: true,
+      };
+      const document = { querySelector: selector => ({
+        ".codex-plus-modal-content": modal, "[data-codex-plus-page-nav-body]": nav,
+      })[selector] };
+      const escapeHtml = String, codexPlusSettingsNavSection = () => "功能", codexPlusSettingsGroupIcon = () => "";
+      const codexPlusFoldedPagesNavHtml = () => "<button>供应商</button>";
+      const codexPlusSettingsGroupNodes = () => ["input", "stepwise"].map(id => ({
+        getAttribute: name => name.endsWith("-label") && id === "stepwise" ? label : id,
+      }));
+      const codexPlusResolvedSettingsGroup = () => selected;
+      const syncCodexPlusSettingsGroups = () => syncs++;
+      const renderCodexPlusExtensionsNav = () => "extensions";
+      const window = new EventTarget(), timers = [], setTimeout = fn => timers.push(fn);
+      return {
+        refresh: refreshCodexPlusPageNav, refreshSettings: refreshCodexPlusSettingsNav, nav,
+        select: id => selected = id, rename: value => label = value,
+        tab: value => modal.dataset.codexPlusActiveTab = value,
+        press() { pressed = true; },
+        release(type) { pressed = false; window.dispatchEvent(new Event(type)); },
+        flush() { for (const fn of timers.splice(0)) fn(); },
+        counts: () => [writes, syncs],
+      };
+    `)();
+    api.refresh();
+    const original = api.nav.firstElementChild;
+    api.select("stepwise");
+    api.refresh();
+    api.refreshSettings();
+    assert.deepEqual(api.counts(), [1, 3], "切换选中态和拓展补刷只同步分组");
+    assert.equal(api.nav.firstElementChild, original);
+    api.press();
+    api.rename("建议");
+    api.refresh();
+    api.refreshSettings();
+    api.release("pointerup");
+    api.refreshSettings();
+    assert.equal(api.nav.firstElementChild, original, "松开时必须保留目标，等浏览器派发 click");
+    api.flush();
+    assert.equal(api.counts()[0], 2);
+    assert.match(api.nav.firstElementChild.value, />建议</);
+    api.press();
+    api.rename("下一步建议");
+    api.refresh();
+    api.release("pointercancel");
+    api.tab("extensions");
+    api.refresh();
+    api.flush();
+    api.refreshSettings();
+    assert.equal(api.nav.firstElementChild.value, "extensions", "延后刷新不能覆盖已经切换的拓展页");
+    api.tab("home");
+    api.refresh();
+    assert.match(api.nav.firstElementChild.value, />下一步建议</);
+    api.press();
+    api.rename("更新分组");
+    api.refresh();
+    api.release("blur");
+    api.nav.isConnected = false;
+    api.flush();
+    assert.match(api.nav.firstElementChild.value, />下一步建议</, "页面已关闭，丢弃旧页面的刷新");
+  });
+
+  it("uses the visible settings tab for in-place extension navigation without changing the native route", () => {
+    const active = new Function("route", "tab", `
+      ${rendererSource("codexPlusActiveEntry", "codexPlusExtensionsTab", "codexPlusPageClass")}
+      const overlay = { dataset: { codexPlusRoute: route }, querySelector: () => ({ dataset: { codexPlusActiveTab: tab } }) };
+      const document = { querySelector: () => overlay };
+      return [codexPlusActiveEntry(), overlay.dataset.codexPlusRoute];
+    `);
+    assert.deepEqual(active("home", "extensions"), ["extensions", "home"]);
+    assert.deepEqual(active("extensions", "home"), ["home", "extensions"]);
+    assert.deepEqual(active("provider", "home"), ["provider", "provider"]);
+    assert.deepEqual(active("ext:test", "extensions"), ["ext:test", "ext:test"]);
   });
 
   it("rebuilds nav entries left by an earlier injection so their stale handlers stop opening the old page", async () => {
@@ -2277,7 +2362,7 @@ return { calls, toasts, asks, install: installPackageFromMarket, selected: () =>
 
   it("updates extension results without replacing or refocusing the search input", async () => {
     const input = { value: "query", selectionStart: 2, selectionEnd: 2 };
-    const nav = { innerHTML: "old nav" }, detail = { innerHTML: "old detail" };
+    const nav = { innerHTML: "old nav", querySelector: () => null }, detail = { innerHTML: "old detail" };
     const nodes: Record<string, object> = {
       "[data-codex-plus-page-nav-body]": nav,
       "[data-codex-plus-extensions-detail]": detail,
@@ -2290,6 +2375,7 @@ return { calls, toasts, asks, install: installPackageFromMarket, selected: () =>
 function renderCodexPlusExtensionsNav() { return renderNav(codexPlusExtensionsSelected); }
 function renderCodexPlusExtensionsDetail() { return renderDetail(codexPlusExtensionsSelected); }
 function mountCodexPlusExtensionDetail() {}
+${rendererSource("refreshCodexPlusPageNav", "deferCodexPlusPageNavRefresh", "codexPlusExtensionsTab", "renderCodexPlusPageNavItems")}
 ${segment(renderer, "  function refreshCodexPlusExtensionsView()", "  function codexPlusExtensionsSelectionDetail()")}
 return { refresh: refreshCodexPlusExtensionsView, selection: () => codexPlusExtensionsSelected };`,
     )(
@@ -2305,7 +2391,7 @@ return { refresh: refreshCodexPlusExtensionsView, selection: () => codexPlusExte
     assert.equal(detail.innerHTML, "new results");
     assert.equal(nodes["[data-codex-extensions-search]"], input);
     assert.deepEqual(input, { value: "query", selectionStart: 2, selectionEnd: 2 });
-    assert.deepEqual(requested, ["[data-codex-plus-page-nav-body]", "[data-codex-plus-extensions-detail]"]);
+    assert.deepEqual(requested, ["[data-codex-plus-page-nav-body]", ".codex-plus-page-nav-title", "[data-codex-plus-extensions-detail]"]);
   });
 
   it("preserves sponsor logos, destinations and highlights in the native recommendation list", async () => {
