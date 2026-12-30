@@ -30,6 +30,19 @@ Windows 个人版由自己的 JACY 实体机通过局域网接收源码、本地
 
 全量 nextest 失败时，JACY 在 `target/jacy-failed-rust.json` 中随进度保存最多 256 个失败用例名。24 小时内对同工具链、同提交或其后续提交再次全测时，先构建一次工作区测试程序，按确切用例名回归。仍有失败就提前停止。通过后用同一批程序执行不带用例筛选的 jacy-ci 全量回归。已移除的用例不会挡住全量回归，任何专项都不能充当全量通过记录。`--fresh-tests` 仍要求全测。清单过期、缺失、格式异常、工具链变化或使用 cargo test 回退时照常测试。单包和手工过滤的测试不参与这套调度。
 
+### JACY 调试缓存自动清理
+
+JACY 计划任务 `CodexPP-Idle-Debug-Cache` 每天当地时间 03:40 以已登录的 jacywalln 普通权限运行，低优先级，不唤醒电脑。错过计划时间后允许补跑，同一时刻只运行一个实例。它独立于构建、上传和发布脚本，不会同步或切换源码。
+
+- 仅处理 `E:\codexpp-preflight\target\debug` 下的旧编译目录。每次逻辑文件总量不超过 20 GiB。保留当前源码版本和最近两个不同的三段版本，四段修订号归入相同的三段版本。至少要有三组可核验的个人仓打包记录。
+- 只选最后写入已超过 14 天、且早于倒数第三个基础版本最后一次打包的目录。对 `build` 只处理本项目的包，须从 Cargo 的 `.d` 文件读到明确旧版本。对没有版本号的 `incremental` 按上述时间边界筛选，并额外保留每个目标最新的两个目录。
+- 遇到 Rust 构建、打包、上传、Runner 任务或最近一小时内更新的构建目录及回执时跳过。重新检查候选和 Cargo 锁，再将目录移出活跃路径。若发生异常，先检查日志和 `target\.retired-*` 隔离目录，再决定如何恢复。未完成的隔离操作会暂停后续自动清理。
+- 不自动清理 `release`、历史 `fast-release`、第三方依赖、工具链、验收记录、发布附件或 Runner 工作区。磁盘实际释放量会受硬链接影响。
+
+在 JACY 上用 `D:\Python312\python.exe -I -B -S E:\codexpp-preflight\cache-maintenance\jacy_cache_prune.py` 只读预览。任务日志为同目录的 `history.jsonl`。暂停用 `Disable-ScheduledTask -TaskName CodexPP-Idle-Debug-Cache`，恢复用 `Enable-ScheduledTask -TaskName CodexPP-Idle-Debug-Cache`。
+
+实现见 [清理脚本](../scripts/jacy_cache_prune.py)、[安装脚本](../scripts/Install-JacyCachePrune.ps1) 和 [保护条件测试](../scripts/tests/test_jacy_cache_prune.py)。首次部署可在 JACY 从同一份源码运行安装脚本，或从控制台通过 `Invoke-WindowsSshScript.ps1` 将安装脚本作为 `-ScriptFile`，清理脚本作为 `-PayloadFile` 传递。安装器不覆盖内容不同的已有文件。
+
 ### 每次发版实测 GitHub 上传线路
 
 `release` 在版本、提交与标签预检通过后，一边在 JACY 构建，一边在个人仓库创建本次专用的非公开测速草稿。普通 `build`、`test`、`verify` 不测速。使用这一流程前须确认有权创建并清理该次专用测速草稿及其随机附件。脚本不会清理正式版本或其他草稿。
