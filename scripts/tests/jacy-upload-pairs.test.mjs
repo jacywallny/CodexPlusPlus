@@ -45,8 +45,8 @@ test("use a proven faster split, stay on one host for ties, failures and setup-o
         if (size === 1) return receipt(r, 1, r === jacy ? 400 : 500);
         const split = ++index > 2;
         if (split && kind === "failure") return { ...r, error: "failed" };
-        if ((kind === "fast") !== split) await new Promise(resolve => setTimeout(resolve, 30));
-        return receipt(r, size, r.host === "local" ? 800 : 900);
+        if (!split) return receipt(r, size, kind === "fast" ? 1200 : 950);
+        return receipt(r, size, r.host === "local" ? 850 : 1000);
       });
     if (kind === "fast") {
       assert.equal(result.lanes.zip.host, "local");
@@ -88,11 +88,55 @@ test("failed probe cleanup or invalid build stops the publisher, resume never re
   assert.equal(called, true);
 });
 
-test("a completed ZIP shortens the live probe budget without skipping the comparison", async () => {
+test("ready ZIP keeps the larger sample on slow or close routes", async () => {
   const packSignal = new SharedArrayBuffer(4);
   Atomics.store(new Int32Array(packSignal), 0, 1);
-  const result = await chooseLanes({ packSignal }, {}, [local, jacy], async (r, d, t, size) => receipt(r, size, 500));
-  assert.deepEqual(result.rounds.map(r => r.size), [1, 1]);
+  for (const [a, b, expected] of [[500, 500, 2], [5000, 8000, 2], [500, 700, 1]]) {
+    const result = await chooseLanes({ packSignal }, {}, [local, jacy],
+      async (r, d, t, size) => receipt(r, size, r.host === "local" ? a : b));
+    assert.deepEqual(result.rounds.map(r => r.size), [expected, expected]);
+  }
+});
+
+test("retest selects by POST time and a backup cannot inherit the screening peak", async () => {
+  for (const [splitMs, useSplit] of [[900, true], [901, false], [null, false]]) {
+    const times = [300, 400, 450, 1000, 850, 750, splitMs];
+    const result = await chooseLanes({}, {}, [local, jacy, proxy], async (r, d, t, size) => {
+      const ms = times.shift();
+      return ms ? receipt(r, size, ms) : { ...r, error: "failed" };
+    });
+    assert.equal(Boolean(result.lanes), useSplit);
+    assert.equal(result.ranked.at(-1).confirmedMbps, undefined);
+    if (splitMs) {
+      assert.equal(result.ranked[1].host, "jacy");
+      assert.equal(result.ranked[1].confirmedMbps, 2 * 8388.608 / splitMs);
+    } else {
+      assert.equal(result.ranked.length, 2);
+      assert.equal(result.comparison, null);
+    }
+    assert.equal(result.winner.confirmedMbps, 2 * 8388.608 / (useSplit ? 750 : 1000));
+  }
+});
+
+test("failed pair probes never authorize a backup or displace a working split", async () => {
+  const choose = (candidates, splitOk) => {
+    let n = 0;
+    return chooseLanes({}, {}, candidates, async (r, d, t, size) => {
+      if (size === 1) return receipt(r, size, r === local ? 200 : r === jacy ? 300 : 400);
+      if (++n <= 2 || !splitOk) throw new Error("unreachable");
+      return receipt(r, size, r.host === "jacy" ? 500 : 900);
+    });
+  };
+  const split = await choose([local, jacy], true);
+  assert.equal(split.lanes.zip.host, "jacy");
+  assert.equal(split.lanes.setup.host, "local");
+  assert.equal(split.lanes.zip.confirmedMbps, 8388.608 / 300);
+  assert.equal(split.comparison, null);
+  const rest = await choose([local, jacy, proxy], false);
+  assert.equal(rest.ranked.length, 1);
+  assert.equal(rest.winner.mode, "proxy");
+  assert.equal(rest.winner.confirmedMbps, undefined);
+  await assert.rejects(choose([local, jacy], false), /并发复测未通过/);
 });
 
 test("recovery checks session, EXE and ZIP before starting only the installer", () => {

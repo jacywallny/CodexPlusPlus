@@ -100,6 +100,13 @@ export function releaseJournal(tag) {
   };
 }
 
+// 每个文件只有首次尝试可主动换线。初筛线路仍可在实际失败后用于补传。
+export function uploadAttemptPlan(first, ranked, attempt) {
+  const order = [first, ...ranked.filter(r => routeLabel(r) !== routeLabel(first))];
+  return { route: order[attempt % order.length],
+    fallbackMbps: attempt === 0 ? order[1]?.confirmedMbps : undefined };
+}
+
 // A ZIP can start after validation while NSIS still runs. The temporary journal
 // binds that single file, never authorizes publishing an incomplete release.
 export async function publishRelease({ tag, head, body, setupOnly, ranked, lanes, earlyZip,
@@ -166,7 +173,6 @@ export async function publishRelease({ tag, head, body, setupOnly, ranked, lanes
   journal.save(state);
   log("[jacy-dev] 已锁定发布草稿 " + state.id);
   const active = new Set();
-  const alternatives = first => [first, ...ranked.filter(r => routeLabel(r) !== routeLabel(first))];
   async function verifiedMissing() {
     // A sibling may still have a GitHub starter entry while uploading. Only its
     // own in-flight marker is tolerated here, never at the final publish gate.
@@ -181,9 +187,8 @@ export async function publishRelease({ tag, head, body, setupOnly, ranked, lanes
     }
   }
   async function transfer(file, first, prechecked = false) {
-    const order = alternatives(first);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const route = order[attempt % order.length];
+      const { route, fallbackMbps } = uploadAttemptPlan(first, ranked, attempt);
       if (attempt) {
         await wait(1000 * attempt);
         if (!(await verifiedMissing()).some(f => f.name === file.name)) return;
@@ -194,8 +199,6 @@ export async function publishRelease({ tag, head, body, setupOnly, ranked, lanes
         if (!checked.has(route.host)) await ensure(route);
         else if (route.host !== primary.host) await checked.get(route.host);
       }
-      const next = order[(attempt + 1) % order.length];
-      const fallbackMbps = attempt < 2 && next !== route ? next.mbps : undefined;
       log("[jacy-dev] " + routeLabel(route) + " 上传 " + file.name);
       active.add(file.name);
       try {
