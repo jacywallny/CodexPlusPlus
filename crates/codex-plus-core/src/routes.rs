@@ -529,9 +529,10 @@ pub async fn handle_bridge_request(
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         });
-    let _ = payload
+    let packaged = payload
         .as_object_mut()
-        .and_then(|object| object.remove("__codexPlusExtensionManifest"));
+        .and_then(|object| object.remove("__codexPlusExtensionManifest"))
+        .is_some_and(|value| value == true);
     if bridge_kind.as_deref() == Some("extension") {
         let Some(extension_id) = extension_id.as_deref() else {
             return json!({ "status": "failed", "message": "拓展桥接请求缺少扩展身份" });
@@ -539,11 +540,9 @@ pub async fn handle_bridge_request(
         if !extension_route_is_public(path) {
             return json!({ "status": "failed", "message": "该路由未开放给拓展" });
         }
-        if ctx
-            .settings
-            .extension_route_permission(extension_id, path)
-            .is_some_and(|allowed| !allowed)
-        {
+        // 热重载期间，已卸载的包不能退回到兼容单文件脚本的路径。
+        let permission = ctx.settings.extension_route_permission(extension_id, path);
+        if permission == Some(false) || (packaged && permission.is_none()) {
             return json!({ "status": "failed", "message": "拓展未在清单 permissions.routes 里声明该路由" });
         }
     }

@@ -62,6 +62,23 @@ async fn extension_bridge_rechecks_public_route_and_manifest_permission() {
     assert_eq!(denied_result["status"], "failed");
     assert!(denied_result["message"].as_str().unwrap().contains("permissions.routes"));
 
+    let removed = BridgeContext::new(
+        Arc::new(FakeSettings::default()),
+        Arc::new(FakeRuntime::default()),
+        Arc::new(FakeData::default()),
+    );
+    let stale_result = handle_bridge_request(
+        removed,
+        "/settings/public",
+        json!({
+            "__codexPlusBridgeKind": "extension",
+            "__codexPlusExtensionId": "removed",
+            "__codexPlusExtensionManifest": true,
+        }),
+    ).await;
+    assert_eq!(stale_result["status"], "failed");
+    assert!(stale_result["message"].as_str().unwrap().contains("permissions.routes"));
+
     let non_public = BridgeContext::new(
         Arc::new(FakeSettings::default().with_extension_route_permission(true)),
         Arc::new(FakeRuntime::default()),

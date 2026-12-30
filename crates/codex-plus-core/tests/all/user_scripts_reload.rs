@@ -743,6 +743,9 @@ fn extension_packages_are_scanned_bundled_and_exposed_with_manifest() {
         temp.path().join("config.json"),
     );
 
+    assert_eq!(manager.route_permission_for_extension("hello", "/diagnostics/log"), Some(true));
+    assert_eq!(manager.route_permission_for_extension("hello", "/settings/public"), Some(false));
+    assert_eq!(manager.route_permission_for_extension("user:plain.js", "/settings/public"), None);
     let inventory = manager.inventory().unwrap();
     let scripts = inventory["scripts"].as_array().unwrap();
     assert_eq!(scripts.len(), 2);
@@ -792,6 +795,7 @@ assert.equal(status.scripts['user:plain.js'].manifest, null);
     );
 
     manager.set_script_enabled("user:hello", false).unwrap();
+    assert_eq!(manager.route_permission_for_extension("hello", "/diagnostics/log"), Some(false));
     assert!(!manager.build_enabled_bundle().unwrap().contains("window.order"));
     // 包是目录：卸载时整个移进废纸篓（#2919），不做递归删除。用临时废纸篓，别把测试目录挪进真实的 ~/.Trash。
     manager.set_script_enabled("user:hello", true).unwrap();
@@ -799,6 +803,7 @@ assert.equal(status.scripts['user:plain.js'].manifest, null);
     let config = manager.delete_user_script_with_trash("user:hello", &trash).unwrap();
     assert!(!config.scripts.contains_key("user:hello"));
     assert!(!user.join("hello").exists());
+    assert_eq!(manager.route_permission_for_extension("hello", "/diagnostics/log"), None);
     assert!(trash.join("hello/codexpp.json").exists());
 }
 
