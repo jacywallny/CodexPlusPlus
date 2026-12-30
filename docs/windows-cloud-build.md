@@ -15,6 +15,21 @@ Windows 个人版由自己的 JACY 实体机通过局域网接收源码、本地
 5. 用 `verify --fresh-tests` 或 `release vX.Y.Z.N --fresh-tests` 强制全量重测。旧的 `--skip-tests` 与 `--skip-frontend-tests` 会提示改用核验记录，缺记录时正常测试。`--changed-tests` 是显式的局部回归选项，局部结果不写入全量通过记录。版本一致性检查、前端资源校验、正式编译和打包不依赖测试记录跳过。
 6. `build-info.json` 的 `validation` 给出各项测试是否复用、来源提交、时间及本次编译耗时。并行阶段的实际用时查看日志中的 `parallel`，不能把各任务时长相加。JACY 上的记录位于 `E:\codexpp-preflight\target\jacy-tested-{frontend,rust}.json`。仅需 GitHub Actions 审计时参阅下文的混合方案。
 
+### JACY 失败回归和 Release 专项
+
+构建和测试同一提交时，优先用一条命令，避免另开 SSH 同步到同一工作区。以下命令都不会打包、测速或发布。使用已提交的干净工作树，主仓还有其他开发改动时可在独立工作树执行。
+
+| 需求 | 命令 |
+|---|---|
+| 全量验收，同时构建正式优化档 EXE 并拉回 | `node scripts/jacy-dev.mjs verify --pull` |
+| 在上述流程中加入加加队列的优化版专项 | `node scripts/jacy-dev.mjs verify --pull --release-test=remote_control::jiajia::tests::input_queue_` |
+| 空闲时只预编译 core 的 Release 单测程序 | `node scripts/jacy-dev.mjs warm-release-tests` |
+| 常规验收期间预热，暂时不跑专项 | `node scripts/jacy-dev.mjs verify --warm-release-tests` |
+
+`--build` 只在 JACY 生成并检查 EXE。`--pull` 包含这一步，全部通过后才拉回。`--release-test=` 接受 Rust 用例名或模块子串，可重复指定，自动合并到同一次 `cargo test --release --locked -p codex-plus-core --lib`。每个筛选条件至少要有一个通过的用例。与预热同时指定时直接编译并运行一次。单独预热使用相同目标加 `--no-run`，不产生测试通过记录。首次编译仍有成本，后续由 Cargo 判断可复用的产物。EXE 和专项串行使用同一 release 目录，均可与常规回归重叠。默认不会为普通构建额外编译测试程序。
+
+全量 nextest 失败时，JACY 在 `target/jacy-failed-rust.json` 中随进度保存最多 256 个失败用例名。24 小时内对同工具链、同提交或其后续提交再次全测时，先构建一次工作区测试程序，按确切用例名回归。仍有失败就提前停止。通过后用同一批程序执行不带用例筛选的 jacy-ci 全量回归。已移除的用例不会挡住全量回归，任何专项都不能充当全量通过记录。`--fresh-tests` 仍要求全测。清单过期、缺失、格式异常、工具链变化或使用 cargo test 回退时照常测试。单包和手工过滤的测试不参与这套调度。
+
 ### 每次发版实测 GitHub 上传线路
 
 `release` 在版本、提交与标签预检通过后，一边在 JACY 构建，一边在个人仓库创建本次专用的非公开测速草稿。普通 `build`、`test`、`verify` 不测速。使用这一流程前须确认有权创建并清理该次专用测速草稿及其随机附件。脚本不会清理正式版本或其他草稿。

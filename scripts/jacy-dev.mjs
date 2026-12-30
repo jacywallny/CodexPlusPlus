@@ -4,7 +4,8 @@
 //   node scripts/jacy-dev.mjs sync
 //   node scripts/jacy-dev.mjs check [cargo check 参数...]
 //   node scripts/jacy-dev.mjs test [--cargo-test] [cargo test / nextest 参数...]
-//   node scripts/jacy-dev.mjs verify [--fresh-tests]
+//   node scripts/jacy-dev.mjs verify [--fresh-tests] [--build] [--pull] [--warm-release-tests] [--release-test=模块名::]
+//   node scripts/jacy-dev.mjs warm-release-tests
 //   node scripts/jacy-dev.mjs build [--pull] [--fast] [--skip-frontend]
 //   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--fresh-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload] [--jacy-upload]
 
@@ -16,6 +17,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkAgentPaths } from "./check-agent-paths.mjs";
+import { verifyOptions } from "./jacy-regression.mjs";
 import { isFullJacyTest, releaseBuildArgs } from "./jacy-pipeline.mjs";
 import { remoteUploadEnv, uploadEnv, buildWithProbes } from "./jacy-upload.mjs";
 import { windowsReleaseVersion } from "./release-meta.mjs";
@@ -270,16 +272,26 @@ export function frontendBlock(fingerprint, skip = false) {
 export function pipelineBlock({ mode, head, fingerprint, flags = [], packages = [] }) {
   const runId = randomUUID();
   const args = [mode, head, "--run-id=" + runId, ...flags, ...(packages ?? []).map(pkg => "--package=" + pkg)];
+  const verify = mode === "verify" ? verifyOptions(flags) : {};
   return [
     "if ((git rev-parse HEAD) -ne " + psQuote(head) + " -or $LASTEXITCODE -ne 0) { throw 'Unexpected JACY HEAD' }",
     "node scripts/prepare-sherpa-cache.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
     "$swFe = [System.Diagnostics.Stopwatch]::StartNew()",
-    mode === "rust" ? "" : frontendBlock(fingerprint),
+    mode === "rust" || mode === "warm" ? "" : frontendBlock(fingerprint),
     "$swFe.Stop()",
     "$swPipeline = [System.Diagnostics.Stopwatch]::StartNew()",
     "node scripts/jacy-pipeline.mjs " + args.map(psQuote).join(" "),
     "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
     "$swPipeline.Stop()",
+    ...(verify.build ? [
+      "$verified = Get-Content -Raw -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'jacy-verify-result.json') | ConvertFrom-Json",
+      "if ($verified.head -ne " + psQuote(head) + " -or $verified.runId -ne " + psQuote(runId) +
+        " -or !$verified.frontend -or !$verified.rust -or !$verified.build" +
+        (verify.warm ? " -or !$verified.releaseTests" : "") + ") { throw 'Missing verify result' }",
+      "$exePath = Join-Path $env:CARGO_TARGET_DIR 'release\\codex-plus-plus.exe'",
+      "$expected = (Get-Content -Raw -LiteralPath 'apps/codex-plus-manager/package.json' | ConvertFrom-Json).version",
+      "if (!$expected -or (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion -ne $expected) { throw 'Incorrect EXE version' }",
+    ] : []),
     ...(mode === "release" ? [
       "$validation = Get-Content -Raw -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'jacy-release-result.json') | ConvertFrom-Json",
       "if ($validation.head -ne " + psQuote(head) + " -or $validation.runId -ne " + psQuote(runId) + " -or !$validation.frontend -or !$validation.rust -or !$validation.build) { throw 'Missing release validation' }",
@@ -295,11 +307,13 @@ function hasPendingInputs() {
 }
 
 function cmdVerify(mode, flags) {
+  if (mode === "verify") verifyOptions(flags);
   if (hasPendingInputs()) throw new Error("请先提交待验收的源码，verify 只验证已提交版本");
   const { head } = syncToJacy({ includeDirty: false });
-  const fingerprint = mode === "rust" ? "" : computeFrontendFingerprint({ includeDirty: false });
+  const fingerprint = mode === "verify" ? computeFrontendFingerprint({ includeDirty: false }) : "";
   runJacyPwsh([jacyEnvPrelude(), "Set-Location -LiteralPath $repoDir",
     pipelineBlock({ mode, head, fingerprint, flags })].join("\n"));
+  if (mode === "verify" && flags.includes("--pull")) pullExe(selectBuildProfile());
 }
 
 export function computeSyncFingerprint(head, dirtyPatch) {
@@ -508,14 +522,16 @@ function cmdBuild(flags) {
     `& cargo @buildArgs\n` +
     `exit $LASTEXITCODE`
   );
-  if (pull) {
-    const outDir = resolve("dist/jacy-dev");
-    mkdirSync(outDir, { recursive: true });
-    const outExe = join(outDir, "codex-plus-plus.exe");
-    console.error(`[jacy-dev] 拉回 ${profile.label} EXE 到 ${outExe}...`);
-    runScp([], `${activeTransport.target}:E:/codexpp-preflight/target/${profile.targetSubdir}/codex-plus-plus.exe`, outExe);
-    console.log(outExe);
-  }
+  if (pull) pullExe(profile);
+}
+
+function pullExe(profile) {
+  const outDir = resolve("dist/jacy-dev");
+  mkdirSync(outDir, { recursive: true });
+  const outExe = join(outDir, "codex-plus-plus.exe");
+  console.error(`[jacy-dev] 拉回 ${profile.label} EXE 到 ${outExe}...`);
+  runScp([], `${activeTransport.target}:E:/codexpp-preflight/target/${profile.targetSubdir}/codex-plus-plus.exe`, outExe);
+  console.log(outExe);
 }
 
 function sha256File(filePath) {
@@ -907,14 +923,16 @@ if (isMain) {
   } else if (subcmd === "test") {
     cmdTest(rest);
   } else if (subcmd === "verify") {
-    if (rest.some(flag => flag !== "--fresh-tests")) throw new Error("verify 仅支持 --fresh-tests");
     cmdVerify("verify", rest);
+  } else if (subcmd === "warm-release-tests") {
+    if (rest.length) throw new Error("warm-release-tests 不接受额外参数");
+    cmdVerify("warm", []);
   } else if (subcmd === "build") {
     cmdBuild(rest);
   } else if (subcmd === "release") {
     await cmdRelease(rest[0], rest.slice(1));
   } else {
-    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|verify|build|release> [args...]");
+    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|verify|warm-release-tests|build|release> [args...]");
     process.exit(2);
   }
 }

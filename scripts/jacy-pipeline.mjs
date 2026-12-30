@@ -1,10 +1,12 @@
 // JACY 物理机上的验证和编译。这里没有 GitHub 凭据操作、打包或发布入口。
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { VERSION_FILES, cargoBaseVersion } from "./release-meta.mjs";
+import { runReleaseLib, rustRegression, verifyOptions } from "./jacy-regression.mjs";
 
 const manager = "apps/codex-plus-manager";
 const versionFiles = VERSION_FILES.filter(entry => !entry.cargoWorkspace);
@@ -68,13 +70,29 @@ function save(path, value) {
   renameSync(pending, path);
 }
 
-function run(exe, args, cwd = ".", env = process.env) {
+export function run(exe, args, cwd = ".", env = process.env, { observe, stdoutFile } = {}) {
   return new Promise((ok, fail) => {
-    const child = spawn(exe, args, { cwd, stdio: "inherit", windowsHide: true, env });
+    const fd = stdoutFile ? openSync(stdoutFile, "wx") : undefined;
+    const output = observe ? "pipe" : "inherit";
+    let child, observerError;
+    try {
+      child = spawn(exe, args, { cwd, stdio: ["inherit", fd ?? output, output], windowsHide: true, env });
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    if (observe) {
+      for (const stream of ["stdout", "stderr"]) {
+        child[stream].pipe(process[stream], { end: false });
+        createInterface({ input: child[stream], crlfDelay: Infinity }).on("line", line => {
+          try { observe(line); } catch (error) { observerError ??= error; }
+        });
+      }
+    }
     child.once("error", fail);
     child.once("close", (code, signal) => {
-      if (code === 0) ok();
-      else fail(new Error([exe, ...args].join(" ") + " failed (" + (signal || code) + ")"));
+      if (code !== 0) fail(new Error([exe, ...args].join(" ") + " failed (" + (signal || code) + ")"));
+      else if (observerError) fail(observerError);
+      else ok();
     });
   });
 }
@@ -102,7 +120,7 @@ export function isFullJacyTest(args) {
 }
 
 // 并行任务先全部收尾，任一出错都不交付结果。计时为各自墙钟时间，不做相加。
-export async function runStages({ mode, head, toolchain, records, fresh, packages = [], tasks,
+export async function runStages({ mode, head, toolchain, records, fresh, packages = [], tasks, verify = {},
   check, compare = sameInputs, log = console.log }) {
   if (!["rust", "verify", "release"].includes(mode)) throw new Error("Unknown validation mode");
   const stages = mode === "rust" ? ["rust"] : ["frontend", "rust"];
@@ -121,14 +139,32 @@ export async function runStages({ mode, head, toolchain, records, fresh, package
       pending.push(stage);
     }
   }
-  if (mode === "release") pending.push("build");
-  const jobs = pending.map(async stage => {
+  if (mode === "release" || (mode === "verify" && verify.build)) pending.push("build");
+  const warm = mode === "verify" && verify.warm;
+  async function execute(stage, overlap) {
     const started = performance.now();
     log("[jacy-dev] 启动 " + stage);
-    await tasks[stage](pending.includes("rust") && pending.includes("build"));
+    await tasks[stage](overlap);
     const ms = Math.round(performance.now() - started);
     log("[jacy-dev] " + stage + " 完成 " + ms + " ms");
     results[stage] = { reused: false, testedCommit: head, finished: Date.now(), ms };
+  }
+  if (pending.includes("rust") && tasks.preflight) {
+    await execute("preflight", false);
+    check();
+  }
+  // release 目录只有一个 Cargo 锁。专项可以与调试回归重叠，不能和 EXE 同时争锁。
+  if (warm && !pending.includes("build")) pending.push("releaseTests");
+  const overlap = pending.includes("rust") && (pending.includes("build") || !!warm);
+  let failed = false;
+  const jobs = pending.map(async stage => {
+    try {
+      await execute(stage, overlap);
+      if (warm && stage === "build" && !failed) await execute("releaseTests", overlap);
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
   });
   const failures = (await Promise.allSettled(jobs)).filter(r => r.status === "rejected");
   if (failures.length) throw new Error(failures.map(r => String(r.reason)).join("\n"));
@@ -161,11 +197,18 @@ function environmentKey(nextestVersion) {
 async function main() {
   const [mode, head, ...flags] = process.argv.slice(2);
   const target = process.env.CARGO_TARGET_DIR;
-  if (!target || !process.env.CARGO_HOME || !["verify", "release", "rust"].includes(mode)) {
+  if (!target || !process.env.CARGO_HOME || !["verify", "release", "rust", "warm"].includes(mode)) {
     throw new Error("请通过 jacy-dev.mjs 在 JACY 工作目录运行");
   }
   mkdirSync(target, { recursive: true });
   const check = () => assertCheckout(head);
+  if (mode === "warm") {
+    check();
+    await runReleaseLib([], args => run("cargo", args));
+    check();
+    return;
+  }
+  const verify = mode === "verify" ? verifyOptions(flags.filter(f => !f.startsWith("--run-id="))) : {};
   let nextest;
   if (!flags.includes("--cargo-test")) {
     const found = command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
@@ -173,7 +216,7 @@ async function main() {
     if (found === "True") nextest = command("cargo", "nextest", "--version").trim();
   }
   const runId = flags.find(f => f.startsWith("--run-id="))?.slice(9);
-  if (mode === "release" && !runId) throw new Error("Missing release run ID");
+  if ((mode === "release" || verify.build) && !runId) throw new Error("Missing build run ID");
   const packages = flags.filter(f => f.startsWith("--package=")).map(f => f.slice(10));
   const stageFile = stage => join(target, "jacy-tested-" + stage + ".json");
   const records = {
@@ -191,22 +234,41 @@ async function main() {
   // JACY 的测试编译和正式编译共享内存，重叠时限制并发，保留更严格的用户设置。
   const jobs = Math.min(4, Number(process.env.CARGO_BUILD_JOBS) || 4);
   const cargoEnv = overlap => overlap ? { ...process.env, CARGO_BUILD_JOBS: String(jobs) } : process.env;
-  const result = await runStages({
-    ...options,
-    tasks: {
-      frontend: async () => {
-        await npmRun("run check");
-        await npmRun("test");
-      },
-      rust: async overlap => {
-        for (const args of rustCommands(nextest, packages, flags.includes("--quiet-tests"))) {
-          await run("cargo", args, ".", cargoEnv(overlap));
-        }
-      },
-      build: overlap => run("cargo", releaseBuildArgs, ".", cargoEnv(overlap)),
+  const cargo = (args, opts) => run("cargo", args, ".", cargoEnv(opts?.overlap), opts);
+  const quiet = flags.includes("--quiet-tests");
+  const failures = join(target, "jacy-failed-rust.json");
+  const regression = nextest && !packages.length ? rustRegression({
+    head, target, toolchain, quiet, cargo,
+    history: { get: () => readRecord(failures), set: record => save(failures, record) },
+    isAncestor(before, after) {
+      try { git("merge-base", "--is-ancestor", before, after); return true; } catch { return false; }
     },
-  });
-  if (mode === "release") save(join(target, "jacy-release-result.json"), { head, packages, runId, ...result });
+  }) : null;
+  try {
+    const result = await runStages({
+      ...options, verify,
+      tasks: {
+        preflight: regression?.preflight,
+        frontend: async () => {
+          await npmRun("run check");
+          await npmRun("test");
+        },
+        rust: async overlap => {
+          for (const args of rustCommands(nextest, packages, quiet)) {
+            if (regression) await regression.full(args, overlap);
+            else await cargo(args, { overlap });
+          }
+        },
+        build: overlap => cargo(releaseBuildArgs, { overlap }),
+        releaseTests: overlap => runReleaseLib(verify.filters, (args, opts) => cargo(args, { ...opts, overlap })),
+      },
+    });
+    if (mode === "release" || verify.build) {
+      save(join(target, "jacy-" + mode + "-result.json"), { head, packages, runId, ...result });
+    }
+  } finally {
+    regression?.dispose();
+  }
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
