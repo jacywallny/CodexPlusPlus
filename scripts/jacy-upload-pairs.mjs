@@ -96,7 +96,7 @@ export async function chooseLanes(options, draft, candidates, run = sampleAsync)
         " " + (r.error || r.mbps.toFixed(2) + " Mbps"));
     });
   }
-  let ranked = samples.filter(r => !r.error && r.mbps > 0 && Number.isFinite(r.mbps))
+  const ranked = samples.filter(r => !r.error && r.mbps > 0 && Number.isFinite(r.mbps))
     .sort((a, b) => b.mbps - a.mbps || Number(b.host === "jacy") - Number(a.host === "jacy"));
   if (!ranked.length) throw new Error("没有通过校验的上传线路");
   const winner = ranked[0];
@@ -104,30 +104,38 @@ export async function chooseLanes(options, draft, candidates, run = sampleAsync)
   const result = { samples, ranked, winner };
   if (setupOnly || localOnly || jacyOnly || !other) return result;
   const rounds = [];
-  // Avoid spending most of a short cached build on the second probe stage.
+  // 两台主机初筛接近或速度偏低时，即使 ZIP 已就绪也保留较长样本。
   const zipWaiting = options.packSignal && Atomics.load(new Int32Array(options.packSignal), 0) === 1;
-  const size = options.pairSize ?? (zipWaiting ? 1 : 2);
+  const clearLead = winner.mbps >= other.mbps * 1.2 && other.mbps >= 2;
+  const size = options.pairSize ?? (zipWaiting && clearLead ? 1 : 2);
   const lanes = [winner, other];
   const single = await measurePair("single", [winner, winner], draft, transport, size, run);
   const split = await measurePair("split", lanes, draft, transport, size, run);
   rounds.push(single, split);
   const comparison = comparePairs(rounds);
-  const useSplit = split.ms && (!single.ms || comparison.timeSaved >= 0.1);
+  // 选大包线路只比较两条 POST 都完成的时间，避免 SSH 启动和草稿查询干扰。
+  if (comparison) comparison.transferTimeSaved = (single.ms - split.ms) / single.ms;
+  const useSplit = split.ms && (!single.ms || comparison.transferTimeSaved >= 0.1);
   result.rounds = rounds;
   result.comparison = comparison;
+  const rest = ranked.filter(r => !lanes.includes(r));
+  // 备线按初筛和成功并发复测的较低单流速率估算，不能用峰值或合计带宽。
+  const confirm = (route, checks) => ({ ...route,
+    confirmedMbps: Math.min(route.mbps, ...checks.map(s => s.size * 8388.608 / s.ms)) });
+  const secondary = split.ms ? confirm(other, [split.streams[1]]) : null;
   if (useSplit) {
-    const [zip, setup] = [...split.streams].sort((a, b) => b.mbps - a.mbps);
+    const primary = confirm(winner, [split.streams[0]]);
+    // 同一轮分流中实际完成得更快的线路传较大的 ZIP，初筛只影响备线估价。
+    const [zip, setup] = split.streams[0].ms <= split.streams[1].ms ? [primary, secondary] : [secondary, primary];
     result.lanes = { zip, setup };
-    result.ranked = [zip, setup, ...ranked.filter(r => !lanes.includes(r))];
-    result.winner = zip;
-  } else if (!single.ms) {
-    // Neither concurrent combination worked. Avoid failed endpoints even for fallback.
-    ranked = ranked.filter(r => !lanes.includes(r));
-    if (!ranked.length) throw new Error("并发复测未通过，停止发布");
-    result.ranked = ranked;
-    result.winner = ranked[0];
-  } else if (!split.ms) {
-    result.ranked = ranked.filter(r => r !== other);
+    result.ranked = [zip, setup, ...rest];
+  } else if (single.ms) {
+    const primary = confirm(winner, single.streams);
+    result.ranked = secondary ? [primary, secondary, ...rest] : [primary, ...rest];
+  } else {
+    if (!rest.length) throw new Error("并发复测未通过，停止发布");
+    result.ranked = rest;
   }
+  result.winner = result.ranked[0];
   return result;
 }

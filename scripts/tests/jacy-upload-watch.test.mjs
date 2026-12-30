@@ -11,7 +11,7 @@ const mib = 1024 * 1024;
 const size = 60 * mib;
 const digest = data => "sha256:" + createHash("sha256").update(data).digest("hex");
 
-function track(counter, route = 8, fallback = 5, total = size, until = 90) {
+function track(counter, route = 8, fallback = 5, total = size, until = 360) {
   const watch = watchTransfer(total, route, fallback);
   for (let seconds = 5; seconds <= until; seconds += 5) {
     const reason = watch(counter(seconds), seconds * 1000);
@@ -22,32 +22,83 @@ function track(counter, route = 8, fallback = 5, total = size, until = 90) {
 
 test("启动缓慢、无法测量、计数器停用与无可靠备线时不抢停", () => {
   for (const counter of [() => null, () => 0, () => 700_000, () => size, () => NaN,
+    seconds => Math.min(seconds * 10000, 256 * 1024 - 1),
     seconds => seconds % 20 === 0 ? null : seconds * 10000,
     seconds => seconds % 20 * 120000,
     seconds => seconds < 50 ? 0 : (seconds - 50) * 900000]) {
     assert.equal(track(counter), null);
   }
-  for (const backup of [null, NaN, 0, -1, 0.2, 0.4]) {
+  for (const backup of [null, NaN, Infinity, 0, -1, 0.2, 0.4]) {
     assert.equal(track(seconds => Math.min(seconds, 15) * 500000, 8, backup), null);
   }
   assert.equal(track(seconds => seconds * 50000, 8, 8, size, 55), null);
 });
 
-test("中途停滞满四十五秒，只有实测备线能承担重传时才切换", () => {
+test("有效读数连续 150 秒完全没有增长才切线，整包重传须留出 15 秒且备线速率按六折计", () => {
   const stopped = seconds => Math.min(seconds, 20) * 400000;
-  assert.deepEqual(track(stopped), { reason: "上传停滞切换备用线路", seconds: 65 });
-  assert.equal(track(stopped, 8, 0.5), null);
-  assert.equal(track(seconds => size * 0.85 + 10000 * seconds), null);
+  const expected = { reason: "上传停滞切换备用线路", seconds: 170 };
+  assert.deepEqual(track(stopped), expected);
+  const minimum = size * 8 / ((1200 - 15) * 0.6 * 1e6);
+  assert.equal(track(stopped, 8, minimum - 0.001), null);
+  assert.deepEqual(track(stopped, 8, minimum + 0.001), expected);
+  assert.deepEqual(track(s => Math.min(s * 32768, 256 * 1024)), { ...expected, seconds: 160 });
 });
 
-test("持续显著慢于实测值且计入整包重传仍划算才换线，保留正在恢复的传输", () => {
-  const slow = seconds => seconds * 40000;
-  assert.deepEqual(track(slow), { reason: "上传持续过慢切换备用线路", seconds: 60 });
-  assert.equal(track(slow, 0.5, 5), null);
-  assert.equal(track(slow, 8, 0.9), null);
-  assert.equal(track(slow, 8, 5, 4 * mib), null);
-  assert.equal(track(s => slow(s) + Math.max(0, s - 40) * mib), null);
+test("已读到 70% 时即使停滞也保留原连接", () => {
+  const boundary = size * 0.70;
+  const plateau = bytes => seconds => seconds < 20 ? seconds * mib : bytes;
+  assert.equal(track(plateau(boundary - 1)).seconds, 170);
+  for (const bytes of [boundary, boundary + 1, size - 1, size]) {
+    assert.equal(track(plateau(bytes)), null);
+  }
+});
+
+test("复现上轮 ZIP 两次慢速增长，1 MiB 初筛较快也不抢停", () => {
+  // 只知道日志中的整数百分比。在两个事件之间按 5 秒间隔补齐相同读数。
+  const total = 59_511_174;
+  const traces = [
+    { route: 1.08, fallback: 1.02, until: 88, events: [[8, 1], [23, 2], [43, 4], [63, 5], [78, 7]] },
+    { route: 1.02, fallback: 0.99, until: 106, events: [[6, 0], [21, 1], [36, 2], [51, 3], [66, 5], [81, 6], [96, 7]] },
+  ];
+  for (const { route, fallback, until, events } of traces) {
+    const watch = watchTransfer(total, route, fallback);
+    for (let s = events[0][0]; s <= until; s += 5) {
+      const pct = events.findLast(([at]) => at <= s)[1];
+      assert.equal(watch(Math.ceil(total * pct / 100), s * 1000), null);
+    }
+  }
+  assert.equal(track(s => s * 40000), null);
+  assert.equal(track(s => mib + s), null);
   assert.equal(track(s => s * 600000), null);
+});
+
+test("短暂停顿后即使只恢复一字节，也从最后一次增长重新计时", () => {
+  const paused = seconds => Math.min(seconds, 20) * 400000 + Number(seconds >= 165);
+  assert.deepEqual(track(paused), { reason: "上传停滞切换备用线路", seconds: 315 });
+  assert.equal(track(s => paused(s) + Math.max(0, s - 165)), null);
+});
+
+test("恰好相隔十二秒的读数仍有效，停滞不足 150 秒时不抢停", () => {
+  const watch = watchTransfer(size, 8, 5);
+  assert.equal(watch(0, 5000), null);
+  for (let ms = 10000; ms <= 154000; ms += 12000) assert.equal(watch(mib, ms), null);
+  assert.equal(watch(mib, 159999), null);
+  assert.equal(watch(mib, 160000), "上传停滞切换备用线路");
+});
+
+test("计数回退、缺测、乱序和超过十二秒的间隔使旧停滞窗口失效", () => {
+  for (const [bytes, at] of [[null, 160], [NaN, 160], [-1, 160], [size + 1, 160],
+    [mib - 1, 160], [mib, 155], [mib, 154], [mib, 168]]) {
+    const watch = watchTransfer(size, 8, 5);
+    for (let s = 5; s <= 155; s += 5) assert.equal(watch(s < 10 ? 0 : mib, s * 1000), null);
+    assert.equal(watch(bytes, at * 1000), null);
+    // 恢复采样后始终是该次读数，不能把启动时的固定值算作二次有效增长。
+    const value = bytes === mib - 1 ? mib - 1 : mib;
+    for (let s = at > 165 ? 170 : 165; s <= 340; s += 5) assert.equal(watch(value, s * 1000), null);
+    assert.equal(watch(value + mib, 345000), null);
+    for (let s = 350; s < 495; s += 5) assert.equal(watch(value + mib, s * 1000), null);
+    assert.equal(watch(value + mib, 495000), "上传停滞切换备用线路");
+  }
 });
 
 function fakeUpload({ total = size, backup = 5 } = {}) {
@@ -93,11 +144,14 @@ function fakeUpload({ total = size, backup = 5 } = {}) {
 
 test("只结束本次创建的 gh，并等待进程关闭后向上层返回补传原因", async () => {
   const run = fakeUpload();
-  for (let i = 5; i <= 70; i += 5) run.sample(i, Math.min(i, 20) * 400000);
+  for (let i = 5; i <= 165; i += 5) run.sample(i, Math.min(i, 20) * 400000);
+  assert.equal(run.kills(), 0);
+  run.sample(170, 8000000);
+  assert.equal(run.kills(), 1);
   await assert.rejects(run.result, /上传停滞/);
   assert.equal(run.kills(), 1);
-  assert.equal(run.progress.length, 13);
-  assert.deepEqual(run.progress.at(-1), { total: size, bytes: 8000000, ms: 65000 });
+  assert.equal(run.progress.length, 34);
+  assert.deepEqual(run.progress.at(-1), { total: size, bytes: 8000000, ms: 170000 });
 });
 
 test("文件预读完不代表 GitHub 已成功，计数不可用时报告未知并等最终回执", async () => {

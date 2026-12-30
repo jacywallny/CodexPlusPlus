@@ -66,6 +66,22 @@ test("only missing ZIP is retried, on the other host, after a readback", async (
   assert.equal(state.forOp("create").length, 1);
 });
 
+test("only a confirmed alternative may interrupt the first attempt, errors still get two retries", async () => {
+  for (const confirmedMbps of [undefined, 0.76]) {
+    const { options, state } = fixture();
+    const routes = [{ ...ranked[0], confirmedMbps: 0.9 }, { ...ranked[1], mbps: 2, confirmedMbps }];
+    const attempts = [];
+    state.failures = 2;
+    await publishRelease({ ...options, ranked: routes, request: async (...args) => {
+      const [route, op, , file, fallback] = args;
+      if (op === "upload" && file.name === "portable.zip") attempts.push([route.host, fallback]);
+      return options.request(...args);
+    } });
+    assert.deepEqual(attempts, [["local", confirmedMbps], ["jacy", undefined], ["local", undefined]]);
+    assert.equal(state.forOp("upload").filter(c => c[1] === "setup.exe").length, 1);
+  }
+});
+
 test("lost create, asset and publish responses never duplicate requests", async () => {
   const { state, options } = fixture();
   state.lostCreate = state.lostReceipt = state.lostPublish = true;

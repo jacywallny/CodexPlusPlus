@@ -14,36 +14,22 @@ const tickMs = 5_000;
 const mib = 1024 * 1024;
 const rateOk = n => Number.isFinite(n) && n > 0;
 
-export function watchTransfer(total, routeMbps, fallbackMbps) {
-  let samples = [], sawReads = false;
+// 短测吞吐不能预测大包实时速度。只在首次尝试且确有停滞时考虑整件重传。
+export function watchTransfer(total, _routeMbps, fallbackMbps) {
+  const restartMs = 15_000 + total * 8 / (fallbackMbps * 0.6 * 1000);
+  if (!rateOk(fallbackMbps) || restartMs >= maxUploadMs) return () => null;
+  let last, lastAdvance;
   return (bytes, ms) => {
-    const last = samples.at(-1);
-    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > total || !rateOk(fallbackMbps) ||
-        bytes >= total * 0.85 || (last && (bytes < last.bytes || ms <= last.ms || ms - last.ms > 12_000))) {
-      samples = [];
-      sawReads = false;
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes >= total * 0.7 ||
+        !Number.isSafeInteger(ms) || ms <= 0 ||
+        (last && (bytes < last.bytes || ms <= last.ms || ms - last.ms > 12_000))) {
+      last = lastAdvance = undefined;
       return null;
     }
-    if (last && bytes > last.bytes && bytes >= 256 * 1024) sawReads = true;
-    samples.push({ bytes, ms });
-    while (samples[1]?.ms <= ms - 60_000) samples.shift();
-    // Do not abandon a file on a missing/constant counter, a slow handshake, or a short dip.
-    if (!sawReads || ms < 60_000 || samples.length < 7 || ms - samples[0].ms < 45_000) return null;
-    const elapsedRate = (prev) => (bytes - prev.bytes) * 8 / (ms - prev.ms) / 1000;
-    const recent = samples.findLast(sample => ms - sample.ms >= 20_000);
-    const sustained = samples.findLast(sample => ms - sample.ms >= 45_000);
-    const observed = Math.max(elapsedRate(recent), elapsedRate(sustained));
-    // A restart costs a full re-upload, plus connection setup and room for probe optimism.
-    const restartMs = 15_000 + total * 8 / (fallbackMbps * 0.6 * 1000);
-    if (restartMs >= maxUploadMs || fallbackMbps <= 3 * observed) return null;
-    if (bytes - sustained.bytes < 64 * 1024) {
-      return "上传停滞切换备用线路";
-    }
-    // A complete recent pause uses the longer stall window above. Otherwise a
-    // single retry/backoff at the tail of a fast burst can look like low speed.
-    if (bytes === recent.bytes || !rateOk(routeMbps) || observed >= routeMbps / 3) return null;
-    const remainingMs = (total - bytes) * 8 / (observed * 1000);
-    return remainingMs > restartMs * 1.5 + 30_000 ? "上传持续过慢切换备用线路" : null;
+    if (last && bytes > last.bytes && bytes >= 256 * 1024) lastAdvance = ms;
+    last = { bytes, ms };
+    return lastAdvance !== undefined && ms - lastAdvance >= 150_000
+      ? "上传停滞切换备用线路" : null;
   };
 }
 
