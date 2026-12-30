@@ -45,6 +45,13 @@ filter = 'package(codex-plus-data)'
 test-group = 'jacy-data'
 priority = 20
 
+# 等待线程登记和子进程初始化都对调度时机敏感。等批量测试结束再独占执行，
+# 只隔离其他测试进程，保留用例内部的并发、等待时长和全部断言。
+[[profile.jacy-ci.overrides]]
+filter = 'package(codex-plus-core) & (test(gateway::apply::tests::refresh_gate_) | test(windows_integration::tests::owned_child_environment_and_owner_are_read_from_held_handles))'
+threads-required = "num-test-threads"
+priority = -90
+
 # 继承默认档的独占要求，放到最后，避免它在等待大样本时阻塞后续普通用例。
 [[profile.jacy-ci.overrides]]
 filter = 'test(helper_ws_accepts_large_long_session_message_above_legacy_limits)'

@@ -95,8 +95,13 @@ test("JACY limits data concurrency, keeps heavy tests mutually exclusive and pre
   const priority = s => Number(s.match(/priority = (-?\d+)/)?.[1]);
   assert.ok(overrides.indexOf(large) < overrides.indexOf(data));
   assert.ok(priority(large) > priority(data) && priority(data) > 0);
-  assert.ok(priority(overrides.find(s => s.includes(exclusive))) < 0);
-  assert.doesNotMatch(overrides.join("\n"), /default-filter|retries|slow-timeout|threads-required/);
+  const timing = overrides.find(s => s.includes("gateway::apply::tests::refresh_gate_"));
+  const frame = overrides.find(s => s.includes(exclusive));
+  assert.match(timing, /owned_child_environment_and_owner_are_read_from_held_handles/);
+  assert.match(timing, /threads-required = "num-test-threads"/);
+  assert.ok(priority(frame) < priority(timing) && priority(timing) < 0);
+  assert.doesNotMatch(frame, /threads-required/);
+  assert.doesNotMatch(overrides.join("\n"), /default-filter|retries|slow-timeout/);
 });
 
 test("isVersionOnlyCargoDiff distinguishes pure version bumps from dependency changes", () => {
