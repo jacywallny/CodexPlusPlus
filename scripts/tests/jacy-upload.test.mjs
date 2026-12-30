@@ -44,8 +44,9 @@ test("proxy overrides and bypass stay scoped to the selected child", () => {
 
 test("each host can win despite LAN, errors and bogus speeds cannot win", () => {
   for (const fastest of routes()) {
-    const result = measureRoutes({ transport: { isLan: true } }, {}, r =>
-      ({ ...r, mbps: r.host === fastest.host && r.mode === fastest.mode ? 10 : 2 }));
+    const result = measureRoutes({ transport: { isLan: true } }, {}, (r, _d, _t, _e, size) =>
+      ({ ...r, size, ms: r.host === fastest.host && r.mode === fastest.mode ? 1000 : 5000,
+        mbps: r.host === fastest.host && r.mode === fastest.mode ? 10 : 2 }));
     assert.equal(result.winner.host, fastest.host);
     assert.equal(result.winner.mode, fastest.mode);
   }
@@ -135,7 +136,7 @@ test("a real worker runs the complete four-route protocol with fake network and 
           return ok(draft);
         }
         if (args[2] === "DELETE") {
-          if (count !== 4) throw new Error("early cleanup");
+          if (count !== 9) throw new Error("early cleanup");
           deleted = true;
           return ok(null);
         }
@@ -145,7 +146,9 @@ test("a real worker runs the complete four-route protocol with fake network and 
       if (!name) throw new Error("forbidden command");
       draft.assets.push({ name });
       count++;
-      return ok({ name, size: 1048576, ms: 5000 - count * 1000 });
+      const size = Number(args.join(" ").split(" ").at(-1));
+      const speed = name.startsWith("speed-jacy-proxy") ? 1 : 3;
+      return ok({ name, size: size * 1048576, ms: speed * 1000 * size });
     };
     syncBuiltinESMExports();
     Atomics.store(new Int32Array(workerData.ready), 0, 1);

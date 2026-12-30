@@ -5,8 +5,8 @@ import { writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const [id, tag, name, mode, port] = process.argv.slice(2);
-if (!/^[1-9]\d+$/.test(id) || !/^codexpp-route-probe-[a-f0-9]{14,32}$/.test(tag) ||
+const [id, tag, name, mode, port, size] = process.argv.slice(2);
+if (!["1", "2", "5", "8"].includes(size) || !/^[1-9]\d+$/.test(id) || !/^codexpp-route-probe-[a-f0-9]{14,32}$/.test(tag) ||
     !/^speed-(local|jacy)-(direct|proxy)-[a-f0-9]+\.bin$/.test(name) ||
     !["direct", "proxy"].includes(mode) || !/^\d{1,5}$/.test(port) || +port < 1 || +port > 65535) {
   throw new Error("Invalid probe arguments");
@@ -24,29 +24,29 @@ function api(args, timeout) {
     const status = result.stderr?.match(/HTTP \d{3}|TLS handshake timeout|connection reset|EOF|timed out/i);
     throw new Error(result.error?.code || status?.[0] || "gh failed");
   }
-  return JSON.parse(result.stdout);
+  try { return JSON.parse(result.stdout); } catch { throw new Error("invalid response"); }
 }
 function measure() {
   const draft = api([endpoint], 12000);
-  if (draft.draft !== true || draft.tag_name !== tag || String(draft.id) !== id || draft.name !== tag) {
+  if (draft.draft !== true || draft.published_at != null || draft.tag_name !== tag || String(draft.id) !== id || draft.name !== tag) {
     throw new Error("Unexpected draft");
   }
-  const bytes = randomBytes(1024 * 1024);
+  const bytes = randomBytes(Number(size) * 1024 * 1024);
   const file = join(tmpdir(), name);
   const hash = "sha256:" + createHash("sha256").update(bytes).digest("hex");
   writeFileSync(file, bytes, { flag: "wx" });
   try {
     const t = performance.now();
     const asset = api(["--method", "POST", "https://uploads.github.com/" + endpoint + "/assets?name=" + name,
-      "-H", "Content-Type: application/octet-stream", "--input", file], 30000);
+      "-H", "Content-Type: application/octet-stream", "--input", file], Number(size) === 1 ? 55000 : 165000);
     const ms = Math.ceil(performance.now() - t);
     if (asset.name !== name || asset.size !== bytes.length || asset.state !== "uploaded" || asset.digest !== hash) {
       throw new Error("Asset validation failed");
     }
-    return { name, ms, size: bytes.length };
+    return { name, ms, size: bytes.length, digest: hash };
   } finally {
     unlinkSync(file);
   }
 }
 try { console.log(JSON.stringify(measure())); }
-catch (e) { console.log(JSON.stringify({ name, error: e.code || e.message })); }
+catch (e) { console.log(JSON.stringify({ name, error: /^(HTTP \d{3}|TLS handshake timeout|connection reset|EOF|timed out|ETIMEDOUT|Unexpected draft|Asset validation failed)$/i.test(e.code || e.message) ? e.code || e.message : "sample failed" })); }

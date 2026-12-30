@@ -155,18 +155,25 @@
 
 ## 个人版 Windows 发版流程（Codex 和 Antigravity 共用）
 
-个人仓 `jacywallny/CodexPlusPlus` 的 `main` **默认采用路线 B（JACY 物理机直测与直发，`scripts/jacy-dev.mjs`）**，18127 仅作为控制台发命令，所有 Rust 测试、编译、NSIS 打包均在 JACY（`E:\codexpp-preflight\`，复用 `E:\codexpp-runner\cargo` 缓存，不与 CI runner 的 `target` 抢锁）完成，全程约 3–5 分钟，无需等待 GitHub `windows-latest` 排队。
+个人仓 `jacywallny/CodexPlusPlus` 的 `main` **默认采用路线 B（JACY 物理机直测与直发，`scripts/jacy-dev.mjs`）**，18127 仅作为控制台发命令，所有 Rust 测试、编译、NSIS 打包均在 JACY（`E:\codexpp-preflight\`，复用 `E:\codexpp-runner\cargo` 缓存，不与 CI runner 的 `target` 抢锁）完成，默认使用高速流程，无需等待 GitHub `windows-latest` 排队。总用时取决于缓存、测试和网络。
 
 ### 日常开发与极速发版（路线 B，默认）
 
-1. **改完 Rust 先在 JACY 秒测**：
+JACY 工具链已配置 `lld-link`（`E:\codexpp-runner\cargo\config.toml`）与 `cargo-nextest`（配合仓库 `.config/nextest.toml` 自动串行 `codex-plus-data`），同步默认走增量 `git bundle`。
+
+1. **改完 Rust 先秒级静态编译检查**：
+   - `node scripts/jacy-dev.mjs check`（执行 `cargo check --workspace --tests --locked`，跳过链接与运行）。
+2. **在 JACY 秒测单测（自动优先 `cargo-nextest`，可加 `--cargo-test` 回退）**：
    - `node scripts/jacy-dev.mjs test -p codex-plus-core --test all <模块名>::`（或 `--lib` / `--test gateway_e2e`），15–40 秒返回结果，不碰 GitHub。
-2. **需要本地实测 EXE（1–2 分钟）**：
-   - `node scripts/jacy-dev.mjs build --pull`，在 JACY 增量编出 Release EXE 并拉回 `dist/jacy-dev/codex-plus-plus.exe`。
-3. **正式发版（3–5 分钟直发 GitHub Release）**：
+3. **需要本地实测 EXE**：
+   - 日常快速迭代：`node scripts/jacy-dev.mjs build --pull --fast`（与发版共用 `--release` 和 `target/release` 增量缓存，仅编 `--bin codex-plus-plus`，前端未变自动跳过 `vite:build`），拉回 `dist/jacy-dev/codex-plus-plus.exe`。
+   - 正式优化档实测：`node scripts/jacy-dev.mjs build --pull`（走 `--release`，仅改 Rust 时可加 `--skip-frontend`）。
+4. **正式发版（JACY 高速流程，默认）**：
+   - 提前全量验收时，先提交源码再用 `node scripts/jacy-dev.mjs verify`，让 JACY 记录前后端全量成功结果。只在需要强制全量复测时加 `--fresh-tests`。详见 [构建说明](docs/windows-cloud-build.md)。
    - 更新 `CHANGELOG.md` → `node scripts/release.mjs X.Y.Z.N` 提交并推送 `fork/main`（不加 `--push-tag`）→ 用户授权后执行：
-     `node scripts/jacy-dev.mjs release vX.Y.Z.N`
-   - 脚本在 JACY 跑完前后端全量测试、编译 EXE、打 NSIS 安装包与便携 ZIP、生成 `build-info.json` / `SHA256SUMS.txt` / `latest.json`，并自动发布到 `jacywallny/CodexPlusPlus` Release。发布后核对 `gh release view vX.Y.Z.N`。
+     `node scripts/jacy-dev.mjs release vX.Y.Z.N`。默认只复用 24 小时内工具链相同且源码等价的全量通过记录。前三段版本号相同且仅改修订号和更新日志时也可复用。不要把手工日志或单包测试当作全量记录。
+   - 脚本在 JACY 准备前端产物，并行执行未命中的全量测试和正式编译。全部通过并核对 EXE 版本后才打 NSIS 安装包与便携 ZIP，生成 `build-info.json` / `SHA256SUMS.txt` / `latest.json`，并自动发布到 `jacywallny/CodexPlusPlus` Release。发布后核对 `gh release view vX.Y.Z.N`。
+   - 每次正式发版默认实测本机和 JACY 的直连、代理及本机隔离节点，比较同机双传和双机分流。按实测选择，保留失败补传和同版 `--resume`，不切换日用代理。用户已授权创建并清理该次专用的 GitHub 非公开测速草稿及随机附件。仅限该草稿，身份异常或清理无法确认时停止发布。详见 [上传测速](docs/windows-cloud-build.md#每次发版实测-github-上传线路)。
 
 ### 备选：云端四路混合构建（A+B）
 

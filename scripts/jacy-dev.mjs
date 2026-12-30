@@ -7,7 +7,8 @@
 //   node scripts/jacy-dev.mjs verify [--fresh-tests] [--build] [--pull] [--warm-release-tests] [--release-test=模块名::]
 //   node scripts/jacy-dev.mjs warm-release-tests
 //   node scripts/jacy-dev.mjs build [--pull] [--fast] [--skip-frontend]
-//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--fresh-tests] [--changed-tests] [--cargo-test] [--lzma] [--setup-only] [--local-upload] [--jacy-upload]
+//   node scripts/jacy-dev.mjs release <vX.Y.Z.N> [--fresh-tests] [--changed-tests] [--cargo-test] [--lzma|--fast-compress] [--setup-only] [--local-upload] [--jacy-upload] [--resume]
+//   node scripts/jacy-dev.mjs probe-upload [--compare|--split-compare] [--local-upload|--jacy-upload]
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -19,7 +20,11 @@ import { fileURLToPath } from "node:url";
 import { checkAgentPaths } from "./check-agent-paths.mjs";
 import { verifyOptions } from "./jacy-regression.mjs";
 import { isFullJacyTest, releaseBuildArgs } from "./jacy-pipeline.mjs";
-import { remoteUploadEnv, uploadEnv, buildWithProbes } from "./jacy-upload.mjs";
+import { publishRelease, releaseJournal, runOnHost } from "./jacy-release-upload.mjs";
+import { benchmarkPairs } from "./jacy-upload-pairs.mjs";
+import { cacheAssets } from "./jacy-asset-cache.mjs";
+import { runPackStream } from "./jacy-pack-stream.mjs";
+import { withUploadNodes, startProbes, routeLabel, withProbeDraft, routes } from "./jacy-upload.mjs";
 import { windowsReleaseVersion } from "./release-meta.mjs";
 
 const REPO_SLUG = "jacywallny/CodexPlusPlus";
@@ -100,7 +105,7 @@ function probeTcpPort(host, port, timeoutMs = 350) {
   });
 }
 
-async function initJacyTransport() {
+export async function initJacyTransport() {
   if (process.env.JACY_SSH_HOST || process.env.JACY_DISABLE_LAN_DIRECT === "1") {
     return activeTransport;
   }
@@ -269,8 +274,7 @@ export function frontendBlock(fingerprint, skip = false) {
   ].join("\n");
 }
 
-export function pipelineBlock({ mode, head, fingerprint, flags = [], packages = [] }) {
-  const runId = randomUUID();
+export function pipelineBlock({ mode, head, fingerprint, flags = [], packages = [], runId = randomUUID() }) {
   const args = [mode, head, "--run-id=" + runId, ...flags, ...(packages ?? []).map(pkg => "--package=" + pkg)];
   const verify = mode === "verify" ? verifyOptions(flags) : {};
   return [
@@ -534,9 +538,6 @@ function pullExe(profile) {
   console.log(outExe);
 }
 
-function sha256File(filePath) {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex").toLowerCase();
-}
 
 export function buildNsisArgs({ version, viVersion, fastCompress = true, outFile = "", appExe = "" }) {
   const args = ["/INPUTCHARSET", "UTF8", `/DVERSION=${version}`, `/DVI_VERSION=${viVersion}`, "/DARCH=x64"];
@@ -604,46 +605,103 @@ export function detectChangedTestPackages(changedFiles, { versionOnlyCargoFiles 
   return pkgs.size > 0 ? [...pkgs] : ["codex-plus-manager"];
 }
 
-export function buildReleaseUploadBlock({
-  tag,
-  repoSlug = REPO_SLUG,
-  head,
-  remoteStage,
-  setupName,
-  zipName = "",
-  setupOnly = false,
-}) {
-  const binaries = setupOnly || !zipName ? [setupName] : [setupName, zipName];
-  const lines = [
-    `Write-Host '[jacy-dev] 在 JACY 直传 GitHub Release ${tag} (${binaries.length > 1 ? "并发双流" : "单包极速"})...'`,
-    `& gh release create ${psQuote(tag)} --draft --repo ${psQuote(repoSlug)} --target ${psQuote(head)} --title ${psQuote(`Codex++ ${tag} — Windows x64`)} --notes-file $notesPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') $sumsPath $latestPath`,
-    `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `$uploadJobs = @()`,
-  ];
-  for (let i = 0; i < binaries.length; i += 1) {
-    const file = binaries[i];
-    lines.push(
-      `$upErr${i} = Join-Path ${psQuote(remoteStage)} 'gh-upload-${i}.err.log'`,
-      `$upArgs${i} = @('release', 'upload', ${psQuote(tag)}, '--repo', ${psQuote(repoSlug)}, (Join-Path ${psQuote(remoteStage)} ${psQuote(file)}))`,
-      `$upProc${i} = Start-Process -FilePath 'gh' -ArgumentList $upArgs${i} -NoNewWindow -PassThru -RedirectStandardError $upErr${i}`,
-      `$uploadJobs += [pscustomobject]@{ Name = ${psQuote(file)}; Proc = $upProc${i}; ErrLog = $upErr${i} }`
-    );
-  }
-  lines.push(
-    `$uploadFailed = $false`,
-    `foreach ($job in $uploadJobs) {`,
-    `  if (-not $job.Proc.HasExited) { $job.Proc.WaitForExit() }`,
-    `  if ($job.Proc.ExitCode -ne 0) {`,
-    `    $uploadFailed = $true`,
-    `    Write-Host "[jacy-dev] 上传失败: $($job.Name) (exit=$($job.Proc.ExitCode))"`,
-    `    if (Test-Path -LiteralPath $job.ErrLog) { Get-Content -LiteralPath $job.ErrLog -Tail 40 }`,
-    `  }`,
-    `}`,
-    `if ($uploadFailed) { exit 1 }`,
-    `& gh release edit ${psQuote(tag)} --repo ${psQuote(repoSlug)} --draft=false --latest`,
-    `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`
-  );
-  return lines.join("\n");
+
+export function packBlock({ winVersion, pkgVersion, remoteStage, target = JACY_TARGET, setupOnly = false, fastCompress = false }) {
+  const viVersion = (() => {
+    const m = winVersion.match(/^(\d+\.\d+\.\d+)(?:\.(\d+))?/);
+    return m ? `${m[1]}.${m[2] ?? 0}` : "0.0.0.0";
+  })();
+  const setupName = `CodexPlusPlus-${winVersion}-windows-x64-setup.exe`;
+  const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
+  const nsisArgArray = buildNsisArgs({
+    version: winVersion,
+    viVersion,
+    fastCompress,
+    outFile: `${remoteStage}\\${setupName}`,
+    appExe: `${target}\\release\\codex-plus-plus.exe`,
+  })
+    .map(psQuote)
+    .join(", ");
+
+  const startInstaller =
+    `$nsisDir = Join-Path $repoDir 'scripts\\installer\\windows'\n` +
+    `$zipPath = Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}\n` +
+    `$setupPath = Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}\n` +
+    `$nsisArgs = @(${nsisArgArray})\n` +
+    `Write-Host ${psQuote(setupOnly ? "[jacy-dev] 零拷贝直出执行 NSIS 打包 (--setup-only)..." : "[jacy-dev] 零拷贝直出并行执行 NSIS 打包与 ZIP 压缩...")}\n` +
+    `$beforeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()\n` +
+    `$nsisProc = Start-Process -FilePath ${psQuote(JACY_NSIS)} -ArgumentList $nsisArgs -WorkingDirectory $nsisDir -NoNewWindow -PassThru -RedirectStandardOutput ($setupPath + '.nsis.log') -RedirectStandardError ($setupPath + '.nsis.err.log')\n`;
+  const block =
+    `$swPack = [System.Diagnostics.Stopwatch]::StartNew()\n` +
+    `if (Test-Path -LiteralPath ${psQuote(remoteStage)}) { throw "Release directory exists. Check the journal and original files." }\n` +
+    `New-Item -ItemType Directory -Force -Path ${psQuote(remoteStage)} | Out-Null\n` +
+    `$releaseBinDir = Join-Path ${psQuote(target)} 'release'\n` +
+    `$exePath = Join-Path $releaseBinDir 'codex-plus-plus.exe'\n` +
+    `if (!(Test-Path -LiteralPath $exePath)) { throw "Missing release binary: $exePath" }\n` +
+    `if ((Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion -ne ${psQuote(pkgVersion)}) { throw "Incorrect EXE version" }\n` +
+    startInstaller +
+    `try {\n` +
+    (setupOnly
+      ? ""
+      : `$hasTar = [bool](Get-Command tar.exe -ErrorAction SilentlyContinue)\n` +
+        `if ($hasTar) {\n` +
+        `  & tar.exe -a -cf $zipPath -C $releaseBinDir 'codex-plus-plus.exe'\n` +
+        `  if ($LASTEXITCODE -ne 0) { throw "tar.exe zip failed ($LASTEXITCODE)" }\n` +
+        `} else {\n` +
+        `  Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Fastest -Force\n` +
+        `}\n`) +
+    (setupOnly ? `$zipHash = $null\n` :
+      `$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()\n`) +
+    `if ($validation) { @{exe=$beforeHash;zip=$zipHash;validation=$validation} | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'pack-input.json') -Encoding utf8NoBOM }\n` +
+    (setupOnly ? "" : `[Console]::Out.WriteLine("JACY_ZIP_READY=$zipHash")\n[Console]::Out.Flush()\n`) +
+    `} finally { if (-not $nsisProc.HasExited) { $nsisProc.WaitForExit() } }\n` +
+    `if ($nsisProc.ExitCode -ne 0) { throw "makensis failed ($($nsisProc.ExitCode))" }\n` +
+    `if (!(Test-Path -LiteralPath $setupPath)) { throw "Missing NSIS installer: $setupPath" }\n` +
+    `$exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()\n` +
+    `if ($beforeHash -ne $exeHash) { throw "EXE changed during packaging" }\n`;
+  return { setupName, zipName, block, startInstaller };
+}
+
+// Reuse completed binaries. An interruption between ZIP and NSIS is the only
+// case where a missing installer can be rebuilt, using the original verified EXE.
+export function recoverPackBlock({ remoteStage, runId, head, setupOnly, setupName, zipName, startInstaller, manifest }) {
+  if (!/^[0-9a-f-]{36}$/.test(runId) || !/^[a-f0-9]{40}$/.test(head)) throw new Error("恢复记录格式错误");
+  return [
+    jacyEnvPrelude(),
+    "$stage = " + psQuote(remoteStage),
+    "$infoFile = Join-Path $stage 'build-info.json'",
+    "if (Test-Path -LiteralPath $infoFile) {",
+    "  $old = Get-Content -LiteralPath $infoFile -Raw | ConvertFrom-Json",
+    "  if ($old.validation.runId -ne " + psQuote(runId) + " -or $old.commit -ne " + psQuote(head) + ") { throw 'Build session changed' }",
+    "  [Console]::Out.WriteLine('JACY_RELEASE_PACKAGED=' + $old.exeSha256)",
+    "  return",
+    "}",
+    "$session = Get-Content -LiteralPath (Join-Path $stage 'pack-input.json') -Raw | ConvertFrom-Json",
+    "$validation = $session.validation",
+    "if ($validation.runId -ne " + psQuote(runId) + " -or $validation.head -ne " + psQuote(head) +
+      " -or !$validation.frontend -or !$validation.rust -or !$validation.build) { throw 'Invalid validation' }",
+    "if ((git -C $repoDir rev-parse HEAD) -ne $validation.head -or $LASTEXITCODE -ne 0) { throw 'JACY source moved' }",
+    "git -C $repoDir diff --quiet HEAD -- scripts/installer/windows apps/codex-plus-manager/src-tauri/icons",
+    "if ($LASTEXITCODE -ne 0) { throw 'Installer inputs changed' }",
+    "$exePath = Join-Path $env:CARGO_TARGET_DIR 'release\\codex-plus-plus.exe'",
+    "if ((Get-FileHash -LiteralPath $exePath).Hash -ne $session.exe) { throw 'EXE changed' }",
+    ...(setupOnly ? [] : [
+      "$zip = Join-Path $stage " + psQuote(zipName),
+      "if ((Get-FileHash -LiteralPath $zip).Hash -ne $session.zip) { throw 'ZIP changed' }",
+    ]),
+    "if (Get-Process -Name makensis -ErrorAction SilentlyContinue) { throw 'Packaging still active' }",
+    "$oldSetup = Join-Path $stage " + psQuote(setupName),
+    "if (Test-Path -LiteralPath $oldSetup) {",
+    "  Move-Item -LiteralPath $oldSetup -Destination ($oldSetup + '.incomplete-' + [guid]::NewGuid().ToString('N')) -ErrorAction Stop",
+    "}",
+    startInstaller,
+    "$nsisProc.WaitForExit()",
+    "if ($nsisProc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $setupPath)) { throw 'NSIS failed' }",
+    "$exeHash = (Get-FileHash -LiteralPath $exePath).Hash.ToLowerInvariant()",
+    "if ($exeHash -ne $session.exe) { throw 'EXE changed' }",
+    manifest,
+    "[Console]::Out.WriteLine('JACY_RELEASE_PACKAGED=' + $exeHash)",
+  ].join("\n");
 }
 
 async function cmdRelease(tag, flags) {
@@ -655,8 +713,9 @@ async function cmdRelease(tag, flags) {
   }
   if (hasPendingInputs()) throw new Error("发布前请先提交源码、脚本和版本改动");
   const changedTests = flags.includes("--changed-tests") && !flags.includes("--fresh-tests");
-  const fastCompress = !flags.includes("--lzma");
   const setupOnly = flags.includes("--setup-only");
+  if (flags.includes("--lzma") && flags.includes("--fast-compress")) throw new Error("压缩模式冲突");
+  const fastCompress = flags.includes("--fast-compress") || (setupOnly && !flags.includes("--lzma"));
   const forceLocalUpload = flags.includes("--local-upload");
   const forceDirectUpload = flags.includes("--jacy-upload");
   if (forceLocalUpload && forceDirectUpload) throw new Error("不能同时指定两个上传主机");
@@ -682,6 +741,22 @@ async function cmdRelease(tag, flags) {
     throw new Error(`标签 ${tag} 与 package.json 版本 ${pkgVersion} (v${winVersion}) 不一致。`);
   }
 
+  const resume = flags.includes("--resume");
+  const journal = releaseJournal(tag);
+  const prior = journal.load();
+  const localStage = resolve("dist/jacy-release", tag);
+  const sessionFile = join(localStage, "pack-session.json");
+  const priorSession = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, "utf8")) : null;
+  if (resume && (!priorSession || priorSession.head !== head || priorSession.tag !== tag ||
+      priorSession.setupOnly !== setupOnly || priorSession.fastCompress !== fastCompress ||
+      prior && (prior.head !== head || prior.tag !== tag || prior.setupOnly !== setupOnly))) {
+    throw new Error("无法恢复，缺少相同版本、提交和打包模式的记录");
+  }
+  if (!resume && prior) throw new Error("该版本已有上传记录，请用原发布参数加 --resume 核对后继续");
+  const runId = resume ? priorSession.runId : randomUUID();
+  if (resume && (flags.includes("--fresh-tests") || flags.includes("--changed-tests"))) {
+    throw new Error("--resume 仅使用原构建，不能与重新测试选项一起使用");
+  }
   let testPackages = null;
   if (changedTests) {
     const prevTagRes = runLocal("git", ["describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD~1"], { allowFail: true });
@@ -702,71 +777,27 @@ async function cmdRelease(tag, flags) {
     }
   }
 
-  const { head: syncedHead } = syncToJacy({ includeDirty: false });
+  const { head: syncedHead } = resume ? { head } : syncToJacy({ includeDirty: false });
   if (syncedHead !== head) throw new Error("同步期间 HEAD 已变化，停止发布");
   const frontendFp = computeFrontendFingerprint({ includeDirty: false });
   const remoteStage = `${JACY_ROOT}\\release\\${tag}`;
   const validationBlock = pipelineBlock({
-    mode: "release", head, fingerprint: frontendFp, packages: testPackages,
+    mode: "release", head, runId, fingerprint: frontendFp, packages: testPackages,
     flags: flags.filter(flag => ["--fresh-tests", "--cargo-test"].includes(flag)),
   });
-  const viVersion = (() => {
-    const m = winVersion.match(/^(\d+\.\d+\.\d+)(?:\.(\d+))?/);
-    return m ? `${m[1]}.${m[2] ?? 0}` : "0.0.0.0";
-  })();
-  const setupName = `CodexPlusPlus-${winVersion}-windows-x64-setup.exe`;
-  const zipName = `CodexPlusPlus-${winVersion}-windows-x64.zip`;
-  const nsisArgArray = buildNsisArgs({
-    version: winVersion,
-    viVersion,
-    fastCompress,
-    outFile: `${remoteStage}\\${setupName}`,
-    appExe: `${JACY_TARGET}\\release\\codex-plus-plus.exe`,
-  })
-    .map(psQuote)
-    .join(", ");
-
+  const { block, setupName, zipName, startInstaller } = packBlock({ winVersion, pkgVersion, remoteStage, setupOnly, fastCompress });
   const body = [
-    "此版本为本 fork 的 Windows x64 发布（JACY 物理机直出），提供 Windows 安装包与便携包。",
+    setupOnly ? "此版本为本 fork 的 Windows x64 发布（JACY 物理机直出），提供 Windows 安装包。"
+      : "此版本为本 fork 的 Windows x64 发布（JACY 物理机直出），提供 Windows 安装包与便携包。",
     "",
     "### 本次更新说明",
     notes.trim(),
     "",
   ].join("\n");
-  const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/${tag}`;
 
-  console.error(`[jacy-dev] 在 JACY 构建并打包 ${tag}，同时测速 GitHub 上传线路`);
-  const buildScript =
-    `${jacyEnvPrelude()}\n` +
-    `Set-Location -LiteralPath $repoDir\n` +
-    `$swTotal = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    validationBlock + "\n" +
-    `$swPack = [System.Diagnostics.Stopwatch]::StartNew()\n` +
-    `if (Test-Path -LiteralPath ${psQuote(remoteStage)}) { Remove-Item -LiteralPath ${psQuote(remoteStage)} -Recurse -Force }\n` +
-    `New-Item -ItemType Directory -Force -Path ${psQuote(remoteStage)} | Out-Null\n` +
-    `$releaseBinDir = Join-Path $env:CARGO_TARGET_DIR 'release'\n` +
-    `$exePath = Join-Path $releaseBinDir 'codex-plus-plus.exe'\n` +
-    `if (!(Test-Path -LiteralPath $exePath)) { throw "Missing release binary: $exePath" }\n` +
-    `if ((Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion -ne ${psQuote(pkgVersion)}) { throw "Incorrect EXE version" }\n` +
-    `$nsisDir = Join-Path $repoDir 'scripts\\installer\\windows'\n` +
-    `$zipPath = Join-Path ${psQuote(remoteStage)} ${psQuote(zipName)}\n` +
-    `$setupPath = Join-Path ${psQuote(remoteStage)} ${psQuote(setupName)}\n` +
-    `$nsisArgs = @(${nsisArgArray})\n` +
-    `Write-Host ${psQuote(setupOnly ? "[jacy-dev] 零拷贝直出执行 NSIS 打包 (--setup-only)..." : "[jacy-dev] 零拷贝直出并行执行 NSIS 打包与 ZIP 压缩...")}\n` +
-    `$nsisProc = Start-Process -FilePath ${psQuote(JACY_NSIS)} -ArgumentList $nsisArgs -WorkingDirectory $nsisDir -NoNewWindow -PassThru\n` +
-    (setupOnly
-      ? ""
-      : `$hasTar = [bool](Get-Command tar.exe -ErrorAction SilentlyContinue)\n` +
-        `if ($hasTar) {\n` +
-        `  & tar.exe -a -cf $zipPath -C $releaseBinDir 'codex-plus-plus.exe'\n` +
-        `  if ($LASTEXITCODE -ne 0) { throw "tar.exe zip failed ($LASTEXITCODE)" }\n` +
-        `} else {\n` +
-        `  Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Fastest -Force\n` +
-        `}\n`) +
-    `if (-not $nsisProc.HasExited) { $nsisProc.WaitForExit() }\n` +
-    `if ($nsisProc.ExitCode -ne 0) { throw "makensis failed ($($nsisProc.ExitCode))" }\n` +
-    `if (!(Test-Path -LiteralPath $setupPath)) { throw "Missing NSIS installer: $setupPath" }\n` +
-    `$exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()\n` +
+
+  console.error(resume ? `[jacy-dev] 复用 ${tag} 原构建，重新测速并核对草稿` : `[jacy-dev] 在 JACY 构建并打包 ${tag}，同时测速 GitHub 上传线路`);
+  const manifest =
     `$info = [ordered]@{\n` +
     `  version = ${psQuote(pkgVersion)}\n` +
     `  commit = ${psQuote(head)}\n` +
@@ -780,135 +811,125 @@ async function cmdRelease(tag, flags) {
     `  releaseTag = ${psQuote(tag)}\n` +
     `  exeSha256 = $exeHash\n` +
     `}\n` +
-    `$info | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n` +
+    `$info | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path ${psQuote(remoteStage)} 'build-info.json') -Encoding utf8NoBOM\n`;
+  const buildScript =
+    `${jacyEnvPrelude()}\n` +
+    `Set-Location -LiteralPath $repoDir\n` +
+    `$swTotal = [System.Diagnostics.Stopwatch]::StartNew()\n` +
+    validationBlock + "\n" +
+    block +
+    manifest +
     `$swPack.Stop()\n` +
     `$swTotal.Stop()\n` +
-    `Write-Host ("[jacy-dev] JACY 阶段耗时: frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, parallel=" + [Math]::Round($swPipeline.Elapsed.TotalSeconds,1) + "s, cargo-release=" + ($validation.build.ms / 1000) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
-    `Write-Output "JACY_RELEASE_PACKAGED=$exeHash"`;
+    `Write-Output ("JACY_TIMING frontend=" + [Math]::Round($swFe.Elapsed.TotalSeconds,1) + "s, parallel=" + [Math]::Round($swPipeline.Elapsed.TotalSeconds,1) + "s, cargo-release=" + ($validation.build.ms / 1000) + "s, pack=" + [Math]::Round($swPack.Elapsed.TotalSeconds,1) + "s, total=" + [Math]::Round($swTotal.Elapsed.TotalSeconds,1) + "s")\n` +
+    `[Console]::Out.WriteLine("JACY_RELEASE_PACKAGED=$exeHash")`;
 
-  const { winner } = await buildWithProbes({
-    transport: activeTransport, localOnly: forceLocalUpload, jacyOnly: forceDirectUpload,
-  }, () => runJacyPwsh(buildScript));
-  if (head !== runLocal("git", ["rev-parse", "HEAD"]).stdout.trim() || hasPendingInputs()) {
-    throw new Error("测速或构建期间本地源码发生变化，停止发布");
-  }
-  console.error(`[jacy-dev] 最快上传线路 ${winner.host}/${winner.mode} ${winner.mbps.toFixed(2)} Mbps`);
-  const started = Date.now();
-  if (winner.host === "jacy") {
-    runJacyPwsh([
-      "$ErrorActionPreference = 'Stop'",
-      remoteUploadEnv(winner),
-      `Set-Location -LiteralPath ${psQuote(remoteStage)}`,
-      `$info = Get-Content -Raw -LiteralPath 'build-info.json' | ConvertFrom-Json`,
-      `if ($info.commit -ne ${psQuote(head)} -or $info.releaseTag -ne ${psQuote(tag)}) { throw 'Unexpected release build' }`,
-      `$notesText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(${psQuote(Buffer.from(body, "utf8").toString("base64"))}))`,
-      `$notesPath = Join-Path ${psQuote(remoteStage)} 'release-notes.md'`,
-      `Set-Content -LiteralPath $notesPath -Value $notesText -Encoding utf8NoBOM`,
-      `$assetNames = @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json'`})`,
-      `$shaLines = @()`,
-      `$shaMap = @{}`,
-      `foreach ($n in $assetNames) {`,
-      `  $h = (Get-FileHash -LiteralPath (Join-Path ${psQuote(remoteStage)} $n) -Algorithm SHA256).Hash.ToLowerInvariant()`,
-      `  $shaLines += "$h  $n"`,
-      `  $shaMap[$n] = $h`,
-      `}`,
-      `$sumsPath = Join-Path ${psQuote(remoteStage)} 'SHA256SUMS.txt'`,
-      `Set-Content -LiteralPath $sumsPath -Value (($shaLines -join "\`n") + "\`n") -Encoding utf8NoBOM`,
-      `$latestAssets = @()`,
-      `foreach ($n in @(${setupOnly ? `${psQuote(setupName)}, 'build-info.json', 'SHA256SUMS.txt'` : `${psQuote(setupName)}, ${psQuote(zipName)}, 'build-info.json', 'SHA256SUMS.txt'`})) {`,
-      `  $item = [ordered]@{ name = $n; url = "${baseUrl}/" + [System.Uri]::EscapeDataString($n) }`,
-      `  if ($shaMap.ContainsKey($n)) { $item.sha256 = $shaMap[$n] }`,
-      `  $latestAssets += $item`,
-      `}`,
-      `$latestObj = [ordered]@{ version = ${psQuote(tag)}; url = "https://github.com/${REPO_SLUG}/releases/tag/${tag}"; body = $notesText; assets = $latestAssets }`,
-      `$latestPath = Join-Path ${psQuote(remoteStage)} 'latest.json'`,
-      `$latestObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $latestPath -Encoding utf8NoBOM`,
-      buildReleaseUploadBlock({
-        tag,
-        repoSlug: REPO_SLUG,
-        head,
-        remoteStage,
-        setupName,
-        zipName,
-        setupOnly,
-      }),
-    ].join("\n"));
-    console.log(`Released ${tag} (jacy/${winner.mode}, ${((Date.now()-started)/1000).toFixed(1)}s) -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
-    return;
-  }
-
-  const localStage = resolve("dist/jacy-release", tag);
-  if (existsSync(localStage)) rmSync(localStage, { recursive: true, force: true });
-  mkdirSync(localStage, { recursive: true });
-
-  const scpFiles = setupOnly
-    ? [
-        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${setupName}`,
-        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/build-info.json`,
-      ]
-    : [
-        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${setupName}`,
-        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/${zipName}`,
-        `${activeTransport.target}:E:/codexpp-preflight/release/${tag}/build-info.json`,
-      ];
-  const tScpStart = Date.now();
-  runScp([], scpFiles, localStage);
-  const scpSec = ((Date.now() - tScpStart) / 1000).toFixed(1);
-  console.error(`[jacy-dev] 从 JACY 拉回产物耗时: ${scpSec}s`);
-
-  const info = JSON.parse(readFileSync(join(localStage, "build-info.json"), "utf8"));
-  if (info.commit !== head || info.releaseTag !== tag) throw new Error("拉回产物版本或提交不一致");
-  const hashTargets = setupOnly ? [setupName, "build-info.json"] : [setupName, zipName, "build-info.json"];
-  const shaEntries = hashTargets.map((name) => [name, sha256File(join(localStage, name))]);
-  const checksumsText = shaEntries.map(([name, sha]) => `${sha}  ${name}\n`).join("");
-  writeFileSync(join(localStage, "SHA256SUMS.txt"), checksumsText, "utf8");
-  writeFileSync(join(localStage, "release-notes.md"), body, "utf8");
-
-  const shaMap = new Map(shaEntries);
-  const latestAssetNames = setupOnly
-    ? [setupName, "build-info.json", "SHA256SUMS.txt"]
-    : [setupName, zipName, "build-info.json", "SHA256SUMS.txt"];
-  const latestPayload = {
-    version: tag,
-    url: `https://github.com/${REPO_SLUG}/releases/tag/${tag}`,
-    body,
-    assets: latestAssetNames.map((name) => {
-      const sha256 = shaMap.get(name);
-      return sha256
-        ? { name, url: `${baseUrl}/${encodeURIComponent(name)}`, sha256 }
-        : { name, url: `${baseUrl}/${encodeURIComponent(name)}` };
-    }),
+  const probeOptions = { transport: activeTransport, localOnly: forceLocalUpload, jacyOnly: forceDirectUpload,
+    setupOnly, paired: true };
+  const inputs = [setupName, ...(setupOnly ? [] : [zipName]), "build-info.json"];
+  const validateSource = () => {
+    if (head !== runLocal("git", ["rev-parse", "HEAD"]).stdout.trim() || hasPendingInputs()) {
+      throw new Error("测速或构建期间本地源码发生变化，停止发布");
+    }
   };
-  writeFileSync(join(localStage, "latest.json"), `${JSON.stringify(latestPayload, null, 2)}\n`, "utf8");
+  const beforePublish = () => {
+    validateSource();
+    const ref = JSON.parse(runLocal("gh", ["api", "repos/" + REPO_SLUG + "/git/ref/heads/main"]).stdout);
+    if (ref.object.sha !== head) throw new Error("远端 main 已变化，保留草稿");
+    const tags = JSON.parse(runLocal("gh", ["api", "repos/" + REPO_SLUG + "/git/matching-refs/tags/" + tag]).stdout);
+    if (tags.some(r => r.ref === "refs/tags/" + tag)) throw new Error("标签已存在，保留草稿");
+  };
+  async function pull(files) {
+    const { backups } = await cacheAssets({ transport: activeTransport, tag, localStage, files });
+    if (backups.length) console.error("[jacy-dev] 已备份不匹配的缓存 " + backups.join(", "));
+  }
 
-  console.error(`[jacy-dev] 发布 GitHub Release ${tag} (${REPO_SLUG})...`);
-  const uploadAssetPaths = [
-    join(localStage, setupName),
-    ...(setupOnly ? [] : [join(localStage, zipName)]),
-    join(localStage, "build-info.json"),
-    join(localStage, "SHA256SUMS.txt"),
-    join(localStage, "latest.json"),
-  ];
-  runLocal(
-    "gh",
-    [
-      "release",
-      "create",
-      tag,
-      "--repo",
-      REPO_SLUG,
-      "--target",
-      head,
-      "--title",
-      `Codex++ ${tag} — Windows x64`,
-      "--notes-file",
-      join(localStage, "release-notes.md"),
-      "--latest",
-      ...uploadAssetPaths,
-    ],
-    { stdio: "inherit", env: uploadEnv(winner), windowsHide: true }
-  );
-  console.log(`Released ${tag} (local/${winner.mode}, 含回传 ${((Date.now()-started)/1000).toFixed(1)}s) -> https://github.com/${REPO_SLUG}/releases/tag/${tag}`);
+  if (resume) {
+    const script = recoverPackBlock({ remoteStage, runId, head, setupOnly, setupName, zipName, startInstaller, manifest });
+    await runPackStream({ transport: activeTransport, script });
+  } else {
+    const probeStage = runJacyPwsh("Test-Path -LiteralPath " + psQuote(remoteStage), { stream: false });
+    if (probeStage.stdout.trim() !== "False") throw new Error("JACY 已有同版目录，保留现场并核对 --resume");
+    mkdirSync(localStage, { recursive: true });
+    writeFileSync(sessionFile, JSON.stringify({ runId, tag, head, fastCompress, setupOnly }) + "\n");
+  }
+  await coordinateRelease({
+    probeOptions, resume, setupOnly,
+    build: onZipReady => runPackStream({ transport: activeTransport, script: buildScript, onZipReady }),
+    async upload(options, result, early, ready) {
+      const { winner, ranked, lanes } = result;
+      validateSource();
+      const started = Date.now();
+      mkdirSync(localStage, { recursive: true });
+      writeFileSync(join(localStage, "upload-routes.json"), JSON.stringify(
+        { tag, head, measuredAt: new Date().toISOString(), ...result },
+        (key, value) => ["port", "digest"].includes(key) ? undefined : value, 2) + "\n");
+      console.error("[jacy-dev] " + (lanes
+        ? "分流 ZIP=" + routeLabel(lanes.zip) + " 安装包=" + routeLabel(lanes.setup)
+        : "同机上传 " + routeLabel(winner)));
+      const job = (route, op, id, file, fallbackMbps, draftKey) => {
+        if (route.node && !options.nodes.some(n => n.node === route.node && n.port === route.port)) {
+          throw new Error("隔离节点已退出");
+        }
+        return runOnHost(activeTransport, { tag, head, body, setupOnly, route, op, id, file, fallbackMbps, draftKey, runId,
+          stage: route.host === "local" ? localStage : remoteStage });
+      };
+      const origin = { host: "jacy", mode: "direct", port: "7897" };
+      let original;
+      async function prepare(route) {
+        // Confirm the source on JACY even when the first upload goes through the console.
+        original ??= job(origin, "prepare");
+        const expected = await original;
+        if (route.host === "jacy") return expected;
+        await pull(expected.filter(file => inputs.includes(file.name)));
+        const copied = await job(route, "prepare");
+        if (JSON.stringify(copied) !== JSON.stringify(expected)) throw new Error("本地附件与 JACY 原件不一致");
+        return copied;
+      }
+      let earlyZip;
+      if (early) {
+        const route = lanes?.zip ?? winner;
+        const file = await job(origin, "describe", null, { name: zipName });
+        if (file.digest !== "sha256:" + early || file.name !== zipName) throw new Error("ZIP 提前上传校验失败");
+        if (route.host === "local") await pull([file]);
+        earlyZip = { file, ready };
+      }
+      await publishRelease({ tag, head, body, setupOnly, ranked, lanes, earlyZip,
+        prepare, request: job, journal, validate: beforePublish });
+      console.log("Released " + tag + " (" + ((Date.now() - started) / 1000).toFixed(1) +
+        "s) -> https://github.com/" + REPO_SLUG + "/releases/tag/" + tag);
+    },
+  });
+}
+
+// Start discovery and packaging together. A verified draft can receive a ZIP
+// only after the probe draft has been removed; public release always awaits NSIS.
+export async function coordinateRelease({ probeOptions, resume, setupOnly, build, upload,
+  discover = withUploadNodes, probe = startProbes }) {
+  const packSignal = new SharedArrayBuffer(4);
+  let signalZip;
+  const first = new Promise(resolve => {
+    signalZip = value => { Atomics.store(new Int32Array(packSignal), 0, 1); resolve(value); };
+  });
+  let settled = false;
+  const packed = Promise.resolve().then(() => resume ? null : build(setupOnly ? undefined : signalZip))
+    .then(value => ({ value }), error => ({ error }))
+    .then(outcome => { settled = true; signalZip(null); return outcome; });
+  async function ready() {
+    const result = await packed;
+    if (result.error) throw result.error;
+    return result.value;
+  }
+  try {
+    return await discover({ ...probeOptions, packSignal }, async options => {
+      const result = await probe(options);
+      if (result.error) throw new Error(result.error);
+      const hash = await first;
+      const early = settled ? null : hash;
+      if (!early) await ready();
+      return upload(options, result, early, ready);
+    });
+  } finally { await ready(); }
 }
 
 const isMain = process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -929,10 +950,24 @@ if (isMain) {
     cmdVerify("warm", []);
   } else if (subcmd === "build") {
     cmdBuild(rest);
+  } else if (subcmd === "probe-upload" && rest.length === 1 && rest[0] === "--split-compare") {
+    const [local, , , jacy] = routes({});
+    const result = await withProbeDraft(draft => benchmarkPairs({ single: jacy, local, jacy, transport: activeTransport }, draft));
+    console.log(JSON.stringify(result, (key, value) => key === "port" ? undefined : value, 2));
+    if (!result.comparison) throw new Error("对照测量未通过全部校验，不作提速结论");
+  } else if (subcmd === "probe-upload") {
+    if (rest.some(f => !["--compare", "--local-upload", "--jacy-upload"].includes(f))) throw new Error("无效测速选项");
+    const result = await withUploadNodes({
+      transport: activeTransport, compare: rest.includes("--compare"), paired: !rest.includes("--compare"),
+      localOnly: rest.includes("--local-upload"), jacyOnly: rest.includes("--jacy-upload"),
+    }, startProbes);
+    if (result.error) throw new Error(result.error);
+    console.error("[jacy-dev] 最快实测线路 " + routeLabel(result.winner) + " " + result.winner.mbps.toFixed(2) + " Mbps");
+    console.log(JSON.stringify(result, (key, value) => key === "port" ? undefined : value, 2));
   } else if (subcmd === "release") {
     await cmdRelease(rest[0], rest.slice(1));
   } else {
-    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|verify|warm-release-tests|build|release> [args...]");
+    console.error("用法: node scripts/jacy-dev.mjs <sync|check|test|verify|warm-release-tests|build|probe-upload|release> [args...]");
     process.exit(2);
   }
 }
