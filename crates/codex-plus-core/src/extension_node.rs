@@ -32,7 +32,8 @@ pub async fn run_runner(node: &Path, runner: &str, input: &Value, limit: Duratio
     let mut stdout = child.stdout.take().context("Node 进程没有 stdout")?;
     let read = async {
         let mut buffer = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
+        // 缓冲区跨越 await，固定数组会撑大网关各层 Future 并导致 Windows 线程栈溢出。
+        let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let count = stdout.read(&mut chunk).await?;
             if count == 0 {
@@ -50,6 +51,15 @@ pub async fn run_runner(node: &Path, runner: &str, input: &Value, limit: Duratio
     };
     let buffer = tokio::time::timeout(limit, read).await.context("拓展脚本整体超时")??;
     serde_json::from_slice(&buffer).context("拓展脚本运行器输出不是 JSON")
+}
+
+#[test]
+fn gateway_runner_future_stays_small() {
+    // 只检查状态机布局，不启动运行器。即使没有启用扩展，调用方也要为这个分支留空间。
+    let input = Value::Null;
+    let future = run_runner(Path::new("node"), "", &input, Duration::from_secs(1));
+    let bytes = std::mem::size_of_val(&future);
+    assert!(bytes < 16 * 1024, "runner future grew to {bytes} bytes");
 }
 
 /// 运行器里的宿主调用客户端：`write`、`host(service, method, params)`、只读会话查询 `sessionQuery`、会话写入 `sessions`、
