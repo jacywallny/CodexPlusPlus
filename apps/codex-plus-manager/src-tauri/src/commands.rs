@@ -4245,7 +4245,7 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
 
 /// 结束主 Codex 进程并确认退出。重启和「停止 Codex」共用。
 fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let session = codex_plus_launcher::session_snapshot();
         let needs_settings = (session.launch_extra_args.is_none() && !session.owned)
@@ -4276,8 +4276,27 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
             )
         });
         let app_dir = app_dir.ok_or_else(|| anyhow::anyhow!("无法核实 Codex 应用路径"))?;
+        #[cfg(target_os = "macos")]
+        {
+            let debug_port = resolve_running_debug_port(
+                request.debug_port,
+                owned_debug_port,
+                codex_plus_core::cdp::endpoint_available,
+            );
+            // 接管的会话可能没有原始参数，不能把未知的用户数据目录当成默认目录。
+            let launch_extra_args = launch_extra_args
+                .ok_or_else(|| anyhow::anyhow!("无法核实 Codex 启动参数，已取消退出"))?;
+            return codex_plus_core::watcher::stop_main_codex_processes_and_wait(
+                &app_dir,
+                debug_port,
+                launch_extra_args,
+                &multi_instance_user_data_roots(),
+            );
+        }
+        #[cfg(windows)]
         let executable = codex_plus_core::app_paths::build_codex_executable(&app_dir);
         // 多开窗口与主实例同一入口，按用户数据目录跳过它们（#3160）。
+        #[cfg(windows)]
         return codex_plus_core::watcher::stop_windows_main_codex_processes_excluding_and_wait(
             &executable,
             owned_debug_port,
@@ -4285,24 +4304,19 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
             &multi_instance_user_data_roots(),
         );
     }
-    #[cfg(not(windows))]
-    let debug_port = running_debug_port(request.debug_port);
-    #[cfg(not(windows))]
-    let was_running = codex_plus_core::cdp::endpoint_available(debug_port)
-        || main_codex_running_without_debug_port();
-    #[cfg(target_os = "macos")]
-    codex_plus_core::watcher::stop_main_codex_processes_and_wait(debug_port);
     #[cfg(not(any(windows, target_os = "macos")))]
-    codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(debug_port);
-    #[cfg(not(windows))]
-    anyhow::ensure!(
-        !codex_plus_core::cdp::endpoint_available(debug_port),
-        "Codex 进程尚未退出"
-    );
-    #[cfg(not(windows))]
-    anyhow::ensure!(!main_codex_running_without_debug_port(), "Codex 进程尚未退出");
-    #[cfg(not(windows))]
-    Ok(usize::from(was_running))
+    {
+        let debug_port = running_debug_port(request.debug_port);
+        let was_running = codex_plus_core::cdp::endpoint_available(debug_port)
+            || main_codex_running_without_debug_port();
+        codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(debug_port);
+        anyhow::ensure!(
+            !codex_plus_core::cdp::endpoint_available(debug_port),
+            "Codex 进程尚未退出"
+        );
+        anyhow::ensure!(!main_codex_running_without_debug_port(), "Codex 进程尚未退出");
+        Ok(usize::from(was_running))
+    }
 }
 
 /// 主 Codex 实际在用的调试端口。

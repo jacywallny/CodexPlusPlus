@@ -166,6 +166,18 @@ describe("多开页主 Codex 的停止和重启接到真实入口", () => {
     assert.doesNotMatch(commands, /主进程请使用重启 Codex 或退出管理器来结束/);
     assert.doesNotMatch(commands, /主进程请使用顶部的重启 Codex/);
   });
+
+  it("macOS 停止和重启传入主应用路径、会话端口、启动参数和多开排除目录", () => {
+    const start = commands.indexOf("fn stop_main_codex_process(");
+    const stop = commands.slice(start, commands.indexOf("\n}", start));
+    assert.match(stop, /session\.app_dir/);
+    assert.match(stop, /session\s*\.launch_extra_args/);
+    assert.match(stop, /resolve_running_debug_port\(\s*request\.debug_port,\s*owned_debug_port,/);
+    assert.match(
+      stop,
+      /return codex_plus_core::watcher::stop_main_codex_processes_and_wait\(\s*&app_dir,\s*debug_port,\s*launch_extra_args,\s*&multi_instance_user_data_roots\(\),?\s*\)/,
+    );
+  });
 });
 
 describe("从托盘恢复指定窗口 #3843", () => {
