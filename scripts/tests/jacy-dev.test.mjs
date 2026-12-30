@@ -78,22 +78,25 @@ test("Cargo.toml defines release & fast-release profiles, NSIS supports FAST_COM
 });
 
 test("JACY limits data concurrency, keeps heavy tests mutually exclusive and preserves the default group", () => {
-  const toml = readFileSync(new URL("../../.config/nextest.toml", import.meta.url), "utf8");
+  const toml = readFileSync(new URL("../../.config/nextest.toml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
   assert.match(toml, /\[test-groups\.serial-data\]\s+max-threads = 1\b/);
-  const limit = Number(toml.match(/\[test-groups\.jacy-data\]\s+max-threads = (\d+)/)?.[1]);
+  assert.match(toml, /\[test-groups\.jacy-data\]\s+max-threads = 2\b/);
+  const exclusive = "filter = 'test(helper_ws_accepts_large_long_session_message_above_legacy_limits)'";
+  assert.ok(toml.includes(exclusive + '\nthreads-required = "num-test-threads"'));
   const overrides = toml.split("[[profile.jacy-ci.overrides]]").slice(1);
   const large = overrides.find(s => s.includes("both_evidence_imports_match_after_the_old_file_record_and_cache_limits"));
   const data = overrides.find(s => s.includes("test-group = 'jacy-data'"));
   assert.match(large, /gateway_proofs_and_rejections_survive_the_old_row_limit_on_reopen/);
   assert.match(large, /native_cache_persists_conflicts_past_the_old_row_limit_after_restart/);
+  assert.match(large, /test-group = 'serial-data'/);
+  assert.match(large, /test\(::oversized::\)/);
+  assert.match(large, /archive_replay_uses_the_shared_budget_across_more_than_256_sources/);
   assert.match(data, /filter = 'package\(codex-plus-data\)'/);
-  const weight = Number(large.match(/threads-required = (\d+)/)?.[1]);
-  assert.equal(limit, 3);
-  assert.ok(weight * 2 > limit && weight + 1 <= limit);
-  const priority = s => Number(s.match(/priority = (\d+)/)?.[1]);
+  const priority = s => Number(s.match(/priority = (-?\d+)/)?.[1]);
   assert.ok(overrides.indexOf(large) < overrides.indexOf(data));
   assert.ok(priority(large) > priority(data) && priority(data) > 0);
-  assert.doesNotMatch(overrides.join("\n"), /default-filter|retries|slow-timeout/);
+  assert.ok(priority(overrides.find(s => s.includes(exclusive))) < 0);
+  assert.doesNotMatch(overrides.join("\n"), /default-filter|retries|slow-timeout|threads-required/);
 });
 
 test("isVersionOnlyCargoDiff distinguishes pure version bumps from dependency changes", () => {
