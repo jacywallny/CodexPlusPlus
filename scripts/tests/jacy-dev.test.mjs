@@ -77,6 +77,25 @@ test("Cargo.toml defines release & fast-release profiles, NSIS supports FAST_COM
   assert.match(nextestToml, /test-threads = 8/);
 });
 
+test("JACY limits data concurrency, keeps heavy tests mutually exclusive and preserves the default group", () => {
+  const toml = readFileSync(new URL("../../.config/nextest.toml", import.meta.url), "utf8");
+  assert.match(toml, /\[test-groups\.serial-data\]\s+max-threads = 1\b/);
+  const limit = Number(toml.match(/\[test-groups\.jacy-data\]\s+max-threads = (\d+)/)?.[1]);
+  const overrides = toml.split("[[profile.jacy-ci.overrides]]").slice(1);
+  const large = overrides.find(s => s.includes("both_evidence_imports_match_after_the_old_file_record_and_cache_limits"));
+  const data = overrides.find(s => s.includes("test-group = 'jacy-data'"));
+  assert.match(large, /gateway_proofs_and_rejections_survive_the_old_row_limit_on_reopen/);
+  assert.match(large, /native_cache_persists_conflicts_past_the_old_row_limit_after_restart/);
+  assert.match(data, /filter = 'package\(codex-plus-data\)'/);
+  const weight = Number(large.match(/threads-required = (\d+)/)?.[1]);
+  assert.equal(limit, 3);
+  assert.ok(weight * 2 > limit && weight + 1 <= limit);
+  const priority = s => Number(s.match(/priority = (\d+)/)?.[1]);
+  assert.ok(overrides.indexOf(large) < overrides.indexOf(data));
+  assert.ok(priority(large) > priority(data) && priority(data) > 0);
+  assert.doesNotMatch(overrides.join("\n"), /default-filter|retries|slow-timeout/);
+});
+
 test("isVersionOnlyCargoDiff distinguishes pure version bumps from dependency changes", () => {
   const versionOnly = [
     "diff --git a/Cargo.toml b/Cargo.toml",

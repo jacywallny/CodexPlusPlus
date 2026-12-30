@@ -1,6 +1,9 @@
-# cargo-nextest 配置：全量测试并行跑，codex-plus-data 保持单线程串行。
+# 默认档仍串行运行数据包，只有 JACY 直测档启用有上限的并行。
 [test-groups.serial-data]
 max-threads = 1
+
+[test-groups.jacy-data]
+max-threads = 3
 
 # nextest 把用例分在不同进程中，夹具里的进程内互斥锁无法协调并发派生的多棵测试进程树。
 [test-groups.serial-process-tree]
@@ -29,3 +32,16 @@ threads-required = "num-test-threads"
 inherits = "default"
 test-threads = 8
 default-filter = "not (test(windows_taskbar::tests::both_taskbar_apis_preserve_native_icons_and_unrelated_properties) | test(multi_worker::windows_process_tree::native_tests::concurrent_stops_confirm_exit_of_the_same_owned_tree) | test(multi_worker::windows_process_tree::native_tests::stop_tracking_cleans_owned_orphans_and_preserves_shell_tools_and_neighbors) | test(multi_worker::windows_process_tree::native_tests::short_path_launch_matches_long_identity_and_preserves_unowned_processes) | test(multi_worker::windows_process_tree::native_tests::wrong_birth_image_arguments_and_browser_conflict_never_stop_the_root))"
+
+# 50 万行的证据、缓存和大文件夹具先跑，每项占组内三个名额中的两个，
+# 因而大样本互斥，同时允许一项普通数据测试运行。保留原有数据量和超时。
+[[profile.jacy-ci.overrides]]
+filter = 'package(codex-plus-data) & (test(both_evidence_imports_match_after_the_old_file_record_and_cache_limits) | test(gateway_proofs_and_rejections_survive_the_old_row_limit_on_reopen) | test(native_cache_persists_conflicts_past_the_old_row_limit_after_restart) | test(::oversized::) | test(archive_replay_uses_the_shared_budget_across_more_than_256_sources))'
+threads-required = 2
+priority = 80
+
+# 组设置与上面的权重、优先级分别匹配。提前调度，避免数据测试堆在全量回归尾部。
+[[profile.jacy-ci.overrides]]
+filter = 'package(codex-plus-data)'
+test-group = 'jacy-data'
+priority = 20

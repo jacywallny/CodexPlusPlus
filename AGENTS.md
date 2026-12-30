@@ -159,7 +159,7 @@
 
 ### 日常开发与极速发版（路线 B，默认）
 
-JACY 工具链已配置 `lld-link`（`E:\codexpp-runner\cargo\config.toml`）与 `cargo-nextest`（配合仓库 `.config/nextest.toml` 自动串行 `codex-plus-data`），同步默认走增量 `git bundle`。
+JACY 工具链已配置 `lld-link`（`E:\codexpp-runner\cargo\config.toml`）与 `cargo-nextest`。`.config/nextest.toml` 的 `jacy-ci` 档限制 `codex-plus-data` 最多并发 3 项，大样本互斥。默认档和 `cargo test` 回退仍串行运行数据包。同步默认走增量 `git bundle`。
 
 1. **改完 Rust 先秒级静态编译检查**：
    - `node scripts/jacy-dev.mjs check`（执行 `cargo check --workspace --tests --locked`，跳过链接与运行）。

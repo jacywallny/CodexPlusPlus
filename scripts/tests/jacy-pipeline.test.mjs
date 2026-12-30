@@ -105,6 +105,7 @@ test("only a full rust pass can suppress that stage, frontend remains independen
 test("tests and compiler overlap, wait for all children and block packaging on any failed stage", async () => {
   for (const failing of ["rust", "frontend", "build"]) {
     const f = fixture();
+    const originalTasks = { ...f.tasks };
     await runStages({ ...f, mode: "verify" });
     const barrier = Promise.withResolvers();
     const reached = [];
@@ -122,8 +123,83 @@ test("tests and compiler overlap, wait for all children and block packaging on a
     await assert.rejects(job, new RegExp(failing + " error"));
     assert.equal(finished.length, 2);
     assert.equal(packed, false);
-    for (const record of f.records.values()) assert.equal(record.passed, false);
+    for (const stage of ["rust", "frontend"]) {
+      const record = f.records.get(stage);
+      assert.equal(record.passed, failing !== stage);
+      if (record.passed) assert.equal(isReusable(record, { ...f, stage }), true);
+    }
+    // 同输入重试只补失败的测试，EXE 仍要由 Cargo 校验，测试回执不可延长。
+    const original = new Map(f.records);
+    f.calls.length = 0;
+    const retried = await runStages({ ...f, tasks: originalTasks });
+    assert.deepEqual(f.calls.map(c => c[0]), failing === "build" ? ["build"] : [failing, "build"]);
+    for (const stage of ["rust", "frontend"]) {
+      assert.equal(retried[stage].reused, stage !== failing);
+      if (stage !== failing) assert.equal(f.records.get(stage), original.get(stage));
+    }
   }
+});
+
+test("independent passes still require the original toolchain, matching source and a valid time", async () => {
+  for (const change of ["toolchain", "source", "expired"]) {
+    const f = fixture();
+    await assert.rejects(runStages({ ...f, mode: "verify", tasks: { ...f.tasks,
+      frontend: async () => { throw new Error("broken"); } } }), /broken/);
+    const rust = f.records.get("rust");
+    assert.equal(rust.passed, true);
+    if (change === "toolchain") f.toolchain = "changed";
+    if (change === "source") { f.head = before; f.compare = () => false; }
+    if (change === "expired") rust.finished -= 86400001;
+    f.calls.length = 0;
+    await runStages(f);
+    assert.deepEqual(f.calls.map(c => c[0]), ["frontend", "rust", "build"]);
+  }
+});
+
+test("a failed Release check is never cached, full tests can be reused on its retry", async () => {
+  const f = { ...fixture(), mode: "verify", verify: { warm: true, build: true } };
+  f.tasks.releaseTests = async () => { throw new Error("failed optimized test"); };
+  await assert.rejects(runStages(f), /failed optimized test/);
+  assert.deepEqual([...f.records.keys()], ["frontend", "rust"]);
+  f.calls.length = 0;
+  f.tasks.releaseTests = async () => f.calls.push(["special"]);
+  const result = await runStages(f);
+  assert.deepEqual(f.calls, [["build", false], ["special"]]);
+  assert.ok(result.frontend.reused && result.rust.reused);
+  assert.equal(result.releaseTests.reused, false);
+});
+
+test("partial passes never become full after build failure and fresh runs still run everything", async () => {
+  const f = fixture();
+  const broken = { ...f.tasks, build: async () => { throw new Error("link failure"); } };
+  await assert.rejects(runStages({ ...f, packages: ["codex-plus-core"], tasks: broken }), /link failure/);
+  assert.equal(f.records.get("frontend").passed, true);
+  assert.equal(f.records.get("rust").passed, false);
+  f.calls.length = 0;
+  await runStages({ ...f, fresh: true });
+  assert.deepEqual(f.calls.map(c => c[0]), ["frontend", "rust", "build"]);
+});
+
+test("no new pass on checkout drift, even when another task fails first", async () => {
+  const f = fixture();
+  let checks = 0;
+  f.check = () => { if (++checks > 1) throw new Error("checkout drift"); };
+  f.tasks.rust = async () => { throw new Error("rust test failure"); };
+  await assert.rejects(runStages(f), /rust test failure[\s\S]*checkout drift/);
+  assert.equal(checks, 2);
+  assert.ok([...f.records.values()].every(r => !r.passed));
+});
+
+test("write failures still block delivery and do not erase the other stage's valid pass", async () => {
+  const f = fixture();
+  const set = f.records.set.bind(f.records);
+  f.records.set = (stage, record) => {
+    if (stage === "frontend" && record.passed) throw new Error("disk full");
+    return set(stage, record);
+  };
+  await assert.rejects(runStages(f), /disk full/);
+  assert.equal(f.records.get("frontend").passed, false);
+  assert.equal(f.records.get("rust").passed, true);
 });
 
 test("checkout drift and dirty trees stop the run before a reusable pass can be written", async () => {

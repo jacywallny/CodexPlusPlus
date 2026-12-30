@@ -166,14 +166,26 @@ export async function runStages({ mode, head, toolchain, records, fresh, package
       throw error;
     }
   });
-  const failures = (await Promise.allSettled(jobs)).filter(r => r.status === "rejected");
-  if (failures.length) throw new Error(failures.map(r => String(r.reason)).join("\n"));
-  check();
-  for (const stage of stages) {
-    if (results[stage].reused || (stage === "rust" && packages.length)) continue;
-    records.set(stage, { schema: 1, stage, scope: "full", passed: true, commit: head,
-      toolchain, finished: results[stage].finished });
+  const failures = (await Promise.allSettled(jobs)).filter(r => r.status === "rejected")
+    .map(r => String(r.reason));
+  // 所有子进程收尾后统一复查提交。即使另一阶段失败，仍可保存完整跑完的阶段。
+  // 工作区漂移时两份结果都不可信，先前失效的回执继续保持失效。
+  try { check(); } catch (error) {
+    throw new Error([...failures, String(error)].join("\n"), { cause: error });
   }
+  for (const stage of stages) {
+    const result = results[stage];
+    if (!result || result.reused || (stage === "rust" && packages.length)) continue;
+    try {
+      records.set(stage, { schema: 1, stage, scope: "full", passed: true, commit: head,
+        toolchain, finished: result.finished });
+      if (failures.length) log("[jacy-dev] 已保留 " + stage + " 全量通过记录 " + head.slice(0, 9));
+    } catch (error) {
+      failures.push(stage + " 回执写入失败 " + String(error));
+    }
+  }
+  // 独立回执只能用于下次复验，任何失败仍须阻止本次生成成功凭据、打包和上传。
+  if (failures.length) throw new Error(failures.join("\n"));
   return results;
 }
 
